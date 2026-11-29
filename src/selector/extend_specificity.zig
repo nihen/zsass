@@ -49,7 +49,7 @@ pub fn compoundContainsTarget(compound: *const CompoundSelector, target: *const 
 // Specificity comparison, equality, and structural hashing
 // ============================================================================
 
-pub const Specificity = struct { a: u16, b: u16, c: u16 };
+pub const Specificity = struct { a: usize, b: usize, c: usize };
 
 pub fn complexSpecificity(sel: *const ComplexSelector) Specificity {
     var spec = Specificity{ .a = 0, .b = 0, .c = 0 };
@@ -300,4 +300,13 @@ fn selectorListEql(a: *const SelectorList, b: *const SelectorList) bool {
         if (!complexSelectorEql(&ac, &bc)) return false;
     }
     return true;
+}
+
+test "specificity counts more than 65535 classes without wrapping" {
+    const a = std.testing.allocator;
+    var compound = CompoundSelector.init(a);
+    defer compound.deinit();
+    for (0..65536) |_| try compound.simple_selectors.append(a, .{ .class = try a.dupe(u8, "a") });
+    const spec = compoundSpecificity(&compound);
+    try std.testing.expectEqual(@as(usize, 65536), spec.b);
 }

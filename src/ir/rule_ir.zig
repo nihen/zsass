@@ -9900,6 +9900,22 @@ pub const RuleIR = struct {
             defer merged.deinit(temp);
             const selector_has_multiline_sep = std.mem.findScalar(u8, selector_text, '\n') != null or
                 std.mem.findScalar(u8, selector_text, '\r') != null;
+            if (rule_in_keyframes[i] and selector_helpers_mod.keyframeSelectorMessage(selector_text) == null) {
+                // A list of `from`, `to` and percentages, written as
+                // `from, 50%` with the keywords in lower case.
+                var keyframe_text: std.ArrayListUnmanaged(u8) = .empty;
+                var parts = std.mem.splitScalar(u8, selector_text, ',');
+                var first_part = true;
+                while (parts.next()) |raw_part| {
+                    const part = std.mem.trim(u8, raw_part, " \t\r\n");
+                    if (!first_part) try keyframe_text.appendSlice(temp, ", ");
+                    first_part = false;
+                    try keyframe_text.appendSlice(temp, selector_helpers_mod.keyframeKeyword(part) orelse part);
+                }
+                selector_visible[i] = true;
+                selector_override[i] = keyframe_text.items;
+                continue;
+            }
             if (rule_in_keyframes[i] and selector_has_multiline_sep) {
                 var multiline_parts: SelectorVec = .empty;
                 defer multiline_parts.deinit(temp);

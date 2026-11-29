@@ -5008,6 +5008,7 @@ fn calcArgMayExpand(ast: *const ast_flat.Ast, node: NodeIndex) bool {
 }
 
 fn calculationIssue(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) ?CalcIssueAt {
+    if (stack_guard.overflowed() or !stack_guard.chargeWork(1)) return null;
     if (node == .none) return null;
     const n = ast.getNode(node);
     const source = ast.source;
@@ -5377,6 +5378,7 @@ fn valueSourceSingleDynamicKind(value_source: []const u8) enum { none, interpola
 
 /// The index of the `)` that closes the `(` `text` starts with.
 fn matchingParenthesis(text: []const u8) ?usize {
+    if (!stack_guard.chargeWork(text.len)) return null;
     var depth: usize = 0;
     var in_string: u8 = 0;
     var i: usize = 0;
@@ -6715,6 +6717,8 @@ fn resolveSupportsDeclarationExpr(
         return try appendStringLiteralExpr(ctx.prog, ctx.a, raw_id, span);
     }
 
+    // The name is read before the value.
+    if (lhs.len > 0) ir_validate.validateSupportsDeclarationName(lhs) catch return error.SassError;
     if (!supportsOperandNeedsEvaluation(lhs) and !supportsOperandNeedsEvaluation(rhs)) {
         const raw_id = try ctx.pool.intern(inner);
         return try appendStringLiteralExpr(ctx.prog, ctx.a, raw_id, span);
@@ -7021,6 +7025,111 @@ fn tokenizeCssIfCondition(alloc: std.mem.Allocator, text: []const u8) ResolveErr
 
 /// Note the official CLI's message for a malformed CSS `if()` condition,
 /// unless a check nested deeper noted one, and fail.
+/// The official CLI's message for the first clause of a CSS `if()` whose
+/// condition its grammar rejects.
+fn cssIfArgumentsGrammarMessage(args: []const u8) ?[]const u8 {
+    var depth: usize = 0;
+    var in_string: u8 = 0;
+    var clause_start: usize = 0;
+    var colon: ?usize = null;
+    var i: usize = 0;
+    while (i <= args.len) : (i += 1) {
+        const c: u8 = if (i < args.len) args[i] else ';';
+        if (in_string != 0) {
+            if (c == '\\') {
+                i += 1;
+            } else if (c == in_string) in_string = 0;
+            continue;
+        }
+        switch (c) {
+            '"', '\'' => in_string = c,
+            '(' => depth += 1,
+            ')' => depth -|= 1,
+            ':' => if (depth == 0 and colon == null) {
+                colon = i;
+            },
+            ';' => if (depth == 0) {
+                if (colon) |at| {
+                    if (CssIfConditionGrammar.message(args[clause_start..at])) |message| return message;
+                }
+                clause_start = i + 1;
+                colon = null;
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+/// The grammar of a CSS `if()` condition: `not <group>`, or groups joined
+/// by `and` / `or`, where a group is a parenthesized condition or a
+/// function call.
+const CssIfConditionGrammar = struct {
+    s: []const u8,
+    i: usize = 0,
+
+    fn message(cond: []const u8) ?[]const u8 {
+        var g: CssIfConditionGrammar = .{ .s = cond };
+        g.skipSpace();
+        if (g.eatKeyword("else")) {
+            g.skipSpace();
+            return if (g.i == g.s.len) null else "expected \":\".";
+        }
+        if (g.condition()) |m| return m;
+        g.skipSpace();
+        return if (g.i < g.s.len) "expected \":\"." else null;
+    }
+
+    fn skipSpace(g: *CssIfConditionGrammar) void {
+        while (g.i < g.s.len and std.ascii.isWhitespace(g.s[g.i])) g.i += 1;
+    }
+
+    fn eatKeyword(g: *CssIfConditionGrammar, word: []const u8) bool {
+        if (g.i + word.len > g.s.len or !std.ascii.eqlIgnoreCase(g.s[g.i .. g.i + word.len], word)) return false;
+        if (g.i + word.len < g.s.len and isCssIfIdentChar(g.s[g.i + word.len])) return false;
+        g.i += word.len;
+        return true;
+    }
+
+    fn condition(g: *CssIfConditionGrammar) ?[]const u8 {
+        if (g.eatKeyword("not")) {
+            g.skipSpace();
+            return g.group();
+        }
+        if (g.group()) |m| return m;
+        while (true) {
+            const saved = g.i;
+            g.skipSpace();
+            if (!(g.eatKeyword("and") or g.eatKeyword("or"))) {
+                g.i = saved;
+                return null;
+            }
+            g.skipSpace();
+            if (g.group()) |m| return m;
+        }
+    }
+
+    fn group(g: *CssIfConditionGrammar) ?[]const u8 {
+        if (g.i < g.s.len and g.s[g.i] == '(') {
+            g.i += 1;
+            g.skipSpace();
+            if (g.condition()) |m| return m;
+            g.skipSpace();
+            if (g.i < g.s.len and g.s[g.i] == ')') {
+                g.i += 1;
+                return null;
+            }
+            return "expected \")\".";
+        }
+        const name_start = g.i;
+        while (g.i < g.s.len and isCssIfIdentChar(g.s[g.i])) g.i += 1;
+        if (g.i == name_start or g.i >= g.s.len or g.s[g.i] != '(') return "expected \"(\".";
+        const close = findMatchingParenSimple(g.s, g.i) orelse return "expected \")\".";
+        g.i = close + 1;
+        return null;
+    }
+};
+
 fn cssIfFail(comptime message: []const u8) bool {
     if (error_format.currentContextMessage() == null) error_format.setContextMessage(message);
     return false;
@@ -8610,6 +8719,9 @@ fn resolveCssIfSyntaxExpr(ctx: *Ctx, raw_call: []const u8, span: Span) ResolveEr
     if (!(try validateCssIfArguments(ctx.a, args))) {
         // spec: malformed css-if operator / substitution layout is rejected
         // during resolve instead of flowing through the symbolic lowering.
+        if (error_format.currentContextMessage() == null) {
+            if (cssIfArgumentsGrammarMessage(args)) |message| error_format.setContextMessage(message);
+        }
         return error.SassError;
     }
 
@@ -9176,6 +9288,13 @@ fn resolveStyleRuleStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtInde
     const body_extra = ctx.ast.getExtraU32(off + 1);
     var rd = try resolveSelectorRuleData(ctx, sel_n, span);
     if (ctx.property_namespace_depth > 0 and rd.prop_namespace_prefix_expr == null) {
+        // A nested property holds only declarations: the name read here
+        // lacks its `:`.
+        error_format.setContextMessage("expected \":\".");
+        var at: usize = ctx.ast.getNode(sel_n).span_end;
+        while (at < ctx.ast.source.len and std.ascii.isWhitespace(ctx.ast.source[at])) at += 1;
+        const pos: u32 = @intCast(@as(i64, @intCast(at)) + ctx.sub_source_delta);
+        error_format.recordErrorSpan(pos, pos, 0);
         return error.SassError;
     }
     const raw = readChildList(ctx.ast, body_extra);
@@ -9298,6 +9417,18 @@ fn resolveCommentStmt(ctx: *Ctx, span: Span) ResolveError!StmtIndex {
             (normalizeSassTerminatedComment(ctx.a, raw) catch null) orelse raw
         else
             raw;
+        // The `*/` that ends the comment is read as operators inside an
+        // interpolation left open, which then lacks its last operand.
+        var scan: usize = 0;
+        while (std.mem.indexOfPos(u8, effective_raw, scan, "#{")) |open| {
+            scan = (interpolationEnd(effective_raw, open + 2) orelse {
+                error_format.setContextMessage(if (std.mem.endsWith(u8, effective_raw, "*/")) "Expected expression." else "expected \"}\".");
+                const trimmed_len = std.mem.trimEnd(u8, raw, " \t\r\n").len;
+                const at: u32 = @intCast(@as(i64, span.start + @as(u32, @intCast(trimmed_len))) + ctx.sub_source_delta);
+                error_format.recordErrorSpan(at, at, 0);
+                return error.SassError;
+            }) + 1;
+        }
         const text_expr = if (std.mem.indexOf(u8, effective_raw, "#{") != null)
             try resolveInterpolatedTextExpr(ctx, effective_raw, span, false)
         else
@@ -10618,7 +10749,13 @@ fn resolveIncludeArgsFromSource(ctx: *Ctx, inner_src: []const u8) ResolveError!R
     parser.max_syntax_depth = maxSyntaxDepth(ctx);
     defer parser.deinit();
     parser.pos = 0;
-    const expr_root = parser.parseExpression(&sub_ast) catch |err| return subParseError(err);
+    parser_mod.resetSyntaxHints();
+    const expr_root = parser.parseExpression(&sub_ast) catch |err| {
+        if (parser_mod.syntaxHintMessage()) |message| {
+            if (error_format.currentContextMessage() == null) error_format.setContextMessage(message);
+        }
+        return subParseError(err);
+    };
     var ppos = parser.pos;
     while (ppos < parser.tokens.len) {
         const t = parser.tokens[ppos].tag;

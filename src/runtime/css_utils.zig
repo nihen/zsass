@@ -254,7 +254,11 @@ fn normalizeOneAttr(allocator: std.mem.Allocator, content: []const u8) ![]const 
             if (trimmed[i] == ' ' or trimmed[i] == '\t') {
                 if (seen_ident) {
                     while (i < trimmed.len and (trimmed[i] == ' ' or trimmed[i] == '\t')) : (i += 1) {}
-                    if (i < trimmed.len) return EvalError.SassError;
+                    if (i < trimmed.len) {
+                        // A name with no operator ends the attribute.
+                        error_format.setContextMessage("Expected \"]\".");
+                        return EvalError.SassError;
+                    }
                     break;
                 }
             } else {
