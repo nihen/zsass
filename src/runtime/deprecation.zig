@@ -177,8 +177,6 @@ pub const CallSite = struct {
     offset: u32,
     /// Where the call ends, when known, for the caret under it.
     end_offset: ?u32 = null,
-    /// `line_starts` is not at hand: read `path` to place `offset`.
-    read_source: bool = false,
 };
 
 pub threadlocal var builtin_call_site: ?CallSite = null;
@@ -203,21 +201,6 @@ pub threadlocal var outer_root_label: []const u8 = "root stylesheet";
 pub threadlocal var read_sources_for_warnings: bool = true;
 
 fn callSiteLineCol(site: CallSite) struct { line: u32, col: u32 } {
-    if (site.read_source) {
-        const source = std.Io.Dir.cwd().readFileAlloc(zsass_io.io, site.path, std.heap.c_allocator, .unlimited) catch
-            return .{ .line = 1, .col = site.offset + 1 };
-        defer std.heap.c_allocator.free(source);
-        var line: u32 = 1;
-        var line_start: usize = 0;
-        const end = @min(@as(usize, site.offset), source.len);
-        for (source[0..end], 0..) |c, i| {
-            if (c == '\n') {
-                line += 1;
-                line_start = i + 1;
-            }
-        }
-        return .{ .line = line, .col = @intCast(end - line_start + 1) };
-    }
     var lo: usize = 0;
     var hi: usize = site.line_starts.len;
     if (hi == 0) return .{ .line = 1, .col = site.offset + 1 };
@@ -862,4 +845,11 @@ test "a fatal deprecation fails even when quiet or silenced" {
     try std.testing.expectError(error.FatalDeprecation, emitDeprecation(&opts, .import, "m", "a.scss", 1, 1));
     var quiet_only: DeprecationOpts = .{ .quiet = true };
     try emitDeprecation(&quiet_only, .import, "m", "a.scss", 1, 1);
+}
+
+test "warning locations use saved source lines without reopening the path" {
+    const starts = [_]u32{ 0, 10, 20 };
+    const pos = callSiteLineCol(.{ .path = "/does-not-exist.scss", .line_starts = &starts, .offset = 23 });
+    try std.testing.expectEqual(@as(u32, 3), pos.line);
+    try std.testing.expectEqual(@as(u32, 4), pos.col);
 }

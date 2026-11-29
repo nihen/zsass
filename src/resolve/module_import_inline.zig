@@ -113,12 +113,14 @@ pub fn resolveImportedFile(ctx: anytype, url: []const u8, span: Span, url_span: 
         };
     }
 
+    error_format.setTopFrameSpan(url_span.start, url_span.end);
     var child_loaded = loadImportChildAst(
         ctx.a,
         ctx.pool,
         if (ctx.loader) |ld| ld.source_cache else null,
         if (ctx.loader) |ld| ld.ast_cache else null,
         resolved_path,
+        shownPath(resolved_path),
         if (ctx.loader) |ld| ld.budget else null,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -184,6 +186,12 @@ pub fn resolveImportedFile(ctx: anytype, url: []const u8, span: Span, url_span: 
     else
         .invalid;
     const loader_import_origin_idx = try appendImportOrigin(loader, resolved_path, parent_import_origin, url_span.start);
+    var warning_lines: std.ArrayList(u32) = .empty;
+    try warning_lines.append(loader.records_alloc, 0);
+    for (child_loaded.source, 0..) |c, i| {
+        if (c == '\n') try warning_lines.append(loader.records_alloc, @intCast(i + 1));
+    }
+    loader.import_origins_ptr.items[@backingInt(loader_import_origin_idx)].line_starts = try warning_lines.toOwnedSlice(loader.records_alloc);
     try ctx.origin_stack.append(ctx.a, loader_import_origin_idx);
     defer _ = ctx.origin_stack.pop();
 

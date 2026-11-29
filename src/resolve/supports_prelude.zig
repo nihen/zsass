@@ -1,4 +1,5 @@
 const std = @import("std");
+const stack_guard = @import("../runtime/stack_guard.zig");
 const error_format = @import("../runtime/error_format.zig");
 const comment_strip = @import("../frontend/comment_strip.zig");
 const css_utils = @import("../runtime/css_utils.zig");
@@ -13,6 +14,63 @@ const findMatchingParen = css_utils.findMatchingParen;
 const findDeclarationColon = css_utils.findDeclarationColon;
 const supportsInnerHasTopLevelAndOr = css_utils.supportsInnerHasTopLevelAndOr;
 const supportsInnerStartsWithNot = css_utils.supportsInnerStartsWithNot;
+
+/// `not(...)` written in the source is the `not` keyword before a group,
+/// which reads `not (...)`. Only a condition's `not` is the keyword: one in
+/// a function's arguments, a declaration's value, a string, or an
+/// interpolation is left as written.
+pub fn spaceNotBeforeGroups(allocator: std.mem.Allocator, text: []const u8) Error![]const u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    // Per open parenthesis: whether it holds a condition (a group whose
+    // declaration has not reached its `:`).
+    var conditions: [64]bool = undefined;
+    var depth: usize = 0;
+    var copied: usize = 0;
+    var in_string: u8 = 0;
+    var interp_depth: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        if (in_string != 0) {
+            if (c == '\\') {
+                i += 1;
+            } else if (c == in_string) in_string = 0;
+            continue;
+        }
+        const in_condition = depth == 0 or (depth <= conditions.len and conditions[depth - 1]);
+        switch (c) {
+            '"', '\'' => in_string = c,
+            '#' => if (i + 1 < text.len and text[i + 1] == '{') {
+                interp_depth += 1;
+                i += 1;
+            },
+            '}' => interp_depth -|= 1,
+            '(' => {
+                const is_function = i > 0 and (std.ascii.isAlphanumeric(text[i - 1]) or text[i - 1] == '-' or text[i - 1] == '_');
+                if (depth < conditions.len) conditions[depth] = in_condition and !is_function;
+                depth += 1;
+            },
+            ')' => depth -|= 1,
+            ':' => if (depth > 0 and depth <= conditions.len) {
+                conditions[depth - 1] = false;
+            },
+            'n', 'N' => {
+                if (interp_depth > 0 or !in_condition or i + 3 >= text.len) continue;
+                if (!std.ascii.eqlIgnoreCase(text[i .. i + 3], "not") or text[i + 3] != '(') continue;
+                if (i > 0 and !std.ascii.isWhitespace(text[i - 1]) and text[i - 1] != '(') continue;
+                out.appendSlice(allocator, text[copied..i]) catch return error.OutOfMemory;
+                out.appendSlice(allocator, "not ") catch return error.OutOfMemory;
+                copied = i + 3;
+                i += 2;
+            },
+            else => {},
+        }
+    }
+    if (copied == 0) return text;
+    out.appendSlice(allocator, text[copied..]) catch return error.OutOfMemory;
+    return out.toOwnedSlice(allocator) catch return error.OutOfMemory;
+}
 
 pub fn prepare(
     allocator: std.mem.Allocator,
@@ -44,6 +102,8 @@ fn normalizeSupportsPreludeInner(
     text: []const u8,
     normalize_parens: bool,
 ) Error![]const u8 {
+    try stack_guard.check();
+    if (!stack_guard.chargeWork(text.len)) return error.OutOfMemory;
     var result: std.ArrayList(u8) = .empty;
     errdefer result.deinit(allocator);
 
@@ -180,7 +240,10 @@ fn normalizeSupportsDeclarationAfterEval(
     const prop = std.mem.trim(u8, inner[0..colon_pos], " \t\n\r");
     const val_raw = inner[colon_pos + 1 ..];
 
-    if (prop.len == 0) return error.SassError;
+    if (prop.len == 0) {
+        error_format.setContextMessage("Expected identifier.");
+        return error.SassError;
+    }
 
     const is_custom = prop.len >= 2 and prop[0] == '-' and prop[1] == '-';
     if (is_custom) {
@@ -191,9 +254,10 @@ fn normalizeSupportsDeclarationAfterEval(
         return allocator.dupe(u8, inner) catch return error.OutOfMemory;
     }
 
-    if (containsWhitespace(prop)) {
-        // `not a: b` is no declaration.
-        if (prop.len > 4 and std.ascii.eqlIgnoreCase(prop[0..4], "not ")) error_format.setContextMessage("Expected @supports condition.");
+    // `not a: b` is no declaration. Any other name is a Sass expression,
+    // which a space may separate into a list.
+    if (prop.len > 4 and std.ascii.eqlIgnoreCase(prop[0..4], "not ") and containsWhitespace(prop)) {
+        error_format.setContextMessage("Expected @supports condition.");
         return error.SassError;
     }
 

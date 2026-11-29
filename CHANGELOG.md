@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- zsass accepted, as raw CSS, values the official CLI rejects: a `!` other
+  than `!important` (`c !ie`, `c !`), a map entry with no `:`
+  (`(a: 1, b)`), an argument that cannot start an expression (`c(~d)`,
+  `c(;)`), `u+` with no hex digit after it, a keyframe selector other
+  than `from`, `to`, or a percentage, a line indented beneath an `@import`
+  with conditions, and a `.sass` declaration continued past an operator
+  onto a line with a `:`. A stray `}` in the indented syntax was ignored.
+- zsass rejected `@supports (a b: c)` and `@supports not(a: b)`, and the
+  keyframe selector `.5%`; it kept `FROM` and `TO` in upper case. They
+  compile as the official CLI compiles them (`not (a: b)`, `from`).
+- A syntax error in a file loaded by `@use`, `@forward`, or `@import` is
+  shown in that file, under the rule that loaded it, as the official CLI
+  shows it; zsass showed its position in the loading file.
+- More errors are reported as the official CLI reports them: a stray `}`,
+  a statement starting with `!`, an unknown variable flag, an unclosed
+  interpolation in a comment, a `@function` result or custom property with
+  lines indented beneath it, plain CSS silent comments, rest arguments,
+  empty math functions, and trailing combinators, malformed `@supports`,
+  `@import ... supports()`, `if()`, keyframe, attribute, and parenthesized
+  selectors, a selector ending in a combinator used as a parent, a nested
+  property with a style rule in it, `@else` with no block, `@include ...
+  using` with no block, and incompatible units in a `with` configuration.
 - More errors are reported as the official CLI reports them: `if()` with
   missing arguments, `selector.simple-selectors(null)`, `@extend &`, a
   declaration in a `@function`, `@include` of a `--` name, a `{` block

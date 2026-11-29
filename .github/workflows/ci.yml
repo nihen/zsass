@@ -58,6 +58,10 @@ jobs:
         if: matrix.run_fmt
         run: zig fmt --check src/ tests/spec_runner.zig examples/ build.zig
 
+      - name: Python compatibility runner security tests
+        if: matrix.run_fmt
+        run: python3 -m unittest discover -s tests -p test_compat_runner_security.py
+
       - name: Build
         run: zig build
 

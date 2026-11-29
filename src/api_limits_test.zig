@@ -1151,6 +1151,95 @@ test "math: CSS min() and max() compare each argument with the first" {
     try std.testing.expectEqualStrings("a {\n  a: 1;\n  b: 3;\n}\n", try compile(a, "a { a: min(1, 2s, 3px); b: max(3, 2s, 1px); }", "", &.{}, quiet));
 }
 
+test "cross-module extend credit traversal keeps independent owners" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dep: std.ArrayList(u8) = .empty;
+    var entry: std.ArrayList(u8) = .empty;
+    try entry.appendSlice(a, "@use \"dep\";\n");
+    for (0..200) |i| {
+        try dep.print(a, ".t{d} {{ x: y; }}\n", .{i});
+        try entry.print(a, ".x{d} {{ @extend .t{d}; }}\n", .{ i, i });
+    }
+    try writeFile(tmp.dir, "_dep.scss", dep.items);
+    const root = try tmpPath(a, &tmp);
+    const path = try std.fs.path.join(a, &.{ root, "entry.scss" });
+    const css = try compile(a, entry.items, path, &.{}, quiet);
+    try std.testing.expect(std.mem.indexOf(u8, css, ".x199") != null);
+}
+
+test "compressed string comments remain text across cached line boundaries" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = try repeat(a, &.{ "a { x: #{\"", "/*x*/", "\"}; }" }, &.{ 1, 20000, 1 });
+    const css = try compile(a, src, "", &.{}, .{ .quiet = true, .output_style = .compressed });
+    try std.testing.expectEqual(@as(usize, 20000), std.mem.count(u8, css, "/*x*/"));
+}
+
+test "limits: repeated grouping scans consume execution fuel" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = try repeat(a, &.{ "a { x:", "(", "#{/*", "x", "*/ \"x\"}", ")", ";}" }, &.{ 1, 100, 1, 20000, 1, 100, 1 });
+    try std.testing.expectError(error.ExecutionLimit, compile(a, src, "", &.{}, withLimits(.{ .max_vm_steps = 100_000 })));
+}
+
+test "limits: nested interpolated calc text consumes execution fuel" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = try repeat(a, &.{ "$x: \"", "calc(", "0.5px", ")", "\"; a { x: calc(#{$x}); }" }, &.{ 1, 100, 1, 100, 1 });
+    try std.testing.expectError(error.ExecutionLimit, compile(a, src, "", &.{}, withLimits(.{ .max_vm_steps = 10_000 })));
+}
+
+test "limits: import supports normalization guards native recursion" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = try repeat(a, &.{ "@import url(a.css) supports(", "(", "display: grid", ")", ");" }, &.{ 1, 2000, 1, 2000, 1 });
+    try std.testing.expectError(error.NestingLimit, compile(a, src, "", &.{}, withLimits(.{ .stack_bytes = 64 * 1024 })));
+}
+
+test "limits: calculation validation checks its own recursion stack" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var expr: []const u8 = "1";
+    for (0..60) |_| expr = try std.fmt.allocPrint(a, "({s}) + 1 + 1 + 1 + 1 + 1", .{expr});
+    const src = try std.fmt.allocPrint(a, "a {{ x: sqrt({s}); }}", .{expr});
+    try std.testing.expectError(error.NestingLimit, compile(a, src, "", &.{}, withLimits(.{ .stack_bytes = 16 * 1024 })));
+}
+
+test "limits: superselector branching consumes execution fuel" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var super: []const u8 = ".a";
+    var sub: []const u8 = ".b";
+    for (0..12) |_| {
+        super = try std.fmt.allocPrint(a, ":is({s})", .{super});
+        sub = try std.fmt.allocPrint(a, ":nth-child(2n of {s})", .{sub});
+    }
+    const src = try std.fmt.allocPrint(a, "@use \"sass:selector\"; a {{ x: selector.is-superselector(\"{s}\", \"{s}\"); }}", .{ super, sub });
+    try std.testing.expectError(error.ExecutionLimit, compile(a, src, "", &.{}, withLimits(.{ .max_vm_steps = 100_000 })));
+}
+
+test "limits: CSS min compatibility checks consume execution fuel" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var src: std.ArrayList(u8) = .empty;
+    try src.appendSlice(a, "a { x: min(var(--x)");
+    for (0..2000) |_| try src.appendSlice(a, ", 1");
+    try src.appendSlice(a, "); }");
+    try std.testing.expectError(error.ExecutionLimit, compile(a, src.items, "", &.{}, withLimits(.{ .max_vm_steps = 100_000 })));
+}
+
 test "limits: selector argument diagnostics guard recursive inspection" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
