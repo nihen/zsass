@@ -1150,3 +1150,10 @@ test "math: CSS min() and max() compare each argument with the first" {
     const a = arena.allocator();
     try std.testing.expectEqualStrings("a {\n  a: 1;\n  b: 3;\n}\n", try compile(a, "a { a: min(1, 2s, 3px); b: max(3, 2s, 1px); }", "", &.{}, quiet));
 }
+
+test "limits: selector argument diagnostics guard recursive inspection" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source = "@use \"sass:list\"; @use \"sass:selector\"; $x: a; @for $i from 1 through 2000 { $x: list.append((), $x, space); } a { x: selector.parse(list.slash($x, y)); }";
+    try std.testing.expectError(error.NestingLimit, compile(arena.allocator(), source, "", &.{}, withLimits(.{ .stack_bytes = 64 * 1024 })));
+}
