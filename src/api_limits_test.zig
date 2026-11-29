@@ -1150,3 +1150,11 @@ test "math: CSS min() and max() compare each argument with the first" {
     const a = arena.allocator();
     try std.testing.expectEqualStrings("a {\n  a: 1;\n  b: 3;\n}\n", try compile(a, "a { a: min(1, 2s, 3px); b: max(3, 2s, 1px); }", "", &.{}, quiet));
 }
+
+test "limits: import supports normalization guards native recursion" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = try repeat(a, &.{ "@import url(a.css) supports(", "(", "display: grid", ")", ");" }, &.{ 1, 2000, 1, 2000, 1 });
+    try std.testing.expectError(error.NestingLimit, compile(a, src, "", &.{}, withLimits(.{ .stack_bytes = 64 * 1024 })));
+}
