@@ -8352,8 +8352,8 @@ fn warnLegacyIfFunction(ast: *const ast_flat.Ast, ctx: *Ctx, call_extra: ExtraIn
     const start: u32 = @intCast(@as(i64, span.start) + ctx.sub_source_delta);
     const end: u32 = @intCast(@as(i64, span.end) + ctx.sub_source_delta);
     const file_source = if (ctx.file_source.len > 0) ctx.file_source else source;
-    const pos = sourceLineCol(file_source, start);
-    const end_pos = sourceLineCol(file_source, end);
+    const pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.prog.line_starts, start);
+    const end_pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.prog.line_starts, end);
     deprecation_mod.emitDeprecationSpan(opts, .if_function, msg, ctx.module_path, pos.line, pos.col, if (end_pos.line == pos.line) end_pos.col else 0) catch |err| switch (err) {
         error.FatalDeprecation => {
             error_format.recordErrorSpan(start, end, 0);
@@ -14078,4 +14078,14 @@ fn sourceLineCol(source: []const u8, offset: u32) struct { line: u32, col: u32 }
     const end = @min(@as(usize, offset), source.len);
     const line_start = if (std.mem.lastIndexOfScalar(u8, source[0..end], '\n')) |nl| nl + 1 else 0;
     return .{ .line = @intCast(std.mem.count(u8, source[0..line_start], "\n") + 1), .col = @intCast(end - line_start + 1) };
+}
+
+test "if warning source positions use the module line index" {
+    const a = std.testing.allocator;
+    const source = "one\ntwo\n if(true, 1, 2)";
+    const starts = try buildLineStarts(a, source);
+    defer a.free(starts);
+    const pos = data_mod.spanStartLineColOneBased(source.len, starts, 9);
+    try std.testing.expectEqual(@as(u32, 3), pos.line);
+    try std.testing.expectEqual(@as(u32, 2), pos.col);
 }
