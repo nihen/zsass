@@ -5377,6 +5377,7 @@ fn valueSourceSingleDynamicKind(value_source: []const u8) enum { none, interpola
 
 /// The index of the `)` that closes the `(` `text` starts with.
 fn matchingParenthesis(text: []const u8) ?usize {
+    if (!stack_guard.chargeWork(text.len)) return null;
     var depth: usize = 0;
     var in_string: u8 = 0;
     var i: usize = 0;
