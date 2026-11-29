@@ -524,6 +524,9 @@ const Ctx = struct {
     /// The source of the file being resolved: the module's, or that of a
     /// file an @import brought in, which the module's line table is not for.
     file_source: []const u8 = "",
+    // Cached in the compilation arena, including while an import is inlined.
+    warning_source: []const u8 = "",
+    warning_line_starts: []const u32 = &.{},
     /// `infinity` / `pi` etc. in CSS math call arguments such as clamp/hypot
     /// Use number-ish identifier for numerical resolution without turning it into a marker.
     calc_arg_allow_numberish_ident_literals: bool = false,
@@ -8352,8 +8355,12 @@ fn warnLegacyIfFunction(ast: *const ast_flat.Ast, ctx: *Ctx, call_extra: ExtraIn
     const start: u32 = @intCast(@as(i64, span.start) + ctx.sub_source_delta);
     const end: u32 = @intCast(@as(i64, span.end) + ctx.sub_source_delta);
     const file_source = if (ctx.file_source.len > 0) ctx.file_source else source;
-    const pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.prog.line_starts, start);
-    const end_pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.prog.line_starts, end);
+    if (ctx.warning_source.ptr != file_source.ptr or ctx.warning_source.len != file_source.len) {
+        ctx.warning_line_starts = try buildLineStarts(ctx.a, file_source);
+        ctx.warning_source = file_source;
+    }
+    const pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, start);
+    const end_pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, end);
     deprecation_mod.emitDeprecationSpan(opts, .if_function, msg, ctx.module_path, pos.line, pos.col, if (end_pos.line == pos.line) end_pos.col else 0) catch |err| switch (err) {
         error.FatalDeprecation => {
             error_format.recordErrorSpan(start, end, 0);
@@ -11683,6 +11690,8 @@ const preamble_ctx_default_only = [_][]const u8{
     "in_strict_calculation_args",
     "sub_source_delta",
     "file_source",
+    "warning_source",
+    "warning_line_starts",
     "calc_arg_allow_numberish_ident_literals",
     "in_declaration_value",
     "slash_paren_depth",
