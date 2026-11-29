@@ -548,6 +548,16 @@ fn addValues(env: anytype, a: Value, b: Value) Error!Value {
                     const id = try env.pool().intern(merged);
                     return Value.string(id, false);
                 }
+                // Only an evaluation that is the value's own reports why.
+                if (@hasField(@TypeOf(env.*), "keep_failure_message") and env.keep_failure_message) {
+                    const sa = try formatNumberValue(env.pool(), env.numberPool(), env.allocator(), lhs);
+                    defer env.allocator().free(sa);
+                    const sb = try formatNumberValue(env.pool(), env.numberPool(), env.allocator(), rhs);
+                    defer env.allocator().free(sb);
+                    const message = try env.allocator().print("{s} and {s} have incompatible units.", .{ sa, sb });
+                    defer env.allocator().free(message);
+                    error_format.setContextMessage(message);
+                }
                 return error.SassError;
             },
             else => return err,
