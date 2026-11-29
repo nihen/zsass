@@ -1123,13 +1123,41 @@ pub fn invalidSelectorMessage(selector: []const u8) []const u8 {
     return "expected selector.";
 }
 
+/// `from` or `to` when `part` names one, in any case and with escapes.
+pub fn keyframeKeyword(part: []const u8) ?[]const u8 {
+    for ([_][]const u8{ "from", "to" }) |keyword| {
+        var i: usize = 0;
+        var k: usize = 0;
+        while (i < part.len and k < keyword.len) : (k += 1) {
+            var c: u32 = part[i];
+            i += 1;
+            if (c == '\\' and i < part.len) {
+                if (std.ascii.isHex(part[i])) {
+                    c = 0;
+                    var digits: usize = 0;
+                    while (i < part.len and digits < 6 and std.ascii.isHex(part[i])) : (digits += 1) {
+                        c = c * 16 + (std.fmt.charToDigit(part[i], 16) catch 0);
+                        i += 1;
+                    }
+                    if (i < part.len and std.ascii.isWhitespace(part[i])) i += 1;
+                } else {
+                    c = part[i];
+                    i += 1;
+                }
+            }
+            if (c > 0x7f or std.ascii.toLower(@intCast(c)) != keyword[k]) break;
+        } else if (i == part.len and k == keyword.len) return keyword;
+    }
+    return null;
+}
+
 /// The official CLI's message for a selector of a keyframe block, which is a
 /// list of `from`, `to`, and percentages; null when it is one.
 pub fn keyframeSelectorMessage(selector: []const u8) ?[]const u8 {
     var parts = std.mem.splitScalar(u8, selector, ',');
     while (parts.next()) |raw| {
         const part = std.mem.trim(u8, raw, " \t\r\n");
-        if (std.ascii.eqlIgnoreCase(part, "from") or std.ascii.eqlIgnoreCase(part, "to")) continue;
+        if (keyframeKeyword(part) != null) continue;
         var i: usize = 0;
         if (i < part.len and (part[i] == '+' or part[i] == '-')) i += 1;
         const starts_number = i < part.len and (std.ascii.isDigit(part[i]) or

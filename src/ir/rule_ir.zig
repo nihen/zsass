@@ -9906,9 +9906,7 @@ pub const RuleIR = struct {
                     const part = std.mem.trim(u8, raw_part, " \t\r\n");
                     if (!first_part) try keyframe_text.appendSlice(temp, ", ");
                     first_part = false;
-                    const start = keyframe_text.items.len;
-                    try keyframe_text.appendSlice(temp, part);
-                    if (std.ascii.isAlphabetic(part[0])) _ = std.ascii.lowerString(keyframe_text.items[start..], keyframe_text.items[start..]);
+                    try keyframe_text.appendSlice(temp, selector_helpers_mod.keyframeKeyword(part) orelse part);
                 }
                 selector_visible[i] = true;
                 selector_override[i] = keyframe_text.items;

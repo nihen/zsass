@@ -15,10 +15,16 @@ const supportsInnerHasTopLevelAndOr = css_utils.supportsInnerHasTopLevelAndOr;
 const supportsInnerStartsWithNot = css_utils.supportsInnerStartsWithNot;
 
 /// `not(...)` written in the source is the `not` keyword before a group,
-/// which reads `not (...)`. Strings and interpolation are left as written.
+/// which reads `not (...)`. Only a condition's `not` is the keyword: one in
+/// a function's arguments, a declaration's value, a string, or an
+/// interpolation is left as written.
 pub fn spaceNotBeforeGroups(allocator: std.mem.Allocator, text: []const u8) Error![]const u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(allocator);
+    // Per open parenthesis: whether it holds a condition (a group whose
+    // declaration has not reached its `:`).
+    var conditions: [64]bool = undefined;
+    var depth: usize = 0;
     var copied: usize = 0;
     var in_string: u8 = 0;
     var interp_depth: usize = 0;
@@ -31,6 +37,7 @@ pub fn spaceNotBeforeGroups(allocator: std.mem.Allocator, text: []const u8) Erro
             } else if (c == in_string) in_string = 0;
             continue;
         }
+        const in_condition = depth == 0 or (depth <= conditions.len and conditions[depth - 1]);
         switch (c) {
             '"', '\'' => in_string = c,
             '#' => if (i + 1 < text.len and text[i + 1] == '{') {
@@ -38,8 +45,17 @@ pub fn spaceNotBeforeGroups(allocator: std.mem.Allocator, text: []const u8) Erro
                 i += 1;
             },
             '}' => interp_depth -|= 1,
+            '(' => {
+                const is_function = i > 0 and (std.ascii.isAlphanumeric(text[i - 1]) or text[i - 1] == '-' or text[i - 1] == '_');
+                if (depth < conditions.len) conditions[depth] = in_condition and !is_function;
+                depth += 1;
+            },
+            ')' => depth -|= 1,
+            ':' => if (depth > 0 and depth <= conditions.len) {
+                conditions[depth - 1] = false;
+            },
             'n', 'N' => {
-                if (interp_depth > 0 or i + 3 >= text.len) continue;
+                if (interp_depth > 0 or !in_condition or i + 3 >= text.len) continue;
                 if (!std.ascii.eqlIgnoreCase(text[i .. i + 3], "not") or text[i + 3] != '(') continue;
                 if (i > 0 and !std.ascii.isWhitespace(text[i - 1]) and text[i - 1] != '(') continue;
                 out.appendSlice(allocator, text[copied..i]) catch return error.OutOfMemory;

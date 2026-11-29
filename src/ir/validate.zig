@@ -1010,6 +1010,8 @@ pub fn validateSupportsDeclarationName(prop: []const u8) EvalError!void {
         }
         switch (c) {
             '"', '\'' => in_string = c,
+            // An escaped character is part of a name.
+            '\\' => i += 1,
             '!' => {
                 var j = i + 1;
                 while (j < prop.len and isWhitespace(prop[j])) j += 1;

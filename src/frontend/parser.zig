@@ -1855,11 +1855,16 @@ pub const Parser = struct {
     /// value, they start a silent comment, which plain CSS forbids.
     fn rejectPlainCssSilentComment(self: *const Parser) ParseError!void {
         var p = self.pos;
+        // Inside parentheses, such as a URL, `//` is text.
+        var paren_depth: usize = 0;
         while (p + 1 < self.tokens.len) : (p += 1) {
             const t = self.tokens[p];
             switch (t.tag) {
                 .lbrace, .rbrace, .semicolon, .colon, .eof => return,
+                .lparen => paren_depth += 1,
+                .rparen => paren_depth -|= 1,
                 .slash => {
+                    if (paren_depth > 0) continue;
                     const next = self.tokens[p + 1];
                     if (next.tag != .slash or next.span.start != t.span.end) continue;
                     var end: usize = t.span.start;
