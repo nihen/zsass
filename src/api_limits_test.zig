@@ -1246,3 +1246,14 @@ test "limits: selector argument diagnostics guard recursive inspection" {
     const source = "@use \"sass:list\"; @use \"sass:selector\"; $x: a; @for $i from 1 through 2000 { $x: list.append((), $x, space); } a { x: selector.parse(list.slash($x, y)); }";
     try std.testing.expectError(error.NestingLimit, compile(arena.allocator(), source, "", &.{}, withLimits(.{ .stack_bytes = 64 * 1024 })));
 }
+
+test "limits: color mix diagnostic does not expand a shared exponential list" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const src = "@use \"sass:color\"; $x: a; @for $i from 1 through 30 { $x: [$x, $x]; } a { x: color.mix(red, blue, $method: $x); }";
+    if (compile(arena.allocator(), src, "", &.{}, withLimits(.{ .max_memory_bytes = 8 << 20 }))) |_| {
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expect(err != error.OutOfMemory and err != error.MemoryLimit);
+    }
+}

@@ -31,7 +31,34 @@ pub fn indefiniteArticle(expected_kind: []const u8) []const u8 {
     };
 }
 
+threadlocal var inspection_depth: usize = 0;
+
+/// Bound a diagnostic before materializing shared list references repeatedly.
+fn fitsDiagnostic(ctx: *const Context, value: Value, remaining: *usize) std.mem.Allocator.Error!bool {
+    try stack_guard.check();
+    if (remaining.* == 0) return false;
+    remaining.* -= 1;
+    if (value.kind() == .string) {
+        const len = ctx.intern_pool.get(value.stringIntern()).len;
+        if (len > remaining.* / 2) return false;
+        remaining.* -= len * 2;
+    }
+    if (value.kind() == .list) {
+        const view = value_mod.inspectLogicalListView(ctx.list_pool.items, value) orelse return true;
+        for (view.items) |child| {
+            if (!try fitsDiagnostic(ctx, child, remaining)) return false;
+        }
+    }
+    return true;
+}
+
 pub fn formatValueForArgMismatch(ctx: *const Context, value: Value) std.mem.Allocator.Error![]const u8 {
+    if (inspection_depth == 0) {
+        var remaining: usize = 64 * 1024;
+        if (!try fitsDiagnostic(ctx, value, &remaining)) return ctx.allocator.dupe(u8, "...");
+    }
+    inspection_depth += 1;
+    defer inspection_depth -= 1;
     return switch (value.kind()) {
         .nil => ctx.allocator.dupe(u8, "null"),
         .boolean => ctx.allocator.dupe(u8, if (value.p64Of() != 0) "true" else "false"),
