@@ -1151,6 +1151,14 @@ test "math: CSS min() and max() compare each argument with the first" {
     try std.testing.expectEqualStrings("a {\n  a: 1;\n  b: 3;\n}\n", try compile(a, "a { a: min(1, 2s, 3px); b: max(3, 2s, 1px); }", "", &.{}, quiet));
 }
 
+test "limits: nested interpolated calc text consumes execution fuel" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = try repeat(a, &.{ "$x: \"", "calc(", "0.5px", ")", "\"; a { x: calc(#{$x}); }" }, &.{ 1, 100, 1, 100, 1 });
+    try std.testing.expectError(error.ExecutionLimit, compile(a, src, "", &.{}, withLimits(.{ .max_vm_steps = 10_000 })));
+}
+
 test "limits: import supports normalization guards native recursion" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
