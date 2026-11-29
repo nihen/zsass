@@ -268,6 +268,7 @@ pub const ResourceBudget = struct {
 
     pub fn chargeSelectorCandidates(self: *ResourceBudget, n: usize) LimitError!void {
         try self.ensureSelectorCandidates(n);
+        try self.chargeVmSteps(n);
         self.selector_candidates += n;
     }
 
@@ -629,4 +630,13 @@ test "bulk vm steps stop at the limit like single ones" {
     try b.chargeVmSteps(500);
     try std.testing.expectEqual(@as(u64, 2500), b.vmStepsUsed());
     try std.testing.expectError(error.ExecutionLimit, b.chargeVmSteps(1));
+}
+
+test "released selector candidates still consume cumulative execution fuel" {
+    var b = ResourceBudget.init(.{ .max_vm_steps = 100, .max_selector_candidates = 20 }, null, null);
+    for (0..10) |_| {
+        try b.chargeSelectorCandidates(10);
+        b.releaseSelectorCandidates(10);
+    }
+    try std.testing.expectError(error.ExecutionLimit, b.chargeSelectorCandidates(1));
 }

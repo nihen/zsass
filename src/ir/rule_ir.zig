@@ -5507,6 +5507,7 @@ pub const RuleIR = struct {
         var first_tokens: []const u8 = "";
         // Whether its value is one unquoted string.
         var first_string_value = false;
+        var string_comment_line_end: ?usize = null;
         // Where in `first` the comments are that such a value has as text.
         var text_comments: std.ArrayList([2]usize) = .empty;
         defer text_comments.deinit(allocator);
@@ -5552,7 +5553,10 @@ pub const RuleIR = struct {
             // line is text, and one that does not is no comment at all.
             const string_comment_end: ?usize = end: {
                 if (!first_string_value or c != '/' or i + 1 >= expanded.len or expanded[i + 1] != '*') break :end null;
-                const line_end = std.mem.indexOfScalarPos(u8, expanded, i, '\n') orelse expanded.len;
+                if (string_comment_line_end == null or i > string_comment_line_end.?) {
+                    string_comment_line_end = std.mem.indexOfScalarPos(u8, expanded, i, '\n') orelse expanded.len;
+                }
+                const line_end = string_comment_line_end.?;
                 const end = std.mem.indexOfPos(u8, expanded[0..line_end], i + 2, "*/") orelse break :end null;
                 break :end end + 2;
             };
@@ -9896,6 +9900,22 @@ pub const RuleIR = struct {
             defer merged.deinit(temp);
             const selector_has_multiline_sep = std.mem.findScalar(u8, selector_text, '\n') != null or
                 std.mem.findScalar(u8, selector_text, '\r') != null;
+            if (rule_in_keyframes[i] and selector_helpers_mod.keyframeSelectorMessage(selector_text) == null) {
+                // A list of `from`, `to` and percentages, written as
+                // `from, 50%` with the keywords in lower case.
+                var keyframe_text: std.ArrayListUnmanaged(u8) = .empty;
+                var parts = std.mem.splitScalar(u8, selector_text, ',');
+                var first_part = true;
+                while (parts.next()) |raw_part| {
+                    const part = std.mem.trim(u8, raw_part, " \t\r\n");
+                    if (!first_part) try keyframe_text.appendSlice(temp, ", ");
+                    first_part = false;
+                    try keyframe_text.appendSlice(temp, selector_helpers_mod.keyframeKeyword(part) orelse part);
+                }
+                selector_visible[i] = true;
+                selector_override[i] = keyframe_text.items;
+                continue;
+            }
             if (rule_in_keyframes[i] and selector_has_multiline_sep) {
                 var multiline_parts: SelectorVec = .empty;
                 defer multiline_parts.deinit(temp);

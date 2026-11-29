@@ -1402,6 +1402,7 @@ fn normalizeCalcInDeclValueImpl(
 
 pub fn flattenNestedCalc(allocator: std.mem.Allocator, expr: []const u8) ![]const u8 {
     try stack_guard.check();
+    if (!stack_guard.chargeWork(expr.len)) return error.OutOfMemory;
     // Search for "calc(" (not preceded by an identifier char)
     var result: std.ArrayList(u8) = .empty;
     errdefer result.deinit(allocator);
@@ -1512,6 +1513,7 @@ pub fn flattenNestedCalc(allocator: std.mem.Allocator, expr: []const u8) ![]cons
 /// keyword came from an interpolated variable and official Sass CLI preserves it.
 fn flattenNestedCalcForInterpolated(allocator: std.mem.Allocator, expr: []const u8) ![]const u8 {
     try stack_guard.check();
+    if (!stack_guard.chargeWork(expr.len)) return error.OutOfMemory;
     var result: std.ArrayList(u8) = .empty;
     errdefer result.deinit(allocator);
     var i: usize = 0;
