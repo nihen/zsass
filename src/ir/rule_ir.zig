@@ -5507,6 +5507,7 @@ pub const RuleIR = struct {
         var first_tokens: []const u8 = "";
         // Whether its value is one unquoted string.
         var first_string_value = false;
+        var string_comment_line_end: ?usize = null;
         // Where in `first` the comments are that such a value has as text.
         var text_comments: std.ArrayList([2]usize) = .empty;
         defer text_comments.deinit(allocator);
@@ -5552,7 +5553,10 @@ pub const RuleIR = struct {
             // line is text, and one that does not is no comment at all.
             const string_comment_end: ?usize = end: {
                 if (!first_string_value or c != '/' or i + 1 >= expanded.len or expanded[i + 1] != '*') break :end null;
-                const line_end = std.mem.indexOfScalarPos(u8, expanded, i, '\n') orelse expanded.len;
+                if (string_comment_line_end == null or i > string_comment_line_end.?) {
+                    string_comment_line_end = std.mem.indexOfScalarPos(u8, expanded, i, '\n') orelse expanded.len;
+                }
+                const line_end = string_comment_line_end.?;
                 const end = std.mem.indexOfPos(u8, expanded[0..line_end], i + 2, "*/") orelse break :end null;
                 break :end end + 2;
             };
