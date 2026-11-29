@@ -73,7 +73,8 @@ expect extend14 'Selector expansion limit exceeded'
 expect extend20 'Selector expansion limit exceeded'
 # The default memory limit is 2 GiB, so these run under a larger cap.
 expect doubling 'Memory limit exceeded' 4194304
-expect calc 'Memory limit exceeded' 4194304
+# Metered normalization may exhaust execution fuel before heap memory.
+expect calc 'Memory limit exceeded|Execution step limit exceeded' 4194304
 
 if [[ "${failures}" -ne 0 ]]; then
   printf '%d security regression case(s) failed\n' "${failures}"
