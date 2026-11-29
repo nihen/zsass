@@ -18,6 +18,7 @@ pub const CssOriginKind = enum {
 pub const CssOrigin = struct {
     kind: CssOriginKind,
     source_path: []const u8,
+    line_starts: []const u32 = &.{},
     module_id: u32,
     parent_import_origin: OriginId = .invalid,
     /// For an @import: where its URL is in the file that has the rule.
