@@ -7,6 +7,7 @@ const path_resolution = @import("path_resolution.zig");
 const source_cache_mod = @import("source_cache.zig");
 const ast_cache_mod = @import("ast_cache.zig");
 const resource_budget = @import("../runtime/resource_budget.zig");
+const error_format = @import("../runtime/error_format.zig");
 
 const InternPool = intern_pool_mod.InternPool;
 
@@ -44,6 +45,8 @@ pub fn loadImportChildAst(
     source_cache: ?*source_cache_mod.SharedSourceCache,
     ast_cache: ?*ast_cache_mod.ParsedAstCache,
     path: []const u8,
+    /// The path a syntax error in the file is shown at.
+    frame_path: []const u8,
     budget: ?*resource_budget.ResourceBudget,
 ) LoadImportChildAstError!ImportChildAst {
     var loaded = path_resolution.loadModuleSource(allocator, source_cache, path) catch |err| switch (err) {
@@ -58,6 +61,10 @@ pub fn loadImportChildAst(
     var scratch = std.heap.ArenaAllocator.init(allocator);
     errdefer scratch.deinit();
     const sa = scratch.allocator();
+
+    // A syntax error is shown in the imported file, under the importer's frame.
+    error_format.pushFrame(frame_path, source, "@import");
+    defer error_format.popFrame();
 
     if (ast_cache) |ac| {
         const entry = ac.getOrParse(path, source, max_syntax_depth) catch |err| return parseFailure(err);

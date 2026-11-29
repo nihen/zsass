@@ -5471,11 +5471,29 @@ pub const VM = struct {
             self.open_rule_selector_depth_stack.clearRetainingCapacity();
         }
         const mode = decodeRuleOpenMode(inst.arg_a);
-        if (!dynamic and (inst.arg_a & rule_flag_selector_validation_failed) != 0) {
+        const in_keyframes_step = self.in_keyframes_block_depth > 0 and
+            self.in_keyframe_nested_at_rule_depth == 0 and self.selector_stack.items.len == 0;
+        if (in_keyframes_step and !dynamic) {
+            const selector = self.intern_pool.get(@fromBackingInt(@intCast(inst.arg_b)));
+            if (selector_helpers_mod.keyframeSelectorMessage(selector)) |message| {
+                error_format.setContextMessage(message);
+                return error.SassError;
+            }
+        } else if (!dynamic and (inst.arg_a & rule_flag_selector_validation_failed) != 0) {
+            const selector = self.intern_pool.get(@fromBackingInt(@intCast(inst.arg_b)));
+            error_format.setContextMessage(selector_helpers_mod.invalidSelectorMessage(selector));
             return error.SassError;
         }
         const out_id = if (dynamic) blk: {
             const v = try self.pop();
+            if (in_keyframes_step) {
+                const text_id = if (v.isString()) v.stringIntern() else try self.valueToInternIdRawForSelectorResolve(v);
+                if (selector_helpers_mod.keyframeSelectorMessage(self.intern_pool.get(text_id))) |message| {
+                    error_format.setContextMessage(message);
+                    return error.SassError;
+                }
+                break :blk text_id;
+            }
             break :blk try self.internDynamicSelectorValueWithMode(v, mode);
         } else try self.resolveSelectorInternForStackWithMode(inst.arg_b, mode);
         if (emit_rule) {

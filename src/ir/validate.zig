@@ -133,6 +133,30 @@ fn plainCssError(comptime msg: []const u8) EvalError {
     return EvalError.SassError;
 }
 
+/// The official CLI's error for `...` at `dots` in a plain CSS value: after
+/// an identifier the first `.` starts a module member, with no value before
+/// it a number, and after any other value the expression ends there.
+fn plainCssRestError(s: []const u8, dots: usize) EvalError {
+    var start = dots;
+    while (start > 0 and (isIdentChar(s[start - 1]) or s[start - 1] >= 0x80)) start -= 1;
+    if (start < dots) {
+        const first = s[start];
+        const is_number = std.ascii.isDigit(first) or
+            (first == '-' and start + 1 < dots and std.ascii.isDigit(s[start + 1])) or
+            (start > 0 and s[start - 1] == '.');
+        if (!is_number and !(start > 0 and s[start - 1] == '#')) return plainCssError("Expected identifier.");
+    } else if (dots == 0 or std.mem.indexOfScalar(u8, ")\"'%", s[dots - 1]) == null) {
+        return plainCssError("Expected digit.");
+    }
+    var depth: usize = 0;
+    for (s[0..dots]) |c| switch (c) {
+        '(' => depth += 1,
+        ')' => depth -|= 1,
+        else => {},
+    };
+    return if (depth > 0) plainCssError("expected \")\".") else plainCssError("expected \";\".");
+}
+
 /// Parentheses that are no function call's: the official CLI reads `()`
 /// as a missing expression and `(a: b)` as a missing `)`.
 fn plainCssParenthesesError(s: []const u8, open: usize) EvalError {
@@ -184,9 +208,7 @@ pub fn validatePlainCssValue(val: []const u8) EvalError!void {
     }
 
     // Sass spread operator: "..."
-    if (std.mem.find(u8, s, "...") != null) {
-        return EvalError.SassError;
-    }
+    if (std.mem.find(u8, s, "...")) |dots| return plainCssRestError(s, dots);
 
     var si: usize = 0;
     var in_str: u8 = 0;
@@ -290,7 +312,7 @@ pub fn validatePlainCssValue(val: []const u8) EvalError!void {
                         std.ascii.eqlIgnoreCase(func_name, "max") or
                         std.ascii.eqlIgnoreCase(func_name, "clamp"))
                     {
-                        return EvalError.SassError;
+                        return plainCssError("Missing argument.");
                     }
                 }
             }
@@ -493,7 +515,7 @@ pub fn validatePlainCssSelector(sel: []const u8, is_top_level: bool) EvalError!v
         break :blk @as(u8, 0);
     };
     if (last_non_ws == '>' or last_non_ws == '~' or last_non_ws == '+') {
-        return EvalError.SassError;
+        return plainCssError("expected selector.");
     }
 
     // Parent selector with suffix: `&foo` (& followed by non-whitespace/non-special)
@@ -896,9 +918,10 @@ pub fn validateSupportsPrelude(prelude: []const u8) EvalError!void {
     }
     if (std.ascii.eqlIgnoreCase(t, "not")) return conditionError("expected \"(\".");
 
-    // "not " - valid start if followed by ( group or function call
-    if (t.len >= 4 and t[0] == 'n' and t[1] == 'o' and t[2] == 't' and t[3] == ' ') {
-        const after = std.mem.trimStart(u8, t[4..], " \t");
+    // "not " - valid start if followed by ( group or function call; the
+    // space may be left out before a group.
+    if (t.len >= 4 and t[0] == 'n' and t[1] == 'o' and t[2] == 't' and (t[3] == ' ' or t[3] == '(')) {
+        const after = std.mem.trimStart(u8, t[3..], " \t");
         if (after.len == 0) return conditionError("expected \"(\".");
         if (after[0] == '(') {
             // "not" takes exactly one condition - no trailing and/or
@@ -921,11 +944,6 @@ pub fn validateSupportsPrelude(prelude: []const u8) EvalError!void {
         return conditionError("Expected @supports condition.");
     }
 
-    // "not(" without space - invalid
-    if (t.len >= 4 and t[0] == 'n' and t[1] == 'o' and t[2] == 't' and t[3] == '(') {
-        return EvalError.SassError;
-    }
-
     // Could be a function call: ident(...)
     var ident_end: usize = 0;
     while (ident_end < t.len and (isIdentChar(t[ident_end]) or t[ident_end] == '-')) : (ident_end += 1) {}
@@ -941,7 +959,7 @@ fn validateSupportsParenCondition(text: []const u8) EvalError!void {
     if (text.len < 2 or text[0] != '(' or text[text.len - 1] != ')') return EvalError.SassError;
     const inner_raw = text[1 .. text.len - 1];
     const inner = std.mem.trim(u8, inner_raw, " \t\n\r");
-    if (inner.len == 0) return EvalError.SassError;
+    if (inner.len == 0) return conditionError("Expected identifier.");
 
     if (inner[0] == '(') {
         try validateSupportsConditionListOp(inner, 0, true);
@@ -977,12 +995,49 @@ fn validateSupportsParenCondition(text: []const u8) EvalError!void {
     }
 }
 
+/// The name of a declaration condition is a Sass expression: `!` may only
+/// start `!important`, and an operator needs an operand after it.
+pub fn validateSupportsDeclarationName(prop: []const u8) EvalError!void {
+    var in_string: u8 = 0;
+    var i: usize = 0;
+    while (i < prop.len) : (i += 1) {
+        const c = prop[i];
+        if (in_string != 0) {
+            if (c == '\\') {
+                i += 1;
+            } else if (c == in_string) in_string = 0;
+            continue;
+        }
+        switch (c) {
+            '"', '\'' => in_string = c,
+            '!' => {
+                var j = i + 1;
+                while (j < prop.len and isWhitespace(prop[j])) j += 1;
+                if (j == prop.len) return conditionError("expected \":\".");
+                var k = j;
+                while (k < prop.len and isIdentChar(prop[k])) k += 1;
+                if (!std.ascii.eqlIgnoreCase(prop[j..k], "important")) return conditionError("Expected \"important\".");
+                i = k - 1;
+            },
+            else => {},
+        }
+    }
+    var word_start = prop.len;
+    while (word_start > 0 and isIdentChar(prop[word_start - 1])) word_start -= 1;
+    if (word_start > 0) {
+        const word = prop[word_start..];
+        if (std.ascii.eqlIgnoreCase(word, "not") or std.ascii.eqlIgnoreCase(word, "and") or std.ascii.eqlIgnoreCase(word, "or")) {
+            return conditionError("Expected expression.");
+        }
+    }
+}
+
 fn validateSupportsDeclarationText(inner: []const u8) EvalError!void {
     const colon_pos = findDeclarationColon(inner) orelse return EvalError.SassError;
     const prop = std.mem.trim(u8, inner[0..colon_pos], " \t\n\r");
     const value_raw = inner[colon_pos + 1 ..];
 
-    if (prop.len == 0) return EvalError.SassError;
+    if (prop.len == 0) return conditionError("Expected identifier.");
 
     const is_custom = prop.len >= 2 and prop[0] == '-' and prop[1] == '-';
     if (is_custom) {
@@ -990,9 +1045,7 @@ fn validateSupportsDeclarationText(inner: []const u8) EvalError!void {
         return;
     }
 
-    for (prop) |c| {
-        if (isWhitespace(c)) return conditionError("expected \":\".");
-    }
+    try validateSupportsDeclarationName(prop);
 
     const value = std.mem.trim(u8, value_raw, " \t\n\r");
     if (value.len == 0) return EvalError.SassError;
