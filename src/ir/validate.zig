@@ -1012,6 +1012,10 @@ pub fn validateSupportsDeclarationName(prop: []const u8) EvalError!void {
             '"', '\'' => in_string = c,
             // An escaped character is part of a name.
             '\\' => i += 1,
+            '/' => if (i + 1 < prop.len and prop[i + 1] == '*') {
+                const close = std.mem.indexOfPos(u8, prop, i + 2, "*/") orelse prop.len;
+                i = @min(prop.len, close + 2) - 1;
+            },
             '!' => {
                 var j = i + 1;
                 while (j < prop.len and isWhitespace(prop[j])) j += 1;
@@ -1026,7 +1030,8 @@ pub fn validateSupportsDeclarationName(prop: []const u8) EvalError!void {
     }
     var word_start = prop.len;
     while (word_start > 0 and isIdentChar(prop[word_start - 1])) word_start -= 1;
-    if (word_start > 0) {
+    // An operator is a word of its own, after a space.
+    if (word_start > 0 and isWhitespace(prop[word_start - 1])) {
         const word = prop[word_start..];
         if (std.ascii.eqlIgnoreCase(word, "not") or std.ascii.eqlIgnoreCase(word, "and") or std.ascii.eqlIgnoreCase(word, "or")) {
             return conditionError("Expected expression.");

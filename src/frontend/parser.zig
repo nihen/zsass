@@ -1921,23 +1921,49 @@ pub const Parser = struct {
     /// Import conditions that end with a function call such as
     /// `supports(...)`, after which a comma starts the next import.
     fn importConditionEndsWithFunction(text: []const u8) bool {
-        if (text.len == 0 or text[text.len - 1] != ')') return false;
+        // The last top-level parenthesis, outside strings and comments, and
+        // whether a name precedes it.
         var depth: usize = 0;
-        var i = text.len;
-        while (i > 0) {
-            i -= 1;
-            switch (text[i]) {
-                ')' => depth += 1,
+        var open_at: usize = 0;
+        var last_group: ?struct { open: usize, close: usize } = null;
+        var last_end: usize = 0;
+        var in_string: u8 = 0;
+        var i: usize = 0;
+        while (i < text.len) : (i += 1) {
+            const c = text[i];
+            if (in_string != 0) {
+                if (c == '\\') {
+                    i += 1;
+                } else if (c == in_string) {
+                    in_string = 0;
+                    last_end = i + 1;
+                }
+                continue;
+            }
+            if (c == '/' and i + 1 < text.len and text[i + 1] == '*') {
+                const close = std.mem.indexOfPos(u8, text, i + 2, "*/") orelse text.len;
+                i = @min(text.len, close + 2) - 1;
+                continue;
+            }
+            switch (c) {
+                '"', '\'' => in_string = c,
                 '(' => {
+                    if (depth == 0) open_at = i;
+                    depth += 1;
+                },
+                ')' => if (depth > 0) {
                     depth -= 1;
-                    if (depth == 0) break;
+                    if (depth == 0) last_group = .{ .open = open_at, .close = i };
                 },
                 else => {},
             }
+            if (!std.ascii.isWhitespace(c)) last_end = i + 1;
         }
-        var name_start = i;
+        const group = last_group orelse return false;
+        if (group.close + 1 != last_end) return false;
+        var name_start = group.open;
         while (name_start > 0 and (std.ascii.isAlphanumeric(text[name_start - 1]) or text[name_start - 1] == '-')) name_start -= 1;
-        return name_start < i;
+        return name_start < group.open;
     }
 
     fn isTriviaTag(tag: Token.Tag) bool {
@@ -1953,7 +1979,8 @@ pub const Parser = struct {
         if (self.pos + 1 >= self.tokens.len) return;
         if (tok.span.end - tok.span.start > 2 and self.source[tok.span.start + 1] == '+') {
             const next = self.tokens[self.pos + 1];
-            if (next.span.start == tok.span.end and next.tag == .ident) {
+            // Only a hex digit can run on into a name; `?` ends the range.
+            if (next.span.start == tok.span.end and next.tag == .ident and std.ascii.isHex(self.source[tok.span.end - 1])) {
                 noteSyntaxHint("Expected end of identifier.", tok.span.end, tok.span.end);
                 return error.HardSyntaxError;
             }
