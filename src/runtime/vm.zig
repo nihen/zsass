@@ -5487,12 +5487,16 @@ pub const VM = struct {
         const out_id = if (dynamic) blk: {
             const v = try self.pop();
             if (in_keyframes_step) {
-                const text_id = if (v.isString()) v.stringIntern() else try self.valueToInternIdRawForSelectorResolve(v);
-                if (selector_helpers_mod.keyframeSelectorMessage(self.intern_pool.get(text_id))) |message| {
+                const raw_id = if (v.isString()) v.stringIntern() else try self.valueToInternIdRawForSelectorResolve(v);
+                // Comments in the text are no part of the selector.
+                const raw = self.intern_pool.get(raw_id);
+                const stripped = try selector_helpers_mod.stripSelectorComments(self.allocator, raw);
+                defer if (stripped.ptr != raw.ptr) self.allocator.free(stripped);
+                if (selector_helpers_mod.keyframeSelectorMessage(stripped)) |message| {
                     error_format.setContextMessage(message);
                     return error.SassError;
                 }
-                break :blk text_id;
+                break :blk try self.intern_pool.intern(stripped);
             }
             break :blk try self.internDynamicSelectorValueWithMode(v, mode);
         } else try self.resolveSelectorInternForStackWithMode(inst.arg_b, mode);

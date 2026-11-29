@@ -1047,7 +1047,7 @@ fn validateSupportsDeclarationText(inner: []const u8) EvalError!void {
         return;
     }
 
-    try validateSupportsDeclarationName(prop);
+    // The name's syntax is checked in the source, before interpolation.
 
     const value = std.mem.trim(u8, value_raw, " \t\n\r");
     if (value.len == 0) return EvalError.SassError;

@@ -1880,6 +1880,8 @@ pub const Parser = struct {
     /// A `!` in a value starts `!important`, or in a variable's value one of
     /// its flags, which the flag parser checks.
     fn rejectBangInValue(self: *const Parser) ParseError!void {
+        // A CSS custom function's `result` keeps its text as written.
+        if (self.in_css_custom_function) return;
         var bang_pos = self.pos;
         while (true) {
             const bang = self.tokens[bang_pos];
@@ -1945,12 +1947,13 @@ pub const Parser = struct {
     /// `u+` glued together starts a unicode range, which the lexer reads as
     /// one token when it is well formed.
     fn rejectMalformedUnicodeRange(self: *Parser) ParseError!void {
+        if (self.in_css_custom_function) return;
         const tok = self.current();
         if ((self.source[tok.span.start] | 0x20) != 'u') return;
         if (self.pos + 1 >= self.tokens.len) return;
         if (tok.span.end - tok.span.start > 2 and self.source[tok.span.start + 1] == '+') {
             const next = self.tokens[self.pos + 1];
-            if (next.span.start == tok.span.end and (next.tag == .ident or next.tag == .number)) {
+            if (next.span.start == tok.span.end and next.tag == .ident) {
                 noteSyntaxHint("Expected end of identifier.", tok.span.end, tok.span.end);
                 return error.HardSyntaxError;
             }
@@ -7098,7 +7101,7 @@ pub const Parser = struct {
             .hash_lbrace => try self.parseStandaloneInterp(ast),
             .hash => blk: {
                 // A `#` with no name after it.
-                if (tok.span.end - tok.span.start == 1) {
+                if (tok.span.end - tok.span.start == 1 and !self.in_css_custom_function) {
                     noteSyntaxHint("Expected identifier.", tok.span.end, tok.span.end);
                     return error.HardSyntaxError;
                 }
@@ -7128,6 +7131,7 @@ pub const Parser = struct {
             // continues to work.
             .dot => return self.failExpectingHard("Expected digit."),
             .bang => {
+                if (self.in_css_custom_function) return self.failExpecting("Expected expression.");
                 if (!self.isImportantFlag()) {
                     // An argument list or group ends at what no argument starts with.
                     if (self.previousSignificantTag()) |prev| switch (prev) {
@@ -7803,6 +7807,7 @@ pub const Parser = struct {
                 if (!self.isAtEnd() and self.current().tag == .colon) {
                     return self.failExpectingHard("expected \")\".");
                 }
+                if (self.in_css_custom_function) return error.SyntaxError;
                 return self.failExpectingHard("expected \")\".");
             }
             const close_end = self.current().span.end;
@@ -7863,6 +7868,7 @@ pub const Parser = struct {
             const k = try self.parseSpaceListOrSingle(ast);
             self.skipWhitespaceAndComments();
             if (self.isAtEnd() or self.current().tag != .colon) {
+                if (self.in_css_custom_function) return error.SyntaxError;
                 return self.failExpectingHard("expected \":\".");
             }
             self.advance(); // skip :
