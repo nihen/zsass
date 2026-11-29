@@ -2290,7 +2290,7 @@ pub fn isSuperSelector(super_sel: *const SelectorList, sub: *const SelectorList)
 }
 
 pub fn complexIsSuperSelector(super_sel: *const ComplexSelector, sub: *const ComplexSelector) bool {
-    if (stack_guard.overflowed()) return false;
+    if (stack_guard.overflowed() or !stack_guard.chargeWork(1)) return false;
     if (transparentPseudoPairIsSuperSelector(super_sel, sub)) |result| {
         return result;
     }

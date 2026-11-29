@@ -1150,3 +1150,17 @@ test "math: CSS min() and max() compare each argument with the first" {
     const a = arena.allocator();
     try std.testing.expectEqualStrings("a {\n  a: 1;\n  b: 3;\n}\n", try compile(a, "a { a: min(1, 2s, 3px); b: max(3, 2s, 1px); }", "", &.{}, quiet));
 }
+
+test "limits: superselector branching consumes execution fuel" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var super: []const u8 = ".a";
+    var sub: []const u8 = ".b";
+    for (0..12) |_| {
+        super = try std.fmt.allocPrint(a, ":is({s})", .{super});
+        sub = try std.fmt.allocPrint(a, ":nth-child(2n of {s})", .{sub});
+    }
+    const src = try std.fmt.allocPrint(a, "@use \"sass:selector\"; a {{ x: selector.is-superselector(\"{s}\", \"{s}\"); }}", .{ super, sub });
+    try std.testing.expectError(error.ExecutionLimit, compile(a, src, "", &.{}, withLimits(.{ .max_vm_steps = 100_000 })));
+}
