@@ -1150,3 +1150,12 @@ test "math: CSS min() and max() compare each argument with the first" {
     const a = arena.allocator();
     try std.testing.expectEqualStrings("a {\n  a: 1;\n  b: 3;\n}\n", try compile(a, "a { a: min(1, 2s, 3px); b: max(3, 2s, 1px); }", "", &.{}, quiet));
 }
+
+test "compressed string comments remain text across cached line boundaries" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = try repeat(a, &.{ "a { x: #{\"", "/*x*/", "\"}; }" }, &.{ 1, 20000, 1 });
+    const css = try compile(a, src, "", &.{}, .{ .quiet = true, .output_style = .compressed });
+    try std.testing.expectEqual(@as(usize, 20000), std.mem.count(u8, css, "/*x*/"));
+}
