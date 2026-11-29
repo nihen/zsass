@@ -1,4 +1,5 @@
 const std = @import("std");
+const stack_guard = @import("../runtime/stack_guard.zig");
 const error_format = @import("../runtime/error_format.zig");
 const comment_strip = @import("../frontend/comment_strip.zig");
 const css_utils = @import("../runtime/css_utils.zig");
@@ -101,6 +102,8 @@ fn normalizeSupportsPreludeInner(
     text: []const u8,
     normalize_parens: bool,
 ) Error![]const u8 {
+    try stack_guard.check();
+    if (!stack_guard.chargeWork(text.len)) return error.OutOfMemory;
     var result: std.ArrayList(u8) = .empty;
     errdefer result.deinit(allocator);
 
