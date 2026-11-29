@@ -4,7 +4,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.5.4 (2026-11-29)
+
+### Security
+- More of the work a stylesheet can cause is bounded by the compilation's
+  limits, so hostile input fails with a limit error instead of exhausting
+  the stack, memory, or time: recursion in selector and calculation
+  diagnostics, `if()` conditions, `@import ... supports()` normalization,
+  `color.mix()` diagnostics, and calculation text normalization; repeated
+  scans in `min()`/`max()`, value classification, superselector checks,
+  and string comment compression; and the selectors `@extend` generates
+  across the whole compilation. A selector with more than 65,535 simple
+  selectors of one kind no longer overflows its specificity count.
 
 ### Changed
 - The default `max_syntax_depth` is 1,024 (was 512): sass-spec nests an
