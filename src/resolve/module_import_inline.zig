@@ -113,12 +113,14 @@ pub fn resolveImportedFile(ctx: anytype, url: []const u8, span: Span, url_span: 
         };
     }
 
+    error_format.setTopFrameSpan(url_span.start, url_span.end);
     var child_loaded = loadImportChildAst(
         ctx.a,
         ctx.pool,
         if (ctx.loader) |ld| ld.source_cache else null,
         if (ctx.loader) |ld| ld.ast_cache else null,
         resolved_path,
+        shownPath(resolved_path),
         if (ctx.loader) |ld| ld.budget else null,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

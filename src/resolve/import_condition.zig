@@ -409,6 +409,17 @@ fn normalizeImportMediaFeatureSpacing(allocator: std.mem.Allocator, text: []cons
     return out.toOwnedSlice(allocator);
 }
 
+/// `supports()` of an `@import` holds a declaration unless it starts with
+/// a condition group, `not`, or a function call.
+fn importSupportsIsConditionOrFunction(text: []const u8) bool {
+    if (text.len == 0 or text[0] == '(') return true;
+    var end: usize = 0;
+    while (end < text.len and css_utils.isIdentChar(text[end])) end += 1;
+    if (end == 0 or end == text.len) return false;
+    if (text[end] == '(') return true;
+    return std.ascii.eqlIgnoreCase(text[0..end], "not") and std.ascii.isWhitespace(text[end]);
+}
+
 fn validateImportSupportsCustomPropertyClauses(cond: []const u8) !void {
     var i: usize = 0;
     while (i < cond.len) {
@@ -422,9 +433,16 @@ fn validateImportSupportsCustomPropertyClauses(cond: []const u8) !void {
             const inner = cond[open + 1 .. close];
             const start = firstNonWhitespaceIndex(inner, 0) orelse return error.SassError;
             const inner_trim_left = inner[start..];
+            if (!importSupportsIsConditionOrFunction(inner_trim_left) and css_utils.findDeclarationColon(inner_trim_left) == null) {
+                error_format.setContextMessage("expected \":\".");
+                return error.SassError;
+            }
             if (std.mem.startsWith(u8, inner_trim_left, "--")) {
                 if (css_utils.findDeclarationColon(inner_trim_left)) |colon_idx| {
-                    if (colon_idx + 1 >= inner_trim_left.len) return error.SassError;
+                    if (colon_idx + 1 >= inner_trim_left.len) {
+                        error_format.setContextMessage("Expected token.");
+                        return error.SassError;
+                    }
                 }
             }
             i = close + 1;

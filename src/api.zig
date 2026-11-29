@@ -698,10 +698,13 @@ test "api: supports interpolation preserves declaration parens" {
     , css);
 }
 
-test "api: invalid @supports declaration lhs errors" {
+test "api: a @supports declaration name may be a space-separated list" {
     const alloc = std.testing.allocator;
+    // Verified with the official CLI: the name is a Sass expression.
     const src = "@supports (a b: c) { @c; }\n";
-    try std.testing.expectError(error.SassError, compileSourceToCss(alloc, src, "/tmp/in.scss", &.{}, .{}));
+    const out = try compileSourceToCss(alloc, src, "/tmp/in.scss", &.{}, .{});
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings("@supports (a b: c) {\n  @c;\n}\n", out);
 }
 
 test "api: invalid @supports declaration punctuation errors" {
