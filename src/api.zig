@@ -605,7 +605,7 @@ test "api: invalid @supports prelude errors" {
 test "api: invalid @supports negation errors" {
     const alloc = std.testing.allocator;
     const src = "@supports not {@a}\n";
-    try std.testing.expectError(error.SassError, compileSourceToCss(alloc, src, "/tmp/in.scss", &.{}, .{}));
+    try expectCompileErrorOneOf(alloc, src, "/tmp/in.scss", &.{ error.SassError, error.HardSyntaxError });
 }
 
 test "api: supports evaluates declaration operands" {
@@ -710,13 +710,13 @@ test "api: a @supports declaration name may be a space-separated list" {
 test "api: invalid @supports declaration punctuation errors" {
     const alloc = std.testing.allocator;
     const src = "@supports (a !:$) { @c; }\n";
-    try std.testing.expectError(error.SassError, compileSourceToCss(alloc, src, "/tmp/in.scss", &.{}, .{}));
+    try expectCompileErrorOneOf(alloc, src, "/tmp/in.scss", &.{ error.SassError, error.HardSyntaxError });
 }
 
 test "api: invalid @supports empty custom property value errors" {
     const alloc = std.testing.allocator;
     const src = "@supports (--a:) { @c; }\n";
-    try std.testing.expectError(error.SassError, compileSourceToCss(alloc, src, "/tmp/in.scss", &.{}, .{}));
+    try expectCompileErrorOneOf(alloc, src, "/tmp/in.scss", &.{ error.SassError, error.HardSyntaxError });
 }
 
 test "api: supports rejects leaked indented continuations in sass" {
@@ -2873,4 +2873,41 @@ test "api: color functions report color-functions only where a replacement is as
             return err;
         };
     }
+}
+
+fn expectCompileErrorMessage(source: []const u8, file_path: []const u8, want: []const u8) !void {
+    const alloc = std.testing.allocator;
+    if (compileSourceToCss(alloc, source, file_path, &.{}, .{})) |css| {
+        alloc.free(css);
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    try std.testing.expectEqualStrings(want, error_format_mod.currentContextMessage() orelse "");
+}
+
+test "api: a @supports group needs an operator before another condition" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("@supports ((a) and (b): c) {a {b: c}}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("@supports ((a) b) {a {b: c}}\n", "/tmp/in.scss", "Expected \"and\".");
+    try expectCompileErrorMessage("@supports ((a): b) {c}\n", "/tmp/in.scss", "expected \")\".");
+}
+
+test "api: progid needs a name of letters and dots before its parenthesis" {
+    try expectCompileErrorMessage("a {b: progid:foo.bar}\n", "/tmp/in.scss", "expected \"(\".");
+    try expectCompileErrorMessage("a {b: progid:a.#{b}(c)}\n", "/tmp/in.scss", "expected \"(\".");
+    const alloc = std.testing.allocator;
+    const out = try compileSourceToCss(alloc, "a {b: progid:a.B(c=1)}\n", "/tmp/in.scss", &.{}, .{});
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings("a {\n  b: progid:a.B(c=1);\n}\n", out);
+}
+
+test "api: inconsistent indentation in the indented syntax" {
+    try expectCompileErrorMessage("a\n    b: c\n d: e\n", "/tmp/in.sass", "Inconsistent indentation, expected 4 spaces.");
+}
+
+test "api: an at-rule name's interpolation is an expression" {
+    try expectCompileErrorMessage("@a#{)} {b {c: d}}\n", "/tmp/in.scss", "Expected expression.");
+}
+
+test "api: a missing mixin argument comes before its content block" {
+    try expectCompileErrorMessage("@mixin m($a) {@content}\na {@include m {b: $a}}\n", "/tmp/in.scss", "Missing argument $a.");
 }

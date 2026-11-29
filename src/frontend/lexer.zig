@@ -144,15 +144,27 @@ pub const Lexer = struct {
             .unterminated_string => {
                 // Interpolation in it is reported by the expression it holds.
                 const end = @min(self.source.len, @as(usize, detail.span.end));
-                if (std.mem.indexOf(u8, self.source[@min(end, detail.span.start)..end], "#{") != null) return;
+                const begin = @min(end, detail.span.start);
+                if (std.mem.indexOfPos(u8, self.source[0..end], begin, "#{")) |hash| {
+                    var p = hash + 2;
+                    while (p < end and isWhitespaceChar(self.source[p])) p += 1;
+                    // A closer where the expression should start.
+                    if (p < end and std.mem.indexOfScalar(u8, ")]};,", self.source[p]) != null) {
+                        error_format.setContextMessage("Expected expression.");
+                        error_format.recordErrorSpanIfUnset(@intCast(hash), @intCast(p), 0);
+                    }
+                    return;
+                }
                 const quote = if (detail.span.start < self.source.len) self.source[detail.span.start] else '"';
                 error_format.setContextMessage(if (quote == '\'') "Expected '." else "Expected \".");
+                error_format.recordErrorSpanIfUnset(@intCast(end), @intCast(end), 0);
             },
             else => {},
         }
     }
 
     pub fn printLastErrorDiagnostic(self: *const Lexer, err_name: []const u8) void {
+        if (!error_format.verboseErrorsEnabled()) return;
         const detail = self.last_error_detail orelse return;
         const loc = self.offsetToLocation(detail.span.start);
         const file = self.source_name orelse "<input>";

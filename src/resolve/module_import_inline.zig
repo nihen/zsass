@@ -23,7 +23,6 @@ const readChildList = ast_text.readChildList;
 const loadImportChildAst = import_child_ast.loadImportChildAst;
 const importSourceNeedsConfigSnapshot = import_css.importSourceNeedsConfigSnapshot;
 const isBareImportLookupUrl = import_css.isBareImportLookupUrl;
-const hasBareImportedTopLevelDeclaration = import_scan.hasBareImportedTopLevelDeclaration;
 const adjustModuleStyleImportPreamble = import_preamble.adjustModuleStyleImportPreamble;
 const appendImportOrigin = module_resolver_state.appendImportOrigin;
 const resolveImportModulePathWithPolicy = path_resolution.resolveImportModulePathWithPolicy;
@@ -41,6 +40,32 @@ pub fn resolveImportedFile(ctx: anytype, url: []const u8, span: Span, url_span: 
     };
 
     const loader = try deps.requireModuleLoader(ctx);
+    if (loader.deprecation_opts) |dep_opts| {
+        // Located at the URL, as the official CLI reports it.
+        // The rule is in the file being resolved, an imported one too, whose
+        // lines the module's table does not have.
+        const pos = sourceLineCol(ctx.ast.source, url_span.start);
+        const end_pos = sourceLineCol(ctx.ast.source, url_span.end);
+        deprecation_mod.emitDeprecationSpan(
+            dep_opts,
+            .import,
+            "Sass @import rules are deprecated and will be removed in Dart Sass 3.0.0.\n\nMore info and automated migrator: https://sass-lang.com/d/import",
+            ctx.module_path,
+            pos.line,
+            pos.col,
+            if (end_pos.line == pos.line) end_pos.col else 0,
+        ) catch |err| {
+            if (err == error.FatalDeprecation) error_format.recordErrorSpan(url_span.start, url_span.end, 0);
+            return err;
+        };
+    }
+
+    // An empty URL resolves to the importing file itself.
+    if (url.len == 0 and ctx.module_path.len != 0 and !std.mem.eql(u8, ctx.module_path, "<stdin>")) {
+        error_format.recordErrorSpan(url_span.start, url_span.end, 0);
+        error_format.setContextMessage("This file is already being loaded.");
+        return error.SassError;
+    }
     const module_path = try deps.requireModuleBasePath(ctx);
     var effective_lp = loader.load_paths;
     var filtered_lp: ?[]const []const u8 = null;
@@ -91,26 +116,6 @@ pub fn resolveImportedFile(ctx: anytype, url: []const u8, span: Span, url_span: 
     if (std.mem.eql(u8, ctx.module_path, resolved_path)) {
         error_format.setContextMessage("This file is already being loaded.");
         return error.SassError;
-    }
-
-    if (loader.deprecation_opts) |dep_opts| {
-        // Located at the URL, as the official CLI reports it.
-        // The rule is in the file being resolved, an imported one too, whose
-        // lines the module's table does not have.
-        const pos = sourceLineCol(ctx.ast.source, url_span.start);
-        const end_pos = sourceLineCol(ctx.ast.source, url_span.end);
-        deprecation_mod.emitDeprecationSpan(
-            dep_opts,
-            .import,
-            "Sass @import rules are deprecated and will be removed in Dart Sass 3.0.0.\n\nMore info and automated migrator: https://sass-lang.com/d/import",
-            ctx.module_path,
-            pos.line,
-            pos.col,
-            if (end_pos.line == pos.line) end_pos.col else 0,
-        ) catch |err| {
-            if (err == error.FatalDeprecation) error_format.recordErrorSpan(url_span.start, url_span.end, 0);
-            return err;
-        };
     }
 
     error_format.setTopFrameSpan(url_span.start, url_span.end);
@@ -199,8 +204,19 @@ pub fn resolveImportedFile(ctx: anytype, url: []const u8, span: Span, url_span: 
     if (root_node.tag != .stylesheet_root) unreachable;
     const child_extra_off: ExtraIndex = root_node.payload;
     const child_raw_full = readChildList(child_ast_ptr, child_extra_off);
-    if (ctx.nested_stmt_depth > 0 and hasBareImportedTopLevelDeclaration(child_ast_ptr, child_raw_full)) {
-        return error.SassError;
+    if (ctx.nested_stmt_depth > 0) {
+        if (import_scan.firstBareImportedTopLevelDeclaration(child_ast_ptr, child_raw_full)) |decl| {
+            // The indented syntax reads it otherwise.
+            if (child_ast_ptr.is_indented_syntax or std.mem.endsWith(u8, resolved_path, ".sass")) return error.SassError;
+            // Read as a selector missing its block, where its `;` is.
+            var end: u32 = decl.span_end;
+            const src = child_loaded.source;
+            while (end > decl.span_start and end <= src.len and std.ascii.isWhitespace(src[end - 1])) end -= 1;
+            if (end > decl.span_start and end <= src.len and src[end - 1] == ';') end -= 1;
+            error_format.setContextMessage("expected \"{\".");
+            error_format.recordErrorSpan(end, end + 1, 0);
+            return error.SassError;
+        }
     }
 
     const child_raw: []const u32 = child_raw_full;

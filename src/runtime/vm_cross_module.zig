@@ -180,6 +180,8 @@ pub fn runTopModuleWithSelectorPrefix(self: anytype, module_id: u32, selector_pr
     const already_loaded = current_path.len != 0 and self.isLoadCssModulePathLoaded(current_path);
     if (already_loaded and !rerun_each_call) {
         if (self.moduleHasStaticConfigSeed(module_id)) {
+            // `meta.load-css()` loaded it first.
+            error_format.setContextMessage("This module was already loaded, so it can't be configured using \"with\".");
             return error.SassError;
         }
         const is_dynamic_root = self.load_css_module_tag_override != null and module_id == self.program.root_index;

@@ -8,6 +8,7 @@ const css_utils = @import("../runtime/css_utils.zig");
 const EvalError = anyerror;
 
 const isIdentChar = css_utils.isIdentChar;
+const isIdentStart = @import("../runtime/expr_scan.zig").isIdentStart;
 const isHexDigit = css_utils.isHexDigit;
 const findDeclarationColon = css_utils.findDeclarationColon;
 const containsSassCondition = css_utils.containsSassCondition;
@@ -954,6 +955,40 @@ pub fn validateSupportsPrelude(prelude: []const u8) EvalError!void {
     return conditionError("Expected @supports condition.");
 }
 
+/// The index after the `)` that closes the `(` at `open`, skipping strings
+/// and escapes.
+fn matchingParenEnd(s: []const u8, open: usize) ?usize {
+    var depth: u32 = 0;
+    var in_string: u8 = 0;
+    var i = open;
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        if (c == '\\') {
+            i += 1;
+            continue;
+        }
+        if (in_string != 0) {
+            if (c == in_string) in_string = 0;
+            continue;
+        }
+        if (c == '/' and i + 1 < s.len and s[i + 1] == '*') {
+            const close = std.mem.indexOfPos(u8, s, i + 2, "*/") orelse return null;
+            i = close + 1;
+            continue;
+        }
+        switch (c) {
+            '"', '\'' => in_string = c,
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if (depth == 0) return i + 1;
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
 /// Validate the content inside a @supports paren group.
 fn validateSupportsParenCondition(text: []const u8) EvalError!void {
     if (text.len < 2 or text[0] != '(' or text[text.len - 1] != ')') return EvalError.SassError;
@@ -968,9 +1003,20 @@ fn validateSupportsParenCondition(text: []const u8) EvalError!void {
 
     // "not " inside parens
     if (inner.len >= 4 and inner[0] == 'n' and inner[1] == 'o' and inner[2] == 't' and inner[3] == ' ') {
-        const after_not = std.mem.trimStart(u8, inner[4..], " \t");
-        if (after_not.len == 0 or after_not[0] != '(') {
+        const after_not = std.mem.trimStart(u8, inner[4..], " \t\n\r");
+        // `not` takes one condition, a group or a function, which ends the group.
+        var open: usize = 0;
+        while (open < after_not.len and (isIdentChar(after_not[open]) or after_not[open] >= 0x80)) open += 1;
+        // A function's name is an identifier.
+        const name_ok = open == 0 or (isIdentStart(after_not[0]) and
+            !(after_not[0] == '-' and (open == 1 or std.ascii.isDigit(after_not[1]))));
+        if (!name_ok) return conditionError("expected \"(\".");
+        if (open >= after_not.len or after_not[open] != '(') {
             return conditionError("Expected @supports condition.");
+        }
+        const close = matchingParenEnd(after_not, open) orelse return;
+        if (std.mem.trim(u8, after_not[close..], " \t\n\r").len > 0) {
+            return conditionError("expected \")\".");
         }
         return;
     }
@@ -1088,9 +1134,9 @@ fn validateSupportsConditionListOp(t: []const u8, prev_op: u8, nested: bool) Eva
 
     const rest = std.mem.trim(u8, s[idx..], " \t\n\r");
     if (rest.len == 0) return;
-    if (std.mem.eql(u8, rest, "and") or std.mem.eql(u8, rest, "or")) return conditionError("expected \"(\".");
+    if (std.ascii.eqlIgnoreCase(rest, "and") or std.ascii.eqlIgnoreCase(rest, "or")) return conditionError("expected \"(\".");
 
-    if (rest.len >= 4 and rest[0] == 'a' and rest[1] == 'n' and rest[2] == 'd' and isWhitespace(rest[3])) {
+    if (rest.len >= 4 and std.ascii.eqlIgnoreCase(rest[0..3], "and") and isWhitespace(rest[3])) {
         if (prev_op == 'r') return conditionError("Expected \"or\".");
         const rest_after = std.mem.trimStart(u8, rest[4..], " \t\n\r");
         if (rest_after.len >= 4 and rest_after[0] == 'n' and rest_after[1] == 'o' and
@@ -1101,13 +1147,18 @@ fn validateSupportsConditionListOp(t: []const u8, prev_op: u8, nested: bool) Eva
         try validateSupportsConditionListOp(rest_after, 'a', nested);
         return;
     }
-    if (rest.len >= 3 and rest[0] == 'o' and rest[1] == 'r' and isWhitespace(rest[2])) {
+    if (rest.len >= 3 and std.ascii.eqlIgnoreCase(rest[0..2], "or") and isWhitespace(rest[2])) {
         if (prev_op == 'a') return conditionError("Expected \"and\".");
         const rest_after = std.mem.trimStart(u8, rest[3..], " \t\n\r");
         try validateSupportsConditionListOp(rest_after, 'r', nested);
         return;
     }
 
+    // A word after a condition was meant as its operator.
+    if (isIdentStart(rest[0])) {
+        if (prev_op == 'r') return conditionError("Expected \"or\".");
+        return conditionError("Expected \"and\".");
+    }
     if (nested) return conditionError("expected \")\".");
     return conditionError("expected \"{\".");
 }
