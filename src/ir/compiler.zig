@@ -5791,6 +5791,7 @@ fn buildOrigins(arena: std.mem.Allocator, bundle: *const ResolvedBundle) Compile
         origins[bundle.modules.len + 1 + i] = .{
             .kind = origin.kind,
             .source_path = origin.source_path,
+            .line_starts = try arena.dupe(u32, origin.line_starts),
             .module_id = origin.module_id,
             .parent_import_origin = parent_import_origin,
             .import_offset = origin.import_offset,

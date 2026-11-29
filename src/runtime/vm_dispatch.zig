@@ -128,7 +128,7 @@ fn builtinCallSite(self: anytype) ?deprecation_mod.CallSite {
     {
         const origin_path = self.program.origins[origin_index].source_path;
         if (origin_path.len != 0 and !std.mem.eql(u8, origin_path, mod.module_path)) {
-            return .{ .path = origin_path, .line_starts = &.{}, .offset = self.current_source_span.start, .read_source = true };
+            return .{ .path = origin_path, .line_starts = self.program.origins[origin_index].line_starts, .offset = self.current_source_span.start };
         }
     }
     return .{ .path = mod.module_path, .line_starts = mod.line_starts, .offset = self.current_source_span.start };
