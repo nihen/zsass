@@ -2115,10 +2115,30 @@ def package_roots_for_entries(entries: list[Path], source: Path) -> list[Path]:
 ALLOW_LIFECYCLE_SCRIPTS = False
 
 
+def safe_package_manager_env(cwd: Path) -> dict[str, str]:
+    if not ALLOW_LIFECYCLE_SCRIPTS:
+        # Package manager startup can execute these files before lifecycle
+        # suppression flags take effect, including during --version.
+        names = (".npmrc", ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs", "pnpmfile.cjs", ".pnpmfile.js")
+        for directory in (cwd, *cwd.parents):
+            for name in names:
+                config = directory / name
+                if config.exists() or config.is_symlink():
+                    raise RuntimeError(f"Untrusted package-manager configuration: {config}; use --allow-lifecycle-scripts only for trusted inputs")
+    return {
+        **os.environ,
+        "COREPACK_ENABLE_PROJECT_SPEC": "0",
+        "COREPACK_ENABLE_AUTO_PIN": "0",
+        "YARN_IGNORE_PATH": "1",
+        "YARN_ENABLE_SCRIPTS": "false",
+        "NODE_OPTIONS": "",
+    }
+
+
 def yarn_is_berry(cwd: Path) -> bool:
     """True for Yarn 2 and later, which take no --ignore-scripts flag."""
     try:
-        cp = subprocess.run(["yarn", "--version"], cwd=cwd, text=True, capture_output=True, timeout=60)
+        cp = subprocess.run(["yarn", "--version"], cwd=cwd, text=True, capture_output=True, timeout=60, env=safe_package_manager_env(cwd))
     except (OSError, subprocess.TimeoutExpired):
         return False
     major = cp.stdout.strip().split(".", 1)[0]
@@ -2130,14 +2150,15 @@ def without_scripts(cmd: list[str], cwd: Path) -> tuple[list[str], dict[str, str
     the environment to run it with (None: inherit)."""
     if ALLOW_LIFECYCLE_SCRIPTS or cmd[0] not in ("npm", "pnpm", "yarn"):
         return cmd, None
+    env = safe_package_manager_env(cwd)
     if cmd[0] == "yarn" and yarn_is_berry(cwd):
         # YARN_ENABLE_SCRIPTS stops dependencies' scripts only; skip-build
         # also stops the project's own.
         args = [arg for arg in cmd if arg != "--ignore-scripts"] + ["--mode=skip-build"]
-        return args, {**os.environ, "YARN_ENABLE_SCRIPTS": "false"}
+        return args, env
     if "--ignore-scripts" in cmd:
-        return cmd, None
-    return cmd + ["--ignore-scripts"], None
+        return cmd, env
+    return cmd + ["--ignore-scripts"], env
 
 
 def install_command(pkg: Path) -> list[str]:
