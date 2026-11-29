@@ -1150,3 +1150,14 @@ test "math: CSS min() and max() compare each argument with the first" {
     const a = arena.allocator();
     try std.testing.expectEqualStrings("a {\n  a: 1;\n  b: 3;\n}\n", try compile(a, "a { a: min(1, 2s, 3px); b: max(3, 2s, 1px); }", "", &.{}, quiet));
 }
+
+test "limits: CSS min compatibility checks consume execution fuel" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var src: std.ArrayList(u8) = .empty;
+    try src.appendSlice(a, "a { x: min(var(--x)");
+    for (0..2000) |_| try src.appendSlice(a, ", 1");
+    try src.appendSlice(a, "); }");
+    try std.testing.expectError(error.ExecutionLimit, compile(a, src.items, "", &.{}, withLimits(.{ .max_vm_steps = 100_000 })));
+}
