@@ -1151,6 +1151,16 @@ test "math: CSS min() and max() compare each argument with the first" {
     try std.testing.expectEqualStrings("a {\n  a: 1;\n  b: 3;\n}\n", try compile(a, "a { a: min(1, 2s, 3px); b: max(3, 2s, 1px); }", "", &.{}, quiet));
 }
 
+test "limits: calculation validation checks its own recursion stack" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var expr: []const u8 = "1";
+    for (0..60) |_| expr = try std.fmt.allocPrint(a, "({s}) + 1 + 1 + 1 + 1 + 1", .{expr});
+    const src = try std.fmt.allocPrint(a, "a {{ x: sqrt({s}); }}", .{expr});
+    try std.testing.expectError(error.NestingLimit, compile(a, src, "", &.{}, withLimits(.{ .stack_bytes = 16 * 1024 })));
+}
+
 test "limits: superselector branching consumes execution fuel" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
