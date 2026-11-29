@@ -1074,6 +1074,130 @@ pub fn validatePseudoClassArgs(selector: []const u8) anyerror!void {
     }
 }
 
+/// The official CLI's message for a selector that `validateSelectorDelimiters`,
+/// `validateSelectorParentheses` or `validatePseudoClassArgs` rejects.
+pub fn invalidSelectorMessage(selector: []const u8) []const u8 {
+    var paren_depth: u32 = 0;
+    var bracket_depth: u32 = 0;
+    var bracket_open: usize = 0;
+    var in_string: u8 = 0;
+    var i: usize = 0;
+    while (i < selector.len) : (i += 1) {
+        if (in_string == 0 and skipSelectorComment(selector, &i)) {
+            if (i >= selector.len) break;
+        }
+        const c = selector[i];
+        if (isEscapedCharacter(selector, i)) continue;
+        if (in_string != 0) {
+            if (c == in_string) in_string = 0;
+            continue;
+        }
+        switch (c) {
+            '"', '\'' => in_string = c,
+            '(' => {
+                if (bracket_depth == 0) {
+                    var j = i;
+                    while (j > 0 and std.ascii.isWhitespace(selector[j - 1])) j -= 1;
+                    if (j == i and j > 0 and selector[j - 1] == ':') return "Expected identifier.";
+                }
+                paren_depth += 1;
+            },
+            ')' => {
+                if (paren_depth == 0) return "Unexpected \")\".";
+                paren_depth -= 1;
+            },
+            '[' => {
+                if (bracket_depth == 0) bracket_open = i;
+                bracket_depth += 1;
+            },
+            ']' => {
+                if (bracket_depth == 0) return "Unexpected \"]\".";
+                bracket_depth -= 1;
+            },
+            else => {},
+        }
+    }
+    if (bracket_depth > 0) return unclosedAttributeMessage(selector[bracket_open + 1 ..]);
+    if (paren_depth > 0) return "expected \")\".";
+    if (std.meta.isError(validatePseudoClassArgs(selector))) return "Expected \"n\".";
+    return "expected selector.";
+}
+
+/// `from` or `to` when `part` names one, in any case and with escapes.
+pub fn keyframeKeyword(part: []const u8) ?[]const u8 {
+    for ([_][]const u8{ "from", "to" }) |keyword| {
+        var i: usize = 0;
+        var k: usize = 0;
+        while (i < part.len and k < keyword.len) : (k += 1) {
+            var c: u32 = part[i];
+            i += 1;
+            if (c == '\\' and i < part.len) {
+                if (std.ascii.isHex(part[i])) {
+                    c = 0;
+                    var digits: usize = 0;
+                    while (i < part.len and digits < 6 and std.ascii.isHex(part[i])) : (digits += 1) {
+                        c = c * 16 + (std.fmt.charToDigit(part[i], 16) catch 0);
+                        i += 1;
+                    }
+                    if (i < part.len and std.ascii.isWhitespace(part[i])) i += 1;
+                } else {
+                    c = part[i];
+                    i += 1;
+                }
+            }
+            if (c > 0x7f or std.ascii.toLower(@intCast(c)) != keyword[k]) break;
+        } else if (i == part.len and k == keyword.len) return keyword;
+    }
+    return null;
+}
+
+/// The official CLI's message for a selector of a keyframe block, which is a
+/// list of `from`, `to`, and percentages; null when it is one.
+pub fn keyframeSelectorMessage(selector: []const u8) ?[]const u8 {
+    var parts = std.mem.splitScalar(u8, selector, ',');
+    while (parts.next()) |raw| {
+        const part = std.mem.trim(u8, raw, " \t\r\n");
+        if (keyframeKeyword(part) != null) continue;
+        var i: usize = 0;
+        if (i < part.len and (part[i] == '+' or part[i] == '-')) i += 1;
+        const starts_number = i < part.len and (std.ascii.isDigit(part[i]) or
+            (part[i] == '.' and i + 1 < part.len and std.ascii.isDigit(part[i + 1])));
+        if (!starts_number) return "Expected \"to\" or \"from\".";
+        while (i < part.len and std.ascii.isDigit(part[i])) i += 1;
+        if (i + 1 < part.len and part[i] == '.' and std.ascii.isDigit(part[i + 1])) {
+            i += 1;
+            while (i < part.len and std.ascii.isDigit(part[i])) i += 1;
+        }
+        if (i < part.len and (part[i] == 'e' or part[i] == 'E')) {
+            var j = i + 1;
+            if (j < part.len and (part[j] == '+' or part[j] == '-')) j += 1;
+            if (j < part.len and std.ascii.isDigit(part[j])) {
+                while (j < part.len and std.ascii.isDigit(part[j])) j += 1;
+                i = j;
+            }
+        }
+        if (i >= part.len or part[i] != '%' or i + 1 != part.len) return "expected \"%\".";
+    }
+    return null;
+}
+
+/// The message for an attribute selector whose `[` is never closed;
+/// `rest` follows the `[`.
+fn unclosedAttributeMessage(rest: []const u8) []const u8 {
+    var i: usize = 0;
+    while (i < rest.len and std.ascii.isWhitespace(rest[i])) i += 1;
+    const name_start = i;
+    while (i < rest.len and (isCssIdentChar(rest[i]) or rest[i] == '\\')) {
+        if (rest[i] == '\\') i += 1;
+        i += 1;
+    }
+    if (i == name_start) return "Expected identifier.";
+    if (i >= rest.len) return "expected more input.";
+    while (i < rest.len and std.ascii.isWhitespace(rest[i])) i += 1;
+    if (i >= rest.len) return "Expected \"]\".";
+    return if (std.mem.indexOfScalar(u8, "=~|^$*", rest[i]) != null) "expected \"]\"." else "Expected \"]\".";
+}
+
 pub fn validateSelectorParentheses(selector: []const u8) anyerror!void {
     var i: usize = 0;
     var in_string: u8 = 0;
