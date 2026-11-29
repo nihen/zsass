@@ -10949,7 +10949,18 @@ fn resolveIncludeStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex 
         }
     }
 
-    const content_block = try resolveContentBlock(ctx, using_extra, body_extra);
+    const content_block = resolveContentBlock(ctx, using_extra, body_extra) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        // The arguments are bound before the content block can run.
+        if (staticMissingMixinArgument(ctx, mid, callee_module, arg_start, arg_count)) |param| {
+            var buf: [256]u8 = undefined;
+            const msg = std.fmt.bufPrint(&buf, "Missing argument ${s}.", .{ctx.pool.get(param)}) catch "Missing argument.";
+            error_format.setContextMessage(msg);
+            error_format.recordErrorSpan(span.start, span.end, 0);
+            return error.SassError;
+        }
+        return err;
+    };
 
     const idx: StmtIndex = @intCast(ctx.prog.stmts.items.len);
     const iidx: u32 = @intCast(ctx.prog.include_stmts.items.len);
@@ -10969,6 +10980,37 @@ fn resolveIncludeStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex 
         .origin_id = ctx.currentOrigin(),
     });
     return idx;
+}
+
+/// The first required parameter of a resolved local mixin that positional
+/// arguments leave unbound, if the call passes nothing else.
+fn staticMissingMixinArgument(ctx: *Ctx, mid: MixinId, callee_module: anytype, arg_start: u32, arg_count: u32) ?InternId {
+    if (callee_module != local_module_id_sentinel) return null;
+    const idx: usize = @intCast(mid);
+    if (idx >= ctx.prog.mixins.items.len) return null;
+    const mixin = ctx.prog.mixins.items[idx];
+    if (mixin.name == .none) return null;
+    var i: u32 = 0;
+    while (i < arg_count) : (i += 1) {
+        const at: usize = arg_start + i;
+        if (at >= ctx.prog.call_arg_names.items.len) return null;
+        if (ctx.prog.call_arg_names.items[at] != .none) return null;
+    }
+    const required_len = mixin.param_names.len - @intFromBool(mixin.has_rest);
+    var p: usize = arg_count;
+    while (p < required_len) : (p += 1) {
+        if (!mixinParamHasDefault(ctx, @intCast(idx), @intCast(p))) return mixin.param_names[p];
+    }
+    return null;
+}
+
+/// Whether the mixin declares a default for the parameter: defaults are
+/// resolved later, and one that fails stays unresolved.
+fn mixinParamHasDefault(ctx: *Ctx, mixin_id: u32, param_index: u32) bool {
+    for (ctx.pending_callable_defaults.items) |pending| {
+        if (pending.kind == .mixin and pending.callable_id == mixin_id and pending.param_index == param_index) return true;
+    }
+    return false;
 }
 
 fn findIncludeArgsInnerSpan(source: []const u8, span_start: u32, span_end: u32) ?struct { start: u32, end: u32 } {

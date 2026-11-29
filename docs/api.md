@@ -76,7 +76,7 @@ pub const CompileOptions = struct {
 
 pub const CompileLimits = struct {
     max_source_bytes: usize = 128 * 1024 * 1024,
-    max_syntax_depth: u32 = 512,
+    max_syntax_depth: u32 = 1024,
     max_vm_steps: u64 = 500_000_000,
     max_selector_candidates: usize = 200_000,
     max_ir_nodes: usize = 5_000_000,
@@ -266,7 +266,7 @@ process:
 | Limit | Default | Error | Diagnostic code |
 | --- | --- | --- | --- |
 | `max_source_bytes` (each stylesheet) | 128 MiB | `error.SourceSizeLimit` | `ZSASS_LIMIT_SOURCE_BYTES` |
-| `max_syntax_depth` | 512 | `error.SyntaxNestingLimit` | `ZSASS_LIMIT_SYNTAX_DEPTH` |
+| `max_syntax_depth` | 1,024 | `error.SyntaxNestingLimit` | `ZSASS_LIMIT_SYNTAX_DEPTH` |
 | `stack_bytes` (values and selectors built at run time) | 4 MiB | `error.NestingLimit` | `ZSASS_LIMIT_NESTING_DEPTH` |
 | `max_vm_steps` | 500,000,000 | `error.ExecutionLimit` | `ZSASS_LIMIT_VM_STEPS` |
 | `max_selector_candidates` | 200,000 | `error.SelectorExpansionLimit` | `ZSASS_LIMIT_SELECTOR_CANDIDATES` |

@@ -6,7 +6,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Changed
+- The default `max_syntax_depth` is 1,024 (was 512): sass-spec nests an
+  expression 765 deep, which the official CLI reports a syntax error in.
+
 ### Fixed
+- zsass accepted `@supports ((a) and (b): c)`, `(not (a): b)`,
+  `((a) b)`, a `progid:` value whose name is not followed by `(`
+  (`progid:foo.bar`, `progid:a.#{b}(c)`), and an at-rule name whose
+  interpolation is no expression (`@a#{)}`); the official CLI rejects them.
+- `@import ""`, and a `.sass` `@import` with nothing after it on its line,
+  load the importing file itself, which the official CLI reports as a
+  file already being loaded; zsass imported the next line's text or
+  reported a missing stylesheet. The `@import` deprecation warning is
+  shown for every `@import` of a Sass file, as the official CLI shows it,
+  before the error that the import may end in.
+- More errors are reported as the official CLI reports them: inconsistent
+  indentation in the indented syntax, an interpolation in a string that
+  starts with a closing bracket, a missing mixin argument before an
+  undefined variable in the `@include`'s content block, a bare
+  declaration in a file `@import`ed into a style rule, and a module
+  configured with `with` after `meta.load-css()` loaded it.
 - zsass accepted, as raw CSS, values the official CLI rejects: a `!` other
   than `!important` (`c !ie`, `c !`), a map entry with no `:`
   (`(a: 1, b)`), an argument that cannot start an expression (`c(~d)`,

@@ -83,13 +83,22 @@ test "limits: nested rules stop at the limit" {
     try std.testing.expectError(error.SyntaxNestingLimit, compile(a, try nestedRules(a, 40), "", &.{}, opts));
 }
 
+/// Under the default limits a debug build's larger frames may reach the
+/// stack bound before the syntax depth bound; either stops the compilation.
+fn expectDepthLimit(result: anytype) !void {
+    if (result) |_| return error.TestUnexpectedResult else |err| switch (err) {
+        error.SyntaxNestingLimit, error.NestingLimit => {},
+        else => return err,
+    }
+}
+
 test "limits: the default bound stops the reported crashes" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     // 16000 parentheses and 8000 rules overflowed the native stack.
-    try std.testing.expectError(error.SyntaxNestingLimit, compile(a, try nestedParens(a, 16000), "", &.{}, quiet));
-    try std.testing.expectError(error.SyntaxNestingLimit, compile(a, try nestedRules(a, 8000), "", &.{}, quiet));
+    try expectDepthLimit(compile(a, try nestedParens(a, 16000), "", &.{}, quiet));
+    try expectDepthLimit(compile(a, try nestedRules(a, 8000), "", &.{}, quiet));
 }
 
 test "limits: chains of operators count as nesting" {
@@ -110,9 +119,9 @@ test "limits: interpolation and selector arguments are bounded" {
     defer arena.deinit();
     const a = arena.allocator();
     const interp = try repeat(a, &.{ "a{x:", "#{", "1", "}", ";}" }, &.{ 1, 20000, 1, 20000, 1 });
-    try std.testing.expectError(error.SyntaxNestingLimit, compile(a, interp, "", &.{}, quiet));
+    try expectDepthLimit(compile(a, interp, "", &.{}, quiet));
     const in_selector = try repeat(a, &.{ "#{", "a", "}", "{x:y}" }, &.{ 20000, 1, 20000, 1 });
-    try std.testing.expectError(error.SyntaxNestingLimit, compile(a, in_selector, "", &.{}, quiet));
+    try expectDepthLimit(compile(a, in_selector, "", &.{}, quiet));
     // A selector built at run time is parsed by the selector parser.
     const pseudo = try repeat(a, &.{ "@use \"sass:selector\";a{x:selector.parse(\"", ":is(", "b", ")", "\")}" }, &.{ 1, 20000, 1, 20000, 1 });
     try std.testing.expectError(error.NestingLimit, compile(a, pseudo, "", &.{}, quiet));

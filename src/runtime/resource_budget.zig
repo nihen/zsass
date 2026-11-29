@@ -9,7 +9,7 @@ const std = @import("std");
 const file_access_mod = @import("../resolve/file_access.zig");
 
 pub const default_max_source_bytes: usize = 128 * 1024 * 1024;
-pub const default_max_syntax_depth: u32 = 512;
+pub const default_max_syntax_depth: u32 = 1024;
 pub const default_max_vm_steps: u64 = 500_000_000;
 pub const default_max_selector_candidates: usize = 200_000;
 pub const default_max_ir_nodes: usize = 5_000_000;

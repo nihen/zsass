@@ -17646,7 +17646,7 @@ test "vm: nested empty interpolated custom property after nested selector stays 
     );
 }
 
-test "vm: indented inconsistent dedent stays SassError" {
+test "vm: indented inconsistent dedent is a syntax error" {
     const allocator = std.testing.allocator;
     const src =
         \\a
@@ -17654,19 +17654,7 @@ test "vm: indented inconsistent dedent stays SassError" {
         \\ d: e
         \\
     ;
-    var r = try compiler_mod.parseResolveCompileWithPath(allocator, src, "input.sass", &.{});
-    defer r.pool.deinit(allocator);
-    defer r.color_pool.deinit(allocator);
-    defer r.resolved.deinit();
-    defer r.program.deinit();
-
-    var rule_ir = RuleIR.init();
-    defer rule_ir.deinit(allocator);
-
-    var vm = try VM.init(allocator, &r.pool, &r.color_pool, &rule_ir, &r.program);
-    defer vm.deinit();
-
-    try std.testing.expectError(error.SassError, vm.runTop());
+    try std.testing.expectError(error.HardSyntaxError, compiler_mod.parseResolveCompileWithPath(allocator, src, "input.sass", &.{}));
 }
 
 test "vm: meta.global-variable-exists ignores local style-rule vars" {

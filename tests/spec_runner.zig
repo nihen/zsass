@@ -1405,7 +1405,8 @@ fn processHrxFile(
             const test_alloc_err = test_arena_err.allocator();
 
             // Check for supplementary files
-            const has_extra_err = archive.hasSupplementaryFiles(prefix);
+            // Always on disk, so that an input can load itself.
+            const has_extra_err = true;
             var tmp_dir_err: ?TmpDir = null;
             defer if (tmp_dir_err) |*td| td.cleanup();
             var compile_file_path_err: []const u8 = "";

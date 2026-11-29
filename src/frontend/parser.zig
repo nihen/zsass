@@ -24,6 +24,7 @@ const error_format = @import("../runtime/error_format.zig");
 const css_utils = @import("../runtime/css_utils.zig");
 const resource_budget = @import("../runtime/resource_budget.zig");
 const stack_guard = @import("../runtime/stack_guard.zig");
+const ir_validate = @import("../ir/validate.zig");
 const syntax_nesting_message = resource_budget.syntax_nesting_message;
 
 /// The furthest failure's message, kept until the parse ends; see
@@ -35,6 +36,8 @@ threadlocal var syntax_hint: ?SyntaxHint = null;
 threadlocal var syntax_hint_offset: u32 = 0;
 /// A guess at what was expected that any other message replaces.
 threadlocal var weak_syntax_hint: ?[]const u8 = null;
+/// Storage for a hint whose text is formatted at the failure.
+threadlocal var formatted_hint_buf: [96]u8 = undefined;
 
 fn noteSyntaxHint(message: []const u8, rel_start: u32, rel_end: u32) void {
     const start = rel_start + syntax_hint_offset;
@@ -1543,6 +1546,7 @@ pub const Parser = struct {
             return self.parseDeclarationValueRaw(ast, value_start_byte);
         }
         if (self.declarationValueStartsWithVendorProgidCall(value_start_byte)) {
+            if (std.mem.indexOfScalarPos(u8, self.source, value_start_byte, ':')) |colon| try self.checkProgidName(@intCast(colon + 1));
             return self.parseDeclarationValueRaw(ast, value_start_byte);
         }
 
@@ -1665,6 +1669,15 @@ pub const Parser = struct {
         }
         if (i < self.source.len and (std.ascii.isAlphanumeric(self.source[i]) or self.source[i] == '_' or self.source[i] == '\\' or self.source[i] >= 0x80)) return false;
         return true;
+    }
+
+    /// `progid:` is followed by a name of letters and dots, and then `(`.
+    fn checkProgidName(self: *const Parser, name_start: u32) ParseError!void {
+        var p: usize = name_start;
+        while (p < self.source.len and (std.ascii.isAlphabetic(self.source[p]) or self.source[p] == '.')) p += 1;
+        if (p < self.source.len and self.source[p] == '(') return;
+        noteSyntaxHint("expected \"(\".", @intCast(p), @intCast(p));
+        return error.HardSyntaxError;
     }
 
     fn declarationValueStartsWithVendorProgidCall(self: *const Parser, value_start_byte: u32) bool {
@@ -2040,6 +2053,42 @@ pub const Parser = struct {
 
     /// Note `message` at the first token indented beneath the line of
     /// `header_start`.
+    /// Check a @supports condition with no interpolation, variable, or
+    /// comment as it is parsed: the official CLI reports its error before
+    /// any in the block.
+    fn checkStaticSupportsCondition(self: *const Parser, first_idx: usize, last_idx: usize) ParseError!void {
+        if (last_idx < first_idx) return;
+        for (self.tokens[first_idx .. last_idx + 1]) |tok| {
+            switch (tok.tag) {
+                .hash_lbrace, .comment, .dollar_ident => return,
+                else => {},
+            }
+        }
+        const start = self.tokens[first_idx].span.start;
+        const text = self.source[start..self.tokens[last_idx].span.end];
+        if (std.mem.indexOfAny(u8, text, "$#\\\"'") != null) return;
+        // The checker reads single spaces.
+        const spaced = self.allocator.dupe(u8, text) catch return error.OutOfMemory;
+        defer self.allocator.free(spaced);
+        for (spaced) |*c| {
+            if (c.* == '\t' or c.* == '\n' or c.* == '\r' or c.* == 0x0c) c.* = ' ';
+        }
+        const saved = error_format.currentContextMessage();
+        var saved_buf: [256]u8 = undefined;
+        const saved_len = if (saved) |m| @min(m.len, saved_buf.len) else 0;
+        if (saved) |m| @memcpy(saved_buf[0..saved_len], m[0..saved_len]);
+        defer if (saved != null) error_format.setContextMessage(saved_buf[0..saved_len]) else error_format.clearContextMessage();
+        error_format.clearContextMessage();
+        ir_validate.validateSupportsPrelude(spaced) catch {
+            const msg = error_format.currentContextMessage() orelse return;
+            const n = @min(msg.len, formatted_hint_buf.len);
+            @memcpy(formatted_hint_buf[0..n], msg[0..n]);
+            syntax_hint = null;
+            noteSyntaxHint(formatted_hint_buf[0..n], start, start);
+            return error.HardSyntaxError;
+        };
+    }
+
     fn noteIndentedBeneath(self: *const Parser, comptime message: []const u8, header_start: u32) void {
         const header_indent = self.lineIndentAtByte(header_start);
         const header_line_start = self.lineStartAtByte(header_start);
@@ -3817,6 +3866,7 @@ pub const Parser = struct {
                         } else if (t2 == .rbrace) {
                             depth -= 1;
                             if (depth == 0) {
+                                try self.checkInterpolationExpression(ast, nt.span.end, self.tokens[p2].span.start);
                                 name_span_end = self.tokens[p2].span.end;
                                 name_probe = p2 + 1;
                                 closed = true;
@@ -4018,6 +4068,9 @@ pub const Parser = struct {
             prelude_slot = p_node.toU32();
         }
 
+        if (is_supports_at_rule and !self.is_indented_syntax) {
+            if (last_significant_idx) |last_idx| try self.checkStaticSupportsCondition(prelude_start_idx, last_idx);
+        }
         var body_extra: u32 = std.math.maxInt(u32);
         var end_pos: u32 = last_significant;
         // A @supports condition is checked later, and its error comes first.
@@ -4826,6 +4879,31 @@ pub const Parser = struct {
         if (self.currentTokenStartsIndentedBodyAfterHeader(at_start)) {
             return self.failExpecting("Nothing may be indented beneath a @import rule.");
         }
+        if (self.is_indented_syntax and !self.isAtEnd() and
+            self.lineStartAtByte(self.current().span.start) > self.lineStartAtByte(at_start))
+        {
+            // The line ends the rule, so its URL is empty.
+            var url_pos = at_tok.span.end;
+            while (url_pos < self.source.len and (self.source[url_pos] == ' ' or self.source[url_pos] == '\t')) url_pos += 1;
+            const str_id = try self.intern_pool.intern("");
+            const str_off = try ast.appendExtraU32(@backingInt(str_id));
+            const url_node = try ast.addNode(.{
+                .tag = .expr_string_literal,
+                .flags = 0b0000_0001,
+                .payload = str_off,
+                .span_start = url_pos,
+                .span_end = url_pos,
+            });
+            const outer_off = try ast.appendExtraU32(url_node.toU32());
+            _ = try ast.appendExtraU32(std.math.maxInt(u32));
+            return try ast.addNode(.{
+                .tag = .stmt_import,
+                .flags = 0,
+                .payload = outer_off,
+                .span_start = at_start,
+                .span_end = url_pos,
+            });
+        }
 
         const first = try self.parseOneImportEntry(ast, at_start);
         var last_end = first.node_end;
@@ -5321,6 +5399,14 @@ pub const Parser = struct {
                 body_indent = cur_indent;
                 have_body_indent = true;
             } else if (cur_indent < body_indent) {
+                if (cur_indent > header_indent) {
+                    // Deeper than the header but shallower than its body:
+                    // no enclosing block has this indentation.
+                    const msg = std.fmt.bufPrint(&formatted_hint_buf, "Inconsistent indentation, expected {d} spaces.", .{body_indent}) catch unreachable;
+                    syntax_hint = null;
+                    noteSyntaxHint(msg, cur_line_start, cur_line_start + cur_indent);
+                    return error.HardSyntaxError;
+                }
                 break;
             } else if (cur_indent <= body_indent and cur_tok.tag == .at_else) {
                 break;
@@ -7721,6 +7807,39 @@ pub const Parser = struct {
         }
     }
 
+    /// Parse the expression an interpolation holds, `source[start..end]`,
+    /// for its syntax error; what it builds is dropped.
+    fn checkInterpolationExpression(self: *Parser, ast: *Ast, start: u32, end: u32) ParseError!void {
+        const text = self.source[start..end];
+        var lexer = lexer_mod.Lexer.init(self.allocator, text);
+        lexer.source_is_fragment = true;
+        defer lexer.deinit();
+        const sub_tokens = lexer.tokenize() catch return error.SyntaxError;
+        var sub = Parser.init(self.allocator, self.intern_pool, sub_tokens, text);
+        sub.is_indented_syntax = self.is_indented_syntax;
+        sub.in_interpolation_body = true;
+        // Reads `progid:a(b)` and other CSS forms as a value does.
+        sub.in_declaration_value_context = true;
+        sub.inheritSyntaxDepth(self);
+        defer sub.deinit();
+        const saved_offset = syntax_hint_offset;
+        syntax_hint_offset += start;
+        defer syntax_hint_offset = saved_offset;
+        const saved_nodes = ast.nodes.len;
+        defer ast.nodes.shrinkRetainingCapacity(saved_nodes);
+        sub.skipWhitespaceAndComments();
+        if (sub.isAtEnd()) return sub.failExpectingHard("Expected expression.");
+        _ = sub.parseExpression(ast) catch |err| {
+            if (err == error.SyntaxError or err == error.UnexpectedEof) {
+                if (syntax_hint == null) sub.failExpecting("Expected expression.") catch {};
+                return error.HardSyntaxError;
+            }
+            return err;
+        };
+        sub.skipWhitespaceAndComments();
+        if (!sub.isAtEnd()) return sub.failExpectingHard("expected \"}\".");
+    }
+
     /// Re-lex and parse a slice of source text as an expression.
     /// Used for string-interpolation content like `"a#{b + 1}c"`,
     /// where the interp body lives inside a `.string` token and is
@@ -8373,6 +8492,12 @@ pub const Parser = struct {
             return try self.parseFunctionCallBody(ast, name_id, .none, tok.span.start);
         }
 
+        if (std.ascii.eqlIgnoreCase(cssFunctionBaseName(text), "progid") and
+            self.pos < self.tokens.len and self.tokens[self.pos].tag == .colon and
+            tok.span.end == self.tokens[self.pos].span.start)
+        {
+            try self.checkProgidName(self.tokens[self.pos].span.end);
+        }
         // Legacy CSS special form: progid:foo(...)
         // Treat as unquoted CSS function text in declaration values so silent
         // comments inside the arg list normalize the same way as other special
@@ -8382,30 +8507,14 @@ pub const Parser = struct {
                 self.tokens[self.pos].tag == .colon and
                 tok.span.end == self.tokens[self.pos].span.start)
             {
+                // The name runs over letters and dots to its `(`.
+                var b: usize = self.tokens[self.pos].span.end;
+                while (b < self.source.len and (std.ascii.isAlphabetic(self.source[b]) or self.source[b] == '.')) b += 1;
                 var p = self.pos + 1;
-                var prev_end = self.tokens[self.pos].span.end;
-                var saw_ident = false;
-                var expect_ident = true;
-                scan_progid_chain: while (p < self.tokens.len and self.tokens[p].span.start == prev_end) : (p += 1) {
-                    const chain_tok = self.tokens[p];
-                    switch (chain_tok.tag) {
-                        .ident => {
-                            saw_ident = true;
-                            expect_ident = false;
-                            prev_end = chain_tok.span.end;
-                        },
-                        .dot => {
-                            if (expect_ident) break :scan_progid_chain;
-                            expect_ident = true;
-                            prev_end = chain_tok.span.end;
-                        },
-                        .lparen => {
-                            if (!saw_ident or expect_ident) break :scan_progid_chain;
-                            self.pos = p; // now at '('
-                            return try self.parseOpaqueCssFunctionCallAsTextExpr(ast, ident_pos, text);
-                        },
-                        else => break :scan_progid_chain,
-                    }
+                while (p < self.tokens.len and self.tokens[p].span.start < b) p += 1;
+                if (p < self.tokens.len and self.tokens[p].tag == .lparen and self.tokens[p].span.start == b) {
+                    self.pos = p; // now at '('
+                    return try self.parseOpaqueCssFunctionCallAsTextExpr(ast, ident_pos, text);
                 }
             }
         }
