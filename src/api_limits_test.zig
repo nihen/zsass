@@ -1161,3 +1161,10 @@ test "limits: CSS min compatibility checks consume execution fuel" {
     try src.appendSlice(a, "); }");
     try std.testing.expectError(error.ExecutionLimit, compile(a, src.items, "", &.{}, withLimits(.{ .max_vm_steps = 100_000 })));
 }
+
+test "limits: selector argument diagnostics guard recursive inspection" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source = "@use \"sass:list\"; @use \"sass:selector\"; $x: a; @for $i from 1 through 2000 { $x: list.append((), $x, space); } a { x: selector.parse(list.slash($x, y)); }";
+    try std.testing.expectError(error.NestingLimit, compile(arena.allocator(), source, "", &.{}, withLimits(.{ .stack_bytes = 64 * 1024 })));
+}
