@@ -1160,3 +1160,35 @@ test "limits: calculation validation checks its own recursion stack" {
     const src = try std.fmt.allocPrint(a, "a {{ x: sqrt({s}); }}", .{expr});
     try std.testing.expectError(error.NestingLimit, compile(a, src, "", &.{}, withLimits(.{ .stack_bytes = 16 * 1024 })));
 }
+
+test "limits: superselector branching consumes execution fuel" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var super: []const u8 = ".a";
+    var sub: []const u8 = ".b";
+    for (0..12) |_| {
+        super = try std.fmt.allocPrint(a, ":is({s})", .{super});
+        sub = try std.fmt.allocPrint(a, ":nth-child(2n of {s})", .{sub});
+    }
+    const src = try std.fmt.allocPrint(a, "@use \"sass:selector\"; a {{ x: selector.is-superselector(\"{s}\", \"{s}\"); }}", .{ super, sub });
+    try std.testing.expectError(error.ExecutionLimit, compile(a, src, "", &.{}, withLimits(.{ .max_vm_steps = 100_000 })));
+}
+
+test "limits: CSS min compatibility checks consume execution fuel" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var src: std.ArrayList(u8) = .empty;
+    try src.appendSlice(a, "a { x: min(var(--x)");
+    for (0..2000) |_| try src.appendSlice(a, ", 1");
+    try src.appendSlice(a, "); }");
+    try std.testing.expectError(error.ExecutionLimit, compile(a, src.items, "", &.{}, withLimits(.{ .max_vm_steps = 100_000 })));
+}
+
+test "limits: selector argument diagnostics guard recursive inspection" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source = "@use \"sass:list\"; @use \"sass:selector\"; $x: a; @for $i from 1 through 2000 { $x: list.append((), $x, space); } a { x: selector.parse(list.slash($x, y)); }";
+    try std.testing.expectError(error.NestingLimit, compile(arena.allocator(), source, "", &.{}, withLimits(.{ .stack_bytes = 64 * 1024 })));
+}

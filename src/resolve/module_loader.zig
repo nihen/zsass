@@ -1,4 +1,5 @@
 const std = @import("std");
+const error_format = @import("../runtime/error_format.zig");
 
 const perf = @import("../runtime/perf.zig");
 const lexer_mod = @import("../frontend/lexer.zig");
@@ -101,10 +102,15 @@ pub fn resolveUserModule(self: *ModuleResolver, from_path: []const u8, url: []co
         defer source_for_cache.deinit(self.alloc);
         try checkSourceBytes(self, source_for_cache.source.len);
         try refuseSharedRecordsIfConfiguring(self, source_for_cache.source);
-        const entry = ac.getOrParse(resolved, source_for_cache.source, maxSyntaxDepth(self)) catch |err| switch (err) {
-            error.SyntaxError => return error.UsermoduleLexFailure,
-            else => return parseFailure(err, error.UsermoduleParseFailure),
+        error_format.pushFrame(resolved, source_for_cache.source, "@use");
+        const entry = ac.getOrParse(resolved, source_for_cache.source, maxSyntaxDepth(self)) catch |err| {
+            error_format.popFrame();
+            return switch (err) {
+                error.SyntaxError => error.UsermoduleLexFailure,
+                else => parseFailure(err, error.UsermoduleParseFailure),
+            };
         };
+        error_format.popFrame();
         if (entry.ast.getNode(entry.ast.root).tag != .stylesheet_root) return error.UsermoduleRootMismatch;
         return resolveParsedWithPendingInitialConfig(self, &entry.ast, resolved, resolve_parsed);
     }
@@ -145,7 +151,14 @@ pub fn resolveUserModule(self: *ModuleResolver, from_path: []const u8, url: []co
     parser.no_interpolation = !lexer.saw_interpolation;
     parser.max_syntax_depth = maxSyntaxDepth(self);
     defer parser.deinit();
-    var ast = parser.parse() catch |err| return parseFailure(err, error.UsermoduleParseFailure);
+    // A syntax error is shown in the loaded file, under the frame of the
+    // rule that loaded it.
+    error_format.pushFrame(resolved, source, "@use");
+    var ast = parser.parse() catch |err| {
+        error_format.popFrame();
+        return parseFailure(err, error.UsermoduleParseFailure);
+    };
+    error_format.popFrame();
     ast.is_indented_syntax = is_indented_syntax;
     defer ast.deinit();
     if (ast.getNode(ast.root).tag != .stylesheet_root) return error.UsermoduleRootMismatch;
