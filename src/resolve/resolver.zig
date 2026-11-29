@@ -5008,6 +5008,7 @@ fn calcArgMayExpand(ast: *const ast_flat.Ast, node: NodeIndex) bool {
 }
 
 fn calculationIssue(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) ?CalcIssueAt {
+    if (stack_guard.overflowed() or !stack_guard.chargeWork(1)) return null;
     if (node == .none) return null;
     const n = ast.getNode(node);
     const source = ast.source;
