@@ -1851,6 +1851,7 @@ fn checkCalcArgsKnownCompatible(ctx: *BuiltinContext, values: []const Value) Bui
         const earlier_unit = unitSlice(ctx, earlier.unitId(ctx.number_pool));
         if (earlier_unit != null and isGeneratedUnitDescription(earlier_unit.?)) continue;
         for (values[i + 1 ..]) |later| {
+            if (ctx.budget) |budget| try budget.chargeVmStep();
             if (later.kind() != .number) continue;
             const later_unit = unitSlice(ctx, later.unitId(ctx.number_pool));
             if (later_unit != null and isGeneratedUnitDescription(later_unit.?)) continue;

@@ -1,4 +1,5 @@
 const std = @import("std");
+const supports_prelude = @import("supports_prelude.zig");
 const error_format = @import("../runtime/error_format.zig");
 
 const ast_flat = @import("../frontend/ast_flat.zig");
@@ -145,7 +146,9 @@ pub fn resolveAtRuleStmt(ctx: anytype, n: AstNode, span: Span, comptime deps: an
         if (is_media_at_rule and deps.mediaPreludeNeedsEvaluation(raw_prelude)) {
             prelude_expr = try deps.resolveMediaPreludeExpr(ctx, raw_prelude, span);
         } else if (is_supports_at_rule) {
-            prelude_expr = try deps.resolveSupportsPreludeExpr(ctx, raw_prelude, span);
+            const spaced = try supports_prelude.spaceNotBeforeGroups(ctx.a, raw_prelude);
+            defer if (spaced.ptr != raw_prelude.ptr) ctx.a.free(spaced);
+            prelude_expr = try deps.resolveSupportsPreludeExpr(ctx, spaced, span);
         } else if (is_keyframes_at_rule and prelude_is_text) {
             if (std.mem.indexOf(u8, raw_prelude, "#{") != null) {
                 prelude_expr = try deps.resolveInterpolatedTextExpr(ctx, raw_prelude, span, !allow_unknown_var_in_prelude);

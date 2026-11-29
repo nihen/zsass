@@ -1,4 +1,5 @@
 const std = @import("std");
+const stack_guard = @import("stack_guard.zig");
 const value_mod = @import("value.zig");
 const intern_pool_mod = @import("intern_pool.zig");
 const value_format = @import("value_format.zig");
@@ -117,6 +118,7 @@ fn formatListValue(ctx: *const Context, value: Value) std.mem.Allocator.Error![]
 
 /// A list as meta.inspect() writes it.
 fn formatListInspect(ctx: *const Context, value: Value) std.mem.Allocator.Error![]const u8 {
+    try stack_guard.check();
     const view = value_mod.inspectLogicalListView(ctx.list_pool.items, value) orelse return ctx.allocator.dupe(u8, "()");
     const items = view.items;
 
@@ -172,6 +174,7 @@ fn formatInspectItem(ctx: *const Context, item: Value) std.mem.Allocator.Error![
 }
 
 fn formatMapListValue(ctx: *const Context, items: []const Value) std.mem.Allocator.Error![]const u8 {
+    try stack_guard.check();
     if (items.len == 0) return ctx.allocator.dupe(u8, "()");
 
     var out: std.ArrayListUnmanaged(u8) = .empty;

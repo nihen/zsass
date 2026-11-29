@@ -417,6 +417,7 @@ pub fn resolveImportStmt(ctx: anytype, n: AstNode, span: Span, comptime deps: an
         if (url_prefix_end > stmt_start and
             std.mem.indexOfScalar(u8, ctx.ast.source[stmt_start..url_prefix_end], ',') != null)
         {
+            error_format.setContextMessage("expected \";\".");
             return error.SassError;
         }
         if (has_conds and cond_has_dynamic) {
@@ -489,6 +490,8 @@ fn emitImportAtRuleCssOnly(
                 importConditionStartsOnNewLine(cond_source) or
                 importConditionHasIdentifierParenLineBreak(cond_source))
             {
+                // A malformed `supports()` is reported before the line break.
+                try validateImportConditionText(std.mem.trim(u8, cond_source, " \t\n\r"));
                 return error.SassError;
             }
         }

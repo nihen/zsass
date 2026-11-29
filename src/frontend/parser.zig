@@ -45,6 +45,20 @@ fn noteSyntaxHint(message: []const u8, rel_start: u32, rel_end: u32) void {
     syntax_hint = .{ .message = message, .start = start, .end = end };
 }
 
+/// Forget what earlier parses expected, before a parse whose failure
+/// `syntaxHintMessage` will explain.
+pub fn resetSyntaxHints() void {
+    syntax_hint = null;
+    syntax_hint_offset = 0;
+    weak_syntax_hint = null;
+}
+
+/// What the parse that failed last expected, as the official CLI says it.
+pub fn syntaxHintMessage() ?[]const u8 {
+    if (syntax_hint) |hint| return hint.message;
+    return null;
+}
+
 const ParseError = error{ UnexpectedEof, OutOfMemory, SyntaxError, HardSyntaxError, SyntaxNestingLimit };
 
 /// Identifier tokens that leave the parser in unary-operator context when they
@@ -128,6 +142,9 @@ pub const Parser = struct {
     /// so evaluator-side CSS normalization handles escapes/comments.
     in_declaration_value_context: bool = false,
     in_supports_body: bool = false,
+    /// True while parsing the value of a variable declaration, which may
+    /// end with `!default` and `!global`.
+    in_variable_value: bool = false,
     /// Replacement text for the first token of the range passed to
     /// `emitUnquotedTextExprFromTokenRange`: the canonical spelling of a
     /// function name written with escapes. Null outside such a call.
@@ -171,7 +188,7 @@ pub const Parser = struct {
     /// A statement that started like a selector (a name or interpolation)
     /// and ended with no `:` or block: the official CLI expected `{`.
     fn failSelectorWithoutBlock(self: *const Parser, start_tok: Token) ParseError {
-        if (self.is_plain_css or self.in_supports_body or (start_tok.tag != .ident and start_tok.tag != .hash_lbrace)) return error.SyntaxError;
+        if (self.is_plain_css or self.in_supports_body or start_tok.tag == .bang) return error.SyntaxError;
         if (std.mem.startsWith(u8, start_tok.slice(self.source), "--")) return error.SyntaxError;
         return self.failExpectingWeak("expected \"{\".");
     }
@@ -212,6 +229,7 @@ pub const Parser = struct {
     fn createSubParser(self: *const Parser, tokens: []const Token) Parser {
         var sub = Parser.init(self.allocator, self.intern_pool, tokens, self.source);
         sub.in_css_custom_function = self.in_css_custom_function;
+        sub.in_variable_value = self.in_variable_value;
         sub.call_arg_depth = self.call_arg_depth;
         sub.is_indented_syntax = self.is_indented_syntax;
         sub.is_plain_css = self.is_plain_css;
@@ -383,8 +401,11 @@ pub const Parser = struct {
         if (self.isAtEnd()) return error.UnexpectedEof;
 
         const tok = self.current();
+        if (self.is_plain_css) try self.rejectPlainCssSilentComment();
         return switch (tok.tag) {
             .comment => self.parseCommentStmt(ast),
+            // A block's own `}` is consumed by its body loop.
+            .rbrace => self.failExpectingHard("unmatched \"}\"."),
             .dollar_ident => self.parseVariableDeclStmt(ast),
             .at_return => self.parseSimpleAtRuleValue(ast, .stmt_return),
             .at_debug => self.parseSimpleAtRuleValue(ast, .stmt_debug),
@@ -406,7 +427,7 @@ pub const Parser = struct {
             .at_include => self.parseIncludeRule(ast),
             .equal => if (self.is_indented_syntax) self.parseSassEqualsMixinDecl(ast) else self.parseRuleOrDeclaration(ast),
             .plus => if (self.isSassPlusIncludeStart()) self.parseSassPlusIncludeRule(ast) else self.parseRuleOrDeclaration(ast),
-            .bang => error.SyntaxError,
+            .bang => self.failUnrecognizedStatement(),
             .at_media,
             .at_supports,
             .at_keyframes,
@@ -449,9 +470,13 @@ pub const Parser = struct {
         // when a previous `}` was followed by `,` in the source
         // (libsass-closed-issues/issue_2365), which is invalid Sass.
         if (self.pos < self.tokens.len and self.tokens[self.pos].tag == .comma) {
+            return self.failExpecting("expected selector.");
+        }
+        if (self.startsBareCommentCloseLine(self.pos)) {
+            const slash = self.tokens[self.pos + 1].span;
+            noteSyntaxHint("expected selector.", slash.start, slash.start);
             return error.SyntaxError;
         }
-        if (self.startsBareCommentCloseLine(self.pos)) return error.SyntaxError;
 
         // CSS Custom Property declarations (`--name: ...`) are always
         // declarations, even when the value begins with `{` -- parser
@@ -917,7 +942,7 @@ pub const Parser = struct {
                     continue;
                 }
                 if (stack.items.len > 0) return self.failExpectingCloser(stack.items[stack.items.len - 1]);
-                return error.SyntaxError;
+                return self.failExpecting("Unexpected \")\".");
             }
             if (tok.tag == .rbracket) {
                 if (stack.items.len > 0 and stack.items[stack.items.len - 1] == '[') {
@@ -927,7 +952,7 @@ pub const Parser = struct {
                     continue;
                 }
                 if (stack.items.len > 0) return self.failExpectingCloser(stack.items[stack.items.len - 1]);
-                return error.SyntaxError;
+                return self.failExpecting("Unexpected \"]\".");
             }
             if (stack.items.len > 0) {
                 last_significant_end = tok.span.end;
@@ -1145,7 +1170,8 @@ pub const Parser = struct {
                     self.advance();
                     continue;
                 }
-                return error.SyntaxError;
+                if (stack.items.len > 0) return self.failExpectingCloser(stack.items[stack.items.len - 1]);
+                return self.failExpecting("Unexpected \")\".");
             }
             if (tok.tag == .rbracket) {
                 if (stack.items.len > 0 and stack.items[stack.items.len - 1] == '[') {
@@ -1155,7 +1181,8 @@ pub const Parser = struct {
                     self.advance();
                     continue;
                 }
-                return error.SyntaxError;
+                if (stack.items.len > 0) return self.failExpectingCloser(stack.items[stack.items.len - 1]);
+                return self.failExpecting("Unexpected \"]\".");
             }
             if (stack.items.len > 0) {
                 last_significant_end = tok.span.end;
@@ -1345,13 +1372,23 @@ pub const Parser = struct {
             .span_end = prop_end,
         });
 
+        const prev_in_variable_value = self.in_variable_value;
+        self.in_variable_value = isNamespacedVariableName(prop_text);
+        defer self.in_variable_value = prev_in_variable_value;
         const value_node = if (is_custom)
             if (self.is_indented_syntax)
                 try self.parseCustomPropertyValueRawAnchored(ast, prop_start)
             else
                 try self.parseCustomPropertyValueRaw(ast)
         else if (self.is_indented_syntax)
-            try self.parseDeclarationValueExprOrRawAnchored(ast, prop_start)
+            self.parseDeclarationValueExprOrRawAnchored(ast, prop_start) catch |err| {
+                if (err == error.HardSyntaxError and self.in_css_custom_function and
+                    std.ascii.eqlIgnoreCase(prop_text, "result"))
+                {
+                    self.noteIndentedBeneath("Nothing may be indented beneath a @function result.", prop_start);
+                }
+                return err;
+            }
         else
             try self.parseDeclarationValueExprOrRaw(ast);
 
@@ -1541,6 +1578,12 @@ pub const Parser = struct {
                     // a bang here, treat it as a flag only when the
                     // chain reaches a terminator.
                     ok = bangFollowedByTerminator(self);
+                    if (!ok or !self.in_variable_value) try self.rejectBangInValue();
+                } else if (t == .colon and self.is_indented_syntax and
+                    self.lineStartAtByte(self.current().span.start) > self.lineStartAtByte(value_start_byte))
+                {
+                    // A line continued after an operator ends with its expression.
+                    return self.failExpectingHard("expected newline.");
                 }
             }
             if (ok) {
@@ -1571,7 +1614,14 @@ pub const Parser = struct {
         while (scan_idx < self.tokens.len) : (scan_idx += 1) {
             const tok = self.tokens[scan_idx];
             if (tok.span.start >= raw_end) break;
-            if (tok.tag == .invalid and !self.in_css_custom_function and !allow_invalid_tokens) return error.SyntaxError;
+            if (tok.tag == .invalid and !self.in_css_custom_function and !allow_invalid_tokens) {
+                const text = tok.slice(self.source);
+                if (std.mem.startsWith(u8, text, "/*")) {
+                    const end = tok.span.start + @as(u32, @intCast(std.mem.trimEnd(u8, text, " \t\r\n").len));
+                    noteSyntaxHint("expected more input.", end, end);
+                }
+                return error.SyntaxError;
+            }
         }
         // A CSS custom function keeps the text of `result` as written.
         const empty_comma = if (self.in_css_custom_function) null else rawDeclarationValueEmptyCommaOperand(raw_text);
@@ -1605,10 +1655,16 @@ pub const Parser = struct {
         if (head != 'U' and head != 'u') return false;
         if (self.source[start + 1] != '+') return false;
         const after_plus = self.source[start + 2];
-        return (after_plus >= '0' and after_plus <= '9') or
-            (after_plus >= 'a' and after_plus <= 'f') or
-            (after_plus >= 'A' and after_plus <= 'F') or
-            after_plus == '?';
+        if (!std.ascii.isHex(after_plus) and after_plus != '?') return false;
+        // A range glued to more name characters (`u+foo`) is no range.
+        var i = start + 2;
+        while (i < self.source.len and (std.ascii.isHex(self.source[i]) or self.source[i] == '?')) i += 1;
+        if (i < self.source.len and self.source[i] == '-') {
+            i += 1;
+            while (i < self.source.len and (std.ascii.isHex(self.source[i]) or self.source[i] == '?')) i += 1;
+        }
+        if (i < self.source.len and (std.ascii.isAlphanumeric(self.source[i]) or self.source[i] == '_' or self.source[i] == '\\' or self.source[i] >= 0x80)) return false;
+        return true;
     }
 
     fn declarationValueStartsWithVendorProgidCall(self: *const Parser, value_start_byte: u32) bool {
@@ -1695,10 +1751,35 @@ pub const Parser = struct {
             if (self.lineStartAtByte(next_tok.span.start) > header_line_start and
                 self.lineIndentAtByte(next_tok.span.start) > header_indent)
             {
+                self.noteNestedPropertyChildError(next_pos, ast.getNode(node).span_end);
                 return error.HardSyntaxError;
             }
         }
         return node;
+    }
+
+    /// Lines indented beneath `prop: value` are the declarations of a
+    /// nested property; note why the one at `child_pos` cannot be one.
+    fn noteNestedPropertyChildError(self: *const Parser, child_pos: usize, value_end: u32) void {
+        const child = self.tokens[child_pos];
+        switch (child.tag) {
+            .bang, .lparen, .plus, .number, .string, .lbracket => noteSyntaxHint("Expected identifier.", value_end, value_end),
+            .ident => {
+                var end = child.span.end;
+                var p = child_pos;
+                while (p < self.tokens.len) : (p += 1) {
+                    const t = self.tokens[p];
+                    switch (t.tag) {
+                        .colon, .hash_lbrace => return,
+                        .newline, .eof, .semicolon => break,
+                        .whitespace, .comment => {},
+                        else => end = t.span.end,
+                    }
+                }
+                noteSyntaxHint("expected \":\".", end, end);
+            },
+            else => {},
+        }
     }
 
     fn parseCustomPropertyValueRawAnchored(
@@ -1763,10 +1844,215 @@ pub const Parser = struct {
                     self.pos = value_start_pos;
                     return self.parseCustomPropertyValueRaw(ast);
                 }
+                noteSyntaxHint("Nothing may be indented beneath a custom property.", next_tok.span.start, next_tok.span.start);
                 return error.HardSyntaxError;
             }
         }
         return node;
+    }
+
+    /// Plain CSS lexes `//` as two slashes. Before a statement's block or
+    /// value, they start a silent comment, which plain CSS forbids.
+    fn rejectPlainCssSilentComment(self: *const Parser) ParseError!void {
+        var p = self.pos;
+        // Inside parentheses, such as a URL, `//` is text.
+        var paren_depth: usize = 0;
+        while (p + 1 < self.tokens.len) : (p += 1) {
+            const t = self.tokens[p];
+            switch (t.tag) {
+                .lbrace, .rbrace, .semicolon, .colon, .eof => return,
+                .lparen => paren_depth += 1,
+                .rparen => paren_depth -|= 1,
+                .slash => {
+                    if (paren_depth > 0) continue;
+                    const next = self.tokens[p + 1];
+                    if (next.tag != .slash or next.span.start != t.span.end) continue;
+                    var end: usize = t.span.start;
+                    while (end < self.source.len and self.source[end] != '\n' and self.source[end] != '\r') end += 1;
+                    noteSyntaxHint("Silent comments aren't allowed in plain CSS.", t.span.start, @intCast(end));
+                    return error.HardSyntaxError;
+                },
+                else => {},
+            }
+        }
+    }
+
+    /// A `!` in a value starts `!important`, or in a variable's value one of
+    /// its flags, which the flag parser checks.
+    fn rejectBangInValue(self: *const Parser) ParseError!void {
+        // A CSS custom function's `result` keeps its text as written.
+        if (self.in_css_custom_function) return;
+        var bang_pos = self.pos;
+        while (true) {
+            const bang = self.tokens[bang_pos];
+            var p = bang_pos + 1;
+            while (p < self.tokens.len and isTriviaTag(self.tokens[p].tag)) p += 1;
+            const next: ?Token = if (p < self.tokens.len and self.tokens[p].tag != .eof) self.tokens[p] else null;
+            if (next) |t| if (t.tag == .ident) {
+                const word = t.slice(self.source);
+                if (identEqlIgnoreCaseUnescaped(word, "important")) return;
+                const is_variable_flag = identEqlIgnoreCaseUnescaped(word, "default") or identEqlIgnoreCaseUnescaped(word, "global");
+                if (!self.in_variable_value and is_variable_flag) {
+                    noteSyntaxHint("expected \";\".", bang.span.start, bang.span.start);
+                    return error.HardSyntaxError;
+                }
+                if (!is_variable_flag) {
+                    if (self.in_variable_value) {
+                        noteSyntaxHint("Invalid flag name.", bang.span.start, t.span.end);
+                    } else {
+                        // In a declaration, only `!important` is a flag.
+                        noteSyntaxHint("Expected \"important\".", t.span.start, t.span.start);
+                    }
+                    return error.HardSyntaxError;
+                }
+                // A further flag may follow.
+                p += 1;
+                while (p < self.tokens.len and isTriviaTag(self.tokens[p].tag)) p += 1;
+                if (p >= self.tokens.len or self.tokens[p].tag != .bang) return;
+                bang_pos = p;
+                continue;
+            };
+            const at = if (next) |t| t.span.start else bang.span.end;
+            noteSyntaxHint("Expected \"important\".", at, at);
+            return error.HardSyntaxError;
+        }
+    }
+
+    /// Import conditions that end with a function call such as
+    /// `supports(...)`, after which a comma starts the next import.
+    fn importConditionEndsWithFunction(text: []const u8) bool {
+        // The last top-level parenthesis, outside strings and comments, and
+        // whether a name precedes it.
+        var depth: usize = 0;
+        var open_at: usize = 0;
+        var last_group: ?struct { open: usize, close: usize } = null;
+        var last_end: usize = 0;
+        var in_string: u8 = 0;
+        var i: usize = 0;
+        while (i < text.len) : (i += 1) {
+            const c = text[i];
+            if (in_string != 0) {
+                if (c == '\\') {
+                    i += 1;
+                } else if (c == in_string) {
+                    in_string = 0;
+                    last_end = i + 1;
+                }
+                continue;
+            }
+            if (c == '/' and i + 1 < text.len and text[i + 1] == '*') {
+                const close = std.mem.indexOfPos(u8, text, i + 2, "*/") orelse text.len;
+                i = @min(text.len, close + 2) - 1;
+                continue;
+            }
+            switch (c) {
+                '"', '\'' => in_string = c,
+                '(' => {
+                    if (depth == 0) open_at = i;
+                    depth += 1;
+                },
+                ')' => if (depth > 0) {
+                    depth -= 1;
+                    if (depth == 0) last_group = .{ .open = open_at, .close = i };
+                },
+                else => {},
+            }
+            if (!std.ascii.isWhitespace(c)) last_end = i + 1;
+        }
+        const group = last_group orelse return false;
+        if (group.close + 1 != last_end) return false;
+        var name_start = group.open;
+        while (name_start > 0 and (std.ascii.isAlphanumeric(text[name_start - 1]) or text[name_start - 1] == '-')) name_start -= 1;
+        return name_start < group.open;
+    }
+
+    fn isTriviaTag(tag: Token.Tag) bool {
+        return tag == .whitespace or tag == .newline or tag == .comment;
+    }
+
+    /// `u+` glued together starts a unicode range, which the lexer reads as
+    /// one token when it is well formed.
+    fn rejectMalformedUnicodeRange(self: *Parser) ParseError!void {
+        if (self.in_css_custom_function) return;
+        const tok = self.current();
+        if ((self.source[tok.span.start] | 0x20) != 'u') return;
+        if (self.pos + 1 >= self.tokens.len) return;
+        if (tok.span.end - tok.span.start > 2 and self.source[tok.span.start + 1] == '+') {
+            const next = self.tokens[self.pos + 1];
+            // Only a hex digit can run on into a name; `?` ends the range.
+            if (next.span.start == tok.span.end and next.tag == .ident and std.ascii.isHex(self.source[tok.span.end - 1])) {
+                noteSyntaxHint("Expected end of identifier.", tok.span.end, tok.span.end);
+                return error.HardSyntaxError;
+            }
+            return;
+        }
+        if (tok.span.end - tok.span.start != 1) return;
+        const plus = self.tokens[self.pos + 1];
+        if (plus.tag != .plus or plus.span.start != tok.span.end) return;
+        const at = plus.span.end;
+        if (at < self.source.len and (std.ascii.isHex(self.source[at]) or self.source[at] == '?')) {
+            var end = at;
+            while (end < self.source.len and std.ascii.isHex(self.source[end])) end += 1;
+            noteSyntaxHint("Expected end of identifier.", @intCast(end), @intCast(end));
+        } else {
+            noteSyntaxHint("Expected hex digit or \"?\".", at, at);
+        }
+        return error.HardSyntaxError;
+    }
+
+    fn previousSignificantTag(self: *const Parser) ?Token.Tag {
+        var p = self.pos;
+        while (p > 0) {
+            p -= 1;
+            switch (self.tokens[p].tag) {
+                .whitespace, .newline, .comment => {},
+                else => |tag| return tag,
+            }
+        }
+        return null;
+    }
+
+    /// A statement no rule matches, such as one starting with `!`.
+    fn failUnrecognizedStatement(self: *Parser) ParseError {
+        const start = self.current().span.start;
+        var end = self.current().span.end;
+        var p = self.pos;
+        while (p < self.tokens.len) : (p += 1) {
+            const t = self.tokens[p];
+            switch (t.tag) {
+                .semicolon, .rbrace, .lbrace, .eof => break,
+                .newline => if (self.is_indented_syntax) break,
+                .whitespace, .comment => {},
+                else => end = t.span.end,
+            }
+        }
+        noteSyntaxHint("unrecognized syntax", start, end);
+        return error.SyntaxError;
+    }
+
+    /// A `var()` fallback that starts with `,` or `{`.
+    fn failVarFallbackSyntax(self: *const Parser) ParseError {
+        return if (self.is_plain_css)
+            self.failExpectingHard("Expected expression.")
+        else
+            self.failExpectingHard("expected \")\".");
+    }
+
+    /// Note `message` at the first token indented beneath the line of
+    /// `header_start`.
+    fn noteIndentedBeneath(self: *const Parser, comptime message: []const u8, header_start: u32) void {
+        const header_indent = self.lineIndentAtByte(header_start);
+        const header_line_start = self.lineStartAtByte(header_start);
+        for (self.tokens) |tok| {
+            if (tok.span.start <= header_start) continue;
+            if (tok.tag == .whitespace or tok.tag == .newline or tok.tag == .comment or tok.tag == .eof) continue;
+            if (self.lineStartAtByte(tok.span.start) > header_line_start and
+                self.lineIndentAtByte(tok.span.start) > header_indent)
+            {
+                noteSyntaxHint(message, tok.span.start, tok.span.start);
+                return;
+            }
+        }
     }
 
     fn customPropertyValueHasOpenGrouping(
@@ -2606,7 +2892,10 @@ pub const Parser = struct {
                     const q_line_start = self.lineStartAtByte(qtok.span.start);
                     if (q_line_start > header_line_start) {
                         const q_indent = self.lineIndentAtByte(qtok.span.start);
-                        if (q_indent > header_indent) return error.SyntaxError;
+                        if (q_indent > header_indent) {
+                            noteSyntaxHint("Nothing may be indented beneath a @extend rule.", qtok.span.start, qtok.span.start);
+                            return error.SyntaxError;
+                        }
                     }
                 }
                 break;
@@ -3396,11 +3685,12 @@ pub const Parser = struct {
             body_extra = body.extra;
             end_pos = body.span_end;
         } else if (!self.isAtEnd() and self.current().tag == .semicolon) {
-            if (had_using_clause) return error.SyntaxError;
+            // `using` declares the arguments of a content block.
+            if (had_using_clause) return self.failExpecting("expected \"{\".");
             end_pos = self.current().span.end;
             self.advance();
         } else if (had_using_clause) {
-            if (!self.is_indented_syntax) return error.SyntaxError;
+            if (!self.is_indented_syntax) return self.failExpecting("expected \"{\".");
         } else if (!self.isAtEnd()) {
             // Anything else after the optional `(args)` (and absent a
             // valid terminator above) is a syntax error.  The only
@@ -3414,7 +3704,7 @@ pub const Parser = struct {
                 // sibling/dedent line. Leave the next token untouched.
             } else {
                 const next_tag = self.current().tag;
-                if (next_tag != .rbrace) return error.SyntaxError;
+                if (next_tag != .rbrace) return self.failExpecting("expected \";\".");
             }
         }
 
@@ -3590,7 +3880,11 @@ pub const Parser = struct {
                     while (probe < self.tokens.len) : (probe += 1) {
                         const pt = self.tokens[probe].tag;
                         if (pt == .whitespace or pt == .newline or pt == .comment) continue;
-                        if (pt == .lparen) return error.SyntaxError;
+                        if (pt == .lparen) {
+                            const paren = self.tokens[probe].span;
+                            noteSyntaxHint("expected selector.", paren.start, paren.start);
+                            return error.SyntaxError;
+                        }
                         break;
                     }
                 }
@@ -3602,6 +3896,20 @@ pub const Parser = struct {
                 if (tok_line_start > last_significant_line_start and
                     (last_supports_logic_keyword or tok.tag == .lparen or self.tokenIsSupportsLogicKeyword(tok)))
                 {
+                    if (last_supports_logic_keyword) {
+                        // A condition must follow on the keyword's own line.
+                        noteSyntaxHint("expected \"(\".", last_significant, last_significant);
+                    } else if (self.tokenIsSupportsLogicKeyword(tok)) {
+                        // The rule ended with the line; the next reads as a selector.
+                        var probe = self.pos + 1;
+                        while (probe < self.tokens.len and self.tokens[probe].tag == .whitespace) probe += 1;
+                        if (probe < self.tokens.len and self.tokens[probe].tag == .lparen) {
+                            const at = self.tokens[probe].span.start;
+                            noteSyntaxHint("expected selector.", at, at);
+                        }
+                    } else {
+                        noteSyntaxHint("expected selector.", last_significant, last_significant);
+                    }
                     return error.SyntaxError;
                 }
             }
@@ -4526,7 +4834,16 @@ pub const Parser = struct {
         // Handle comma-separated additional imports.
         while (!self.isAtEnd() and self.current().tag == .comma) {
             if (!self.nextNonTriviaIsImportUrl(self.pos + 1)) break;
+            const comma_line = self.lineStartAtByte(self.current().span.start);
             self.advance(); // consume comma
+            if (self.is_indented_syntax and self.nextSignificantTokenStartsIndentedBodyAfterHeader(at_start)) {
+                var next = self.pos;
+                while (next < self.tokens.len and (self.tokens[next].tag == .whitespace or self.tokens[next].tag == .newline or self.tokens[next].tag == .comment)) next += 1;
+                if (next < self.tokens.len and self.lineStartAtByte(self.tokens[next].span.start) > comma_line) {
+                    self.noteIndentedBeneath("Nothing may be indented beneath a @import rule.", at_start);
+                    return error.SyntaxError;
+                }
+            }
             self.skipWhitespaceAndComments();
             if (self.isAtEnd() or self.current().tag == .semicolon or self.current().tag == .rbrace) break;
             const entry = try self.parseOneImportEntry(ast, at_start);
@@ -4648,7 +4965,23 @@ pub const Parser = struct {
                     if (ct == .comma and paren_depth == 0 and brace_depth == 0 and
                         interp_depth == 0)
                     {
-                        if (self.nextNonTriviaIsImportUrl(self.pos + 1)) break;
+                        if (self.nextNonTriviaIsImportUrl(self.pos + 1)) {
+                            const cond_text = std.mem.trim(u8, self.source[self.tokens[cond_start_idx.?].span.start..self.current().span.start], " \t\r\n");
+                            if (importConditionEndsWithFunction(cond_text)) break;
+                            // A media query list goes on past the comma.
+                            var next = self.pos + 1;
+                            while (next < self.tokens.len and isTriviaTag(self.tokens[next].tag)) next += 1;
+                            const url_tok = self.tokens[next];
+                            if (url_tok.tag == .string) {
+                                noteSyntaxHint("Expected identifier.", url_tok.span.start, url_tok.span.start);
+                            } else {
+                                var paren = next;
+                                while (paren < self.tokens.len and self.tokens[paren].tag != .lparen) paren += 1;
+                                const at = if (paren < self.tokens.len) self.tokens[paren].span.start else url_tok.span.end;
+                                noteSyntaxHint("expected \";\".", at, at);
+                            }
+                            return error.HardSyntaxError;
+                        }
                     }
                     if (ct == .hash_lbrace) {
                         interp_depth += 1;
@@ -4681,8 +5014,9 @@ pub const Parser = struct {
                 }
             }
         }
-        if (self.is_indented_syntax and cond_last_sig_idx == null and self.nextSignificantTokenStartsIndentedBodyAfterHeader(stmt_start)) {
-            return self.failExpecting("Nothing may be indented beneath a @import rule.");
+        if (self.is_indented_syntax and self.nextSignificantTokenStartsIndentedBodyAfterHeader(stmt_start)) {
+            self.noteIndentedBeneath("Nothing may be indented beneath a @import rule.", stmt_start);
+            return error.SyntaxError;
         }
 
         return .{
@@ -5130,6 +5464,9 @@ pub const Parser = struct {
                 }
                 // Bare `@else { ... }` -- no more chain after this.
                 self.skipWhitespaceAndComments();
+                if (!self.is_indented_syntax and (self.isAtEnd() or self.current().tag != .lbrace)) {
+                    return self.failExpectingHard("expected \"{\".");
+                }
                 const eb = try self.parseBlockBodyAnchored(ast, cur.span.start);
                 else_body_extra = eb.extra;
                 end_pos = eb.span_end;
@@ -5696,6 +6033,9 @@ pub const Parser = struct {
             return error.HardSyntaxError;
         }
 
+        const prev_in_variable_value = self.in_variable_value;
+        self.in_variable_value = true;
+        defer self.in_variable_value = prev_in_variable_value;
         const value_node = if (self.is_indented_syntax)
             if (saw_newline_after_colon)
                 try self.parseDeclarationValueExprOrRawAnchoredAllowIndentedFirstLine(ast, name_tok.span.start)
@@ -5749,9 +6089,8 @@ pub const Parser = struct {
                 self.advance();
                 continue;
             }
-            _ = bang_tok;
-            self.pos = saved;
-            break;
+            noteSyntaxHint("Invalid flag name.", bang_tok.span.start, self.current().span.end);
+            return error.HardSyntaxError;
         }
 
         if (self.is_indented_syntax) {
@@ -5960,6 +6299,8 @@ pub const Parser = struct {
                         // Single-line variable mode never continues to deeper indentation.
                         if (header_indent == std.math.maxInt(u32)) return q;
                         if (!allows_continuation) return q;
+                        // After a trailing comma, deeper lines are nested properties.
+                        if (self.tokens[last_significant_idx.?].tag == .comma) return q;
                     }
                 }
             }
@@ -6203,7 +6544,7 @@ pub const Parser = struct {
             .percent => if (self.percentTokenIsGluedUnit(tok_idx, next_tok))
                 false
             else switch (next_tok.tag) {
-                .number, .dollar_ident, .lparen, .plus, .minus => true,
+                .number, .dollar_ident, .lparen, .plus, .minus, .ident => true,
                 else => false,
             },
             .bang => switch (next_tok.tag) {
@@ -6777,12 +7118,22 @@ pub const Parser = struct {
         const head = switch (tok.tag) {
             .number => try self.parseNumberAtom(ast),
             .string => try self.parseStringAtom(ast),
-            .ident => try self.parseIdentAtom(ast),
+            .ident => blk: {
+                try self.rejectMalformedUnicodeRange();
+                break :blk try self.parseIdentAtom(ast);
+            },
             .dollar_ident => try self.parseVariableAtom(ast),
             .lparen => try self.parseParenOrMap(ast),
             .lbracket => try self.parseBracketedList(ast),
             .hash_lbrace => try self.parseStandaloneInterp(ast),
-            .hash => try self.parseHashAtom(ast),
+            .hash => blk: {
+                // A `#` with no name after it.
+                if (tok.span.end - tok.span.start == 1 and !self.in_css_custom_function) {
+                    noteSyntaxHint("Expected identifier.", tok.span.end, tok.span.end);
+                    return error.HardSyntaxError;
+                }
+                break :blk try self.parseHashAtom(ast);
+            },
             .ampersand => {
                 // `&` in value context is the parent selector and must NOT
                 // fold with an adjacent ident (`&bar`  ->  `& bar`, not `"&bar"`).
@@ -6806,7 +7157,24 @@ pub const Parser = struct {
             // (raw declaration capture / outer-expression fallback)
             // continues to work.
             .dot => return self.failExpectingHard("Expected digit."),
-            else => return self.failExpecting("Expected expression."),
+            .bang => {
+                if (self.in_css_custom_function) return self.failExpecting("Expected expression.");
+                if (!self.isImportantFlag()) {
+                    // An argument list or group ends at what no argument starts with.
+                    if (self.previousSignificantTag()) |prev| switch (prev) {
+                        .lparen, .comma => return self.failExpectingHard("expected \")\"."),
+                        else => {},
+                    };
+                }
+                try self.rejectBangInValue();
+                return self.failExpecting("Expected expression.");
+            },
+            // An argument list or group ends at what no argument starts with.
+            // A CSS custom function's `result` keeps such text as written.
+            else => if (self.is_plain_css or self.in_css_custom_function) return self.failExpecting("Expected expression.") else if (self.previousSignificantTag()) |prev| switch (prev) {
+                .lparen, .comma => return self.failExpectingHard("expected \")\"."),
+                else => return self.failExpecting("Expected expression."),
+            } else return self.failExpecting("Expected expression."),
         };
         return self.parseTrailingSchema(ast, head);
     }
@@ -7109,7 +7477,7 @@ pub const Parser = struct {
 
         self.skipWhitespaceAndComments();
         if (self.isAtEnd() or self.current().tag != .rbrace) {
-            return error.SyntaxError;
+            return self.failExpecting("expected \"}\".");
         }
         const close_end = self.current().span.end;
         self.advance(); // skip }
@@ -7464,9 +7832,10 @@ pub const Parser = struct {
                 // Hard error: do not let the declaration-value fallback
                 // swallow this as a raw CSS value.
                 if (!self.isAtEnd() and self.current().tag == .colon) {
-                    return error.HardSyntaxError;
+                    return self.failExpectingHard("expected \")\".");
                 }
-                return error.SyntaxError;
+                if (self.in_css_custom_function) return error.SyntaxError;
+                return self.failExpectingHard("expected \")\".");
             }
             const close_end = self.current().span.end;
             self.advance();
@@ -7526,7 +7895,8 @@ pub const Parser = struct {
             const k = try self.parseSpaceListOrSingle(ast);
             self.skipWhitespaceAndComments();
             if (self.isAtEnd() or self.current().tag != .colon) {
-                return error.SyntaxError;
+                if (self.in_css_custom_function) return error.SyntaxError;
+                return self.failExpectingHard("expected \":\".");
             }
             self.advance(); // skip :
             self.skipWhitespaceAndComments();
@@ -8435,7 +8805,7 @@ pub const Parser = struct {
         while (!self.isAtEnd() and self.current().tag != .rparen) {
             if (treat_var_call and var_custom_first_positional and nodes_out.items.len >= 1) {
                 const t0 = self.current().tag;
-                if (t0 == .lbrace or t0 == .comma) return error.HardSyntaxError;
+                if (t0 == .lbrace or t0 == .comma) return self.failVarFallbackSyntax();
             }
 
             var kw_name: InternId = .none;
@@ -8570,7 +8940,7 @@ pub const Parser = struct {
                 }
                 if (!self.isAtEnd() and self.current().tag == .comma) {
                     if (treat_var_call and var_custom_first_positional and nodes_out.items.len == 1) {
-                        return error.HardSyntaxError;
+                        return self.failVarFallbackSyntax();
                     }
                     return error.SyntaxError;
                 }
@@ -10386,7 +10756,7 @@ test "parseFuncCall still uses space-list args after R.2c.2d refactor" {
     try std.testing.expectEqual(AstTag.expr_space_list, ctx.ast.getNode(a1).tag);
 }
 
-test "parseParen: unterminated `(1,` \u{2192} SyntaxError" {
+test "parseParen: unterminated `(1,` \u{2192} HardSyntaxError" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -10403,7 +10773,7 @@ test "parseParen: unterminated `(1,` \u{2192} SyntaxError" {
     var ast = Ast.init(alloc, source, .none);
     defer ast.deinit();
 
-    try std.testing.expectError(error.SyntaxError, parser.parseExpression(&ast));
+    try std.testing.expectError(error.HardSyntaxError, parser.parseExpression(&ast));
 }
 
 test "parseBracketedList: unterminated `[1,` \u{2192} SyntaxError" {
