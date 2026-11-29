@@ -7030,7 +7030,7 @@ fn tokenizeCssIfCondition(alloc: std.mem.Allocator, text: []const u8) ResolveErr
 /// unless a check nested deeper noted one, and fail.
 /// The official CLI's message for the first clause of a CSS `if()` whose
 /// condition its grammar rejects.
-fn cssIfArgumentsGrammarMessage(args: []const u8) ?[]const u8 {
+fn cssIfArgumentsGrammarMessage(args: []const u8) ResolveError!?[]const u8 {
     var depth: usize = 0;
     var in_string: u8 = 0;
     var clause_start: usize = 0;
@@ -7053,7 +7053,7 @@ fn cssIfArgumentsGrammarMessage(args: []const u8) ?[]const u8 {
             },
             ';' => if (depth == 0) {
                 if (colon) |at| {
-                    if (CssIfConditionGrammar.message(args[clause_start..at])) |message| return message;
+                    if (try CssIfConditionGrammar.message(args[clause_start..at])) |message| return message;
                 }
                 clause_start = i + 1;
                 colon = null;
@@ -7070,15 +7070,16 @@ fn cssIfArgumentsGrammarMessage(args: []const u8) ?[]const u8 {
 const CssIfConditionGrammar = struct {
     s: []const u8,
     i: usize = 0,
+    depth: u32 = 0,
 
-    fn message(cond: []const u8) ?[]const u8 {
+    fn message(cond: []const u8) ResolveError!?[]const u8 {
         var g: CssIfConditionGrammar = .{ .s = cond };
         g.skipSpace();
         if (g.eatKeyword("else")) {
             g.skipSpace();
             return if (g.i == g.s.len) null else "expected \":\".";
         }
-        if (g.condition()) |m| return m;
+        if (try g.condition()) |m| return m;
         g.skipSpace();
         return if (g.i < g.s.len) "expected \":\"." else null;
     }
@@ -7094,12 +7095,12 @@ const CssIfConditionGrammar = struct {
         return true;
     }
 
-    fn condition(g: *CssIfConditionGrammar) ?[]const u8 {
+    fn condition(g: *CssIfConditionGrammar) ResolveError!?[]const u8 {
         if (g.eatKeyword("not")) {
             g.skipSpace();
-            return g.group();
+            return try g.group();
         }
-        if (g.group()) |m| return m;
+        if (try g.group()) |m| return m;
         while (true) {
             const saved = g.i;
             g.skipSpace();
@@ -7108,15 +7109,19 @@ const CssIfConditionGrammar = struct {
                 return null;
             }
             g.skipSpace();
-            if (g.group()) |m| return m;
+            if (try g.group()) |m| return m;
         }
     }
 
-    fn group(g: *CssIfConditionGrammar) ?[]const u8 {
+    fn group(g: *CssIfConditionGrammar) ResolveError!?[]const u8 {
+        try stack_guard.check();
         if (g.i < g.s.len and g.s[g.i] == '(') {
+            if (g.depth >= stack_guard.nestingLimit()) return stack_guard.refuse();
+            g.depth += 1;
+            defer g.depth -= 1;
             g.i += 1;
             g.skipSpace();
-            if (g.condition()) |m| return m;
+            if (try g.condition()) |m| return m;
             g.skipSpace();
             if (g.i < g.s.len and g.s[g.i] == ')') {
                 g.i += 1;
@@ -7132,6 +7137,18 @@ const CssIfConditionGrammar = struct {
         return null;
     }
 };
+
+test "CSS if diagnostic grammar honors syntax nesting limit" {
+    const scope = stack_guard.begin(64 * 1024, 32, null);
+    defer scope.end();
+    const alloc = std.testing.allocator;
+    const nested = try alloc.alloc(u8, 128);
+    defer alloc.free(nested);
+    @memset(nested[0..64], '(');
+    @memset(nested[64..], ')');
+    try std.testing.expectError(error.OutOfMemory, CssIfConditionGrammar.message(nested));
+    try std.testing.expect(stack_guard.tripped());
+}
 
 fn cssIfFail(comptime message: []const u8) bool {
     if (error_format.currentContextMessage() == null) error_format.setContextMessage(message);
@@ -8727,7 +8744,7 @@ fn resolveCssIfSyntaxExpr(ctx: *Ctx, raw_call: []const u8, span: Span) ResolveEr
         // spec: malformed css-if operator / substitution layout is rejected
         // during resolve instead of flowing through the symbolic lowering.
         if (error_format.currentContextMessage() == null) {
-            if (cssIfArgumentsGrammarMessage(args)) |message| error_format.setContextMessage(message);
+            if (try cssIfArgumentsGrammarMessage(args)) |message| error_format.setContextMessage(message);
         }
         return error.SassError;
     }
