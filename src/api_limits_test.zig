@@ -1150,3 +1150,24 @@ test "math: CSS min() and max() compare each argument with the first" {
     const a = arena.allocator();
     try std.testing.expectEqualStrings("a {\n  a: 1;\n  b: 3;\n}\n", try compile(a, "a { a: min(1, 2s, 3px); b: max(3, 2s, 1px); }", "", &.{}, quiet));
 }
+
+test "cross-module extend credit traversal keeps independent owners" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dep: std.ArrayList(u8) = .empty;
+    var entry: std.ArrayList(u8) = .empty;
+    try entry.appendSlice(a, "@use \"dep\";\n");
+    for (0..200) |i| {
+        try dep.print(a, ".t{d} {{ x: y; }}\n", .{i});
+        try entry.print(a, ".x{d} {{ @extend .t{d}; }}\n", .{ i, i });
+    }
+    try writeFile(tmp.dir, "_dep.scss", dep.items);
+    const root = try tmpPath(a, &tmp);
+    const path = try std.fs.path.join(a, &.{ root, "entry.scss" });
+    const css = try compile(a, entry.items, path, &.{}, quiet);
+    try std.testing.expect(std.mem.indexOf(u8, css, ".x199") != null);
+}

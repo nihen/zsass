@@ -606,8 +606,9 @@ pub const Engine = struct {
     pub fn appendEntryCredits(self: *const Engine, allocator: Allocator, index: usize, out: *std.ArrayList(u32)) Error!void {
         var owners: std.ArrayList(u32) = .empty;
         defer owners.deinit(allocator);
-        const visited = try allocator.alloc(bool, self.entries.items.len);
-        defer allocator.free(visited);
+        if (!stack_guard.chargeWork(self.entries.items.len)) return error.OutOfMemory;
+        const visited = try std.heap.c_allocator.alloc(bool, self.entries.items.len);
+        defer std.heap.c_allocator.free(visited);
         @memset(visited, false);
         try self.appendOwners(allocator, @intCast(index), visited, &owners);
         for (owners.items) |step_index| try self.appendStepCredits(allocator, step_index, out);
