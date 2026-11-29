@@ -1,6 +1,7 @@
 const std = @import("std");
 const stack_guard = @import("../runtime/stack_guard.zig");
 const css_utils = @import("../runtime/css_utils.zig");
+const error_format = @import("../runtime/error_format.zig");
 
 // ============================================================================
 // Types
@@ -1480,6 +1481,15 @@ pub fn compoundSelectorToCss(allocator: std.mem.Allocator, compound: *const Comp
     return buf.toOwnedSlice(allocator);
 }
 
+fn noteParentNotCompoundable(allocator: std.mem.Allocator, parent: *const ComplexSelector) std.mem.Allocator.Error!void {
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(allocator);
+    try writeComplexSelector(&text, allocator, parent);
+    const message = try std.fmt.allocPrint(allocator, "Selector \"{s}\" can't be used as a parent in a compound selector.", .{std.mem.trim(u8, text.items, " ")});
+    defer allocator.free(message);
+    error_format.setContextMessage(message);
+}
+
 fn writeComplexSelector(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, complex: *const ComplexSelector) std.mem.Allocator.Error!void {
     const items = complex.components.items;
     const combinator_padding_cap = std.math.mul(usize, items.len, 2) catch std.math.maxInt(usize);
@@ -1983,6 +1993,7 @@ fn resolveParentInComplex(allocator: std.mem.Allocator, complex: *const ComplexS
                     for (results.items) |*r| {
                         for (parent.selectors.items) |parent_complex| {
                             if (complexEndsWithCombinator(&parent_complex) and compoundUsesParentAsCompoundTail(&c)) {
+                                try noteParentNotCompoundable(allocator, &parent_complex);
                                 return error.InvalidParentSelector;
                             }
                             var new_complex = try r.clone(allocator);
