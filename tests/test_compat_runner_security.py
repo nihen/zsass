@@ -20,6 +20,19 @@ class StartupSecurity(unittest.TestCase):
                         runner.without_scripts(["yarn", "install"], cwd)
                     execute.assert_not_called()
 
+    def test_configuration_above_the_untrusted_root_is_the_users(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / ".yarnrc").write_text("lastUpdateCheck 1")
+            source = home / "work" / "suite" / "source"
+            pkg = source / "pkg"
+            pkg.mkdir(parents=True)
+            args, env = runner.without_scripts(["npm", "install"], pkg, source.parent)
+            self.assertIn("--ignore-scripts", args)
+            (source / ".npmrc").write_text("untrusted configuration")
+            with self.assertRaises(RuntimeError):
+                runner.without_scripts(["npm", "install"], pkg, source.parent)
+
     def test_install_disables_project_manager_selection(self):
         with tempfile.TemporaryDirectory() as tmp:
             args, env = runner.without_scripts(["npm", "install"], Path(tmp))
