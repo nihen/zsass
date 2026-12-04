@@ -99,9 +99,10 @@ Two pieces of release tooling intentionally cover different contexts:
   five targets in one shot for smoke-testing before tagging.
 
 The `targets=(...)` list and the bundled side-files (`README.md`,
-`CHANGELOG.md`, `LICENSE`) must stay in sync between the two. CI does
-not diff them; if you change one, mirror the change in the other in the
-same commit.
+`CHANGELOG.md`, `LICENSE`) must stay in sync between the two. CI
+compares the target lists (the `release-drift-check` job in
+`.github/workflows/ci.yml`) but does not compare the side-files; if you
+change either one, mirror the change in the other in the same commit.
 
 Asset filenames intentionally differ: `build-release.sh` uses the
 zig-target string (`zsass-0.1.0-x86_64-linux-gnu.tar.gz`) while
