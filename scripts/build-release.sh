@@ -11,7 +11,8 @@
 # The published GitHub release is built by .github/workflows/release.yml,
 # which uses a per-target matrix on hosted runners. If you change any of
 # the items below here, mirror the change in release.yml as well (and
-# vice-versa); CI does not currently diff the two.
+# vice-versa); CI compares only the target lists (the release-drift-check
+# job in .github/workflows/ci.yml), not the side-files.
 #   - the `targets=( ... )` list (line ~26 below) and the matrix in
 #     release.yml must cover the same set of triples
 #   - the side-files bundled with the binary (README.md, CHANGELOG.md,
