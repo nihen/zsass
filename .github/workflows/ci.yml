@@ -58,6 +58,16 @@ jobs:
         if: matrix.run_fmt
         run: zig fmt --check src/ tests/spec_runner.zig examples/ build.zig
 
+      # Same paths as the formatting check. Write non-ASCII test data with
+      # escapes such as "\u{2014}".
+      - name: Check that Zig sources are ASCII
+        if: matrix.run_fmt
+        run: |
+          if LC_ALL=C grep -rnP '[^\x00-\x7F]' src/ tests/spec_runner.zig examples/ build.zig; then
+            echo "::error::Non-ASCII bytes in Zig sources (see CONTRIBUTING.md, Style)"
+            exit 1
+          fi
+
       - name: Python compatibility runner security tests
         if: matrix.run_fmt
         run: python3 -m unittest discover -s tests -p test_compat_runner_security.py

@@ -1,6 +1,6 @@
 # zsass
 
-Clean-room Sass implementation in Zig 0.17.1+.
+Clean-room Sass implementation in Zig.
 
 ## Non-negotiable clean-room boundary
 
@@ -18,23 +18,14 @@ Real-world fixtures expose general Sass bugs; they must not define compiler beha
 - Environment-only fixture workarounds belong in `scripts/**` or fixture metadata and must not hide compiler errors or CSS differences.
 - For a semantic audit or a compatibility fix before commit, read [docs/agent/semantic-audit.md](docs/agent/semantic-audit.md).
 
-## Build and verification
+## Verification
 
-```bash
-zig build
-zig build unit-test
-zig build test                    # full sass-spec; use for semantic/spec changes
-zig build -Doptimize=ReleaseFast
-zig build realworld               # external fixtures in ../zsass-realworld-fixtures
-```
-
-Initialize `tests/sass-spec` with `git submodule update --init` after cloning. Run verification proportionate to the changed behavior; a compiler-semantic change requires the relevant unit/spec coverage.
+Commands and setup are in [CONTRIBUTING.md](CONTRIBUTING.md) ("Build & test"); CI (`.github/workflows/ci.yml`) enforces formatting, ASCII-only Zig sources, unit tests, and sass-spec. Run verification proportionate to the changed behavior; a compiler-semantic change requires the relevant unit/spec coverage (`zig build test` runs the full sass-spec). `zig build realworld` needs the external fixtures in `../zsass-realworld-fixtures`.
 
 ## Repository conventions
 
-- `src/frontend`, `src/ir`, `src/resolve`, `src/runtime`, `src/selector`, `src/builtin`, and `src/color` contain the compiler subsystems.
 - User-facing documentation (`README.md`, `CHANGELOG.md`, `docs/**`) is English.
-- Code identifiers and comments are English ASCII. Add comments only for non-obvious constraints or rationale.
+- Code identifiers and comments are English. Add comments only for non-obvious constraints or rationale.
 - Keep a focused change focused. Do not introduce speculative compatibility shims for unreleased internal APIs.
 - Do not bypass Git hooks. Do not push directly to `main` when collaborating.
 - Merge a pull request from a feature branch into `main` by squashing (`gh pr merge --squash`), and confirm afterwards that CI on `main` passed.

@@ -1065,7 +1065,7 @@ fn oklabToOklch(oklab_val: [3]f64) [3]f64 {
 /// rounding on the radians-to-degrees coefficient and final hue. Distinct
 /// from `oklabToOklch`, which uses an f80 intermediate for the generic
 /// path. Each non-zero (deg, hue) pair documents an observed sass CLI
-/// route — see the color audit ledger.
+/// route - see the color audit ledger.
 fn oklabToOklchBinary64Offset(comptime deg: comptime_int, comptime hue: comptime_int, oklab_val: [3]f64) [3]f64 {
     const l = oklab_val[0];
     const a = oklab_val[1];
