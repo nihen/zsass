@@ -6974,6 +6974,12 @@ fn appendSupportsPreludeParts(
         }
         const was_escape = after_escape;
         after_escape = false;
+        if (c == '#' and i + 1 < text.len and text[i + 1] == '{') {
+            // A parenthesis in an interpolation is its own.
+            // Where its end is not found, go on as before.
+            i = if (css_utils.interpolationEnd(text, i + 2, 1)) |end| end + 1 else i + 2;
+            continue;
+        }
         if (supportsCommentEnd(text, i)) |end| {
             // A comment is no part of the condition.
             i = end;
@@ -6984,7 +6990,8 @@ fn appendSupportsPreludeParts(
                 if (i == 0) break :blk false;
                 if (was_escape) break :blk true;
                 const prev = text[i - 1];
-                break :blk std.ascii.isAlphanumeric(prev) or prev == '-' or prev == '_' or prev >= 0x80;
+                // A name may end with an interpolation.
+                break :blk std.ascii.isAlphanumeric(prev) or prev == '-' or prev == '_' or prev == '}' or prev >= 0x80;
             };
             if (!is_func) {
                 const close = supportsParenClose(text, i) orelse break;

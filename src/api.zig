@@ -3298,6 +3298,14 @@ test "api: an escaped dollar sign or parenthesis in at-rule text is text" {
     try expectCompilesTo("@supports (a\\(b) and (c\\)) {@c}\n@supports (a\\(b: 1 + 2) and (c\\): d) {@c}\n", "@supports (a\\(b) and (c\\)) {\n  @c;\n}\n@supports (a\\(b: 3) and (c\\): d) {\n  @c;\n}\n");
 }
 
+test "api: a @supports function name may end with an interpolation" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@supports f#{1}((a: ())) {@c}\n@supports #{f}((a: ())) and (b: 1 + 1) {@c}\n", "@supports f1((a: ())) {\n  @c;\n}\n@supports f((a: ())) and (b: 2) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports #{\"(a)\"} and (b: 1 + 1) {@c}\n", "@supports (a) and (b: 2) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: #{(1 + 1)} (2 + 2)) {@c}\n@supports (a: 1 + 1) and (#{\"x\" + (1)}) {@c}\n", "@supports (a: 2 4) {\n  @c;\n}\n@supports (a: 2) and (x1) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports #{url(a{b)} and (b: 1 + 1) {@c}\n", "@supports url(a{b) and (b: 2) {\n  @c;\n}\n");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");
