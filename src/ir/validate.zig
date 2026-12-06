@@ -895,6 +895,9 @@ fn validateSingleMediaQuery(t: []const u8, had_interpolation: bool) EvalError!vo
         {
             pos += 1;
         }
+        // A parenthesis that closes nothing ends the query, and nothing
+        // may follow it. Without this the scan would never move on.
+        if (pos < s.len and s[pos] == ')') return conditionError("expected no more input.");
     }
 }
 

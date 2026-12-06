@@ -3438,6 +3438,51 @@ test "api: what a value lacks is reported with the words of the official CLI" {
     try expectCompileErrorMessage("@debug 1 +\n", "/tmp/in.scss", "Expected expression.");
 }
 
+test "api: a variable flag after a percent sign ends the value" {
+    // Verified with the official CLI.
+    try expectCompilesTo("$x: a % !default;\n$y: a% !global;\n$z: % !default;\na {b: $x; c: $y; d: $z}\n", "a {\n  b: a %;\n  c: a %;\n  d: %;\n}\n");
+    try expectCompileErrorMessage("$x: a % !important;\n", "/tmp/in.scss", "Undefined operation \"a % !important\".");
+}
+
+test "api: strings in a list that is a media feature value are unquoted" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@media (a: (\"x\", \"y\")) {b {c: d}}\n@media (a: \"x\" \"y\") {b {c: d}}\n@media (a: (\"x\" \"y\", \"z\")) {b {c: d}}\n", "@media (a: x, y) {\n  b {\n    c: d;\n  }\n}\n@media (a: x y) {\n  b {\n    c: d;\n  }\n}\n@media (a: x y, z) {\n  b {\n    c: d;\n  }\n}\n");
+    try expectCompilesTo("@media (a: [\"x\", \"y\"]) {b {c: d}}\n@media (a: \"x\", \"y\") {b {c: d}}\n@media (\"a\" \"b\": c) {b {c: d}}\n", "@media (a: [x, y]) {\n  b {\n    c: d;\n  }\n}\n@media (a: x, y) {\n  b {\n    c: d;\n  }\n}\n@media (a b: c) {\n  b {\n    c: d;\n  }\n}\n");
+}
+
+test "api: a bracketed list is interpolated with its brackets" {
+    // Verified with the official CLI.
+    try expectCompilesTo("$l: [b c];\na {b: #{[b c]}; c: \"#{[b, c]}\"; d: #{$l}; e: \"#{$l}\"; f: #{[]}; g: #{[[a] b]}; h: #{([a], [b])}; j: #{[a,]}}\n", "a {\n  b: [b c];\n  c: \"[b, c]\";\n  d: [b c];\n  e: \"[b c]\";\n  f: [];\n  g: [[a] b];\n  h: [a], [b];\n  j: [a];\n}\n");
+    try expectCompilesTo("a {k: #{[null]}; l: #{[a, null]}; n: #{[(a, b) c]}; p: \"x#{[a]}y\"; q: #{[a], b}; r: #{[\"a\", b]}; s: #{(\"a\", [b \"c\"])}}\n", "a {\n  k: [];\n  l: [a];\n  n: [a, b c];\n  p: \"x[a]y\";\n  q: [a], b;\n  r: [a, b];\n  s: a, [b c];\n}\n");
+    try expectCompilesTo("@x #{[b c]} {y: z}\n@supports (a: #{[b c]}) {y {z: w}}\n.a#{[b]} {c: d}\n@media (a: #{[b c]}) {y {z: w}}\n", "@x [b c] {\n  y: z;\n}\n@supports (a: [b c]) {\n  y {\n    z: w;\n  }\n}\n.a[b] {\n  c: d;\n}\n\n@media (a: [b c]) {\n  y {\n    z: w;\n  }\n}\n");
+}
+
+test "api: every part of a media feature and every group of conditions is evaluated" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@media (a: \"b:\") {b {c: d}}\n@media (a: \":\") {b {c: d}}\n@media (a: \"b:c\") {b {c: d}}\n@media (a: \"/* x */\") {b {c: d}}\n", "@media (a: b:) {\n  b {\n    c: d;\n  }\n}\n@media (a: :) {\n  b {\n    c: d;\n  }\n}\n@media (a: b:c) {\n  b {\n    c: d;\n  }\n}\n@media (a: /* x */) {\n  b {\n    c: d;\n  }\n}\n");
+    try expectCompilesTo("@media (a: #{\":\"}) {b {c: d}}\n@media (#{\"a:\"}) {b {c: d}}\n@media (#{\"a: \"}) {b {c: d}}\n", "@media (a: :) {\n  b {\n    c: d;\n  }\n}\n@media (a:) {\n  b {\n    c: d;\n  }\n}\n@media (a: ) {\n  b {\n    c: d;\n  }\n}\n");
+    try expectCompilesTo("@media (a: [null b]) {b {c: d}}\n@media (a: [b, \"c\"]) {b {c: d}}\n@media (a: []) {b {c: d}}\n@media (a: [b] [c]) and (b: ([c])) {b {c: d}}\n", "@media (a: [b]) {\n  b {\n    c: d;\n  }\n}\n@media (a: [b, c]) {\n  b {\n    c: d;\n  }\n}\n@media (a: []) {\n  b {\n    c: d;\n  }\n}\n@media (a: [b] [c]) and (b: [c]) {\n  b {\n    c: d;\n  }\n}\n");
+    try expectCompilesTo("$x: y;\n@media (a: (1 + 2) #{$x}) {b {c: d}}\n@media (a: #{1} + 2) {b {c: d}}\n@media (a: b #{c} null) {b {c: d}}\n", "@media (a: 3 y) {\n  b {\n    c: d;\n  }\n}\n@media (a: 12) {\n  b {\n    c: d;\n  }\n}\n@media (a: b c) {\n  b {\n    c: d;\n  }\n}\n");
+    try expectCompilesTo("@media ((a: null b) and (c: 1.0px)) {b {c: d}}\n@media screen and ((a: 1.0) or (b: 2.0)) {b {c: d}}\n@media (not (a: 1.0)) {b {c: d}}\n@media (((a: 1.0))) {b {c: d}}\n", "@media ((a: b) and (c: 1px)) {\n  b {\n    c: d;\n  }\n}\n@media screen and ((a: 1) or (b: 2)) {\n  b {\n    c: d;\n  }\n}\n@media not (a: 1) {\n  b {\n    c: d;\n  }\n}\n@media (((a: 1))) {\n  b {\n    c: d;\n  }\n}\n");
+    try expectCompilesTo("@media (a: b) and (width > 1.0px) {b {c: d}}\n@media (1.0px < width <= 2.0px) {b {c: d}}\n@media (width >= 1 + 2) {b {c: d}}\n", "@media (a: b) and (width > 1px) {\n  b {\n    c: d;\n  }\n}\n@media (1px < width <= 2px) {\n  b {\n    c: d;\n  }\n}\n@media (width >= 3) {\n  b {\n    c: d;\n  }\n}\n");
+    try expectCompilesTo("@media (a: b)and (c: d) {b {c: d}}\n@media /* x */ (a: b) /* y */ {b {c: d}}\n@media (a /* x */ : b) {b {c: d}}\n", "@media (a: b) and (c: d) {\n  b {\n    c: d;\n  }\n}\n@media (a: b) {\n  b {\n    c: d;\n  }\n}\n@media (a: b) {\n  b {\n    c: d;\n  }\n}\n");
+    try expectCompileErrorMessage("@media (a: \"x)y\") {b {c: d}}\n", "/tmp/in.scss", "expected no more input.");
+    try expectCompileErrorMessage("@media #{\"a)\"} {b {c: d}}\n", "/tmp/in.scss", "expected no more input.");
+}
+
+test "api: @return in a CSS function is refused before its value is read" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("@function --f() { @return; }\n", "/tmp/in.scss", "This at-rule is not allowed here.");
+    try expectCompileErrorMessage("@function --f() { @return 1; }\n", "/tmp/in.scss", "This at-rule is not allowed here.");
+}
+
+test "api: what a function gives a media feature is not read again as source" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@function f() { @return \"b:c\"; }\n@function g() { @return \"/* x */\"; }\n@function h() { @return \"AND\"; }\n@function i() { @return \"b:\"; }\n@media (a: f()) {b {c: d}}\n@media (a: g()) {b {c: d}}\n@media (a: h()) {b {c: d}}\n@media (a: i()) {b {c: d}}\n", "@media (a: b:c) {\n  b {\n    c: d;\n  }\n}\n@media (a: /* x */) {\n  b {\n    c: d;\n  }\n}\n@media (a: AND) {\n  b {\n    c: d;\n  }\n}\n@media (a: b:) {\n  b {\n    c: d;\n  }\n}\n");
+    try expectCompilesTo("@use \"sass:string\";\n@media (a: string.unquote(\"b:c\")) {b {c: d}}\n@media (a: min(1px, 2px)) and (b: c) {b {c: d}}\n@media (a: foo(1.0)) {b {c: d}}\n", "@media (a: b:c) {\n  b {\n    c: d;\n  }\n}\n@media (a: 1px) and (b: c) {\n  b {\n    c: d;\n  }\n}\n@media (a: foo(1)) {\n  b {\n    c: d;\n  }\n}\n");
+    try expectCompilesTo("a {@media (a: &) {b {c: d}}}\n", "@media (a: a) {\n  a b {\n    c: d;\n  }\n}\n");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

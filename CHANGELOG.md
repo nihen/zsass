@@ -29,6 +29,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A quoted string in a list keeps its quotes when an operator joins the
   list to something else: `("x y", c) + d` is `"x y", cd`.
 - `@return` outside a function is refused before its value is read.
+- A bracketed list is interpolated with its brackets: `#{[a b]}` is
+  `[a b]`, in a declaration, a string, a selector, and an at-rule.
+- A group of media conditions is evaluated as the conditions in it are:
+  `@media ((a: null b) and (c: 1.0px))` is `((a: b) and (c: 1px))`, and
+  the operands of a range (`(width > 1.0px)`) are expressions.
+- A media query that an unmatched `)` ends is an error
+  (`expected no more input.`). Reading it never ended before.
 - An error for what a value lacks is reported where the line before ends
   when only whitespace follows it, and errors for a number that ends
   with a dot and for a comment that is never closed carry a position.

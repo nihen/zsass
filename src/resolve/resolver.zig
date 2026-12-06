@@ -6514,36 +6514,77 @@ fn mediaOperandNeedsParse(text: []const u8) bool {
 }
 
 fn resolveMediaDynamicOperandExpr(ctx: *Ctx, text: []const u8, span: Span) ResolveError!ExprIndex {
-    const trimmed = std.mem.trim(u8, text, " \t\r\n");
-    if (trimmed.len >= 2 and trimmed[0] == '[') {
-        if (findMatchingBracketSimple(trimmed, 0)) |close| {
-            if (close == trimmed.len - 1) {
-                var parts: std.ArrayListUnmanaged(ExprIndex) = .empty;
-                defer parts.deinit(ctx.a);
-                try appendLiteralExprPart(ctx, &parts, "[", span);
-                const inner = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t\r\n");
-                if (inner.len > 0) {
-                    if (mediaOperandNeedsParse(inner)) {
-                        try parts.append(ctx.a, try resolveMediaDynamicOperandExpr(ctx, inner, span));
-                    } else {
-                        try appendTextExprParts(ctx, &parts, inner, span, true);
-                    }
-                }
-                try appendLiteralExprPart(ctx, &parts, "]", span);
-                return finishConcatExprParts(ctx, parts.items, span);
-            }
-        }
-    }
-    if (std.mem.indexOf(u8, trimmed, "#{") != null) {
-        var parts: std.ArrayListUnmanaged(ExprIndex) = .empty;
-        defer parts.deinit(ctx.a);
-        try appendTextExprParts(ctx, &parts, trimmed, span, true);
-        return finishConcatExprParts(ctx, parts.items, span);
-    }
-    return try parseSubExpr(ctx, trimmed, span);
+    return try parseSubExpr(ctx, std.mem.trim(u8, text, " \t\r\n"), span);
 }
 
-fn resolveMediaParenExpression(ctx: *Ctx, inner: []const u8, span: Span) ResolveError!ExprIndex {
+/// Appends what is written between the parentheses of a media query to
+/// `out`. The parts of a feature go to `out` one by one, so that the space
+/// after the colon stays when the value is written as nothing: `(a: )`.
+fn resolveMediaParenExpression(ctx: *Ctx, out: *std.ArrayListUnmanaged(ExprIndex), inner: []const u8, span: Span) ResolveError!void {
+    if (css_utils.findDeclarationColon(inner)) |colon_pos| {
+        const lhs_raw = inner[0..colon_pos];
+        if (media_prelude.findTopLevelMediaRangeOperator(lhs_raw) == null) {
+            const lhs = std.mem.trim(u8, lhs_raw, " \t\r\n");
+            const rhs = std.mem.trim(u8, inner[colon_pos + 1 ..], " \t\r\n");
+            if (mediaFeatureOperandNeedsParse(lhs)) {
+                try out.append(ctx.a, try resolveMediaDynamicOperandExpr(ctx, lhs, span));
+            } else {
+                try appendTextExprParts(ctx, out, lhs, span, true);
+            }
+            try appendLiteralExprPart(ctx, out, ": ", span);
+            if (mediaFeatureOperandNeedsParse(rhs)) {
+                try out.append(ctx.a, try resolveMediaDynamicOperandExpr(ctx, rhs, span));
+            } else {
+                try appendTextExprParts(ctx, out, rhs, span, true);
+            }
+            return;
+        }
+    } else if (mediaGroupHoldsCondition(inner)) {
+        // A group of conditions: each one in it is read as a query is.
+        try out.append(ctx.a, try resolveMediaPreludeExpr(ctx, std.mem.trim(u8, inner, " \t\r\n"), span));
+        return;
+    }
+    try out.append(ctx.a, try resolveMediaParenText(ctx, inner, span));
+}
+
+/// Whether the text between two parentheses holds a parenthesized condition
+/// of its own that is to be evaluated, as `(a: b) and (c: d)` does.
+fn mediaGroupHoldsCondition(inner: []const u8) bool {
+    var i: usize = 0;
+    var in_string: u8 = 0;
+    var prev: u8 = ' ';
+    while (i < inner.len) {
+        const c = inner[i];
+        if (in_string != 0) {
+            if (c == '\\' and i + 1 < inner.len) {
+                i += 2;
+                continue;
+            }
+            if (c == in_string) in_string = 0;
+            i += 1;
+            continue;
+        }
+        if (c == '"' or c == '\'') {
+            in_string = c;
+        } else if (c == '(') {
+            const close = findMatchingParenSimple(inner, i) orelse return false;
+            // A parenthesis after a name is a function call.
+            const starts_group = prev == ' ' or prev == '\t' or prev == '\n' or prev == '\r' or prev == '(';
+            if (starts_group) {
+                const group = inner[i + 1 .. close];
+                if (css_utils.findDeclarationColon(group) != null or mediaGroupHoldsCondition(group)) return true;
+            }
+            prev = ')';
+            i = close + 1;
+            continue;
+        }
+        prev = c;
+        i += 1;
+    }
+    return false;
+}
+
+fn resolveMediaParenText(ctx: *Ctx, inner: []const u8, span: Span) ResolveError!ExprIndex {
     const trimmed_inner = std.mem.trim(u8, inner, " \t\r\n");
     if (trimmed_inner.len == 0) {
         const empty_id = try ctx.pool.intern("");
@@ -6570,9 +6611,7 @@ fn resolveMediaParenExpression(ctx: *Ctx, inner: []const u8, span: Span) Resolve
         }
         try appendLiteralExprPart(ctx, &parts, ": ", span);
         if (mediaFeatureOperandNeedsParse(rhs)) {
-            // A value that is null is written as nothing, after the space.
-            const rhs_expr = try resolveMediaDynamicOperandExpr(ctx, rhs, span);
-            try parts.append(ctx.a, try appendUnaryResolvedExpr(ctx, rhs_expr, .css_text, span));
+            try parts.append(ctx.a, try resolveMediaDynamicOperandExpr(ctx, rhs, span));
         } else {
             try appendTextExprParts(ctx, &parts, rhs, span, true);
         }
@@ -6588,7 +6627,7 @@ fn resolveMediaParenExpression(ctx: *Ctx, inner: []const u8, span: Span) Resolve
         while (i < inner.len) {
             if (media_prelude.matchTopLevelMediaRangeOperator(inner, i)) |op_len| {
                 const operand = std.mem.trim(u8, inner[start..i], " \t\r\n");
-                if (mediaOperandNeedsParse(operand)) {
+                if (mediaFeatureOperandNeedsParse(operand)) {
                     try parts.append(ctx.a, try resolveMediaDynamicOperandExpr(ctx, operand, span));
                 } else {
                     try appendTextExprParts(ctx, &parts, operand, span, true);
@@ -6604,7 +6643,7 @@ fn resolveMediaParenExpression(ctx: *Ctx, inner: []const u8, span: Span) Resolve
         }
 
         const operand = std.mem.trim(u8, inner[start..], " \t\r\n");
-        if (mediaOperandNeedsParse(operand)) {
+        if (mediaFeatureOperandNeedsParse(operand)) {
             try parts.append(ctx.a, try resolveMediaDynamicOperandExpr(ctx, operand, span));
         } else {
             try appendTextExprParts(ctx, &parts, operand, span, true);
@@ -6645,6 +6684,7 @@ fn mediaPreludeNeedsEvaluation(text: []const u8) bool {
             const close = findMatchingParenSimple(text, i) orelse return false;
             // The name and the value of a feature are expressions.
             if (css_utils.findDeclarationColon(text[i + 1 .. close]) != null) return true;
+            if (mediaGroupHoldsCondition(text[i + 1 .. close])) return true;
             if (mediaOperandNeedsParse(text[i + 1 .. close])) return true;
             i = close + 1;
             continue;
@@ -6693,7 +6733,7 @@ fn resolveMediaPreludeExpr(ctx: *Ctx, text: []const u8, span: Span) ResolveError
                 try appendTextExprParts(ctx, &parts, text[start..i], span, true);
             }
             try appendLiteralExprPart(ctx, &parts, "(", span);
-            try parts.append(ctx.a, try resolveMediaParenExpression(ctx, text[i + 1 .. close], span));
+            try resolveMediaParenExpression(ctx, &parts, text[i + 1 .. close], span);
             try appendLiteralExprPart(ctx, &parts, ")", span);
             i = close + 1;
             start = i;
@@ -10748,7 +10788,7 @@ const resolverMarkInterpExprErrorOnUndeclaredVar = markInterpExprErrorOnUndeclar
 const resolverAppendStringLiteralExpr = appendStringLiteralExpr;
 const resolverAppendTextExprParts = appendTextExprParts;
 const resolverParseSubExpr = parseSubExpr;
-const resolverResolveMediaParenExpression = resolveMediaParenExpression;
+const resolverResolveMediaParenExpression = resolveMediaParenText;
 const resolverFindMatchingParenSimple = findMatchingParenSimple;
 const resolverResolverStderrPrint = resolverStderrPrint;
 const resolverCaptureImportConfigSnapshot = captureImportConfigSnapshot;

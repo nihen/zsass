@@ -447,7 +447,7 @@ pub const Parser = struct {
             // A block's own `}` is consumed by its body loop.
             .rbrace => self.failExpectingHard("unmatched \"}\"."),
             .dollar_ident => self.parseVariableDeclStmt(ast),
-            .at_return => if (self.in_function_body or self.in_css_custom_function)
+            .at_return => if (self.in_function_body and !self.in_css_custom_function)
                 self.parseSimpleAtRuleValue(ast, .stmt_return)
             else
                 // Outside a function it is refused before its value is read.
@@ -7031,7 +7031,13 @@ pub const Parser = struct {
         if (pos >= self.tokens.len or self.tokens[pos].tag != .percent) return false;
         const next_idx = self.nextSignificantTokenIndex(pos + 1) orelse return true;
         const next = self.tokens[next_idx].tag;
-        return next != .bang and (next == .comma or isExpressionTerminator(next));
+        // `!important` is a value the operator takes; a variable's flag is not.
+        if (next == .bang) {
+            const word_idx = self.nextSignificantTokenIndex(next_idx + 1) orelse return true;
+            const word = self.tokens[word_idx];
+            return !(word.tag == .ident and identEqlIgnoreCaseUnescaped(word.slice(self.source), "important"));
+        }
+        return next == .comma or isExpressionTerminator(next);
     }
 
     /// Infix operator binding powers.  Left-associative (left < right).
