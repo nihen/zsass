@@ -168,7 +168,6 @@ pub const Parser = struct {
     /// Set while an at-rule's prelude is read as text.
     collapse_text_range_whitespace: bool = false,
 
-
     pub fn init(
         allocator: std.mem.Allocator,
         intern_pool: *InternPool,

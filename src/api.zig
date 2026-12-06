@@ -3061,6 +3061,122 @@ test "api: a parenthesis in url() makes it a call, and a declaration name may ho
     try expectCompilesTo("@use \"sass:math\"; a {b: url(math.div(4, 2)); c: url(if(true, a, b)); d: url(unquote(\"x\"))}\n", "a {\n  b: url(2);\n  c: url(a);\n  d: url(x);\n}\n");
 }
 
+test "api: a @supports declaration is evaluated as an expression" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@supports (a: (b/**/c)) {@c}\n", "@supports (a: b c) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: url((1+2))) {@c}\n", "@supports (a: url(3)) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: (b) AND (c)) {@c}\n", "@supports (a: b AND c) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: (1 + 2) b) and (c: (d, e)) {@c}\n", "@supports (a: 3 b) and (c: d, e) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: foo((1+2))) and (b: (c)) {@c}\n", "@supports (a: foo(3)) and (b: c) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: 1/2) and (a: 1 /2) and (a: 1px/2px b) {@c}\n", "@supports (a: 1/2) and (a: 1/2) and (a: 1px/2px b) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: #FFF) and (a: 1.50px) and (a: b,c) and (a: true) {@c}\n", "@supports (a: #FFF) and (a: 1.5px) and (a: b, c) and (a: true) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: -b) and (a: +b) and (a: b !important) and (a: U+0025-00FF) {@c}\n", "@supports (a: -b) and (a: +b) and (a: b !important) and (a: U+0025-00FF) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: /b) and (a:/b/c) and ( /a: b) {@c}\n", "@supports (a: /b) and (a: /b/c) and (/a: b) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: rotate(1deg)) and (a: var(--b, c)) and (a: foo(1 + 1)) {@c}\n", "@supports (a: rotate(1deg)) and (a: var(--b, c)) and (a: foo(2)) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: 1 + 1px) and (a: 2 * 3) and (a: [b c]) {@c}\n", "@supports (a: 2px) and (a: 6) and (a: [b c]) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: URL(x!y)) and (a: URL(%41)) and (a: URL()) and (a: URL(a b)) {@c}\n", "@supports (a: url(x!y)) and (a: url(%41)) and (a: url()) and (a: URL(a b)) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (/*c*/--a: URL( x )) {@c}\n", "@supports (--a: URL( x )) {\n  @c;\n}\n");
+    try expectCompileErrorMessage("@supports (a: ()) {@c}\n", "/tmp/in.scss", "() isn't a valid CSS value.");
+    try expectCompileErrorMessage("@supports (a: (b: c)) {@c}\n", "/tmp/in.scss", "(b: c) isn't a valid CSS value.");
+    try expectCompileErrorMessage("@supports (a: 1px + 1em) {@c}\n", "/tmp/in.scss", "1px and 1em have incompatible units.");
+}
+
+test "api: a string in a @supports declaration keeps its quotes" {
+    // Verified with the official CLI.
+    try expectCompilesTo("$x: \"b\";\n@supports (a: $x) and (a: \"b\") and (a: \"b\" c) and (a: \"b\" + \"c\") and (a: $x d) {@c}\n", "@supports (a: \"b\") and (a: \"b\") and (a: \"b\" c) and (a: \"bc\") and (a: \"b\" d) {\n  @c;\n}\n");
+    try expectCompilesTo("$x: \"b\";\n@supports (\"a\": b) and ($x: c) and (a: 1 + 1 \"q\") and (a: (b \"c\")) {@c}\n", "@supports (\"a\": b) and (\"b\": c) and (a: 2 \"q\") and (a: b \"c\") {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (d: \"\\(\" x\\() {@c}\n", "@supports (d: \"(\" x\\() {\n  @c;\n}\n");
+}
+
+test "api: a @supports name or value that is null is written as nothing" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@supports (a: null) {@c}\n", "@supports (a: ) {\n  @c;\n}\n");
+    try expectCompilesTo("$n: null;\n@supports (a: $n) and ($n: b) {@c}\n", "@supports (a: ) and (: b) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: #{null}) {@c}\n", "@supports (a: ) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: &) {@c}\n", "@supports (a: ) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (#{\"\"}: b) and (a: #{\"\"}) {@c}\n", "@supports (: b) and (a: ) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: b) {@supports (c: null) {@d}}\n", "@supports (a: b) {\n  @supports (c: ) {\n    @d;\n  }\n}\n");
+    try expectCompileErrorMessage("@supports (a:) {@c}\n", "/tmp/in.scss", "Expected expression.");
+    try expectCompileErrorMessage("@supports (a: ) {@c}\n", "/tmp/in.scss", "Expected expression.");
+    try expectCompileErrorMessage("@supports (a: /**/) {@c}\n", "/tmp/in.scss", "Expected expression.");
+    try expectCompileErrorMessage("@supports (: b) {@c}\n", "/tmp/in.scss", "Expected identifier.");
+    try expectCompileErrorMessage("@supports ( : ) {@c}\n", "/tmp/in.scss", "Expected identifier.");
+}
+
+test "api: an escaped parenthesis in a @supports condition is no parenthesis" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@supports (d: url(\\(x)) {@c}\n", "@supports (d: url(\\(x)) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (d: f\\(g) {@c}\n", "@supports (d: f\\(g) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (d: \\)) {@c}\n", "@supports (d: \\)) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (d\\(: e) {@c}\n", "@supports (d\\(: e) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports f\\((x) {@c}\n", "@supports f\\((x) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (d: url(\\)x)) and (e: f\\(g) {@c}\n", "@supports (d: url(\\)x)) and (e: f\\(g) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports not f\\((x) {@c}\n", "@supports not f\\((x) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a) and (not f\\)(x)) {@c}\n", "@supports (a) and (not f\\)(x)) {\n  @c;\n}\n");
+}
+
+test "api: an escape in a @supports condition outside a declaration stays as written" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@supports f\\62(x) {@c}\n", "@supports f\\62(x) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports f\\62(x) and (a: b) {@c}\n", "@supports f\\62(x) and (a: b) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports f\\62(x) and (a\\62: b) {@c}\n", "@supports f\\62(x) and (ab: b) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports f\\62(x) and (not (a\\62: b)) {@c}\n", "@supports f\\62(x) and (not (ab: b)) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: b) and f\\62(c\\62) {@c}\n", "@supports (a: b) and f\\62(c\\62) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports not f\\62(c\\62) {@c}\n", "@supports not f\\62(c\\62) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a\\62) and (\\62(c) or (d\\62)) {@c}\n", "@supports (a\\62) and (\\62(c) or (d\\62)) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports f\\62(#{1}) {@c}\n", "@supports f\\62(1) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports ((d\\62)) {@c}\n", "@supports (d\\62) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a) and ((c) or (d\\62)) {@c}\n", "@supports (a) and ((c) or (d\\62)) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: foo\\62(x)) and (b\\62: c\\62) {@c}\n", "@supports (a: foob(x)) and (bb: cb) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a\\20 b: c\\20 d) {@c}\n", "@supports (a\\ b: c\\ d) {\n  @c;\n}\n");
+}
+
+test "api: a run of whitespace in the text of an at-rule is one character" {
+    // Verified with the official CLI.
+    try expectCompilesTo("$x: 1;\n@a   b   c;\n@a#{$x}   b   c;\n@a   b#{$x}   c  \t d;\n", "@a b c;\n@a1 b c;\n@a b1 c d;\n");
+    try expectCompilesTo("$x: 1;\n@a b\n\n   c#{$x};\n@a b //x\n   c#{$x};\n@a b /* x */   c#{$x};\n", "@a b\n   c1;\n@a b \n   c1;\n@a b /* x */ c1;\n");
+    try expectCompilesTo("$x: 1;\n@a (b   c)   foo(d   e) #{$x};\n@a b   c {d: e}\n@a b   #{$x} {d: e}\n", "@a (b c) foo(d e) 1;\n@a b c {\n  d: e;\n}\n@a b 1 {\n  d: e;\n}\n");
+    try expectCompilesTo("$x: 1;\n@a#{$x}   \"b   c\"   d;\n@a b \t#{$x}\t c;\n@a   #{$x};\n@a #{$x}   ;\n", "@a1 \"b   c\" d;\n@a b\t1 c;\n@a 1;\n@a 1;\n");
+    try expectCompilesTo("@keyframes   a   b {from {c: d}}\n@layer a,   b;\n@page   :first   x {c: d}\n", "@keyframes a b {\n  from {\n    c: d;\n  }\n}\n@layer a, b;\n@page :first x {\n  c: d;\n}\n");
+    try expectCompilesTo("@container   a   (b:   c) {d {e: f}}\n@scope   (a)   to   (b) {c {d: e}}\n", "@container a (b: c) {\n  d {\n    e: f;\n  }\n}\n@scope (a) to (b) {\n  c {\n    d: e;\n  }\n}\n");
+    try expectCompilesTo("@a \"b   c\"   'd   e';\n@a [b   c] {c: d}\n@a b\\   c;\n@a b,   c  ,  d;\n@a b   /* x   y */   c;\n@a b:   c;\n", "@a \"b   c\" 'd   e';\n@a [b c] {\n  c: d;\n}\n@a b\\  c;\n@a b, c , d;\n@a b /* x   y */ c;\n@a b: c;\n");
+    try expectCompilesTo("@a b\x0c\x0cc;\n@a b\r\n  c;\n", "@a b\nc;\n@a b\n  c;\n");
+}
+
+test "api: an unquoted url() in the text of an at-rule has no whitespace at its ends" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@a url(  b  ) URL( c ) d url( \"e\" ) url(f\\ ) x-url( g );\n", "@a url(b) URL( c ) d url( \"e\" ) url(f\\ ) x-url( g );\n");
+    try expectCompilesTo("@a url( b#{1} ) {c: d}\n@keyframes url( b ) {from {c: d}}\n", "@a url(b1) {\n  c: d;\n}\n@keyframes url(b) {\n  from {\n    c: d;\n  }\n}\n");
+    try expectCompilesTo("@namespace   a   url(  b  );\n@a url(  b   c  )   d;\n", "@namespace a url(b);\n@a url( b c ) d;\n");
+}
+
+test "api: whitespace in a @supports condition is one character, and a silent comment leaves none" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@supports foo(a//y\n) {@c}\n@supports foo(a  //y\n) {@c}\n@supports foo(a,//y\n  b) {@c}\n", "@supports foo(a\n) {\n  @c;\n}\n@supports foo(a \n) {\n  @c;\n}\n@supports foo(a,\n  b) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports foo(a //y\n  //z\n  b) {@c}\n@supports foo(a/**/  //y\n) {@c}\n@supports (a) and foo(a//y\n) {@c}\n", "@supports foo(a \n  \n  b) {\n  @c;\n}\n@supports foo(a/**/ \n) {\n  @c;\n}\n@supports (a) and foo(a\n) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports foo(a\t//y\n) {@c}\n@supports foo(a \t//y\n) {@c}\n@supports foo(a\t //y\n) {@c}\n", "@supports foo(a\t\n) {\n  @c;\n}\n@supports foo(a\t\n) {\n  @c;\n}\n@supports foo(a \n) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports foo(a  b   c) {@c}\n@supports foo(a \t b) {@c}\n@supports foo(a  /**/  b) {@c}\n", "@supports foo(a b c) {\n  @c;\n}\n@supports foo(a b) {\n  @c;\n}\n@supports foo(a /**/ b) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports foo(a  \n  b) {@c}\n@supports foo(a\n\n\n  b \n c\n\td) {@c}\n@supports foo(  a  ) {@c}\n", "@supports foo(a\n  b) {\n  @c;\n}\n@supports foo(a\n  b\n c\n\td) {\n  @c;\n}\n@supports foo( a ) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports foo(\"a  b\"  c) {@c}\n@supports foo(a\r\n  b) {@c}\n@supports foo(a\x0c\x0cb) {@c}\n", "@supports foo(\"a  b\" c) {\n  @c;\n}\n@supports foo(a\n  b) {\n  @c;\n}\n@supports foo(a\nb) {\n  @c;\n}\n");
+    try expectCompilesTo("$x: 1;\n@supports foo(a  #{$x}  b) {@c}\n@supports (a  b) and (c:  d   e) {@c}\n@supports (a  #{$x}) {@c}\n", "@supports foo(a 1 b) {\n  @c;\n}\n@supports (a b) and (c: d e) {\n  @c;\n}\n@supports (a 1) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports foo(a /x//y\n) {@c}\n@supports foo(a/**/b//c\n) {@c}\n", "@supports foo(a /x\n) {\n  @c;\n}\n@supports foo(a/**/b\n) {\n  @c;\n}\n");
+}
+
+test "api: url( followed by URL characters is a URL in every expression" {
+    // Verified with the official CLI.
+    try expectCompilesTo("$v: url(a+b) url(1+2) url(a=b) url(x!y) url(a*2) url(a<b) url(a>b) url(a|b~c) url(a@b) url(a[b]) url(a{b) url(a#b) url(a&b) url(%41) url(a;b) url(a?b) url(a^b) url(a`b) url( a+b );\nc {d: $v; e: #{url(1+2)} (url(1+2)); f: url(1 + 2)}\n", "c {\n  d: url(a+b) url(1+2) url(a=b) url(x!y) url(a*2) url(a<b) url(a>b) url(a|b~c) url(a@b) url(a[b]) url(a{b) url(a#b) url(a&b) url(%41) url(a;b) url(a?b) url(a^b) url(a`b) url(a+b);\n  e: url(1+2) url(1+2);\n  f: url(3);\n}\n");
+    try expectCompilesTo("@media (a: url(1+2)) and (b: url(x!y)) {b {c: d}}\n", "@media (a: url(1+2)) and (b: url(x!y)) {\n  b {\n    c: d;\n  }\n}\n");
+    try expectCompilesTo("a {b: #{url(x!y)}}\n@media (a: url(x!y)) {b {c: d}}\n", "a {\n  b: url(x!y);\n}\n\n@media (a: url(x!y)) {\n  b {\n    c: d;\n  }\n}\n");
+    try expectCompilesTo("a {b: url(a\\ ); c: url(a\\ b\\ ); d: foo(a\\ ); e: a\\ ; f: url( a\\  )}\n$x: url(a\\ );\ng {h: $x}\n", "a {\n  b: url(a\\ );\n  c: url(a\\ b\\ );\n  d: foo(a\\ );\n  e: a\\ ;\n  f: url(a\\ );\n}\n\ng {\n  h: url(a\\ );\n}\n");
+}
+
+test "api: a value that follows only whitespace may start with a unary operator" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {b: #{/c}; d: #{ /c /d}; e: #{/ c}}\n", "a {\n  b: /c;\n  d: /c/d;\n  e: /c;\n}\n");
+    try expectCompilesTo("a {b: #{ -c}; d: #{ +c}; e: #{/**/ - c}; f: #{ -1 + 2}; g: #{ not c}}\n", "a {\n  b: -c;\n  d: +c;\n  e: -c;\n  f: 1;\n  g: false;\n}\n");
+    try expectCompilesTo("@media (a: /b) {c {d: e}}\n", "@media (a: /b) {\n  c {\n    d: e;\n  }\n}\n");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");
