@@ -2954,6 +2954,9 @@ test "api: an unquoted URL in a condition is raw text" {
     try expectCompilesTo("@supports (a: URL(a b)) {@c}\n", "@supports (a: URL(a b)) {\n  @c;\n}\n");
     try expectCompilesTo("@media (a: url(//x)) and (b: url(http://y)) {@c}\n", "@media (a: url(//x)) and (b: url(http://y)) {\n  @c;\n}\n");
     try expectCompilesTo("@media (a: url(http:y)) {@c}\n", "@media (a: url(http:y)) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (background: url(a\\ )) {@c}\n", "@supports (background: url(a\\ )) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: foo(URL( x ))) {@c}\n", "@supports (a: foo(url(x))) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (--a: URL( x )) {@c}\n", "@supports (--a: URL( x )) {\n  @c;\n}\n");
     // A comment after the URL is still a comment.
     try expectCompilesTo("@supports (a: url(//x)) // c\n{@c}\n", "@supports (a: url(//x)) {\n  @c;\n}\n");
 }

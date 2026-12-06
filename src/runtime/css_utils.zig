@@ -1831,6 +1831,10 @@ pub fn unquotedUrlClose(text: []const u8, open: usize) ?usize {
             '}' => interpolations -|= 1,
             ')' => if (interpolations == 0) return i,
             '(', '"', '\'', '$' => if (interpolations == 0) return null,
+            ' ', '\t', '\r', '\n', '\x0c' => if (interpolations == 0) {
+                while (i < text.len and std.ascii.isWhitespace(text[i])) i += 1;
+                return if (i < text.len and text[i] == ')') i else null;
+            },
             else => {},
         }
     }

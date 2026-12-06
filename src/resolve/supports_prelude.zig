@@ -30,6 +30,10 @@ pub fn canonicalizeKeywords(allocator: std.mem.Allocator, text: []const u8) Erro
     // Per open parenthesis: whether it holds a condition (a group whose
     // declaration has not reached its `:`).
     var conditions: [64]bool = undefined;
+    // Per open parenthesis: whether it is in the value of a declaration
+    // whose property is no custom property, and whether it starts with `--`.
+    var values: [64]bool = undefined;
+    var custom: [64]bool = undefined;
     var depth: usize = 0;
     var copied: usize = 0;
     var changed = false;
@@ -97,7 +101,12 @@ pub fn canonicalizeKeywords(allocator: std.mem.Allocator, text: []const u8) Erro
             '(' => {
                 // A keyword written against its group is no function name.
                 const is_function = prev != .keyword and i > 0 and isNameByte(text[i - 1]);
-                if (depth < conditions.len) conditions[depth] = in_condition and !is_function;
+                if (depth < conditions.len) {
+                    conditions[depth] = in_condition and !is_function;
+                    values[depth] = depth > 0 and values[depth - 1];
+                    const after = std.mem.trimStart(u8, text[i + 1 ..], " \t\r\n\x0c");
+                    custom[depth] = std.mem.startsWith(u8, after, "--");
+                }
                 depth += 1;
                 prev = if (in_condition and !is_function) .open else .other;
             },
@@ -108,7 +117,10 @@ pub fn canonicalizeKeywords(allocator: std.mem.Allocator, text: []const u8) Erro
             ':' => {
                 if (depth == 0) {
                     top_is_condition = false;
-                } else if (depth <= conditions.len) conditions[depth - 1] = false;
+                } else if (depth <= conditions.len) {
+                    if (conditions[depth - 1] and !custom[depth - 1]) values[depth - 1] = true;
+                    conditions[depth - 1] = false;
+                }
                 prev = .other;
             },
             else => {
@@ -130,9 +142,9 @@ pub fn canonicalizeKeywords(allocator: std.mem.Allocator, text: []const u8) Erro
                 if (unquotedUrlEnd(text, i, end)) |close| {
                     // The URL is written with a lower-case name and no
                     // space inside its parentheses.
-                    const inner = std.mem.trim(u8, text[end + 1 .. close], " \t\r\n\x0c");
-                    const plain = std.mem.indexOfAny(u8, inner, " \t\r\n\x0c") == null;
-                    if (plain and (!std.mem.eql(u8, word, "url") or inner.len != close - end - 1)) {
+                    const inner = trimUrlContents(text[end + 1 .. close]);
+                    const in_value = depth > 0 and depth <= values.len and values[depth - 1];
+                    if (in_value and (!std.mem.eql(u8, word, "url") or inner.len != close - end - 1)) {
                         changed = true;
                         out.appendSlice(allocator, text[copied..i]) catch return error.OutOfMemory;
                         out.appendSlice(allocator, "url(") catch return error.OutOfMemory;
@@ -197,6 +209,10 @@ fn unquotedUrlEnd(text: []const u8, start: usize, name_end: usize) ?usize {
             ')' => return i,
             // These are in no unquoted URL: the name is a plain function's.
             '(', '"', '\'', '$' => return null,
+            ' ', '\t', '\r', '\n', '\x0c' => {
+                while (i < text.len and std.ascii.isWhitespace(text[i])) i += 1;
+                return if (i < text.len and text[i] == ')') i else null;
+            },
             else => {},
         }
     }
@@ -241,6 +257,20 @@ fn interpolationEnd(text: []const u8, from: usize, nesting: usize) ?usize {
         }
     }
     return null;
+}
+
+/// The contents of an unquoted URL without the whitespace around them; a
+/// space that a backslash escapes is part of the URL.
+fn trimUrlContents(contents: []const u8) []const u8 {
+    const start_trimmed = std.mem.trimStart(u8, contents, " \t\r\n\x0c");
+    var end = start_trimmed.len;
+    while (end > 0 and std.ascii.isWhitespace(start_trimmed[end - 1])) {
+        var backslashes: usize = 0;
+        while (backslashes < end - 1 and start_trimmed[end - 2 - backslashes] == '\\') backslashes += 1;
+        if (backslashes % 2 == 1) break;
+        end -= 1;
+    }
+    return start_trimmed[0..end];
 }
 
 /// Whether whitespace or a comment ends just before `pos`.
