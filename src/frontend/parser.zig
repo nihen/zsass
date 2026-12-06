@@ -4086,20 +4086,26 @@ pub const Parser = struct {
         var prelude_slot: u32 = std.math.maxInt(u32);
         // A media query is written from its parts; any other prelude is
         // text, in which a run of whitespace is one character.
-        self.collapse_text_range_whitespace = !is_media_at_rule;
-        defer self.collapse_text_range_whitespace = false;
-        self.text_range_is_supports = is_supports_at_rule;
-        defer self.text_range_is_supports = false;
-        if (try self.emitUnquotedTextExprFromTokenRange(
-            ast,
-            prelude_start_idx,
-            self.pos,
-            last_significant_idx,
-            preserve_line_comments_in_prelude,
-            false,
-            0,
-        )) |p_node| {
-            prelude_slot = p_node.toU32();
+        {
+            const saved_collapse = self.collapse_text_range_whitespace;
+            const saved_is_supports = self.text_range_is_supports;
+            self.collapse_text_range_whitespace = !is_media_at_rule;
+            self.text_range_is_supports = is_supports_at_rule;
+            defer {
+                self.collapse_text_range_whitespace = saved_collapse;
+                self.text_range_is_supports = saved_is_supports;
+            }
+            if (try self.emitUnquotedTextExprFromTokenRange(
+                ast,
+                prelude_start_idx,
+                self.pos,
+                last_significant_idx,
+                preserve_line_comments_in_prelude,
+                false,
+                0,
+            )) |p_node| {
+                prelude_slot = p_node.toU32();
+            }
         }
 
         if (is_supports_at_rule and !self.is_indented_syntax) {
@@ -4395,7 +4401,10 @@ pub const Parser = struct {
             const tok = self.tokens[i];
             const in_function_arguments = paren_depth > 0 and paren_in_function[@min(paren_depth, paren_in_function.len) - 1];
             if (tok.tag == .lparen) {
+                // The name may end with an escape, whose last character
+                // says nothing.
                 const names_function = i > start_idx and self.tokens[i - 1].span.end == tok.span.start and blk: {
+                    if (self.tokens[i - 1].tag == .ident or self.tokens[i - 1].tag == .rbrace) break :blk true;
                     const before = self.source[tok.span.start - 1];
                     break :blk std.ascii.isAlphanumeric(before) or before == '-' or before == '_' or before >= 0x80;
                 };
@@ -4467,7 +4476,9 @@ pub const Parser = struct {
                     }
                 }
             }
-            if (self.collapse_text_range_whitespace and (tok.tag == .whitespace or tok.tag == .newline)) {
+            if (self.collapse_text_range_whitespace and !pending_dropped_line_comment_space and
+                (tok.tag == .whitespace or tok.tag == .newline))
+            {
                 // The run is written as a line break and the indentation
                 // after it, or else as its last character.
                 var j = i + 1;
@@ -5262,6 +5273,15 @@ pub const Parser = struct {
         )) orelse return error.SyntaxError;
         self.text_range_head_override = prev_override;
         const cond_slot: u32 = if (entry.cond_start_idx) |cond_start_idx| blk: {
+            // A run of whitespace in the conditions is one character.
+            const saved_collapse = self.collapse_text_range_whitespace;
+            const saved_is_supports = self.text_range_is_supports;
+            self.collapse_text_range_whitespace = true;
+            self.text_range_is_supports = false;
+            defer {
+                self.collapse_text_range_whitespace = saved_collapse;
+                self.text_range_is_supports = saved_is_supports;
+            }
             const cond_node = try self.emitUnquotedTextExprFromTokenRange(
                 ast,
                 cond_start_idx,
@@ -8984,6 +9004,16 @@ pub const Parser = struct {
         const prev_override = self.text_range_head_override;
         defer self.text_range_head_override = prev_override;
         self.text_range_head_override = if (std.mem.eql(u8, head_tok_text, fn_name)) null else fn_name;
+        // The text of such a function is written as that of an at-rule: a
+        // run of whitespace in it is one character.
+        const saved_collapse = self.collapse_text_range_whitespace;
+        const saved_is_supports = self.text_range_is_supports;
+        self.collapse_text_range_whitespace = true;
+        self.text_range_is_supports = false;
+        defer {
+            self.collapse_text_range_whitespace = saved_collapse;
+            self.text_range_is_supports = saved_is_supports;
+        }
         return (try self.emitUnquotedTextExprFromTokenRange(
             ast,
             start_pos,

@@ -979,6 +979,9 @@ fn supportsNameEnd(s: []const u8) usize {
 fn matchingParenEnd(s: []const u8, open: usize) ?usize {
     var depth: u32 = 0;
     var in_string: u8 = 0;
+    // A URL is text only in the value of a declaration; as a condition
+    // its parentheses hold comments.
+    var in_value = false;
     var i = open;
     while (i < s.len) : (i += 1) {
         const c = s[i];
@@ -997,7 +1000,18 @@ fn matchingParenEnd(s: []const u8, open: usize) ?usize {
         }
         switch (c) {
             '"', '\'' => in_string = c,
-            '(' => depth += 1,
+            '(' => {
+                // The contents of an unquoted URL are text.
+                if (in_value) if (css_utils.unquotedUrlClose(s, i)) |url_close| {
+                    if (depth == 0) return url_close + 1;
+                    i = url_close;
+                    continue;
+                };
+                depth += 1;
+            },
+            ':' => if (depth == 1) {
+                in_value = true;
+            },
             ')' => {
                 depth -= 1;
                 if (depth == 0) return i + 1;

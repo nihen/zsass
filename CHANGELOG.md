@@ -46,6 +46,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `url(#{1}\62 x)` is `url(1bx)` and `@a url(\62)` is `@a url(b)`.
   A URL that is itself an `@supports` condition stays as written
   (`@supports url( \62 )`).
+- A run of whitespace in the text of a special function (`element()`,
+  `expression()`, `-webkit-calc()`, ...) and in the conditions of an
+  `@import` is one character: `element(a   b)` is `element(a b)`.
 - A comment in an `@supports` condition holds no colon and no
   parenthesis: `@supports (a: b /* ) */)` and `(/* : */ a)` compile.
 - A backslash before a line break in an unquoted URL is an error

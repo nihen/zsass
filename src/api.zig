@@ -3272,6 +3272,32 @@ test "api: a comment in a @supports condition holds no colon, and a URL holds no
     try expectCompileErrorMessage("a {b: url(\\41 x\\\n)}\n", "/tmp/in.scss", "Expected escape sequence.");
 }
 
+test "api: an escape in a URL names no variable and in a @supports name hides no colon" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@supports f\\62 (url( \\62 )) {@c}\n@supports f\\((url( \\62 )) {@c}\n", "@supports f\\62 (url(b)) {\n  @c;\n}\n@supports f\\((url(b)) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: url(#{\"/\"}*)) {@c}\n", "@supports (a: url(/*)) {\n  @c;\n}\n");
+    try expectCompilesTo("a {b: url(\\24 x#{1});}\n", "a {\n  b: url(\\$x1);\n}\n");
+    try expectCompilesTo("@import url(\\24 x#{1});\n", "@import url(\\$x1);\n");
+    try expectCompilesTo("@supports (d\\(: 1 + 2) {@c}\n@supports (d\\): 1 + 2) {@c}\n", "@supports (d\\(: 3) {\n  @c;\n}\n@supports (d\\): 3) {\n  @c;\n}\n");
+}
+
+test "api: the text of a special function and of import conditions has one character for a run of whitespace" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@a x { a { b: element(a   b); } }\na { b: element(a   b); }\n@supports (a) { a { b: element(a   b) url( c ); } }\n", "@a x {\n  a {\n    b: element(a b);\n  }\n}\na {\n  b: element(a b);\n}\n\n@supports (a) {\n  a {\n    b: element(a b) url(c);\n  }\n}\n");
+    try expectCompilesTo("@supports (a:b) { x { y: -webkit-calc(url( \\62 )); } }\n", "@supports (a: b) {\n  x {\n    y: -webkit-calc(url(b));\n  }\n}\n");
+    try expectCompilesTo("@a b { @import url( \\62 )   screen   and   (c: d); }\n", "@a b {\n  @import url(b) screen and (c: d);\n}\n");
+    try expectCompilesTo("@import url( \\62 )   screen   and   (c: d);\n@import url(a)   supports(a:   b)   foo(c   d);\n", "@import url(b) screen and (c: d);\n@import url(a) supports(a: b) foo(c d);\n");
+}
+
+test "api: an escaped dollar sign or parenthesis in at-rule text is text" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@supports (url(/*)*/)) {@c}\n", "@supports (url(/*)*/)) {\n  @c;\n}\n");
+    try expectCompilesTo("@a url(\\24 x#{1});\n", "@a url(\\$x1);\n");
+    try expectCompilesTo("$x: 7;\n@a url(\\24 x#{1}) \\$x#{1};\n", "@a url(\\$x1) \\$x1;\n");
+    try expectCompilesTo("@supports a#{b}(url( \\62 )) {@c}\n", "@supports ab(url(b)) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a\\(b) and (c\\)) {@c}\n@supports (a\\(b: 1 + 2) and (c\\): d) {@c}\n", "@supports (a\\(b) and (c\\)) {\n  @c;\n}\n@supports (a\\(b: 3) and (c\\): d) {\n  @c;\n}\n");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

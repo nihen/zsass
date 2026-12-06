@@ -5977,6 +5977,11 @@ fn findNextBareVarReference(text: []const u8, start: usize) ?struct { start: usi
             in_string = c;
             continue;
         }
+        if (c == '\\') {
+            // An escaped `$` names no variable.
+            i += 1;
+            continue;
+        }
         if (c == '$') {
             var j = i + 1;
             if (j >= text.len or !isBareVarIdentChar(text[j])) continue;
@@ -8134,14 +8139,17 @@ fn resolveCssSpecialCallExprFromSourceText(ctx: *Ctx, raw_text: []const u8, span
     }
 
     if (url_eval_mode == .basic) {
-        const canonical_inner = if (has_interpolation_marker and css_utils.isUnquotedUrlContents(inner))
+        // In an unquoted URL only the interpolations are evaluated: an
+        // escaped `$` names no variable.
+        const is_url_text = has_interpolation_marker and css_utils.isUnquotedUrlContents(inner);
+        const canonical_inner = if (is_url_text)
             try css_utils.canonicalizeUnquotedUrlLiterals(ctx.a, normalized_inner)
         else
             try ctx.a.dupe(u8, normalized_inner);
         defer ctx.a.free(canonical_inner);
         const normalized_text = try ctx.a.print("{s}({s})", .{ canonical_name, canonical_inner });
         defer ctx.a.free(normalized_text);
-        return try resolveInterpolatedTextExpr(ctx, normalized_text, span, true);
+        return try resolveInterpolatedTextExpr(ctx, normalized_text, span, !is_url_text);
     }
 
     if (!has_interpolation) {

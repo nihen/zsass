@@ -6253,6 +6253,11 @@ pub const RuleIR = struct {
                         in_string = ch;
                         continue;
                     }
+                    if (ch == '\\') {
+                        // An escaped parenthesis is none.
+                        i += 1;
+                        continue;
+                    }
                     if (ch == '(') depth += 1;
                     if (ch == ')') {
                         if (depth == 0) return null;

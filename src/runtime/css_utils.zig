@@ -724,6 +724,11 @@ pub fn supportsInnerHasTopLevelAndOr(text: []const u8) bool {
             i += 1;
             continue;
         }
+        if (c == '\\') {
+            // An escaped parenthesis is none.
+            i = escapeEnd(text, i);
+            continue;
+        }
         if (c == '(') {
             depth += 1;
             i += 1;
@@ -2214,6 +2219,11 @@ pub fn findDeclarationColon(text: []const u8) ?usize {
         }
         if (c == '"' or c == '\'') {
             in_string = c;
+            continue;
+        }
+        if (c == '\\') {
+            // An escaped parenthesis is none.
+            i = escapeEnd(text, i) - 1;
             continue;
         }
         if (c == '/' and i + 1 < text.len and text[i + 1] == '*') {
