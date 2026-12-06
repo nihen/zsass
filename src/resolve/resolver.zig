@@ -1541,17 +1541,14 @@ fn urlArgumentsArePlainCall(arguments: []const u8) bool {
     const inner = std.mem.trim(u8, arguments, " \t\r\n\x0c");
     if (inner.len == 0) return false;
     if (inner[0] == '"' or inner[0] == '\'') return true;
-    var interpolations: usize = 0;
     var i: usize = 0;
     while (i < inner.len) : (i += 1) {
         switch (inner[i]) {
             '\\' => i = css_utils.escapeEnd(inner, i) - 1,
             '#' => if (i + 1 < inner.len and inner[i + 1] == '{') {
-                interpolations += 1;
-                i += 1;
+                i = css_utils.interpolationEnd(inner, i + 2, 0) orelse return false;
             },
-            '}' => interpolations -|= 1,
-            '$', ' ', '\t', '\r', '\n', '\x0c' => if (interpolations == 0) return true,
+            '$', ' ', '\t', '\r', '\n', '\x0c' => return true,
             else => {},
         }
     }

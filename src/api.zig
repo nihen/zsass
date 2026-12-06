@@ -3022,6 +3022,16 @@ test "api: a URL after an @supports condition in the indented syntax is raw text
     try expectCompilesTo("@supports (a: b) {c {d: url(//x)}}\n", "@supports (a: b) {\n  c {\n    d: url(//x);\n  }\n}\n");
 }
 
+test "api: a function that is a condition in a group keeps its comments" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@supports ((display: grid) and selector(a/**/b)) {@c}\n", "@supports (display: grid) and selector(a/**/b) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports ((a: foo(b/**/c)) and (d: url(//x))) or selector(a/**/b) {@c}\n", "@supports ((a: foo(b c)) and (d: url(//x))) or selector(a/**/b) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (not foo(a/*c*/b)) {@c}\n", "@supports not foo(a/*c*/b) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: foo(url(//x))) {@c}\n", "@supports (a: foo(url(//x))) {\n  @c;\n}\n");
+    // A `}` in a string of an interpolation does not end it.
+    try expectCompilesTo("a {x: url(#{\"} \"}1+2)}\n", "a {\n  x: url(} 1+2);\n}\n");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");
@@ -3029,6 +3039,8 @@ test "api: a function condition whose `//` hides its parenthesis is an error" {
     try expectCompileErrorMessage("@supports url(http://x) {@c}\n", "/tmp/in.scss", "expected \")\".");
     try expectCompileErrorMessage("@supports (a) and url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");
     try expectCompileErrorMessage("@supports not foo(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("@supports (not url(//x)) {@c}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("@supports ((a: b) and url(//x)) {@c}\n", "/tmp/in.scss", "expected \")\".");
 }
 
 test "api: @import supports() keywords are read in any case" {

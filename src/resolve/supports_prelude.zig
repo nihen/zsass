@@ -219,45 +219,7 @@ fn unquotedUrlEnd(text: []const u8, start: usize, name_end: usize) ?usize {
     return null;
 }
 
-/// The index of the `}` that closes the interpolation whose expression
-/// starts at `from`, past the strings, comments, and interpolations in it.
-fn interpolationEnd(text: []const u8, from: usize, nesting: usize) ?usize {
-    if (nesting >= 64) return null;
-    var in_string: u8 = 0;
-    var braces: usize = 1;
-    var i = from;
-    while (i < text.len) : (i += 1) {
-        const c = text[i];
-        if (c == '\\') {
-            i += 1;
-            continue;
-        }
-        if (c == '#' and i + 1 < text.len and text[i + 1] == '{') {
-            i = interpolationEnd(text, i + 2, nesting + 1) orelse return null;
-            continue;
-        }
-        if (in_string != 0) {
-            if (c == in_string) in_string = 0;
-            continue;
-        }
-        switch (c) {
-            '"', '\'' => in_string = c,
-            '/' => if (i + 1 < text.len and text[i + 1] == '*') {
-                const close = std.mem.indexOfPos(u8, text, i + 2, "*/") orelse return null;
-                i = close + 1;
-            } else if (i + 1 < text.len and text[i + 1] == '/') {
-                i = std.mem.indexOfScalarPos(u8, text, i + 2, '\n') orelse return null;
-            },
-            '{' => braces += 1,
-            '}' => {
-                braces -= 1;
-                if (braces == 0) return i;
-            },
-            else => {},
-        }
-    }
-    return null;
-}
+const interpolationEnd = css_utils.interpolationEnd;
 
 /// Whether `text` starts, past whitespace and comments, with the `--` of a
 /// custom property's name.

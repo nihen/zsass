@@ -6478,6 +6478,9 @@ pub const RuleIR = struct {
                 var ctx_stack: [32]Context = undefined;
                 var ctx_depth: u32 = 0;
                 var cur_ctx: Context = .normal;
+                // Whether the group at each depth has had its colon: what
+                // follows it is a declaration's value.
+                var in_value: [33]bool = @splat(false);
 
                 while (i < text.len) {
                     const c = text[i];
@@ -6500,7 +6503,8 @@ pub const RuleIR = struct {
                         i += 1;
                         continue;
                     }
-                    if (ctx_depth > 0) if (css_utils.unquotedUrlClose(text, i)) |close| {
+                    if (c == ':') in_value[ctx_depth] = true;
+                    if (ctx_depth > 0 and in_value[ctx_depth]) if (css_utils.unquotedUrlClose(text, i)) |close| {
                         try buf.appendSlice(allocator, text[i .. close + 1]);
                         i = close + 1;
                         continue;
@@ -6510,6 +6514,8 @@ pub const RuleIR = struct {
                             ctx_stack[ctx_depth] = cur_ctx;
                             ctx_depth += 1;
                         }
+                        const function_in_value = ctx_depth > 1 and in_value[ctx_depth - 1];
+                        in_value[ctx_depth] = function_in_value;
                         const is_func = buf.items.len > 0 and
                             (std.ascii.isAlphanumeric(buf.items[buf.items.len - 1]) or
                                 buf.items[buf.items.len - 1] == '-' or
@@ -6518,7 +6524,7 @@ pub const RuleIR = struct {
                             // A function in a declaration's value is evaluated: its
                             // comments go as the value's do. A function that is a
                             // condition keeps its text.
-                            cur_ctx = if (cur_ctx == .normal and ctx_depth > 1) .normal else .preserve_newline;
+                            cur_ctx = if (cur_ctx == .normal and function_in_value) .normal else .preserve_newline;
                         } else {
                             cur_ctx = .normal;
                             var j = i + 1;

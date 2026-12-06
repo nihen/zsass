@@ -1,5 +1,6 @@
 const std = @import("std");
 const error_format = @import("../runtime/error_format.zig");
+const css_utils = @import("../runtime/css_utils.zig");
 const zsass_io = @import("../runtime/io.zig");
 const token_mod = @import("../frontend/token.zig");
 const Token = token_mod.Token;
@@ -57,6 +58,9 @@ pub const Lexer = struct {
     /// `url(` included.
     in_supports_condition: bool = false,
     supports_paren_depth: u32 = 0,
+    /// Whether the parentheses at each depth of that condition are inside a
+    /// declaration's value: past the colon of their group, or opened there.
+    supports_in_value: [64]bool = @splat(false),
     /// Depth of CSS special function nesting (calc, element, expression, progid, etc.)
     /// When > 0, `//` is still lexed as a line-comment token so downstream
     /// raw-expression fallback can strip it with CSS special-function rules.
@@ -275,9 +279,14 @@ pub const Lexer = struct {
 
         switch (c) {
             '(' => {
-                const supports_function = self.in_supports_condition and self.supports_paren_depth == 0 and self.interp_depth == 0;
-                if (self.in_supports_condition and self.interp_depth == 0) self.supports_paren_depth += 1;
-                if (supports_function) return self.single(.lparen);
+                if (self.in_supports_condition and self.interp_depth == 0) {
+                    const last = self.supports_in_value.len - 1;
+                    const in_value = self.supports_in_value[@min(self.supports_paren_depth, last)];
+                    self.supports_paren_depth += 1;
+                    self.supports_in_value[@min(self.supports_paren_depth, last)] = in_value;
+                    // Not in a value, a function is a condition.
+                    if (!in_value and self.url_paren_depth == 0 and self.css_special_paren_depth == 0) return self.single(.lparen);
+                }
                 if (self.url_paren_depth > 0) {
                     self.url_paren_depth += 1;
                 } else if (self.css_special_paren_depth > 0) {
@@ -338,7 +347,12 @@ pub const Lexer = struct {
             '*' => return self.single(.star),
             '%' => return self.single(.percent),
             '&' => return self.single(.ampersand),
-            ':' => return self.single(.colon),
+            ':' => {
+                if (self.in_supports_condition and self.interp_depth == 0 and self.supports_paren_depth > 0) {
+                    self.supports_in_value[@min(self.supports_paren_depth, self.supports_in_value.len - 1)] = true;
+                }
+                return self.single(.colon);
+            },
             '.' => {
                 if (self.pos + 1 < self.source.len and isDigit(self.source[self.pos + 1])) {
                     return self.lexNumber();
@@ -458,6 +472,7 @@ pub const Lexer = struct {
                 if (self.interp_depth == 0) {
                     self.in_supports_condition = std.ascii.eqlIgnoreCase(raw_name, "supports");
                     self.supports_paren_depth = 0;
+                    self.supports_in_value[0] = false;
                 }
                 return Token{ .tag = tag, .span = .{ .start = start, .end = self.pos } };
             },
@@ -979,7 +994,6 @@ pub fn urlArgumentsAreWords(source: []const u8, from: usize) bool {
         if (i >= source.len) return false;
         i += 1;
     }
-    var interpolations: usize = 0;
     while (i < source.len) : (i += 1) {
         switch (source[i]) {
             '\\' => {
@@ -991,12 +1005,10 @@ pub fn urlArgumentsAreWords(source: []const u8, from: usize) bool {
                 }
             },
             '#' => if (i + 1 < source.len and source[i + 1] == '{') {
-                interpolations += 1;
-                i += 1;
+                i = css_utils.interpolationEnd(source, i + 2, 0) orelse return false;
             },
-            '}' => interpolations -|= 1,
-            ')' => if (interpolations == 0) return false,
-            ' ', '\t', '\n', '\r', '\x0c' => if (interpolations == 0) {
+            ')' => return false,
+            ' ', '\t', '\n', '\r', '\x0c' => {
                 while (i < source.len and std.ascii.isWhitespace(source[i])) i += 1;
                 return i < source.len and source[i] != ')';
             },
