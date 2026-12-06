@@ -1,5 +1,6 @@
 /// Pure evaluator helpers for interpolation detection and at-rule prelude handling.
 const std = @import("std");
+const css_utils = @import("../runtime/css_utils.zig");
 const expr_scan = @import("../runtime/expr_scan.zig");
 const string_scan = @import("../frontend/string_scan.zig");
 
@@ -958,12 +959,18 @@ fn unwrapSingleMediaNot(allocator: std.mem.Allocator, text: []const u8, lowercas
     // by finding the matching close paren for the opening one
     var depth: u32 = 1;
     var i: usize = 1;
-    while (i < trimmed.len - 1) : (i += 1) {
+    while (i < trimmed.len - 1) {
+        // A parenthesis in a string, a comment, or an escape is text.
+        if (css_utils.mediaOpaqueEnd(trimmed, i)) |end| {
+            i = end;
+            continue;
+        }
         if (trimmed[i] == '(') depth += 1;
         if (trimmed[i] == ')') {
             depth -= 1;
             if (depth == 0) break;
         }
+        i += 1;
     }
     // If depth reached 0 before the last char, the outer parens don't match
     if (i < trimmed.len - 1) return text;

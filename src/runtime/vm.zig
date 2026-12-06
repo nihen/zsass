@@ -6239,6 +6239,15 @@ pub const VM = struct {
             current = fixed_commas;
         }
 
+        // A condition whose expression wrote nothing is none. A group
+        // that `not` is taken out of is still a group here.
+        if ((media_flags & media_prelude_evaluated_flag) != 0) {
+            if (css_utils.mediaEvaluatedTextError(current)) |msg| {
+                error_format.setContextMessage(msg);
+                return error.SassError;
+            }
+        }
+
         const unwrapped = try media_prelude.unwrapMediaNot(self.allocator, current, had_interp);
         if (unwrapped.ptr != current.ptr) {
             self.allocator.free(current);
@@ -6298,11 +6307,6 @@ pub const VM = struct {
             }
         }
 
-        // A condition whose expression wrote nothing is none.
-        if (evaluated and holdsEmptyMediaCondition(current)) {
-            error_format.setContextMessage("Expected token.");
-            return error.SassError;
-        }
         media_prelude.validateMediaQueryPrelude(current, interp_at_start) catch return error.SassError;
         if (had_interp or unquoted_media_feature) {
             const marked = try std.mem.concat(self.allocator, u8, &.{ media_prelude_preserve_case_marker, current });
@@ -6431,19 +6435,6 @@ pub const VM = struct {
 
         if (!changed) return text;
         return try acc.toOwnedSlice(alloc);
-    }
-
-    /// Whether `()` is written in `text` where a condition stands: after no
-    /// name, which would make it a function call.
-    fn holdsEmptyMediaCondition(text: []const u8) bool {
-        var from: usize = 0;
-        while (std.mem.indexOfPos(u8, text, from, "()")) |at| {
-            if (at == 0) return true;
-            const prev = text[at - 1];
-            if (prev == ' ' or prev == '(' or prev == ',') return true;
-            from = at + 2;
-        }
-        return false;
     }
 
     fn unwrapSingleQuotedToken(text: []const u8) ?[]const u8 {

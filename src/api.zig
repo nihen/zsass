@@ -3523,6 +3523,33 @@ test "api: a group of media conditions is checked as the official CLI checks it"
     try expectCompileErrorMessage("$n: null;\n@media screen and ($n) {x {y: z}}\n", "/tmp/in.scss", "Expected token.");
 }
 
+test "api: parentheses in a string that a media feature value keeps are text" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@media (a: '\"x)y\"') {b {c: d}}\n@media (a: '\"x ()\"') {b {c: d}}\n@media (a: \"x ()\") {b {c: d}}\n@media (a: \"'x)y'\") and (b: '\")\"') {b {c: d}}\n", "@media (a: \"x)y\") {\n  b {\n    c: d;\n  }\n}\n@media (a: \"x ()\") {\n  b {\n    c: d;\n  }\n}\n@media (a: x ()) {\n  b {\n    c: d;\n  }\n}\n@media (a: 'x)y') and (b: \")\") {\n  b {\n    c: d;\n  }\n}\n");
+    try expectCompilesTo("@media ((null)) {x {y: z}}\n@media (not (null)) {x {y: z}}\n@media ((a) and (null)) {x {y: z}}\n@media (a: \"and ()\") {x {y: z}}\n", "@media (()) {\n  x {\n    y: z;\n  }\n}\n@media not () {\n  x {\n    y: z;\n  }\n}\n@media ((a) and ()) {\n  x {\n    y: z;\n  }\n}\n@media (a: and ()) {\n  x {\n    y: z;\n  }\n}\n");
+    try expectCompileErrorMessage("@media (a) or (null) {x {y: z}}\n", "/tmp/in.scss", "Expected token.");
+    try expectCompileErrorMessage("@media (a: b), (null) {x {y: z}}\n", "/tmp/in.scss", "Expected token.");
+}
+
+test "api: strings and comments that a media feature value writes are skipped as text" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@media (a: \"/*(*/\") and (b) {x {y: z}}\n@media (not (a: '\"x)y\"')) {x {y: z}}\n@media (a: '\"x) and(y\"') {x {y: z}}\n@media (a: \"/* ' */\") {x {y: z}}\n", "@media (a: /*(*/) and (b) {\n  x {\n    y: z;\n  }\n}\n@media not (a: \"x)y\") {\n  x {\n    y: z;\n  }\n}\n@media (a: \"x) and(y\") {\n  x {\n    y: z;\n  }\n}\n@media (a: /* ' */) {\n  x {\n    y: z;\n  }\n}\n");
+    try expectCompileErrorMessage("@media (a: \"/*(*/\") and (null) {x {y: z}}\n", "/tmp/in.scss", "Expected token.");
+    try expectCompileErrorMessage("@media (a: '\"'), (null) {x {y: z}}\n", "/tmp/in.scss", "Expected \".");
+    try expectCompileErrorMessage("@media (a: \"'\") {x {y: z}}\n", "/tmp/in.scss", "Expected '.");
+    try expectCompileErrorMessage("@media (a: \"x /* y\") {x {y: z}}\n", "/tmp/in.scss", "expected more input.");
+}
+
+test "api: the first thing that makes an evaluated media query no query is reported" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@media (a: 'url(foo/*bar)') {x {y: z}}\n@media (a: url(#{\"x/*y\"})) {b {c: d}}\n@media (a: \"\\\\(\") {b {c: d}}\n", "@media (a: url(foo/*bar)) {\n  x {\n    y: z;\n  }\n}\n@media (a: url(x/*y)) {\n  b {\n    c: d;\n  }\n}\n@media (a: \\() {\n  b {\n    c: d;\n  }\n}\n");
+    try expectCompileErrorMessage("@media (null), (a: \"'\") {b {c: d}}\n", "/tmp/in.scss", "Expected token.");
+    try expectCompileErrorMessage("@media (null) and (a: \"/*\") {b {c: d}}\n", "/tmp/in.scss", "Expected token.");
+    try expectCompileErrorMessage("@media (a: \"( ()\") {b {c: d}}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("@media (a: \"((x)\") {b {c: d}}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("@media (a: url(#{\"a'b\"})) {b {c: d}}\n", "/tmp/in.scss", "Expected '.");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");
