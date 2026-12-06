@@ -2965,6 +2965,113 @@ test "api: an unquoted URL in a condition is raw text" {
     try expectCompilesTo("@supports (a: url(//x)) // c\n{@c}\n", "@supports (a: url(//x)) {\n  @c;\n}\n");
 }
 
+fn expectPlainCssCompilesTo(source: []const u8, want: []const u8) !void {
+    const alloc = std.testing.allocator;
+    const out = try compileSourceToCss(alloc, source, "/tmp/in.css", &.{}, .{});
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings(want, out);
+}
+
+test "api: a URL() call with arguments keeps its name and is evaluated" {
+    // Verified with the official CLI.
+    try expectCompilesTo("$x: 1; a {b: URL($x); c: URL(\"x\"); d: URL( \"x\" ); e: Url(x); f: URL(a b); g: URL(a,b)}\n", "a {\n  b: URL(1);\n  c: URL(\"x\");\n  d: URL(\"x\");\n  e: url(x);\n  f: URL(a b);\n  g: url(a,b);\n}\n");
+    try expectCompilesTo("$x: 1; a {b: URL($x b); c: URL($x + 1); d: URL(a $x); e: URL(#{$x})}\n", "a {\n  b: URL(1 b);\n  c: URL(2);\n  d: URL(a 1);\n  e: url(1);\n}\n");
+    try expectCompilesTo("a {c: url(a b /*c*/ d); d: url(a 1+2); e: url(\"a\"  b); f: url(a  b); g: url(a (b c))}\n", "a {\n  c: url(a b d);\n  d: url(a 3);\n  e: url(\"a\" b);\n  f: url(a b);\n  g: url(a b c);\n}\n");
+    try expectCompilesTo("a {c: URL(a b// c\n)}\n", "a {\n  c: URL(a b);\n}\n");
+    try expectCompilesTo("$x: 1; @supports (a: URL($x)) and (b: URL(\"x\")) and (c: URL( \"x\" )) {@c}\n", "@supports (a: URL(1)) and (b: URL(\"x\")) and (c: URL(\"x\")) {\n  @c;\n}\n");
+    try expectCompilesTo("$x: 1; @media (a: URL($x)) and (b: URL(\"x\")) {@c}\n", "@media (a: url(1)) and (b: URL(\"x\")) {\n  @c;\n}\n");
+    try expectCompilesTo("$x: 1; @media (a: Url($x) b) and (URL($x): 1) and (c: URL(a b)) {@c}\n", "@media (a: url(1) b) and (url(1): 1) and (c: URL(a b)) {\n  @c;\n}\n");
+}
+
+test "api: a comment in a function of a condition is removed" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@supports (a: foo(a/*c*/b, /*d*/ e)) {@c}\n", "@supports (a: foo(a b, e)) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: foo(b // c\n, d)) {@c}\n", "@supports (a: foo(b, d)) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: url(a b// c\n)) {@c}\n", "@supports (a: url(a b)) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: url(a b/*c*/d)) {@c}\n", "@supports (a: url(a b d)) {\n  @c;\n}\n");
+    try expectCompilesTo("@media (a: url(a b// c\n)) {@c}\n", "@media (a: url(a b)) {\n  @c;\n}\n");
+    try expectCompilesTo("@media (a: url(a b/*c*/d)) {@c}\n", "@media (a: url(a b d)) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports foo(a/*c*/b) {@c}\n", "@supports foo(a/*c*/b) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports url(//x\n) {@c}\n", "@supports url(\n) {\n  @c;\n}\n");
+}
+
+test "api: the escapes of an unquoted URL are written in one way" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@supports (a: url(a\\20 b)) and (b: url(\\41 x)) and (c: url(a\\62)) {@c}\n", "@supports (a: url(a\\ b)) and (b: url(Ax)) and (c: url(ab)) {\n  @c;\n}\n");
+    try expectCompilesTo("@import url( a\\20 b.css );\n", "@import url(a\\ b.css);\n");
+}
+
+test "api: an @import URL is written lower-case and a quoted one as it is" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@import URL(foo.css);\n@import URL( bar.css ) screen;\n@import Url(\"x.css\");\n@import URL(  \"c.css\"  );\n", "@import url(foo.css);\n@import url(bar.css) screen;\n@import url(\"x.css\");\n@import url(\"c.css\");\n");
+    try expectCompilesTo("$x: 1;\n@import \"c#{$x}.css\";\n@import \"d#{$x}.css\" screen;\n@import url(e#{$x}.css );\n@import url(\"f#{$x}.css\");\n", "@import \"c#{$x}.css\";\n@import \"d#{$x}.css\" screen;\n@import url(e1.css);\n@import url(\"f1.css\");\n");
+}
+
+test "api: an unquoted URL in plain CSS is written lower-case" {
+    // Verified with the official CLI.
+    try expectPlainCssCompilesTo("a {b: URL(x) URL( y ) .5; c: URL(\"x\"); --d: URL( x ); e: \"URL( x )\" Url(a b); f: url(a\\20 b) URL(a\\62)}\n", "a {\n  b: url(x) url(y) 0.5;\n  c: URL(\"x\");\n  --d: URL( x );\n  e: \"URL( x )\" Url(a b);\n  f: url(a\\ b) url(ab);\n}\n");
+    try expectPlainCssCompilesTo("@import URL( bar.css ) screen;\n@media (a: URL( x )) {b {c: d}}\n@supports (a: URL( x )) {b {c: d}}\n", "@import url(bar.css) screen;\n@media (a: url(x)) {\n  b {\n    c: d;\n  }\n}\n@supports (a: url(x)) {\n  b {\n    c: d;\n  }\n}\n");
+}
+
+test "api: a URL after an @supports condition in the indented syntax is raw text" {
+    // Verified with the official CLI.
+    const alloc = std.testing.allocator;
+    const out = try compileSourceToCss(alloc, "@supports (a: b)\n  c\n    d: url(//x)\n    e: url(http://y)\n", "/tmp/in.sass", &.{}, .{});
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings("@supports (a: b) {\n  c {\n    d: url(//x);\n    e: url(http://y);\n  }\n}\n", out);
+    try expectCompilesTo("@supports (a: b) {c {d: url(//x)}}\n", "@supports (a: b) {\n  c {\n    d: url(//x);\n  }\n}\n");
+}
+
+test "api: a function that is a condition in a group keeps its comments" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@supports ((display: grid) and selector(a/**/b)) {@c}\n", "@supports (display: grid) and selector(a/**/b) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports ((a: foo(b/**/c)) and (d: url(//x))) or selector(a/**/b) {@c}\n", "@supports ((a: foo(b c)) and (d: url(//x))) or selector(a/**/b) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (not foo(a/*c*/b)) {@c}\n", "@supports not foo(a/*c*/b) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: foo(url(//x))) {@c}\n", "@supports (a: foo(url(//x))) {\n  @c;\n}\n");
+    // A function that is a declaration's name is evaluated as a value is.
+    try expectCompilesTo("@supports (foo(url(//x)): c) {@c}\n", "@supports (foo(url(//x)): c) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (foo(a/**/b): c) {@c}\n", "@supports (foo(a b): c) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (url(//x): c) {@c}\n", "@supports (url(//x): c) {\n  @c;\n}\n");
+    try expectCompileErrorMessage("@supports (url(//x)) {@c}\n", "/tmp/in.scss", "expected \")\".");
+    // A `}` in a string of an interpolation does not end it.
+    try expectCompilesTo("a {x: url(#{\"} \"}1+2)}\n", "a {\n  x: url(} 1+2);\n}\n");
+}
+
+test "api: a URL in an @supports declaration is raw text next to keywords and comments" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@supports not(url(//x): c) {@c}\n", "@supports not (url(//x): c) {\n  @c;\n}\n");
+    try expectCompilesTo("a {b: url(@supports) url(//x)}\n", "a {\n  b: url(@supports) url(//x);\n}\n");
+    try expectCompilesTo("@supports (/**/foo(url(//x)): c) {@c}\n", "@supports (foo(url(//x)): c) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (url(//x)/**/: c) {@c}\n", "@supports (url(//x): c) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (foo(a/*;*/b url(//x)): c) {@c}\n", "@supports (foo(a b url(//x)): c) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: b)AND(url(//x): c) {@c}\n", "@supports (a: b) and (url(//x): c) {\n  @c;\n}\n");
+    try expectCompileErrorMessage("@supports not(url(//x)) {@c}\n", "/tmp/in.scss", "expected \")\".");
+}
+
+test "api: a parenthesis in url() makes it a call, and a declaration name may hold an interpolation" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@supports foo(a:b url(//x)) {@c}\n", "@supports foo(a:b url(//x)) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (foo(#{1} url(//x)): c) {@c}\n", "@supports (foo(1 url(//x)): c) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (url(http://x;y): c) {@c}\n", "@supports (url(http://x;y): c) {\n  @c;\n}\n");
+    try expectCompilesTo("a {b: URL((1+2) c)}\n", "a {\n  b: URL(3 c);\n}\n");
+    try expectCompilesTo("a {b: url((1+2))}\n", "a {\n  b: url(3);\n}\n");
+    try expectCompilesTo("@supports (a: b) and foo(c:d url(//x)) {@c}\n", "@supports (a: b) and foo(c:d url(//x)) {\n  @c;\n}\n");
+    try expectCompilesTo("a {b: url(var(--x)); c: url(var(--x) y); d: URL(var(--x)); e: url(foo(1+2)); f: url(a(b)); g: url(calc(1px + 2px)); h: url(image-set(a b))}\n", "a {\n  b: url(var(--x));\n  c: url(var(--x) y);\n  d: URL(var(--x));\n  e: url(foo(3));\n  f: url(a(b));\n  g: url(3px);\n  h: url(image-set(a b));\n}\n");
+    try expectCompilesTo("$x: 1; a {b: url(fn($x)); c: url(a#{$x}(b)); d: url(#{$x}(1+2)); e: url((a)); f: url( (1+2) ); g: url(a\\(b)}\n", "a {\n  b: url(fn(1));\n  c: url(a1(b));\n  d: url(1(3));\n  e: url(a);\n  f: url(3);\n  g: url(a\\(b);\n}\n");
+    try expectCompilesTo("@use \"sass:math\"; a {b: url(math.div(4, 2)); c: url(if(true, a, b)); d: url(unquote(\"x\"))}\n", "a {\n  b: url(2);\n  c: url(a);\n  d: url(x);\n}\n");
+}
+
+test "api: a function condition whose `//` hides its parenthesis is an error" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("@supports foo(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("@supports url(http://x) {@c}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("@supports (a) and url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("@supports not foo(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("@supports (not url(//x)) {@c}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("@supports ((a: b) and url(//x)) {@c}\n", "/tmp/in.scss", "expected \")\".");
+}
+
 test "api: @import supports() keywords are read in any case" {
     // Verified with the official CLI.
     try expectCompilesTo("@import \"a.css\" supports(NOT (a: b));\n", "@import \"a.css\" supports(not (a: b));\n");

@@ -6260,6 +6260,14 @@ pub const VM = struct {
             }
         }
 
+        // The evaluated query is read as CSS: an unquoted URL is written
+        // `url(` whatever the call that made it was named.
+        const urls_written = try css_utils.canonicalizeUnquotedUrls(self.allocator, current);
+        if (urls_written.ptr != current.ptr) {
+            self.allocator.free(current);
+            current = urls_written;
+        }
+
         const escape_separated = try insertMediaHexEscapeSeparatorsBeforeParen(self.allocator, current);
         if (escape_separated.ptr != current.ptr) {
             self.allocator.free(current);

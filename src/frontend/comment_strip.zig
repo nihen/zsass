@@ -16,26 +16,37 @@ pub fn stripSupportsComments(allocator: std.mem.Allocator, text: []const u8) ![]
     var ctx_stack: [32]Context = undefined;
     var ctx_depth: u32 = 0;
     var cur_ctx: Context = .normal;
+    // Whether the group at each depth has had its colon: what follows it
+    // is a declaration's value.
+    var in_value: [33]bool = @splat(false);
 
     while (i < text.len) {
         if (try string_scan.consumeStringQuoting(allocator, &buf, text, &i, &in_string)) continue;
         const c = text[i];
-        if (css_utils.unquotedUrlClose(text, i)) |close| {
+        if (c == ':') in_value[ctx_depth] = true;
+        // A URL that is a condition itself is a function, whose `//` is a
+        // comment.
+        if (ctx_depth > 0 and in_value[ctx_depth]) if (css_utils.unquotedUrlClose(text, i)) |close| {
             try buf.appendSlice(allocator, text[i .. close + 1]);
             i = close + 1;
             continue;
-        }
+        };
         if (c == '(') {
             if (ctx_depth < ctx_stack.len) {
                 ctx_stack[ctx_depth] = cur_ctx;
                 ctx_depth += 1;
             }
+            const function_in_value = ctx_depth > 1 and in_value[ctx_depth - 1];
+            in_value[ctx_depth] = function_in_value;
             const is_func = buf.items.len > 0 and
                 (std.ascii.isAlphanumeric(buf.items[buf.items.len - 1]) or
                     buf.items[buf.items.len - 1] == '-' or
                     buf.items[buf.items.len - 1] == '_');
             if (is_func) {
-                cur_ctx = .preserve_newline;
+                // A function in a declaration's value is evaluated: its
+                // comments go as the value's do. A function that is a
+                // condition keeps its text.
+                cur_ctx = if (cur_ctx == .normal and function_in_value) .normal else .preserve_newline;
             } else {
                 cur_ctx = .normal;
                 // Look ahead to determine if anything condition (no colon) or custom prop
@@ -107,6 +118,8 @@ pub fn stripSupportsComments(allocator: std.mem.Allocator, text: []const u8) ![]
                         const after_ws = std.mem.trimStart(u8, text[j..], " \t\n\r");
                         break :blk_not after_ws.len >= 4 and after_ws[0] == 'n' and after_ws[1] == 'o' and after_ws[2] == 't' and isWs(after_ws[3]);
                     };
+                    // A declaration's name is evaluated as its value is.
+                    if (has_colon) in_value[ctx_depth] = true;
                     if (!has_colon and !has_and_or and !starts_with_not) cur_ctx = .preserve_newline;
                 }
             }
@@ -203,7 +216,7 @@ pub fn stripSupportsComments(allocator: std.mem.Allocator, text: []const u8) ![]
                 while (i < text.len and (text[i] == ' ' or text[i] == '\t' or text[i] == '\n' or text[i] == '\r')) i += 1;
                 if (i < text.len and buf.items.len > 0) {
                     const last = buf.items[buf.items.len - 1];
-                    if (last != '(' and last != '[' and text[i] != ')' and text[i] != ']' and text[i] != ':') {
+                    if (last != '(' and last != '[' and text[i] != ')' and text[i] != ']' and text[i] != ':' and text[i] != ',') {
                         try buf.append(allocator, ' ');
                     }
                 }
@@ -260,7 +273,7 @@ pub fn stripSupportsComments(allocator: std.mem.Allocator, text: []const u8) ![]
                 while (i < text.len and (text[i] == ' ' or text[i] == '\t')) i += 1;
                 if (i < text.len and buf.items.len > 0) {
                     const last = buf.items[buf.items.len - 1];
-                    if (last != '(' and last != '[' and text[i] != ')' and text[i] != ']' and text[i] != ':') {
+                    if (last != '(' and last != '[' and text[i] != ')' and text[i] != ']' and text[i] != ':' and text[i] != ',') {
                         try buf.append(allocator, ' ');
                     }
                 }

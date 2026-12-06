@@ -6478,6 +6478,9 @@ pub const RuleIR = struct {
                 var ctx_stack: [32]Context = undefined;
                 var ctx_depth: u32 = 0;
                 var cur_ctx: Context = .normal;
+                // Whether the group at each depth has had its colon: what
+                // follows it is a declaration's value.
+                var in_value: [33]bool = @splat(false);
 
                 while (i < text.len) {
                     const c = text[i];
@@ -6500,22 +6503,28 @@ pub const RuleIR = struct {
                         i += 1;
                         continue;
                     }
-                    if (css_utils.unquotedUrlClose(text, i)) |close| {
+                    if (c == ':') in_value[ctx_depth] = true;
+                    if (ctx_depth > 0 and in_value[ctx_depth]) if (css_utils.unquotedUrlClose(text, i)) |close| {
                         try buf.appendSlice(allocator, text[i .. close + 1]);
                         i = close + 1;
                         continue;
-                    }
+                    };
                     if (c == '(') {
                         if (ctx_depth < ctx_stack.len) {
                             ctx_stack[ctx_depth] = cur_ctx;
                             ctx_depth += 1;
                         }
+                        const function_in_value = ctx_depth > 1 and in_value[ctx_depth - 1];
+                        in_value[ctx_depth] = function_in_value;
                         const is_func = buf.items.len > 0 and
                             (std.ascii.isAlphanumeric(buf.items[buf.items.len - 1]) or
                                 buf.items[buf.items.len - 1] == '-' or
                                 buf.items[buf.items.len - 1] == '_');
                         if (is_func) {
-                            cur_ctx = .preserve_newline;
+                            // A function in a declaration's value is evaluated: its
+                            // comments go as the value's do. A function that is a
+                            // condition keeps its text.
+                            cur_ctx = if (cur_ctx == .normal and function_in_value) .normal else .preserve_newline;
                         } else {
                             cur_ctx = .normal;
                             var j = i + 1;
@@ -6580,6 +6589,8 @@ pub const RuleIR = struct {
                                     const after_ws = std.mem.trimStart(u8, text[j..], " \t\n\r");
                                     break :blk_not after_ws.len >= 4 and after_ws[0] == 'n' and after_ws[1] == 'o' and after_ws[2] == 't' and isWs(after_ws[3]);
                                 };
+                                // A declaration's name is evaluated as its value is.
+                                if (has_colon) in_value[ctx_depth] = true;
                                 if (!has_colon and !has_and_or and !starts_with_not) cur_ctx = .preserve_newline;
                             }
                         }
@@ -6670,7 +6681,7 @@ pub const RuleIR = struct {
                             while (i < text.len and (text[i] == ' ' or text[i] == '\t' or text[i] == '\n' or text[i] == '\r')) i += 1;
                             if (i < text.len and buf.items.len > 0) {
                                 const last = buf.items[buf.items.len - 1];
-                                if (last != '(' and last != '[' and text[i] != ')' and text[i] != ']' and text[i] != ':') {
+                                if (last != '(' and last != '[' and text[i] != ')' and text[i] != ']' and text[i] != ':' and text[i] != ',') {
                                     try buf.append(allocator, ' ');
                                 }
                             }
@@ -6729,7 +6740,7 @@ pub const RuleIR = struct {
                             while (i < text.len and (text[i] == ' ' or text[i] == '\t')) i += 1;
                             if (i < text.len and buf.items.len > 0) {
                                 const last = buf.items[buf.items.len - 1];
-                                if (last != '(' and last != '[' and text[i] != ')' and text[i] != ']' and text[i] != ':') {
+                                if (last != '(' and last != '[' and text[i] != ')' and text[i] != ']' and text[i] != ':' and text[i] != ',') {
                                     try buf.append(allocator, ' ');
                                 }
                             }
@@ -7892,7 +7903,9 @@ pub const RuleIR = struct {
                             (std.ascii.eqlIgnoreCase(ident, "url") or std.ascii.eqlIgnoreCase(ident, "type"));
                         if (is_special) {
                             if (std.ascii.eqlIgnoreCase(ident, "url")) {
-                                try out.appendSlice(allocator, "url");
+                                // The resolver has written an unquoted
+                                // URL's name; a call keeps its own.
+                                try out.appendSlice(allocator, ident);
                             } else {
                                 try out.appendSlice(allocator, "type");
                             }
@@ -8182,8 +8195,12 @@ pub const RuleIR = struct {
                     }
 
                     // An unquoted URL is raw text: its colon is no feature's.
+                    // It is written `url(` with no space inside.
                     if (css_utils.unquotedUrlClose(text, i)) |close| {
-                        try out.appendSlice(allocator, text[i .. close + 1]);
+                        const written = try css_utils.unquotedUrlText(allocator, text[i + 1 .. close]);
+                        defer allocator.free(written);
+                        out.items.len -|= 3;
+                        try out.appendSlice(allocator, written);
                         i = close + 1;
                         pending_ws = false;
                         continue;
@@ -13421,7 +13438,9 @@ test "rule_ir writer normalizes declaration value whitespace and special functio
 
     try std.testing.expectEqualStrings(
         ".a {\n" ++
-            "  b: url(c);\n" ++
+            // A URL's name is the resolver's to write: `URL("x")` is a
+            // plain call, which keeps its name.
+            "  b: URL(c);\n" ++
             "  c: type(0);\n" ++
             "  d: fn(x, y);\n" ++
             "  e: fn(x/y);\n" ++

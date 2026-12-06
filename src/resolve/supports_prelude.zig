@@ -143,14 +143,13 @@ pub fn canonicalizeKeywords(allocator: std.mem.Allocator, text: []const u8) Erro
                 if (unquotedUrlEnd(text, i, end)) |close| {
                     // The URL is written with a lower-case name and no
                     // space inside its parentheses.
-                    const inner = trimUrlContents(text[end + 1 .. close]);
+                    const written = css_utils.unquotedUrlText(allocator, text[end + 1 .. close]) catch return error.OutOfMemory;
+                    defer allocator.free(written);
                     const in_value = if (depth == 0) top_is_value else (depth <= values.len and values[depth - 1]);
-                    if (in_value and (!std.mem.eql(u8, word, "url") or inner.len != close - end - 1)) {
+                    if (in_value and !std.mem.eql(u8, written, text[i .. close + 1])) {
                         changed = true;
                         out.appendSlice(allocator, text[copied..i]) catch return error.OutOfMemory;
-                        out.appendSlice(allocator, "url(") catch return error.OutOfMemory;
-                        out.appendSlice(allocator, inner) catch return error.OutOfMemory;
-                        out.append(allocator, ')') catch return error.OutOfMemory;
+                        out.appendSlice(allocator, written) catch return error.OutOfMemory;
                         copied = close + 1;
                     }
                     i = close;
@@ -220,59 +219,7 @@ fn unquotedUrlEnd(text: []const u8, start: usize, name_end: usize) ?usize {
     return null;
 }
 
-/// The index of the `}` that closes the interpolation whose expression
-/// starts at `from`, past the strings, comments, and interpolations in it.
-fn interpolationEnd(text: []const u8, from: usize, nesting: usize) ?usize {
-    if (nesting >= 64) return null;
-    var in_string: u8 = 0;
-    var braces: usize = 1;
-    var i = from;
-    while (i < text.len) : (i += 1) {
-        const c = text[i];
-        if (c == '\\') {
-            i += 1;
-            continue;
-        }
-        if (c == '#' and i + 1 < text.len and text[i + 1] == '{') {
-            i = interpolationEnd(text, i + 2, nesting + 1) orelse return null;
-            continue;
-        }
-        if (in_string != 0) {
-            if (c == in_string) in_string = 0;
-            continue;
-        }
-        switch (c) {
-            '"', '\'' => in_string = c,
-            '/' => if (i + 1 < text.len and text[i + 1] == '*') {
-                const close = std.mem.indexOfPos(u8, text, i + 2, "*/") orelse return null;
-                i = close + 1;
-            } else if (i + 1 < text.len and text[i + 1] == '/') {
-                i = std.mem.indexOfScalarPos(u8, text, i + 2, '\n') orelse return null;
-            },
-            '{' => braces += 1,
-            '}' => {
-                braces -= 1;
-                if (braces == 0) return i;
-            },
-            else => {},
-        }
-    }
-    return null;
-}
-
-/// The contents of an unquoted URL without the whitespace around them; a
-/// space that a backslash escapes is part of the URL.
-fn trimUrlContents(contents: []const u8) []const u8 {
-    const start_trimmed = std.mem.trimStart(u8, contents, " \t\r\n\x0c");
-    var end = start_trimmed.len;
-    while (end > 0 and std.ascii.isWhitespace(start_trimmed[end - 1])) {
-        var backslashes: usize = 0;
-        while (backslashes < end - 1 and start_trimmed[end - 2 - backslashes] == '\\') backslashes += 1;
-        if (backslashes % 2 == 1) break;
-        end -= 1;
-    }
-    return start_trimmed[0..end];
-}
+const interpolationEnd = css_utils.interpolationEnd;
 
 /// Whether `text` starts, past whitespace and comments, with the `--` of a
 /// custom property's name.

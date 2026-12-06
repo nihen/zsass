@@ -479,6 +479,21 @@ fn emitImportAtRuleCssOnly(
         url_emit_text = adjusted;
     }
 
+    // An unquoted `url(...)` is written with no whitespace inside its
+    // parentheses and with canonical escapes.
+    if (std.mem.startsWith(u8, url_emit_text, "url(") and std.mem.endsWith(u8, url_emit_text, ")")) {
+        const contents = url_emit_text[4 .. url_emit_text.len - 1];
+        const trimmed = css_utils.trimUnquotedUrlContents(contents);
+        const is_string = trimmed.len > 0 and (trimmed[0] == '"' or trimmed[0] == '\'');
+        const adjusted = if (is_string)
+            try ctx.a.print("url({s})", .{trimmed})
+        else
+            try css_utils.unquotedUrlText(ctx.a, contents);
+        if (url_emit_storage) |owned| ctx.a.free(owned);
+        url_emit_storage = @constCast(adjusted);
+        url_emit_text = adjusted;
+    }
+
     if (has_conds) {
         cond_source_storage = try astTextNodeRawAlloc(ctx.a, ctx.ast, ctx.pool, cond_node.?);
         const cond_source = cond_source_storage.?;
@@ -501,23 +516,30 @@ fn emitImportAtRuleCssOnly(
         try validateImportConditionText(cond_normalized);
     }
     const import_name_id = try ctx.pool.intern("import");
+    // A quoted URL is a plain string, written as it is: `#{` in it is no
+    // interpolation.
+    const url_is_string = url_raw.len > 0 and (url_raw[0] == '"' or url_raw[0] == '\'');
     const prelude_expr = if (has_conds) blk: {
         var parts: std.ArrayListUnmanaged(ExprIndex) = .empty;
         defer parts.deinit(ctx.a);
         const saved = ctx.allow_unknown_var_literal;
         ctx.allow_unknown_var_literal = false;
         defer ctx.allow_unknown_var_literal = saved;
-        try parts.append(ctx.a, try deps.resolveInterpolatedTextExpr(ctx, url_emit_text, span, true));
+        if (url_is_string) {
+            try deps.appendLiteralExprPart(ctx, &parts, url_emit_text, span);
+        } else {
+            try parts.append(ctx.a, try deps.resolveInterpolatedTextExpr(ctx, url_emit_text, span, true));
+        }
         try deps.appendLiteralExprPart(ctx, &parts, " ", span);
         try parts.append(ctx.a, try resolveImportConditionExpr(ctx, cond_normalized, span, deps));
         break :blk try deps.finishConcatExprParts(ctx, parts.items, span);
-    } else if (std.mem.indexOf(u8, url_raw, "#{") != null or
-        std.mem.indexOfScalar(u8, url_raw, '$') != null)
+    } else if (!url_is_string and (std.mem.indexOf(u8, url_raw, "#{") != null or
+        std.mem.indexOfScalar(u8, url_raw, '$') != null))
     blk: {
         const saved = ctx.allow_unknown_var_literal;
         ctx.allow_unknown_var_literal = false;
         defer ctx.allow_unknown_var_literal = saved;
-        break :blk try deps.resolveInterpolatedTextExpr(ctx, url_raw, span, true);
+        break :blk try deps.resolveInterpolatedTextExpr(ctx, url_emit_text, span, true);
     } else blk: {
         const prelude_id = try ctx.pool.intern(url_emit_text);
         break :blk try deps.appendExpr(ctx.prog, ctx.a, .{
