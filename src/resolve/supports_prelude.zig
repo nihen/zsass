@@ -143,7 +143,7 @@ pub fn canonicalizeKeywords(allocator: std.mem.Allocator, text: []const u8) Erro
                 if (unquotedUrlEnd(text, i, end)) |close| {
                     // The URL is written with a lower-case name and no
                     // space inside its parentheses.
-                    const inner = trimUrlContents(text[end + 1 .. close]);
+                    const inner = css_utils.trimUnquotedUrlContents(text[end + 1 .. close]);
                     const in_value = if (depth == 0) top_is_value else (depth <= values.len and values[depth - 1]);
                     if (in_value and (!std.mem.eql(u8, word, "url") or inner.len != close - end - 1)) {
                         changed = true;
@@ -258,20 +258,6 @@ fn interpolationEnd(text: []const u8, from: usize, nesting: usize) ?usize {
         }
     }
     return null;
-}
-
-/// The contents of an unquoted URL without the whitespace around them; a
-/// space that a backslash escapes is part of the URL.
-fn trimUrlContents(contents: []const u8) []const u8 {
-    const start_trimmed = std.mem.trimStart(u8, contents, " \t\r\n\x0c");
-    var end = start_trimmed.len;
-    while (end > 0 and std.ascii.isWhitespace(start_trimmed[end - 1])) {
-        var backslashes: usize = 0;
-        while (backslashes < end - 1 and start_trimmed[end - 2 - backslashes] == '\\') backslashes += 1;
-        if (backslashes % 2 == 1) break;
-        end -= 1;
-    }
-    return start_trimmed[0..end];
 }
 
 /// Whether `text` starts, past whitespace and comments, with the `--` of a

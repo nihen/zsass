@@ -35,7 +35,10 @@ pub fn stripSupportsComments(allocator: std.mem.Allocator, text: []const u8) ![]
                     buf.items[buf.items.len - 1] == '-' or
                     buf.items[buf.items.len - 1] == '_');
             if (is_func) {
-                cur_ctx = .preserve_newline;
+                // A function in a declaration's value is evaluated: its
+                // comments go as the value's do. A function that is a
+                // condition keeps its text.
+                cur_ctx = if (cur_ctx == .normal and ctx_depth > 1) .normal else .preserve_newline;
             } else {
                 cur_ctx = .normal;
                 // Look ahead to determine if anything condition (no colon) or custom prop
@@ -203,7 +206,7 @@ pub fn stripSupportsComments(allocator: std.mem.Allocator, text: []const u8) ![]
                 while (i < text.len and (text[i] == ' ' or text[i] == '\t' or text[i] == '\n' or text[i] == '\r')) i += 1;
                 if (i < text.len and buf.items.len > 0) {
                     const last = buf.items[buf.items.len - 1];
-                    if (last != '(' and last != '[' and text[i] != ')' and text[i] != ']' and text[i] != ':') {
+                    if (last != '(' and last != '[' and text[i] != ')' and text[i] != ']' and text[i] != ':' and text[i] != ',') {
                         try buf.append(allocator, ' ');
                     }
                 }
@@ -260,7 +263,7 @@ pub fn stripSupportsComments(allocator: std.mem.Allocator, text: []const u8) ![]
                 while (i < text.len and (text[i] == ' ' or text[i] == '\t')) i += 1;
                 if (i < text.len and buf.items.len > 0) {
                     const last = buf.items[buf.items.len - 1];
-                    if (last != '(' and last != '[' and text[i] != ')' and text[i] != ']' and text[i] != ':') {
+                    if (last != '(' and last != '[' and text[i] != ')' and text[i] != ']' and text[i] != ':' and text[i] != ',') {
                         try buf.append(allocator, ' ');
                     }
                 }

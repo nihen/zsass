@@ -1808,6 +1808,60 @@ pub fn endsWithHexEscape(text: []const u8) bool {
 /// Whether the last character of `text` is whitespace that belongs to an
 /// escape: the character a backslash escapes, or the one that ends a hex
 /// escape. Such whitespace is part of a name, not a separator.
+/// The contents of an unquoted URL without the whitespace around them; a
+/// space that a backslash escapes is part of the URL.
+pub fn trimUnquotedUrlContents(contents: []const u8) []const u8 {
+    const trimmed = std.mem.trimStart(u8, contents, " \t\r\n\x0c");
+    var end = trimmed.len;
+    while (end > 0 and std.ascii.isWhitespace(trimmed[end - 1])) {
+        var backslashes: usize = 0;
+        while (backslashes < end - 1 and trimmed[end - 2 - backslashes] == '\\') backslashes += 1;
+        if (backslashes % 2 == 1) break;
+        end -= 1;
+    }
+    return trimmed[0..end];
+}
+
+/// `text` with each unquoted URL written as the official CLI writes it:
+/// a lower-case `url` and no whitespace inside the parentheses. Strings
+/// are left alone. Returns `text` itself when nothing changes.
+pub fn canonicalizeUnquotedUrls(alloc: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var copied: usize = 0;
+    var in_string: u8 = 0;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        if (c == '\\') {
+            i += 1;
+            continue;
+        }
+        if (in_string != 0) {
+            if (c == in_string) in_string = 0;
+            continue;
+        }
+        if (c == '"' or c == '\'') {
+            in_string = c;
+            continue;
+        }
+        if (c != '(') continue;
+        const close = unquotedUrlClose(text, i) orelse continue;
+        const inner = trimUnquotedUrlContents(text[i + 1 .. close]);
+        if (!std.mem.eql(u8, text[i - 3 .. i], "url") or inner.len != close - i - 1) {
+            try out.appendSlice(alloc, text[copied .. i - 3]);
+            try out.appendSlice(alloc, "url(");
+            try out.appendSlice(alloc, inner);
+            try out.append(alloc, ')');
+            copied = close + 1;
+        }
+        i = close;
+    }
+    if (copied == 0) return text;
+    try out.appendSlice(alloc, text[copied..]);
+    return out.toOwnedSlice(alloc);
+}
+
 /// The index just past the escape whose backslash is at `backslash`: a
 /// hexadecimal escape takes up to six digits and one whitespace after them.
 pub fn escapeEnd(text: []const u8, backslash: usize) usize {
