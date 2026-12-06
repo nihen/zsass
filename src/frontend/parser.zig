@@ -5771,6 +5771,7 @@ pub const Parser = struct {
                     else
                         try self.parseExpression(ast);
                     self.skipWhitespaceAndComments();
+                    try self.expectBlockAfterHeader();
                     const eb = try self.parseBlockBodyAnchored(ast, cur.span.start);
                     try elseif_conds.append(self.allocator, ec);
                     try elseif_bodies.append(self.allocator, eb.extra);
@@ -5799,6 +5800,7 @@ pub const Parser = struct {
                 else
                     try self.parseExpression(ast);
                 self.skipWhitespaceAndComments();
+                try self.expectBlockAfterHeader();
                 const eb = try self.parseBlockBodyAnchored(ast, cur.span.start);
                 try elseif_conds.append(self.allocator, ec);
                 try elseif_bodies.append(self.allocator, eb.extra);
@@ -5876,6 +5878,7 @@ pub const Parser = struct {
 
         const list_node = try self.parseEachListExpr(ast);
         self.skipWhitespaceAndComments();
+        try self.expectBlockAfterHeader();
         // To allow `.sass` multiline header, set the base line of indented body to
         // Fix `@each` to its own line.
         const body = try self.parseBlockBodyAnchored(ast, at_tok.span.start);
@@ -12261,7 +12264,7 @@ test "parse: indented @each multiline header keeps body" {
         \\  .#{$a}
         \\    d: $a
     ;
-    var result = try parseFullSource(alloc, &pool, src);
+    var result = try parseFullSourceWithSyntax(alloc, &pool, src, true);
     defer result.ast.deinit();
 
     const stmt = rootChild(&result.ast, 0);

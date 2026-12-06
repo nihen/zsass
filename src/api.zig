@@ -3608,6 +3608,40 @@ test "api: the flag of @extend is read as the official CLI reads it" {
     try expectCompileErrorMessage("a {@extend .a !;}\n", "/tmp/in.scss", "Expected \"optional\".");
 }
 
+test "api: what the header of @else if or @each leaves unread is an error" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@if false {} @else if false {} @else {a {b: c}}\n@each $k, $v in (a: b) {x {#{$k}: $v}}\n", "a {\n  b: c;\n}\n\nx {\n  a: b;\n}\n");
+    try expectCompileErrorMessage("@if false {} @else if a ? b {x {y: z}}\n", "/tmp/in.scss", "expected \"{\".");
+    try expectCompileErrorMessage("@if false {} @elseif a ? b {x {y: z}}\n", "/tmp/in.scss", "expected \"{\".");
+    try expectCompileErrorMessage("@each $i in a ? b;\n", "/tmp/in.scss", "expected \"{\".");
+    try expectCompileErrorMessage("@each $i in a b;\n", "/tmp/in.scss", "expected \"{\".");
+    try expectCompileErrorMessage("@if false {} @else if true;\n", "/tmp/in.scss", "expected \"{\".");
+}
+
+test "api: what an interpolation in text leaves unread is an error" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("a {b: foo#{a ? b}}\n", "/tmp/in.scss", "expected \"}\".");
+    try expectCompileErrorMessage("a {b#{c ? d}: e}\n", "/tmp/in.scss", "expected \"}\".");
+    try expectCompileErrorMessage("a {b: foo#{a b:c}bar}\n", "/tmp/in.scss", "expected \"}\".");
+    try expectCompileErrorMessage("a {b: f#{a} g#{b ? c}}\n", "/tmp/in.scss", "expected \"}\".");
+}
+
+test "api: a name=value argument is joined inside a calculation function" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {b: min(foo(a=b)); c: clamp(1px, foo(a=b), 2px); d: foo(a=1 + 2)}\n", "a {\n  b: min(foo(a=b));\n  c: clamp(1px, foo(a=b), 2px);\n  d: foo(a=3);\n}\n");
+}
+
+test "api: an error after a media feature keeps its own message" {
+    // Verified with the official CLI: the second rule reports its variable.
+    const alloc = std.testing.allocator;
+    const source = "@media (a: if(sass(true): 1; else: 3)) {x {y: z}}\na {b: $u}\n";
+    if (compileSourceToCss(alloc, source, "/tmp/in.scss", &.{}, .{})) |css| {
+        alloc.free(css);
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    try std.testing.expect(!std.mem.eql(u8, error_format_mod.currentContextMessage() orelse "", "expected \")\"."));
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

@@ -1625,6 +1625,16 @@ fn markCalcArgText(ctx: *Ctx, raw: []const u8) ResolveError!InternId {
     return try ctx.pool.intern(marked);
 }
 
+/// The `name=` the parser makes of the name in a `name=value` argument: no
+/// identifier of the source ends with `=`.
+fn nodeIsEqualsArgName(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) bool {
+    if (node == .none) return false;
+    const n = ast.getNode(node);
+    if (n.tag != .expr_unquoted_ident) return false;
+    const text = ctx.pool.get(@fromBackingInt(@intCast(n.payload)));
+    return text.len > 1 and text[text.len - 1] == '=';
+}
+
 fn markCalcInterpText(ctx: *Ctx, raw: []const u8) ResolveError!InternId {
     const marked = try ctx.a.print("{s}{s}", .{ calc_interp_marker, raw });
     defer ctx.a.free(marked);
@@ -4561,6 +4571,11 @@ fn resolveExprRecorded(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex, n: 
             const rhs: NodeIndex = @fromBackingInt(@intCast(ast.getExtraU32(off + 1)));
             const op_u = ast.getExtraU32(off + 2);
             const op: AstBinOp = @fromBackingInt(@intCast(@as(u8, @truncate(op_u))));
+            // `name=value` is an argument of a function that is no
+            // calculation: its parts are joined, not added as terms.
+            const saved_calc_arg_mode = ctx.calc_arg_mode;
+            if (op == .add and nodeIsEqualsArgName(ast, ctx, lhs)) ctx.calc_arg_mode = false;
+            defer ctx.calc_arg_mode = saved_calc_arg_mode;
             if (ctx.calc_arg_mode and
                 calcArgMathOpText(op) != null and
                 (calcArgNodeNeedsRuntimeInterpolation(ast, lhs) or calcArgNodeNeedsRuntimeInterpolation(ast, rhs)))
@@ -5931,6 +5946,11 @@ fn parseSubExprAt(ctx: *Ctx, inner: []const u8, outer_span: Span, base: ?u32) Re
     };
     const expr_base = ctx.prog.exprs.items.len;
     const call_base = ctx.prog.builtin_calls.items.len;
+    // The message is for this text alone: what is parsed on the way to its
+    // value has its own.
+    const saved_closer_message = sub_expr_closer_message;
+    sub_expr_closer_message = null;
+    defer sub_expr_closer_message = saved_closer_message;
     const result = try resolveExpr(&sub_ast, &sub_ctx, expr_root);
     if (base) |b| {
         shiftSubExprSpans(ctx, b, expr_base, call_base);
@@ -6078,7 +6098,21 @@ fn appendInterpolationParts(ctx: *Ctx, text: []const u8, span: Span, out: *std.A
             const saved_allow_unknown_var = ctx.allow_unknown_var_literal;
             ctx.allow_unknown_var_literal = false;
             defer ctx.allow_unknown_var_literal = saved_allow_unknown_var;
-            const expr_idx = try parseSubExpr(ctx, text[inner_start..inner_end], span);
+            const expr_idx = expr: {
+                // What the expression leaves unread stands where `}` is to.
+                const saved_closer_message = sub_expr_closer_message;
+                sub_expr_closer_message = "expected \"}\".";
+                defer sub_expr_closer_message = saved_closer_message;
+                // Text the source holds as it is gives its expressions the
+                // places they have there.
+                const source = ctx.ast.source;
+                const base: ?u32 = if (span.start <= source.len and text.len <= source.len - span.start and
+                    std.mem.eql(u8, source[span.start..][0..text.len], text))
+                    span.start + @as(u32, @intCast(inner_start))
+                else
+                    null;
+                break :expr try parseSubExprAt(ctx, text[inner_start..inner_end], span, base);
+            };
             try out.append(ctx.a, expr_idx);
             i = inner_end + 1;
             continue;

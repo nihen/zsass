@@ -45,6 +45,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `expected "}".`), in the header of `@if`, `@while`, `@for`, and `@each`
   (`expected "{".`), after the value of `@debug`, `@warn`, `@error`, and
   `@return` (`expected ";".`), and in a media feature (`expected ")".`).
+  This holds for `@else if` and for an interpolation in text (`foo#{a ? b}`)
+  too, and an error in such an interpolation is reported where the source
+  has it.
+- A `name=value` argument in `min()`, `max()`, `clamp()`, and the like is
+  written as it is (`min(foo(a=b))` was `min(foo(a= + b))`).
 - A variable in `calc()` is to exist: `calc($undefined)` was written as
   text. `CALC()` is evaluated as `calc()` is.
 - An error in a media feature is reported where the source has it.
