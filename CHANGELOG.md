@@ -48,8 +48,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   This holds for `@else if` and for an interpolation in text (`foo#{a ? b}`)
   too, and an error in such an interpolation is reported where the source
   has it.
-- A `name=value` argument in `min()`, `max()`, `clamp()`, and the like is
-  written as it is (`min(foo(a=b))` was `min(foo(a= + b))`).
+- The arguments of a function that is no calculation are ordinary
+  expressions inside a calculation too, and so is the body of a function
+  called there: `calc(foo(a + b))` is `calc(foo(ab))`, `calc(foo(a=b))`
+  keeps its argument, and `1px + 1%` in such a place is an error instead of
+  text.
 - A variable in `calc()` is to exist: `calc($undefined)` was written as
   text. `CALC()` is evaluated as `calc()` is.
 - An error in a media feature is reported where the source has it.

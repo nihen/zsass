@@ -3626,11 +3626,6 @@ test "api: what an interpolation in text leaves unread is an error" {
     try expectCompileErrorMessage("a {b: f#{a} g#{b ? c}}\n", "/tmp/in.scss", "expected \"}\".");
 }
 
-test "api: a name=value argument is joined inside a calculation function" {
-    // Verified with the official CLI.
-    try expectCompilesTo("a {b: min(foo(a=b)); c: clamp(1px, foo(a=b), 2px); d: foo(a=1 + 2)}\n", "a {\n  b: min(foo(a=b));\n  c: clamp(1px, foo(a=b), 2px);\n  d: foo(a=3);\n}\n");
-}
-
 test "api: an error after a media feature keeps its own message" {
     // Verified with the official CLI: the second rule reports its variable.
     const alloc = std.testing.allocator;
@@ -3640,6 +3635,17 @@ test "api: an error after a media feature keeps its own message" {
         return error.TestUnexpectedResult;
     } else |_| {}
     try std.testing.expect(!std.mem.eql(u8, error_format_mod.currentContextMessage() orelse "", "expected \")\"."));
+}
+
+test "api: the arguments of an ordinary function inside a calculation are ordinary expressions" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {b: calc(foo(a=b)); c: CALC(foo(a=b)); d: calc(1px + foo(a=b, c=d)); e: calc(foo(bar(a=b)))}\n", "a {\n  b: calc(foo(a=b));\n  c: calc(foo(a=b));\n  d: calc(1px + foo(a=b, c=d));\n  e: calc(foo(bar(a=b)));\n}\n");
+    try expectCompilesTo("a {b: calc(foo(a + b)); c: calc(foo(a - b)); d: min(1px, foo(a + b)); e: calc(foo(\"x\" + y)); f: calc(1px + foo(2 * 3))}\n", "a {\n  b: calc(foo(ab));\n  c: calc(foo(a-b));\n  d: min(1px, foo(ab));\n  e: calc(foo(\"xy\"));\n  f: calc(1px + foo(6));\n}\n");
+    try expectCompilesTo("@function f() {@return a + b}\na {c: calc(f()); d: calc(1px + f())}\n", "a {\n  c: calc(ab);\n  d: calc(1px + ab);\n}\n");
+    try expectCompilesTo("a {b: calc(1px + 1%); c: calc(1px + (2% + 3px)); d: min(1px + 1%, 2px); e: calc(var(--x) + 1px)}\n", "a {\n  b: calc(1px + 1%);\n  c: calc(1px + 2% + 3px);\n  d: min(1px + 1%, 2px);\n  e: calc(var(--x) + 1px);\n}\n");
+    try expectCompileErrorMessage("@function f() {@return 1px + 1%}\na {c: calc(f())}\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+    try expectCompileErrorMessage("a {b: calc(foo(1px + 1%))}\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+    try expectCompileErrorMessage("a {b: calc(1px + foo(100% - 10px))}\n", "/tmp/in.scss", "100% and 10px have incompatible units.");
 }
 
 test "api: a function condition whose `//` hides its parenthesis is an error" {

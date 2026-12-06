@@ -2749,22 +2749,31 @@ pub const VM = struct {
             self.stackContainsCssMathCallable();
     }
 
+    /// Whether the call an operand on the stack is an argument of is a
+    /// calculation. The arguments of another function are ordinary
+    /// expressions even inside a calculation, and so is the body of a
+    /// function called there: only the call nearest to the operand, in the
+    /// frame that runs, counts.
     fn stackContainsCssMathCallable(self: *VM) bool {
-        for (self.stack.items) |value| {
+        const base: usize = if (self.frame_stack.items.len == 0)
+            0
+        else
+            @min(self.frame_stack.items[self.frame_stack.items.len - 1].save_sp, self.stack.items.len);
+        var i = self.stack.items.len;
+        while (i > base) {
+            i -= 1;
+            const value = self.stack.items[i];
             if (value.kind() != .callable or !value.callableIsCss(&self.callable_payload_pool)) continue;
             const name_id = value.callableNameIntern(&self.callable_payload_pool);
             if (name_id == .none) continue;
             const name = self.intern_pool.get(name_id);
-            if (identifierEq(name, "calc") or
+            return identifierEq(name, "calc") or
                 identifierEq(name, "calc-size") or
                 identifierEq(name, "min") or
                 identifierEq(name, "max") or
                 identifierEq(name, "clamp") or
                 identifierEq(name, "round") or
-                identifierEq(name, "hypot"))
-            {
-                return true;
-            }
+                identifierEq(name, "hypot");
         }
         return false;
     }

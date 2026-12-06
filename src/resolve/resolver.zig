@@ -1625,16 +1625,6 @@ fn markCalcArgText(ctx: *Ctx, raw: []const u8) ResolveError!InternId {
     return try ctx.pool.intern(marked);
 }
 
-/// The `name=` the parser makes of the name in a `name=value` argument: no
-/// identifier of the source ends with `=`.
-fn nodeIsEqualsArgName(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) bool {
-    if (node == .none) return false;
-    const n = ast.getNode(node);
-    if (n.tag != .expr_unquoted_ident) return false;
-    const text = ctx.pool.get(@fromBackingInt(@intCast(n.payload)));
-    return text.len > 1 and text[text.len - 1] == '=';
-}
-
 fn markCalcInterpText(ctx: *Ctx, raw: []const u8) ResolveError!InternId {
     const marked = try ctx.a.print("{s}{s}", .{ calc_interp_marker, raw });
     defer ctx.a.free(marked);
@@ -4087,7 +4077,7 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         if (arg_node.tag == .expr_splat) {
             const inner: NodeIndex = @fromBackingInt(@intCast(arg_node.payload));
             const saved_calc_arg_mode = ctx.calc_arg_mode;
-            const inherit_calc_arg_mode = saved_calc_arg_mode and ns_id == .none and !has_custom_function_binding;
+            const inherit_calc_arg_mode = saved_calc_arg_mode and args_in_calculation;
             ctx.calc_arg_mode = inherit_calc_arg_mode or calc_arg_mode;
             defer ctx.calc_arg_mode = saved_calc_arg_mode;
             const saved_in_calculation = ctx.in_calculation_args;
@@ -4123,7 +4113,7 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
             continue;
         }
         const saved_calc_arg_mode = ctx.calc_arg_mode;
-        const inherit_calc_arg_mode = saved_calc_arg_mode and ns_id == .none and !has_custom_function_binding;
+        const inherit_calc_arg_mode = saved_calc_arg_mode and args_in_calculation;
         ctx.calc_arg_mode = inherit_calc_arg_mode or calc_arg_mode;
         defer ctx.calc_arg_mode = saved_calc_arg_mode;
         const saved_in_calculation = ctx.in_calculation_args;
@@ -4571,11 +4561,6 @@ fn resolveExprRecorded(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex, n: 
             const rhs: NodeIndex = @fromBackingInt(@intCast(ast.getExtraU32(off + 1)));
             const op_u = ast.getExtraU32(off + 2);
             const op: AstBinOp = @fromBackingInt(@intCast(@as(u8, @truncate(op_u))));
-            // `name=value` is an argument of a function that is no
-            // calculation: its parts are joined, not added as terms.
-            const saved_calc_arg_mode = ctx.calc_arg_mode;
-            if (op == .add and nodeIsEqualsArgName(ast, ctx, lhs)) ctx.calc_arg_mode = false;
-            defer ctx.calc_arg_mode = saved_calc_arg_mode;
             if (ctx.calc_arg_mode and
                 calcArgMathOpText(op) != null and
                 (calcArgNodeNeedsRuntimeInterpolation(ast, lhs) or calcArgNodeNeedsRuntimeInterpolation(ast, rhs)))
