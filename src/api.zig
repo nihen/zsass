@@ -3037,6 +3037,17 @@ test "api: a function that is a condition in a group keeps its comments" {
     try expectCompilesTo("a {x: url(#{\"} \"}1+2)}\n", "a {\n  x: url(} 1+2);\n}\n");
 }
 
+test "api: a URL in an @supports declaration is raw text next to keywords and comments" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@supports not(url(//x): c) {@c}\n", "@supports not (url(//x): c) {\n  @c;\n}\n");
+    try expectCompilesTo("a {b: url(@supports) url(//x)}\n", "a {\n  b: url(@supports) url(//x);\n}\n");
+    try expectCompilesTo("@supports (/**/foo(url(//x)): c) {@c}\n", "@supports (foo(url(//x)): c) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (url(//x)/**/: c) {@c}\n", "@supports (url(//x): c) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (foo(a/*;*/b url(//x)): c) {@c}\n", "@supports (foo(a b url(//x)): c) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: b)AND(url(//x): c) {@c}\n", "@supports (a: b) and (url(//x): c) {\n  @c;\n}\n");
+    try expectCompileErrorMessage("@supports not(url(//x)) {@c}\n", "/tmp/in.scss", "expected \")\".");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

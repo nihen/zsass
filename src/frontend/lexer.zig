@@ -286,8 +286,10 @@ pub const Lexer = struct {
                     const last = self.supports_in_value.len - 1;
                     const outer = @min(self.supports_paren_depth, last);
                     const in_value = self.supports_in_value[outer];
-                    const of_function = self.pos > 0 and (isIdentChar(self.source[self.pos - 1]) or self.source[self.pos - 1] == '-');
                     const in_group = self.supports_paren_depth == 0 or self.supports_is_group[outer];
+                    // `not(`, `and(`, and `or(` open a group between conditions.
+                    const of_function = self.pos > 0 and (isIdentChar(self.source[self.pos - 1]) or self.source[self.pos - 1] == '-') and
+                        !(in_group and !in_value and endsWithSupportsKeyword(self.source[0..self.pos]));
                     self.supports_paren_depth += 1;
                     const inner = @min(self.supports_paren_depth, last);
                     self.supports_is_group[inner] = in_group and !in_value and !of_function;
@@ -482,7 +484,8 @@ pub const Lexer = struct {
                     defer self.allocator.free(name);
                     break :blk lookupAtKeyword(name);
                 } else lookupAtKeyword(raw_name);
-                if (self.interp_depth == 0) {
+                // In the text of a URL `@supports` is no rule.
+                if (self.interp_depth == 0 and self.url_paren_depth == 0) {
                     self.in_supports_condition = std.ascii.eqlIgnoreCase(raw_name, "supports");
                     self.supports_paren_depth = 0;
                     self.supports_in_value[0] = false;
@@ -996,8 +999,7 @@ const ParenFunctionKind = enum { none, url, css_special };
 /// the start of a declaration whose name is a function, as in
 /// `(foo(a): b)`.
 fn startsWithFunctionAndColon(source: []const u8, from: usize) bool {
-    var i = from;
-    while (i < source.len and std.ascii.isWhitespace(source[i])) i += 1;
+    var i = skipSpaceAndBlockComments(source, from);
     const name_start = i;
     while (i < source.len and (isIdentChar(source[i]) or source[i] == '-')) i += 1;
     if (i == name_start or i >= source.len or source[i] != '(') return false;
@@ -1011,6 +1013,9 @@ fn startsWithFunctionAndColon(source: []const u8, from: usize) bool {
             if (c == in_string) in_string = 0;
         } else switch (c) {
             '"', '\'' => in_string = c,
+            '/' => if (i + 1 < source.len and source[i + 1] == '*') {
+                if (std.mem.findPos(u8, source, i + 2, "*/")) |close| i = close + 1;
+            },
             '(' => depth += 1,
             ')' => {
                 depth -= 1;
@@ -1020,9 +1025,28 @@ fn startsWithFunctionAndColon(source: []const u8, from: usize) bool {
             else => {},
         }
     }
-    i += 1;
-    while (i < source.len and std.ascii.isWhitespace(source[i])) i += 1;
+    i = skipSpaceAndBlockComments(source, i + 1);
     return i < source.len and source[i] == ':';
+}
+
+fn skipSpaceAndBlockComments(source: []const u8, from: usize) usize {
+    var i = @min(from, source.len);
+    while (i < source.len) {
+        if (std.ascii.isWhitespace(source[i])) {
+            i += 1;
+        } else if (std.mem.startsWith(u8, source[i..], "/*")) {
+            i = (std.mem.findPos(u8, source, i + 2, "*/") orelse return i) + 2;
+        } else break;
+    }
+    return i;
+}
+
+/// Whether `text` ends with the word `not`, `and`, or `or`, in any case.
+fn endsWithSupportsKeyword(text: []const u8) bool {
+    var start = text.len;
+    while (start > 0 and (isIdentChar(text[start - 1]) or text[start - 1] == '-')) start -= 1;
+    const word = text[start..];
+    return std.ascii.eqlIgnoreCase(word, "not") or std.ascii.eqlIgnoreCase(word, "and") or std.ascii.eqlIgnoreCase(word, "or");
 }
 
 /// Whether the text that follows a `(`, starting with `from`, holds a word
