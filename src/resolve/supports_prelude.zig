@@ -30,6 +30,10 @@ pub fn canonicalizeKeywords(allocator: std.mem.Allocator, text: []const u8) Erro
     // Per open parenthesis: whether it holds a condition (a group whose
     // declaration has not reached its `:`).
     var conditions: [64]bool = undefined;
+    // Per open parenthesis: whether it is in the value of a declaration
+    // whose property is no custom property, and whether it starts with `--`.
+    var values: [64]bool = undefined;
+    var custom: [64]bool = undefined;
     var depth: usize = 0;
     var copied: usize = 0;
     var changed = false;
@@ -37,6 +41,7 @@ pub fn canonicalizeKeywords(allocator: std.mem.Allocator, text: []const u8) Erro
     var interp_depth: usize = 0;
     var prev: Prev = .start;
     var top_is_condition = true;
+    var top_is_value = false;
     var i: usize = 0;
     while (i < text.len) : (i += 1) {
         const c = text[i];
@@ -97,7 +102,11 @@ pub fn canonicalizeKeywords(allocator: std.mem.Allocator, text: []const u8) Erro
             '(' => {
                 // A keyword written against its group is no function name.
                 const is_function = prev != .keyword and i > 0 and isNameByte(text[i - 1]);
-                if (depth < conditions.len) conditions[depth] = in_condition and !is_function;
+                if (depth < conditions.len) {
+                    conditions[depth] = in_condition and !is_function;
+                    values[depth] = depth > 0 and values[depth - 1];
+                    custom[depth] = startsCustomProperty(text[i + 1 ..]);
+                }
                 depth += 1;
                 prev = if (in_condition and !is_function) .open else .other;
             },
@@ -107,8 +116,12 @@ pub fn canonicalizeKeywords(allocator: std.mem.Allocator, text: []const u8) Erro
             },
             ':' => {
                 if (depth == 0) {
+                    if (top_is_condition and !startsCustomProperty(text)) top_is_value = true;
                     top_is_condition = false;
-                } else if (depth <= conditions.len) conditions[depth - 1] = false;
+                } else if (depth <= conditions.len) {
+                    if (conditions[depth - 1] and !custom[depth - 1]) values[depth - 1] = true;
+                    conditions[depth - 1] = false;
+                }
                 prev = .other;
             },
             else => {
@@ -128,6 +141,18 @@ pub fn canonicalizeKeywords(allocator: std.mem.Allocator, text: []const u8) Erro
                     !std.ascii.eqlIgnoreCase(word, "not")) conditions[depth - 1] = false;
                 // An unquoted URL is raw text that may hold `//`.
                 if (unquotedUrlEnd(text, i, end)) |close| {
+                    // The URL is written with a lower-case name and no
+                    // space inside its parentheses.
+                    const inner = trimUrlContents(text[end + 1 .. close]);
+                    const in_value = if (depth == 0) top_is_value else (depth <= values.len and values[depth - 1]);
+                    if (in_value and (!std.mem.eql(u8, word, "url") or inner.len != close - end - 1)) {
+                        changed = true;
+                        out.appendSlice(allocator, text[copied..i]) catch return error.OutOfMemory;
+                        out.appendSlice(allocator, "url(") catch return error.OutOfMemory;
+                        out.appendSlice(allocator, inner) catch return error.OutOfMemory;
+                        out.append(allocator, ')') catch return error.OutOfMemory;
+                        copied = close + 1;
+                    }
                     i = close;
                     prev = .close;
                     continue;
@@ -178,13 +203,17 @@ fn unquotedUrlEnd(text: []const u8, start: usize, name_end: usize) ?usize {
     if (i < text.len and (text[i] == '"' or text[i] == '\'')) return null;
     while (i < text.len) : (i += 1) {
         switch (text[i]) {
-            '\\' => i += 1,
+            '\\' => i = css_utils.escapeEnd(text, i) - 1,
             '#' => if (i + 1 < text.len and text[i + 1] == '{') {
                 i = interpolationEnd(text, i + 2, 0) orelse return null;
             },
             ')' => return i,
             // These are in no unquoted URL: the name is a plain function's.
-            '(', '"', '\'' => return null,
+            '(', '"', '\'', '$' => return null,
+            ' ', '\t', '\r', '\n', '\x0c' => {
+                while (i < text.len and std.ascii.isWhitespace(text[i])) i += 1;
+                return if (i < text.len and text[i] == ')') i else null;
+            },
             else => {},
         }
     }
@@ -229,6 +258,34 @@ fn interpolationEnd(text: []const u8, from: usize, nesting: usize) ?usize {
         }
     }
     return null;
+}
+
+/// The contents of an unquoted URL without the whitespace around them; a
+/// space that a backslash escapes is part of the URL.
+fn trimUrlContents(contents: []const u8) []const u8 {
+    const start_trimmed = std.mem.trimStart(u8, contents, " \t\r\n\x0c");
+    var end = start_trimmed.len;
+    while (end > 0 and std.ascii.isWhitespace(start_trimmed[end - 1])) {
+        var backslashes: usize = 0;
+        while (backslashes < end - 1 and start_trimmed[end - 2 - backslashes] == '\\') backslashes += 1;
+        if (backslashes % 2 == 1) break;
+        end -= 1;
+    }
+    return start_trimmed[0..end];
+}
+
+/// Whether `text` starts, past whitespace and comments, with the `--` of a
+/// custom property's name.
+fn startsCustomProperty(text: []const u8) bool {
+    var i: usize = 0;
+    while (i < text.len) {
+        if (std.ascii.isWhitespace(text[i])) {
+            i += 1;
+        } else if (std.mem.startsWith(u8, text[i..], "/*")) {
+            i = (std.mem.indexOfPos(u8, text, i + 2, "*/") orelse return false) + 2;
+        } else break;
+    }
+    return std.mem.startsWith(u8, text[i..], "--");
 }
 
 /// Whether whitespace or a comment ends just before `pos`.
