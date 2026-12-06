@@ -95,6 +95,8 @@ pub const Parser = struct {
     /// body. Mirrors the legacy parser.zig flag: used by future sub-commits
     /// to treat `result: {}` as a declaration rather than a propset.
     in_css_custom_function: bool = false,
+    /// Inside the body of a `@function`, where `@return` belongs.
+    in_function_body: bool = false,
 
     /// Queue of extra statement nodes produced while parsing one logical
     /// statement.  Currently used by `parseImportRule` to emit additional
@@ -335,16 +337,45 @@ pub const Parser = struct {
             if (syntax_hint) |hint| {
                 if (error_format.currentContextMessage() == null) {
                     error_format.setContextMessage(hint.message);
-                    error_format.recordErrorSpanIfUnset(hint.start, hint.end, 0);
+                    const at = if (std.ascii.startsWithIgnoreCase(hint.message, "expected "))
+                        self.pointBeforeLineBreak(hint.start)
+                    else
+                        hint.start;
+                    if (at != hint.start) {
+                        error_format.recordErrorSpanIfUnset(at, at, 0);
+                    } else {
+                        error_format.recordErrorSpanIfUnset(hint.start, hint.end, 0);
+                    }
                 }
             } else if (weak_syntax_hint) |message| {
                 error_format.setFallbackMessage(message);
             }
             const span = self.currentTokenSpan();
-            error_format.recordErrorSpanIfUnset(span.start, span.end, 0);
+            const expected_message = if (error_format.currentContextMessage()) |m| std.ascii.startsWithIgnoreCase(m, "expected ") else false;
+            const at = if (expected_message) self.pointBeforeLineBreak(span.start) else span.start;
+            if (at != span.start) {
+                error_format.recordErrorSpanIfUnset(at, at, 0);
+            } else {
+                error_format.recordErrorSpanIfUnset(span.start, span.end, 0);
+            }
             error_format.recordErrorTag(err);
             return err;
         };
+    }
+
+    /// What was expected is missed where the line that came before ends,
+    /// when only whitespace lies between there and `pos`.
+    fn pointBeforeLineBreak(self: *const Parser, pos: u32) u32 {
+        var i: usize = @min(pos, self.source.len);
+        var line_break: ?usize = null;
+        while (i > 0) {
+            const c = self.source[i - 1];
+            if (c == '\n' or c == '\r' or c == 0x0c) {
+                line_break = i - 1;
+            } else if (c != ' ' and c != '\t') break;
+            i -= 1;
+        }
+        return if (line_break) |b| @intCast(b) else pos;
     }
 
     fn parseUnrecorded(self: *Parser) ParseError!Ast {
@@ -416,7 +447,11 @@ pub const Parser = struct {
             // A block's own `}` is consumed by its body loop.
             .rbrace => self.failExpectingHard("unmatched \"}\"."),
             .dollar_ident => self.parseVariableDeclStmt(ast),
-            .at_return => self.parseSimpleAtRuleValue(ast, .stmt_return),
+            .at_return => if (self.in_function_body or self.in_css_custom_function)
+                self.parseSimpleAtRuleValue(ast, .stmt_return)
+            else
+                // Outside a function it is refused before its value is read.
+                self.failExpectingHard("This at-rule is not allowed here."),
             .at_debug => self.parseSimpleAtRuleValue(ast, .stmt_debug),
             .at_warn => self.parseSimpleAtRuleValue(ast, .stmt_warn),
             .at_error => self.parseSimpleAtRuleValue(ast, .stmt_error),
@@ -1412,28 +1447,6 @@ pub const Parser = struct {
             self.skipInlineWhitespaceAndComments()
         else
             self.skipWhitespaceAndComments();
-        if (!self.isAtEnd() and self.current().tag == .plus) {
-            const saved = self.pos;
-            self.advance();
-            if (self.is_indented_syntax)
-                self.skipInlineWhitespaceAndComments()
-            else
-                self.skipWhitespaceAndComments();
-            if (!self.isAtEnd() and self.current().tag == .bang) {
-                self.advance();
-                self.skipWhitespaceAndComments();
-                if (!self.isAtEnd() and self.current().tag == .ident and
-                    std.ascii.eqlIgnoreCase(self.current().slice(self.source), "important"))
-                {
-                    is_important = true;
-                    self.advance();
-                } else {
-                    self.pos = saved;
-                }
-            } else {
-                self.pos = saved;
-            }
-        }
         if (!self.isAtEnd() and self.current().tag == .bang) {
             if (self.is_indented_syntax and
                 self.lineStartAtByte(self.current().span.start) != value_line_start)
@@ -1542,7 +1555,11 @@ pub const Parser = struct {
     /// `var(--x, fallback)`, or `progid:DXImageTransform.Microsoft...`
     /// without collapsing them into an identifier placeholder.
     fn parseDeclarationValueExprOrRaw(self: *Parser, ast: *Ast) ParseError!NodeIndex {
-        if (self.isAtEnd()) return error.UnexpectedEof;
+        if (self.isAtEnd()) {
+            const end = self.currentTokenSpan().start;
+            noteSyntaxHint("Expected expression.", end, end);
+            return error.UnexpectedEof;
+        }
         const saved_pos = self.pos;
         const value_start_byte: u32 = self.current().span.start;
 
@@ -1589,7 +1606,7 @@ pub const Parser = struct {
                     // a bang here, treat it as a flag only when the
                     // chain reaches a terminator.
                     ok = bangFollowedByTerminator(self);
-                    if (!ok or !self.in_variable_value) try self.rejectBangInValue();
+                    try self.rejectBangInValue(true);
                 } else if (t == .colon and self.is_indented_syntax and
                     self.lineStartAtByte(self.current().span.start) > self.lineStartAtByte(value_start_byte))
                 {
@@ -1601,6 +1618,25 @@ pub const Parser = struct {
                 self.pos = save_pos;
                 return node;
             }
+            // A value ends where no expression goes on; what is left is
+            // no part of the declaration.
+            if (!self.is_plain_css and !self.in_css_custom_function and !self.isAtEnd()) {
+                const stop = self.current();
+                const stop_text = stop.slice(self.source);
+                if (stop.tag == .comma) {
+                    // A comma is followed by a value, or ends the list.
+                    noteSyntaxHint("Expected expression.", stop.span.start, stop.span.start);
+                } else if (stop.tag == .equal) {
+                    noteSyntaxHint("expected \"=\".", stop.span.end, stop.span.end);
+                } else if (stop.tag == .invalid and std.mem.startsWith(u8, stop_text, "/*")) {
+                    // A comment that is never closed.
+                    const end = stop.span.start + @as(u32, @intCast(std.mem.trimEnd(u8, stop_text, " \t\r\n").len));
+                    noteSyntaxHint("expected more input.", end, end);
+                } else {
+                    noteSyntaxHint(self.expectedStatementEnd(), stop.span.start, stop.span.start);
+                }
+                return error.SyntaxError;
+            }
             self.pos = saved_pos;
         } else |err| switch (err) {
             error.SyntaxError => {
@@ -1608,6 +1644,7 @@ pub const Parser = struct {
                     error_format.setContextMessage("Expected expression.");
                     return err;
                 }
+                if (!self.is_plain_css and !self.in_css_custom_function) return err;
                 self.pos = saved_pos;
             },
             // HardSyntaxError must propagate -- these are constructs
@@ -1649,7 +1686,6 @@ pub const Parser = struct {
         }
         if (rawDeclarationValueHasMalformedSassArglist(raw_text)) return error.SyntaxError;
         if (rawDeclarationValueHasFatalCalcSyntax(raw_text)) return error.SyntaxError;
-
         return try self.emitUnquotedTextExprFromSlice(
             ast,
             raw_text,
@@ -1897,9 +1933,14 @@ pub const Parser = struct {
         }
     }
 
+    /// What ends a statement in the syntax being read.
+    fn expectedStatementEnd(self: *const Parser) []const u8 {
+        return if (self.is_indented_syntax) "expected newline." else "expected \";\".";
+    }
+
     /// A `!` in a value starts `!important`, or in a variable's value one of
     /// its flags, which the flag parser checks.
-    fn rejectBangInValue(self: *const Parser) ParseError!void {
+    fn rejectBangInValue(self: *const Parser, after_value: bool) ParseError!void {
         // A CSS custom function's `result` keeps its text as written.
         if (self.in_css_custom_function) return;
         var bang_pos = self.pos;
@@ -1908,33 +1949,55 @@ pub const Parser = struct {
             var p = bang_pos + 1;
             while (p < self.tokens.len and isTriviaTag(self.tokens[p].tag)) p += 1;
             const next: ?Token = if (p < self.tokens.len and self.tokens[p].tag != .eof) self.tokens[p] else null;
-            if (next) |t| if (t.tag == .ident) {
-                const word = t.slice(self.source);
-                if (identEqlIgnoreCaseUnescaped(word, "important")) return;
-                const is_variable_flag = identEqlIgnoreCaseUnescaped(word, "default") or identEqlIgnoreCaseUnescaped(word, "global");
-                if (!self.in_variable_value and is_variable_flag) {
-                    noteSyntaxHint("expected \";\".", bang.span.start, bang.span.start);
-                    return error.HardSyntaxError;
-                }
-                if (!is_variable_flag) {
-                    if (self.in_variable_value) {
-                        noteSyntaxHint("Invalid flag name.", bang.span.start, t.span.end);
+            // After a value, only a `!` that whitespace or an `i` follows
+            // starts `!important`; where a value is wanted, every `!` does.
+            const after_bang: u8 = if (bang.span.end < self.source.len) self.source[bang.span.end] else 0;
+            const reads_important = !after_value or after_bang == 'i' or after_bang == 'I' or
+                after_bang == ' ' or after_bang == '\t' or after_bang == '\n' or after_bang == '\r' or after_bang == 0x0c;
+            if (reads_important) {
+                if (next) |t| if (t.tag == .ident) {
+                    const word = t.slice(self.source);
+                    if (identEqlIgnoreCaseUnescaped(word, "important")) {
+                        if (!after_value) return;
+                        p += 1;
+                        while (p < self.tokens.len and isTriviaTag(self.tokens[p].tag)) p += 1;
+                        if (p >= self.tokens.len or self.tokens[p].tag != .bang) return;
+                        bang_pos = p;
+                        continue;
+                    }
+                    // A longer name that starts with `important` is told
+                    // apart only after the word was read.
+                    if (std.ascii.startsWithIgnoreCase(word, "important")) {
+                        noteSyntaxHint("Expected \"important\"", t.span.start, t.span.start);
                     } else {
-                        // In a declaration, only `!important` is a flag.
                         noteSyntaxHint("Expected \"important\".", t.span.start, t.span.start);
                     }
                     return error.HardSyntaxError;
-                }
-                // A further flag may follow.
-                p += 1;
-                while (p < self.tokens.len and isTriviaTag(self.tokens[p].tag)) p += 1;
-                if (p >= self.tokens.len or self.tokens[p].tag != .bang) return;
-                bang_pos = p;
-                continue;
+                };
+                const at = if (next) |t| t.span.start else bang.span.end;
+                noteSyntaxHint("Expected \"important\".", at, at);
+                return error.HardSyntaxError;
+            }
+            if (!self.in_variable_value) {
+                // The value has ended, and this is no part of the declaration.
+                noteSyntaxHint(self.expectedStatementEnd(), bang.span.start, bang.span.start);
+                return error.HardSyntaxError;
+            }
+            const flag: ?Token = if (next) |t| (if (t.tag == .ident and t.span.start == bang.span.end) t else null) else null;
+            const t = flag orelse {
+                noteSyntaxHint("Expected identifier.", bang.span.end, bang.span.end);
+                return error.HardSyntaxError;
             };
-            const at = if (next) |t| t.span.start else bang.span.end;
-            noteSyntaxHint("Expected \"important\".", at, at);
-            return error.HardSyntaxError;
+            const word = t.slice(self.source);
+            if (!identEqlIgnoreCaseUnescaped(word, "default") and !identEqlIgnoreCaseUnescaped(word, "global")) {
+                noteSyntaxHint("Invalid flag name.", bang.span.start, t.span.end);
+                return error.HardSyntaxError;
+            }
+            // A further flag may follow.
+            p += 1;
+            while (p < self.tokens.len and isTriviaTag(self.tokens[p].tag)) p += 1;
+            if (p >= self.tokens.len or self.tokens[p].tag != .bang) return;
+            bang_pos = p;
         }
     }
 
@@ -3601,6 +3664,9 @@ pub const Parser = struct {
         const params_extra = try self.parseParamList(ast);
         self.skipWhitespaceAndComments();
 
+        const saved_in_function_body = self.in_function_body;
+        self.in_function_body = true;
+        defer self.in_function_body = saved_in_function_body;
         const body = try self.parseBlockBody(ast);
 
         const extra_off = try ast.appendExtraU32(@backingInt(name_id));
@@ -6856,10 +6922,7 @@ pub const Parser = struct {
     /// `expr_space_list` node).  Block comments between items are
     /// skipped.
     fn parseSpaceListOrSingle(self: *Parser, ast: *Ast) ParseError!NodeIndex {
-        const first = if (self.isImportantFlag())
-            try self.consumeImportantFlag(ast)
-        else
-            try self.parseBinaryExpr(ast, 0);
+        const first = try self.parseBinaryExpr(ast, 0);
         self.skipWhitespaceAndComments();
         if (self.isAtEnd()) return first;
         if (isExpressionTerminator(self.current().tag)) return first;
@@ -6875,13 +6938,7 @@ pub const Parser = struct {
             if (isExpressionTerminator(self.current().tag)) break;
             if (self.current().tag == .comma) break;
             if (self.isInfixOp()) break;
-            if (self.isImportantFlag()) {
-                const node = try self.consumeImportantFlag(ast);
-                try items.append(self.allocator, node);
-                self.skipWhitespaceAndComments();
-                continue;
-            }
-            if (!canStartAtom(self.current().tag)) break;
+            if (!canStartAtom(self.current().tag) and !self.isImportantFlag()) break;
             const next = try self.parseBinaryExpr(ast, 0);
             try items.append(self.allocator, next);
             self.skipWhitespaceAndComments();
@@ -7212,7 +7269,12 @@ pub const Parser = struct {
         // whitespace, so `1 +/**/2` parses with `2` as the right
         // operand of `+`.  See `operators/minus.hrx::syntax/comment/right`.
         self.skipWhitespaceAndComments();
-        if (self.isAtEnd()) return error.UnexpectedEof;
+        if (self.isAtEnd()) {
+            // A value was still wanted where the text ends.
+            const end = self.currentTokenSpan().start;
+            noteSyntaxHint("Expected expression.", end, end);
+            return error.UnexpectedEof;
+        }
         const tok = self.current();
 
         // `not <expr>` -- keyword unary.
@@ -7345,7 +7407,7 @@ pub const Parser = struct {
             if (t != .whitespace and t != .newline and t != .comment) break;
         }
         return switch (self.tokens[prev].tag) {
-            .lparen, .comma, .slash, .colon => true,
+            .lparen, .comma, .slash, .colon, .hash_lbrace => true,
             .whitespace, .newline, .comment => true,
             else => false,
         };
@@ -7413,17 +7475,21 @@ pub const Parser = struct {
             // return a regular SyntaxError so the existing recovery
             // (raw declaration capture / outer-expression fallback)
             // continues to work.
-            .dot => return self.failExpectingHard("Expected digit."),
+            .dot => {
+                noteSyntaxHint("Expected digit.", tok.span.end, tok.span.end);
+                return error.HardSyntaxError;
+            },
             .bang => {
                 if (self.in_css_custom_function) return self.failExpecting("Expected expression.");
-                if (!self.isImportantFlag()) {
-                    // An argument list or group ends at what no argument starts with.
-                    if (self.previousSignificantTag()) |prev| switch (prev) {
-                        .lparen, .comma => return self.failExpectingHard("expected \")\"."),
-                        else => {},
-                    };
-                }
-                try self.rejectBangInValue();
+                // `!important` is a value like any other: `1 + !important`
+                // is `1!important`.
+                if (self.isImportantFlag()) return try self.consumeImportantFlag(ast);
+                // An argument list or group ends at what no argument starts with.
+                if (self.previousSignificantTag()) |prev| switch (prev) {
+                    .lparen, .comma => return self.failExpectingHard("expected \")\"."),
+                    else => {},
+                };
+                try self.rejectBangInValue(false);
                 return self.failExpecting("Expected expression.");
             },
             // An argument list or group ends at what no argument starts with.
@@ -8300,7 +8366,7 @@ pub const Parser = struct {
         }
 
         if (self.isAtEnd() or self.current().tag != .rparen) {
-            return error.SyntaxError;
+            return self.failExpecting("expected \")\".");
         }
         const close_end = self.current().span.end;
         self.advance();
@@ -8338,6 +8404,8 @@ pub const Parser = struct {
         defer items.deinit(self.allocator);
         var flags: u8 = 0;
 
+        // The first value was still wanted where the text ends.
+        if (self.isAtEnd()) return self.failExpecting("Expected expression.");
         if (!self.isAtEnd() and self.current().tag != .rbracket) {
             // Collect comma-separated items.  Inside brackets, commas
             // separate list elements; each element is a space list.
@@ -8359,12 +8427,13 @@ pub const Parser = struct {
                     break;
                 }
                 // Only the first value of a list may start with `%`.
-                if (self.current().tag == .percent) return self.failExpectingHard("Expected expression.");
+                if (self.current().tag == .percent or self.current().tag == .comma) return self.failExpectingHard("Expected expression.");
+                if (isExpressionTerminator(self.current().tag)) break;
             }
         }
 
         if (self.isAtEnd() or self.current().tag != .rbracket) {
-            return error.SyntaxError;
+            return self.failExpecting("expected \"]\".");
         }
         const close_end = self.current().span.end;
         self.advance();
@@ -8816,10 +8885,10 @@ pub const Parser = struct {
         // spread argument syntax (e.g. `foo(one...)`).  Stop at the
         // bare ident here so the call-args parser sees the dots and
         // wraps the value in `expr_splat`.
-        if (self.pos + 2 < self.tokens.len and
+        // Two dots are no member access either: the name ends before them.
+        if (self.pos + 1 < self.tokens.len and
             self.tokens[self.pos].tag == .dot and
-            self.tokens[self.pos + 1].tag == .dot and
-            self.tokens[self.pos + 2].tag == .dot)
+            self.tokens[self.pos + 1].tag == .dot)
         {
             const id = try self.intern_pool.intern(text);
             return try ast.addNode(.{
@@ -8843,7 +8912,10 @@ pub const Parser = struct {
                     std.debug.assert(var_text.len >= 1 and var_text[0] == '$');
                     // Bare `$` (no body)  ->  "Expected identifier".
                     // Hard error: don't fall back to raw capture.
-                    if (var_text.len == 1) return self.failExpectingHard("Expected identifier.");
+                    if (var_text.len == 1) {
+                        noteSyntaxHint("Expected identifier.", after.span.end, after.span.end);
+                        return error.HardSyntaxError;
+                    }
                     // Private member access via namespace is a syntax
                     // error: `ns.$_member` (decl-time / parse-time).
                     if (var_text.len >= 2 and var_text[1] == '_') return self.failExpectingHard("Private members can't be accessed from outside their modules.");
@@ -9429,7 +9501,7 @@ pub const Parser = struct {
                     if (treat_var_call and var_custom_first_positional and nodes_out.items.len == 1) {
                         return self.failVarFallbackSyntax();
                     }
-                    return error.SyntaxError;
+                    return self.failExpecting("expected \")\".");
                 }
             } else {
                 break;
@@ -9437,7 +9509,7 @@ pub const Parser = struct {
         }
 
         if (self.isAtEnd() or self.current().tag != .rparen) {
-            return error.SyntaxError;
+            return self.failExpecting("expected \")\".");
         }
         rparen_end_out.* = self.current().span.end;
         self.advance(); // skip )
@@ -9599,7 +9671,10 @@ pub const Parser = struct {
         // Bare `$` (no identifier body, e.g. `$.member` or `$,`) is a
         // syntax error -- official Sass CLI reports "Expected identifier".
         // Hard error: must NOT fall back to raw declaration capture.
-        if (text.len == 1) return self.failExpectingHard("Expected identifier.");
+        if (text.len == 1) {
+            noteSyntaxHint("Expected identifier.", tok.span.end, tok.span.end);
+            return error.HardSyntaxError;
+        }
         self.advance();
 
         const name_id = try self.internVariableName(text[1..]);
@@ -11701,10 +11776,12 @@ test "parse: @return expression;" {
     var pool = try InternPool.init(alloc);
     defer pool.deinit(alloc);
 
-    var result = try parseFullSource(alloc, &pool, "@return 1 + 2;");
+    var result = try parseFullSource(alloc, &pool, "@function f() { @return 1 + 2; }");
     defer result.ast.deinit();
 
-    const stmt = rootChild(&result.ast, 0);
+    const decl = result.ast.getNode(rootChild(&result.ast, 0));
+    const body = readBlockBody(&result.ast, result.ast.getExtraU32(decl.payload + 2));
+    const stmt: NodeIndex = @fromBackingInt(@intCast(result.ast.getExtraU32(body.first)));
     const n = result.ast.getNode(stmt);
     try std.testing.expectEqual(AstTag.stmt_return, n.tag);
 

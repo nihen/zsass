@@ -9790,7 +9790,14 @@ fn unaryPrefixValue(self: *VM, prefix: []const u8, v: Value, calc_policy: UnaryC
     const merged = try self.allocator.print("{s}{s}", .{ prefix, raw });
     defer self.allocator.free(merged);
     const id = try self.intern_pool.intern(merged);
-    return Value.string(id, false);
+    return operatorJoinedString(id, merged);
+}
+
+/// The text an operator wrote is kept as it is: `-!important` gets no space
+/// before its `!`, which text read from a source would.
+fn operatorJoinedString(id: InternId, text: []const u8) Value {
+    const out = Value.string(id, false);
+    return if (std.mem.indexOfScalar(u8, text, '!') != null) out.withPreserveLiteralText() else out;
 }
 
 const CallArgNamesSeen = struct { named: bool, splat: bool };
@@ -10565,7 +10572,7 @@ fn subValues(
     defer alloc.free(merged);
     if (mark_result) return internCalcString(pool, alloc, merged, true);
     const id = try internGeneratedString(pool, merged);
-    return Value.string(id, false);
+    return operatorJoinedString(id, merged);
 }
 
 fn unitTextLooksComposite(text: []const u8) bool {
@@ -11072,7 +11079,7 @@ fn divValues(
     const merged = try alloc.print("{s}/{s}", .{ sa, sb });
     defer alloc.free(merged);
     const id = try internGeneratedString(pool, merged);
-    return Value.string(id, false);
+    return operatorJoinedString(id, merged);
 }
 
 fn modValues(
@@ -11160,7 +11167,12 @@ fn valueToOpString(
         for (items) |item| {
             if (item.kind() == .nil) continue;
             if (wrote_any) try out.appendSlice(alloc, sep);
-            const item_text = try valueToOpString(pool, number_pool, alloc, list_pool, color_pool, callable_payload_pool, item);
+            // A string inside a list keeps its quotes: `("a", b) + c` is
+            // `"a", bc`.
+            const item_text = if (item.kind() == .string and item.stringQuoted(value_mod.empty_string_flags_pool))
+                try serializeQuotedDeclString(alloc, calc_utils.stripCalcArgMarker(pool.get(item.stringIntern())))
+            else
+                try valueToOpString(pool, number_pool, alloc, list_pool, color_pool, callable_payload_pool, item);
             defer alloc.free(item_text);
             try out.appendSlice(alloc, item_text);
             wrote_any = true;
@@ -14450,6 +14462,7 @@ test "vm: skipped flow-control branch can contain unresolved mixin" {
 }
 
 test "vm: legacy plus important evaluates value expression" {
+    // Verified with the official CLI: `+` joins the two as strings.
     try expectVmCss(
         \\$brand-face: "Helvetica Neue", sans-serif;
         \\$brand-color: #4a8ec2;
@@ -14459,8 +14472,8 @@ test "vm: legacy plus important evaluates value expression" {
         \\}
     ,
         \\.brand {
-        \\  font-family: "Helvetica Neue", sans-serif !important;
-        \\  color: #4a8ec2 !important;
+        \\  font-family: "Helvetica Neue", sans-serif!important;
+        \\  color: #4a8ec2!important;
         \\}
         \\
     );

@@ -17,6 +17,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   They were evaluated only when they held a variable, an interpolation,
   or an operator. A value that is null is written as nothing, after the
   space (`(a: )`), and a map or an empty list is an error.
+- A declaration value that is not an expression is an error instead of
+  being kept as text: `a: b ? c`, `a: foo(b:c)`, `a: url(b c:d)`, and
+  `a: b = c` are refused as the official CLI refuses them, with its
+  message (`expected ";".`, `expected ")".`, `expected "]".`).
+- `!important` is a value that operators take: `1 + !important` is
+  `1!important`, `-!important` is `-!important`, and
+  `!important == !important` is `true`. A `!` that starts no
+  `!important` ends the value (`a !b` is `expected ";".`), and where a
+  value is wanted it is `Expected "important".`.
+- A quoted string in a list keeps its quotes when an operator joins the
+  list to something else: `("x y", c) + d` is `"x y", cd`.
+- `@return` outside a function is refused before its value is read.
+- An error for what a value lacks is reported where the line before ends
+  when only whitespace follows it, and errors for a number that ends
+  with a dot and for a comment that is never closed carry a position.
 - The name and the value of an `@supports` declaration are evaluated as
   expressions whatever they hold: `@supports (a: (1 + 2) b)` is
   `(a: 3 b)`, `(a: (b/**/c))` is `(a: b c)`, `(c: (d, e))` is

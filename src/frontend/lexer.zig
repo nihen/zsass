@@ -151,8 +151,17 @@ pub const Lexer = struct {
     pub fn noteLastErrorMessage(self: *const Lexer) void {
         const detail = self.last_error_detail orelse return;
         switch (detail.reason) {
-            .trailing_dot_number => error_format.setContextMessage("Expected digit."),
-            .unterminated_block_comment => error_format.setContextMessage("expected more input."),
+            .trailing_dot_number => {
+                error_format.setContextMessage("Expected digit.");
+                error_format.recordErrorSpanIfUnset(detail.span.end, detail.span.end, 0);
+            },
+            .unterminated_block_comment => {
+                error_format.setContextMessage("expected more input.");
+                // The comment ends with the last thing written in it.
+                const begin = @min(self.source.len, @as(usize, detail.span.start));
+                const end = begin + std.mem.trimEnd(u8, self.source[begin..], "\r\n").len;
+                error_format.recordErrorSpanIfUnset(@intCast(end), @intCast(end), 0);
+            },
             // A quoted string that a newline ends.
             .unterminated_string => {
                 // Interpolation in it is reported by the expression it holds.

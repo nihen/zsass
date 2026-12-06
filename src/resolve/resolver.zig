@@ -10036,13 +10036,9 @@ fn resolveDeclarationStmt(ctx: *Ctx, n: AstNode, span: Span, in_plain_css_module
     const val_start: usize = @min(ctx.ast.source.len, @as(usize, val_ast.span_start));
     const val_end: usize = @min(ctx.ast.source.len, @as(usize, val_ast.span_end));
     const value_source = if (val_end > val_start) ctx.ast.source[val_start..val_end] else "";
-    const source_has_legacy_plus_important = declarationSourceHasLegacyPlusImportant(ctx.ast.source, span);
-    const legacy_plus_important_expr = try resolveLegacyPlusImportantValue(ctx, value_source, .{ .start = val_ast.span_start, .end = val_ast.span_end });
-    const important = (n.flags & 2) != 0 or source_has_legacy_plus_important or legacy_plus_important_expr != null;
+    const important = (n.flags & 2) != 0;
     var hex_alpha_expanded = false;
-    const base_val_e = if (legacy_plus_important_expr) |expr_idx|
-        expr_idx
-    else if (in_plain_css_module) blk: {
+    const base_val_e = if (in_plain_css_module) blk: {
         const raw_val = value_source;
         const raw_id = if (plain_css_is_custom_property) id: {
             // official Sass CLI uses plain CSS custom property (`--foo:`) value
@@ -10074,16 +10070,7 @@ fn resolveDeclarationStmt(ctx: *Ctx, n: AstNode, span: Span, in_plain_css_module
         }
         break :blk try resolveExpr(ctx.ast, ctx, val_n);
     };
-    const val_e = if (source_has_legacy_plus_important) blk: {
-        const important_id = try ctx.pool.intern("!important");
-        const important_expr = try appendExpr(ctx.prog, ctx.a, .{
-            .kind = .literal_string,
-            .payload = packLiteralStringPayload(important_id, false, false),
-            .span = .{ .start = val_ast.span_end, .end = val_ast.span_end },
-        });
-        const elems = [_]ExprIndex{ base_val_e, important_expr };
-        break :blk try appendListExprFromElems(ctx, &elems, .space, false, false, false, span);
-    } else base_val_e;
+    const val_e = base_val_e;
     var emit_decl_flags: u16 = 0;
     if (hex_alpha_expanded) emit_decl_flags |= opcode_mod.emit_decl_flag_hex_alpha_expanded;
     if (sourceSliceHasTopLevelComma(value_source)) {
@@ -10996,34 +10983,6 @@ fn resolveExprFromSourceText(ctx: *Ctx, raw_src: []const u8) ResolveError!ExprIn
     const result = try resolveExprMaybeStaticLiteral(&sub_ast, &sub_ctx, expr_root);
     rebaseSubExprSpans(ctx, raw_src, 0, null, expr_base, call_base);
     return result;
-}
-
-fn resolveLegacyPlusImportantValue(ctx: *Ctx, value_source: []const u8, span: Span) ResolveError!?ExprIndex {
-    _ = span;
-    const trimmed = std.mem.trimEnd(u8, value_source, " \t\r\n");
-    if (trimmed.len == 0) return null;
-    const before_plus = blk: {
-        if (trimmed[trimmed.len - 1] == '+') break :blk trimmed[0 .. trimmed.len - 1];
-        if (trimmed.len > "!important".len and std.ascii.endsWithIgnoreCase(trimmed, "!important")) {
-            const before_bang = std.mem.trimEnd(u8, trimmed[0 .. trimmed.len - "!important".len], " \t\r\n");
-            if (before_bang.len != 0 and before_bang[before_bang.len - 1] == '+') break :blk before_bang[0 .. before_bang.len - 1];
-        }
-        return null;
-    };
-    const expr_src = std.mem.trim(u8, before_plus, " \t\r\n");
-    if (expr_src.len == 0) return null;
-    return try resolveExprFromSourceText(ctx, expr_src);
-}
-
-fn declarationSourceHasLegacyPlusImportant(source: []const u8, span: Span) bool {
-    const start: usize = @min(source.len, @as(usize, span.start));
-    const end: usize = @min(source.len, @as(usize, span.end));
-    if (end <= start) return false;
-    const text = std.mem.trimEnd(u8, source[start..end], " \t\r\n;}");
-    if (text.len <= "!important".len) return false;
-    if (!std.ascii.endsWithIgnoreCase(text, "!important")) return false;
-    const before_bang = std.mem.trimEnd(u8, text[0 .. text.len - "!important".len], " \t\r\n");
-    return before_bang.len != 0 and before_bang[before_bang.len - 1] == '+';
 }
 
 fn resolveIncludeArgsFromSource(ctx: *Ctx, inner_src: []const u8) ResolveError!ResolvedCallArgs {

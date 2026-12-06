@@ -3336,6 +3336,108 @@ test "api: the name and the value of a media feature are expressions" {
     try expectCompileErrorMessage("@media (a: (b: c)) {c {d: e}}\n", "/tmp/in.scss", "(b: c) isn't a valid CSS value.");
 }
 
+test "api: !important is a value that operators take" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {a: 1 + !important; b: a +!important; c: (a b) + !important; d: !important + a; e: -!important; f: + !important}\n", "a {\n  a: 1!important;\n  b: a!important;\n  c: a b!important;\n  d: !importanta;\n  e: -!important;\n  f: +!important;\n}\n");
+    try expectCompilesTo("a {a: 1 - !important; b: a / !important; c: /!important; d: not !important; e: !important == !important; f: (1/!important) c}\n", "a {\n  a: 1-!important;\n  b: a/!important;\n  c: /!important;\n  d: false;\n  e: true;\n  f: 1/!important c;\n}\n");
+    try expectCompilesTo("a {a: a !important b; b: !important !important; c: a!important; d: a ! important; e: a !IMPORTANT; f: [!important]}\n", "a {\n  a: a !important b;\n  b: !important !important;\n  c: a !important;\n  d: a !important;\n  e: a !important;\n  f: [!important];\n}\n");
+    try expectCompilesTo("$x: a !important;\n$y: -!important;\na {b: $x; c: $y; d: foo(!important); e: #{a !important}}\n", "a {\n  b: a !important;\n  c: -!important;\n  d: foo(!important);\n  e: a !important;\n}\n");
+    try expectCompileErrorMessage("a {b: 1 * !important}\n", "/tmp/in.scss", "Undefined operation \"1 * !important\".");
+    try expectCompileErrorMessage("a {b: a % !important}\n", "/tmp/in.scss", "Undefined operation \"a % !important\".");
+    try expectCompileErrorMessage("a {b: (a: !important)}\n", "/tmp/in.scss", "(a: !important) isn't a valid CSS value.");
+}
+
+test "api: a string in a list keeps its quotes when an operator joins the list" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {a: (\"x y\", c) + d; b: d + (\"x y\", c); c: (\"x y\" c) + d; d: -(\"x y\", c); e: +(\"x\", c); f: /(\"x\", c)}\n", "a {\n  a: \"x y\", cd;\n  b: d\"x y\", c;\n  c: \"x y\" cd;\n  d: -\"x y\", c;\n  e: +\"x\", c;\n  f: /\"x\", c;\n}\n");
+    try expectCompilesTo("a {a: \"q\" + (\"x y\", c); b: (\"x y\", c) + \"q\"; c: (\"x y\",) + d; d: [\"x\", y] + d; e: 1 + (\"x\", c); f: (\"x\", c) + (d, \"e\")}\n", "a {\n  a: 'q\"x y\", c';\n  b: '\"x y\", cq';\n  c: \"x y\"d;\n  d: [\"x\", y]d;\n  e: 1\"x\", c;\n  f: \"x\", cd, \"e\";\n}\n");
+    try expectCompilesTo("$f: \"Helvetica Neue\", sans-serif;\na {b: $f +!important; c: (\"x\" (\"y\" z)) + d}\n", "a {\n  b: \"Helvetica Neue\", sans-serif!important;\n  c: \"x\" \"y\" zd;\n}\n");
+}
+
+test "api: a declaration value that is no expression is an error" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {b: foo(a=b); c: alpha(opacity=50); d: progid:foo(a=b); e: expression(a ? b : c); f: a \\ b}\n", "a {\n  b: foo(a=b);\n  c: alpha(opacity=50);\n  d: progid:foo(a=b);\n  e: expression(a ? b : c);\n  f: a \\ b;\n}\n");
+    try expectCompilesTo("a {b: #{/c}; d: #{ /c /d}; e: #{/ c}}\n", "a {\n  b: /c;\n  d: /c/d;\n  e: /c;\n}\n");
+    try expectCompileErrorMessage("a {b: url(data:image/png;base64, AAAA)}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("a {b: url(a b:c)}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("a {b: foo(a:b c)}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("a {b: url(a@b c)}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("a {b: foo(a:b)}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("a {b: a:b}\n", "/tmp/in.scss", "expected \";\".");
+    try expectCompileErrorMessage("a {b: a : b}\n", "/tmp/in.scss", "expected \";\".");
+    try expectCompileErrorMessage("a {b: foo(a;b)}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("a {b: foo(a{b})}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("a {b: a @ b}\n", "/tmp/in.scss", "expected \";\".");
+    try expectCompileErrorMessage("a {b: a ? b}\n", "/tmp/in.scss", "expected \";\".");
+    try expectCompileErrorMessage("a {b: a ~ b}\n", "/tmp/in.scss", "expected \";\".");
+    try expectCompileErrorMessage("a {b: a | b}\n", "/tmp/in.scss", "expected \";\".");
+    try expectCompileErrorMessage("a {b: a ^ b}\n", "/tmp/in.scss", "expected \";\".");
+    try expectCompileErrorMessage("a {b: a = b}\n", "/tmp/in.scss", "expected \"=\".");
+    try expectCompileErrorMessage("a {b: a=b}\n", "/tmp/in.scss", "expected \"=\".");
+    try expectCompileErrorMessage("a {b: a) b}\n", "/tmp/in.scss", "expected \";\".");
+    try expectCompileErrorMessage("a {b: [a}\n", "/tmp/in.scss", "expected \"]\".");
+    try expectCompileErrorMessage("a {b: [a, }\n", "/tmp/in.scss", "expected \"]\".");
+    try expectCompileErrorMessage("a {b: [a,, b]}\n", "/tmp/in.scss", "Expected expression.");
+    try expectCompileErrorMessage("a {b: a..b}\n", "/tmp/in.scss", "expected \";\".");
+    try expectCompileErrorMessage("a {b: a::b}\n", "/tmp/in.scss", "expected \";\".");
+    try expectCompileErrorMessage("a {b: a || b}\n", "/tmp/in.scss", "expected \";\".");
+    try expectCompileErrorMessage("a {b: <a>}\n", "/tmp/in.scss", "Expected expression.");
+    try expectCompileErrorMessage("a {b: foo(a ? b)}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("a {b: (a: b}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("a {b: (a: b c: d)}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("a {b: a,, b}\n", "/tmp/in.scss", "Expected expression.");
+    try expectCompileErrorMessage("a {b: a b:c d}\n", "/tmp/in.scss", "expected \";\".");
+    try expectCompileErrorMessage("a {b: 1 2 @}\n", "/tmp/in.scss", "expected \";\".");
+    try expectCompileErrorMessage("a {b: foo(a,,b)}\n", "/tmp/in.scss", "expected \")\".");
+}
+
+test "api: a flag that is not !important ends the value or is an error" {
+    // Verified with the official CLI.
+    try expectCompilesTo("$x: a !default !global;\n$y: a !important !default;\na {b: $x; c: $y}\n", "a {\n  b: a;\n  c: a !important;\n}\n");
+    try expectCompileErrorMessage("a {b: a !b}\n", "/tmp/in.scss", "expected \";\".");
+    try expectCompileErrorMessage("a {b: a !}\n", "/tmp/in.scss", "expected \";\".");
+    try expectCompileErrorMessage("a {b: a !default}\n", "/tmp/in.scss", "expected \";\".");
+    try expectCompileErrorMessage("a {b: a !important !b}\n", "/tmp/in.scss", "expected \";\".");
+    try expectCompileErrorMessage("a {b: a !important!b}\n", "/tmp/in.scss", "expected \";\".");
+    try expectCompileErrorMessage("a {b: a !1}\n", "/tmp/in.scss", "expected \";\".");
+    try expectCompileErrorMessage("a {b: !b}\n", "/tmp/in.scss", "Expected \"important\".");
+    try expectCompileErrorMessage("a {b: !default}\n", "/tmp/in.scss", "Expected \"important\".");
+    try expectCompileErrorMessage("a {b: ! default}\n", "/tmp/in.scss", "Expected \"important\".");
+    try expectCompileErrorMessage("a {b: a ! default}\n", "/tmp/in.scss", "Expected \"important\".");
+    try expectCompileErrorMessage("a {b: a ! b}\n", "/tmp/in.scss", "Expected \"important\".");
+    try expectCompileErrorMessage("a {b: a !imx}\n", "/tmp/in.scss", "Expected \"important\".");
+    try expectCompileErrorMessage("a {b: !importantx}\n", "/tmp/in.scss", "Expected \"important\"");
+    try expectCompileErrorMessage("a {b: a !important-x}\n", "/tmp/in.scss", "Expected \"important\"");
+    try expectCompileErrorMessage("a {b: a + !b}\n", "/tmp/in.scss", "Expected \"important\".");
+    try expectCompileErrorMessage("a {b: [!b]}\n", "/tmp/in.scss", "Expected \"important\".");
+    try expectCompileErrorMessage("a {b: (!b)}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("$x: a !b;\n", "/tmp/in.scss", "Invalid flag name.");
+    try expectCompileErrorMessage("$x: !b;\n", "/tmp/in.scss", "Expected \"important\".");
+    try expectCompileErrorMessage("$x: !default;\n", "/tmp/in.scss", "Expected \"important\".");
+    try expectCompileErrorMessage("$x: a ! b;\n", "/tmp/in.scss", "Expected \"important\".");
+    try expectCompileErrorMessage("$x: a ! default;\n", "/tmp/in.scss", "Expected \"important\".");
+    try expectCompileErrorMessage("$x: a !imx;\n", "/tmp/in.scss", "Expected \"important\".");
+    try expectCompileErrorMessage("$x: a !1;\n", "/tmp/in.scss", "Expected identifier.");
+    try expectCompileErrorMessage("$x: a + !b;\n", "/tmp/in.scss", "Expected \"important\".");
+}
+
+test "api: what a value lacks is reported with the words of the official CLI" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("a {b: }\n", "/tmp/in.scss", "Expected expression.");
+    try expectCompileErrorMessage("a {b: //c}\n", "/tmp/in.scss", "Expected expression.");
+    try expectCompileErrorMessage("a {b: //c\n}\n", "/tmp/in.scss", "Expected expression.");
+    try expectCompileErrorMessage("a {b: e +\n}\n", "/tmp/in.scss", "Expected expression.");
+    try expectCompileErrorMessage("a {b: [\n", "/tmp/in.scss", "Expected expression.");
+    try expectCompileErrorMessage("a {b: 1.}\n", "/tmp/in.scss", "Expected digit.");
+    try expectCompileErrorMessage("a {b: .}\n", "/tmp/in.scss", "Expected digit.");
+    try expectCompileErrorMessage("a {b: $}\n", "/tmp/in.scss", "Expected identifier.");
+    try expectCompileErrorMessage("a {b: a.$}\n", "/tmp/in.scss", "Expected identifier.");
+    try expectCompileErrorMessage("a {b: a /* d\n", "/tmp/in.scss", "expected more input.");
+    try expectCompileErrorMessage("@return 1;\n", "/tmp/in.scss", "This at-rule is not allowed here.");
+    try expectCompileErrorMessage("a {@return 1}\n", "/tmp/in.scss", "This at-rule is not allowed here.");
+    try expectCompileErrorMessage("@debug 1 +\n", "/tmp/in.scss", "Expected expression.");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");
