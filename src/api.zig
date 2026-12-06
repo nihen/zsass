@@ -2926,6 +2926,16 @@ test "api: @supports keywords are read in any case and need no space by a group"
     try expectCompilesTo("@supports #{\"(a)\"}/**/AND(b) {@c}\n", "@supports (a) and (b) {\n  @c;\n}\n");
     try expectCompilesTo("@supports NOT//c\n(a: b) {@c}\n", "@supports not (a: b) {\n  @c;\n}\n");
     try expectCompilesTo("@supports (a: b // (\n)AND(c: d) {@c}\n", "@supports (a: b) and (c: d) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: #{1 /* #{ */ + 1})AND(b) {@c}\n", "@supports (a: 2) and (b) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports url(foo)AND(a) {@c}\n", "@supports url(foo) and (a) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports ((a: b) AND url(x)AND(c: d)) {@c}\n", "@supports (a: b) and url(x) and (c: d) {\n  @c;\n}\n");
+    // A group that starts with a function is left as written.
+    try expectCompilesTo("@supports (url(x) AND (a)) and (b) {@c}\n", "@supports (url(x) AND (a)) and (b) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (fn(x)AND(a)) {@c}\n", "@supports (fn(x)AND(a)) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports url(foo(a)AND(b)) {@c}\n", "@supports url(foo(a)AND(b)) {\n  @c;\n}\n");
+    // A URL's interpolation may hold what looks like the URL's end.
+    try expectCompilesTo("@supports url(#{\"})AND(foo)\"}) {@c}\n", "@supports url(})AND(foo)) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports url(#{1 /* })AND(foo) */ + 1}) {@c}\n", "@supports url(2) {\n  @c;\n}\n");
     // A word that is no keyword of the condition is left as written.
     try expectCompilesTo("@supports (AND: c) {@c}\n", "@supports (AND: c) {\n  @c;\n}\n");
     try expectCompilesTo("@supports fn((a) AND (b)) {@c}\n", "@supports fn((a) AND (b)) {\n  @c;\n}\n");

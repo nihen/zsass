@@ -53,6 +53,12 @@ pub fn canonicalizeKeywords(allocator: std.mem.Allocator, text: []const u8) Erro
                     interp_depth += 1;
                     i += 1;
                 },
+                '/' => if (i + 1 < text.len and text[i + 1] == '*') {
+                    const close = std.mem.indexOfPos(u8, text, i + 2, "*/") orelse break;
+                    i = close + 1;
+                } else if (i + 1 < text.len and text[i + 1] == '/') {
+                    i = std.mem.indexOfScalarPos(u8, text, i + 2, '\n') orelse break;
+                },
                 '}' => {
                     interp_depth -= 1;
                     if (interp_depth == 0) prev = .interpolation;
@@ -115,14 +121,19 @@ pub fn canonicalizeKeywords(allocator: std.mem.Allocator, text: []const u8) Erro
                 const word = text[i..end];
                 const before = prev;
                 prev = .other;
+                const next: u8 = if (end < text.len) text[end] else 0;
+                // A group that starts with a function is no condition: it
+                // is written out as it is.
+                if (before == .open and next == '(' and depth > 0 and depth <= conditions.len and
+                    !std.ascii.eqlIgnoreCase(word, "not")) conditions[depth - 1] = false;
                 // An unquoted URL is raw text that may hold `//`.
                 if (unquotedUrlEnd(text, i, end)) |close| {
                     i = close;
+                    prev = .close;
                     continue;
                 }
                 defer i = end - 1;
                 if (!in_condition) continue;
-                const next: u8 = if (end < text.len) text[end] else 0;
                 const interpolation_next = next == '#' and end + 1 < text.len and text[end + 1] == '{';
                 const comment_next = next == '/' and end + 1 < text.len and (text[end + 1] == '*' or text[end + 1] == '/');
                 if (next != '(' and !interpolation_next and !comment_next and !std.ascii.isWhitespace(next)) continue;
@@ -165,16 +176,55 @@ fn unquotedUrlEnd(text: []const u8, start: usize, name_end: usize) ?usize {
     var i = name_end + 1;
     while (i < text.len and std.ascii.isWhitespace(text[i])) i += 1;
     if (i < text.len and (text[i] == '"' or text[i] == '\'')) return null;
-    var interp_depth: usize = 0;
     while (i < text.len) : (i += 1) {
         switch (text[i]) {
             '\\' => i += 1,
             '#' => if (i + 1 < text.len and text[i + 1] == '{') {
-                interp_depth += 1;
-                i += 1;
+                i = interpolationEnd(text, i + 2, 0) orelse return null;
             },
-            '}' => interp_depth -|= 1,
-            ')' => if (interp_depth == 0) return i,
+            ')' => return i,
+            // These are in no unquoted URL: the name is a plain function's.
+            '(', '"', '\'' => return null,
+            else => {},
+        }
+    }
+    return null;
+}
+
+/// The index of the `}` that closes the interpolation whose expression
+/// starts at `from`, past the strings, comments, and interpolations in it.
+fn interpolationEnd(text: []const u8, from: usize, nesting: usize) ?usize {
+    if (nesting >= 64) return null;
+    var in_string: u8 = 0;
+    var braces: usize = 1;
+    var i = from;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        if (c == '\\') {
+            i += 1;
+            continue;
+        }
+        if (c == '#' and i + 1 < text.len and text[i + 1] == '{') {
+            i = interpolationEnd(text, i + 2, nesting + 1) orelse return null;
+            continue;
+        }
+        if (in_string != 0) {
+            if (c == in_string) in_string = 0;
+            continue;
+        }
+        switch (c) {
+            '"', '\'' => in_string = c,
+            '/' => if (i + 1 < text.len and text[i + 1] == '*') {
+                const close = std.mem.indexOfPos(u8, text, i + 2, "*/") orelse return null;
+                i = close + 1;
+            } else if (i + 1 < text.len and text[i + 1] == '/') {
+                i = std.mem.indexOfScalarPos(u8, text, i + 2, '\n') orelse return null;
+            },
+            '{' => braces += 1,
+            '}' => {
+                braces -= 1;
+                if (braces == 0) return i;
+            },
             else => {},
         }
     }
