@@ -2957,6 +2957,10 @@ test "api: an unquoted URL in a condition is raw text" {
     try expectCompilesTo("@supports (background: url(a\\ )) {@c}\n", "@supports (background: url(a\\ )) {\n  @c;\n}\n");
     try expectCompilesTo("@supports (a: foo(URL( x ))) {@c}\n", "@supports (a: foo(url(x))) {\n  @c;\n}\n");
     try expectCompilesTo("@supports (--a: URL( x )) {@c}\n", "@supports (--a: URL( x )) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (/*c*/--a: URL( x )) {@c}\n", "@supports (--a: URL( x )) {\n  @c;\n}\n");
+    // The space that ends a hexadecimal escape does not end the URL.
+    std.testing.allocator.free(try compileSourceToCss(std.testing.allocator, "@supports (a: url(a\\20 b//x)) {@c}\n", "/tmp/in.scss", &.{}, .{}));
+    try expectCompilesTo("@import \"x.css\" supports(a: URL( x ));\n", "@import \"x.css\" supports(a: url(x));\n");
     // A comment after the URL is still a comment.
     try expectCompilesTo("@supports (a: url(//x)) // c\n{@c}\n", "@supports (a: url(//x)) {\n  @c;\n}\n");
 }
