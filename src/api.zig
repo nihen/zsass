@@ -3013,6 +3013,15 @@ test "api: an unquoted URL in plain CSS is written lower-case" {
     try expectPlainCssCompilesTo("@import URL( bar.css ) screen;\n@media (a: URL( x )) {b {c: d}}\n@supports (a: URL( x )) {b {c: d}}\n", "@import url(bar.css) screen;\n@media (a: url(x)) {\n  b {\n    c: d;\n  }\n}\n@supports (a: url(x)) {\n  b {\n    c: d;\n  }\n}\n");
 }
 
+test "api: a URL after an @supports condition in the indented syntax is raw text" {
+    // Verified with the official CLI.
+    const alloc = std.testing.allocator;
+    const out = try compileSourceToCss(alloc, "@supports (a: b)\n  c\n    d: url(//x)\n    e: url(http://y)\n", "/tmp/in.sass", &.{}, .{});
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings("@supports (a: b) {\n  c {\n    d: url(//x);\n    e: url(http://y);\n  }\n}\n", out);
+    try expectCompilesTo("@supports (a: b) {c {d: url(//x)}}\n", "@supports (a: b) {\n  c {\n    d: url(//x);\n  }\n}\n");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

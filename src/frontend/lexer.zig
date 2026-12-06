@@ -253,6 +253,10 @@ pub const Lexer = struct {
             }
         }
         if (self.pos > ws_start) {
+            // In the indented syntax a line break ends the condition.
+            if (has_newline and self.is_indented_syntax and self.supports_paren_depth == 0 and self.interp_depth == 0) {
+                self.in_supports_condition = false;
+            }
             return Token{
                 .tag = if (has_newline) .newline else .whitespace,
                 .span = .{ .start = ws_start, .end = self.pos },
