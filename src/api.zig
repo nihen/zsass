@@ -2875,6 +2875,15 @@ test "api: color functions report color-functions only where a replacement is as
     }
 }
 
+/// For an error whose message comes from its kind and not from a note.
+fn expectCompileFails(source: []const u8, file_path: []const u8) !void {
+    const alloc = std.testing.allocator;
+    if (compileSourceToCss(alloc, source, file_path, &.{}, .{})) |css| {
+        alloc.free(css);
+        return error.TestUnexpectedResult;
+    } else |_| {}
+}
+
 fn expectCompileErrorMessage(source: []const u8, file_path: []const u8, want: []const u8) !void {
     const alloc = std.testing.allocator;
     if (compileSourceToCss(alloc, source, file_path, &.{}, .{})) |css| {
@@ -3548,6 +3557,55 @@ test "api: the first thing that makes an evaluated media query no query is repor
     try expectCompileErrorMessage("@media (a: \"( ()\") {b {c: d}}\n", "/tmp/in.scss", "expected \")\".");
     try expectCompileErrorMessage("@media (a: \"((x)\") {b {c: d}}\n", "/tmp/in.scss", "expected \")\".");
     try expectCompileErrorMessage("@media (a: url(#{\"a'b\"})) {b {c: d}}\n", "/tmp/in.scss", "Expected '.");
+}
+
+test "api: what an expression leaves unread in an interpolation or a rule header is an error" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("a {b: \"#{a ? b}\"}\n", "/tmp/in.scss", "expected \"}\".");
+    try expectCompileErrorMessage("a {b: #{a b:c}}\n", "/tmp/in.scss", "expected \"}\".");
+    try expectCompileErrorMessage(".a#{b ? c} {d: e}\n", "/tmp/in.scss", "expected \"}\".");
+    try expectCompileErrorMessage("@each $i in a ? b {}\n", "/tmp/in.scss", "expected \"{\".");
+    try expectCompileErrorMessage("@each $i in a b:c {x {y: $i}}\n", "/tmp/in.scss", "expected \"{\".");
+    try expectCompileErrorMessage("@if a ? b {x {y: z}}\n", "/tmp/in.scss", "expected \"{\".");
+    try expectCompileErrorMessage("@if a:b {x {y: z}}\n", "/tmp/in.scss", "expected \"{\".");
+    try expectCompileErrorMessage("@while false ? b {x {y: z}}\n", "/tmp/in.scss", "expected \"{\".");
+    try expectCompileErrorMessage("@for $i from 1 ? 2 through 3 {x {y: z}}\n", "/tmp/in.scss", "Expected \"to\" or \"through\".");
+    try expectCompileErrorMessage("@for $i from 1 through 3 ? 4 {x {y: z}}\n", "/tmp/in.scss", "expected \"{\".");
+    try expectCompileErrorMessage("@debug a:b;\n", "/tmp/in.scss", "expected \";\".");
+    try expectCompileErrorMessage("@warn a ? b;\n", "/tmp/in.scss", "expected \";\".");
+    try expectCompileErrorMessage("@error a ? b;\n", "/tmp/in.scss", "expected \";\".");
+    try expectCompileErrorMessage("@function f() {@return a ? b;}\na {b: f()}\n", "/tmp/in.scss", "expected \";\".");
+    try expectCompileErrorMessage("@media (a ? b) {x {y: z}}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("@media (a: b) and (c: d e:f) {x {y: z}}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("@media (a: b /* c */ ? d) {x {y: z}}\n", "/tmp/in.scss", "expected \")\".");
+}
+
+test "api: a variable in calc() is to exist, however calc is written" {
+    // Verified with the official CLI.
+    try expectCompilesTo("$v: 2px;\na {b: calc($v); c: -webkit-calc($v + 1px); d: CALC(1px + $v); e: Calc(1px + 2px); f: -webkit-calc($u); g: -MOZ-CALC(1px + $u)}\n", "a {\n  b: 2px;\n  c: -webkit-calc($v + 1px);\n  d: 3px;\n  e: 3px;\n  f: -webkit-calc($u);\n  g: -moz-calc(1px + $u);\n}\n");
+    try expectCompileFails("a {b: calc($u)}\n", "/tmp/in.scss");
+    try expectCompileFails("a {b: calc(1px + $u) c}\n", "/tmp/in.scss");
+    try expectCompileFails("$x: calc($u);\n", "/tmp/in.scss");
+    try expectCompileFails("a {b: CALC($u)}\n", "/tmp/in.scss");
+    try expectCompileFails("a {b: calc(1px + m.$u)}\n", "/tmp/in.scss");
+}
+
+test "api: a variable in a media feature is to exist" {
+    // Verified with the official CLI.
+    try expectCompileFails("@media (a: 1 + $u) {x {y: z}}\n", "/tmp/in.scss");
+    try expectCompileFails("@media screen and (a: f($u)) {x {y: z}}\n", "/tmp/in.scss");
+    try expectCompileFails("@media ($x) {x {y: z}}\n", "/tmp/in.scss");
+}
+
+test "api: the flag of @extend is read as the official CLI reads it" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {@extend .a !optional;}\nb {@extend .a !OPTIONAL}\nc {@extend .a!optional; d: e}\nf {@extend .a !optional /* c */ ;}\n", "c {\n  d: e;\n}\n");
+    try expectCompileErrorMessage("a {@extend .a !foo;}\n", "/tmp/in.scss", "Expected \"optional\".");
+    try expectCompileErrorMessage("a {@extend .a ! optional;}\n", "/tmp/in.scss", "Expected \"optional\".");
+    try expectCompileErrorMessage("a {@extend .a !optional b;}\n", "/tmp/in.scss", "expected \";\".");
+    try expectCompileErrorMessage("a {@extend !optional;}\n", "/tmp/in.scss", "expected selector.");
+    try expectCompileErrorMessage("a {@extend .a !optionalx;}\n", "/tmp/in.scss", "Expected \"optional\"");
+    try expectCompileErrorMessage("a {@extend .a !;}\n", "/tmp/in.scss", "Expected \"optional\".");
 }
 
 test "api: a function condition whose `//` hides its parenthesis is an error" {

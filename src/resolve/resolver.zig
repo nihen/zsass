@@ -4043,6 +4043,9 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         }
         break :blk false;
     } else false;
+    // The arguments of a calculation with a vendor prefix are text; those
+    // of `calc()` itself are expressions, whose variables are to exist.
+    const unknown_var_is_text = is_vendor_calc_special and !std.ascii.eqlIgnoreCase(name_slice, "calc");
     const is_calc_size_call = ns_id == .none and cssIdentEquals(name_slice, "calc-size");
     const is_css_math_legacy_call = ns_id == .none and
         !has_custom_function_binding and
@@ -4098,7 +4101,7 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
             ctx.allow_unknown_var_literal = saved_allow_unknown_var or allow_unknown_var_for_calc_if;
             defer ctx.allow_unknown_var_literal = saved_allow_unknown_var;
             const resolved = resolveExpr(ast, ctx, inner) catch |err| {
-                if (is_vendor_calc_special and err == error.UnknownVar) {
+                if (unknown_var_is_text and err == error.UnknownVar) {
                     const canonical_name = try canonicalizeCssSpecialFunctionName(ctx.a, name_slice);
                     defer ctx.a.free(canonical_name);
                     return resolveCssSpecialOpaqueCallExpr(ctx, span, canonical_name);
@@ -4133,7 +4136,7 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         ctx.allow_unknown_var_literal = saved_allow_unknown_var or allow_unknown_var_for_calc_if;
         defer ctx.allow_unknown_var_literal = saved_allow_unknown_var;
         const resolved = resolveExpr(ast, ctx, an) catch |err| {
-            if (is_vendor_calc_special and err == error.UnknownVar) {
+            if (unknown_var_is_text and err == error.UnknownVar) {
                 const canonical_name = try canonicalizeCssSpecialFunctionName(ctx.a, name_slice);
                 defer ctx.a.free(canonical_name);
                 return resolveCssSpecialOpaqueCallExpr(ctx, span, canonical_name);
@@ -4437,7 +4440,15 @@ fn resolveExpr(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) ResolveErro
     // this fallback records the entry span. Runtime errors use the VM
     // current_source_span.file_id path for module-specific frames.
     const resolved = resolveExprRecorded(ast, ctx, node, n, span) catch |err| {
-        error_format.recordErrorSpanIfUnset(span.start, span.end, 0);
+        // A span of text parsed on its own is moved to where the source
+        // holds that text.
+        const moved_start = @as(i64, span.start) + ctx.sub_source_delta;
+        const moved_end = @as(i64, span.end) + ctx.sub_source_delta;
+        if (moved_start >= 0 and moved_end <= std.math.maxInt(u32)) {
+            error_format.recordErrorSpanIfUnset(@intCast(moved_start), @intCast(moved_end), 0);
+        } else {
+            error_format.recordErrorSpanIfUnset(span.start, span.end, 0);
+        }
         error_format.recordErrorTag(err);
         return err;
     };
@@ -5826,6 +5837,23 @@ fn subParseError(err: anyerror) ResolveError {
     return error.SassError;
 }
 
+/// The media query being resolved when it is a copy of the source, of the
+/// same length, and where in the source it starts.
+threadlocal var media_query_origin: ?struct { ptr: usize, len: usize, base: u32 } = null;
+
+/// `resolveMediaPreludeExpr` of `text`, a copy of what the source holds at
+/// `base` when `base` is given.
+fn resolveMediaPreludeExprAt(ctx: *Ctx, text: []const u8, span: Span, base: ?u32) ResolveError!ExprIndex {
+    const saved = media_query_origin;
+    media_query_origin = if (base) |b| .{ .ptr = @intFromPtr(text.ptr), .len = text.len, .base = b } else null;
+    defer media_query_origin = saved;
+    return resolveMediaPreludeExpr(ctx, text, span);
+}
+
+/// The official CLI's message for what an expression in parentheses leaves
+/// unread, set while such an expression is parsed.
+threadlocal var sub_expr_closer_message: ?[]const u8 = null;
+
 fn parseSubExpr(ctx: *Ctx, inner: []const u8, outer_span: Span) ResolveError!ExprIndex {
     return parseSubExprAt(ctx, inner, outer_span, null);
 }
@@ -5854,7 +5882,22 @@ fn parseSubExprAt(ctx: *Ctx, inner: []const u8, outer_span: Span, base: ?u32) Re
         }
         break;
     }
-    if (ppos < parser.tokens.len and parser.tokens[ppos].tag != .eof) return error.SassError;
+    if (ppos < parser.tokens.len and parser.tokens[ppos].tag != .eof) {
+        // What the expression leaves unread stands where its closer is to.
+        if (sub_expr_closer_message) |msg| {
+            error_format.setContextMessage(msg);
+            const source = ctx.ast.source;
+            const in_source = @intFromPtr(inner.ptr) >= @intFromPtr(source.ptr) and
+                @intFromPtr(inner.ptr) + inner.len <= @intFromPtr(source.ptr) + source.len;
+            if (base != null or in_source) {
+                const delta = subSourceDelta(ctx, inner, 0, base);
+                const tok = parser.tokens[ppos];
+                const start: u32 = @intCast(@as(i64, tok.span.start) + delta);
+                error_format.recordErrorSpan(start, start + (tok.span.end - tok.span.start), 0);
+            }
+        }
+        return error.SassError;
+    }
 
     var sub_ctx = Ctx{
         .ast = &sub_ast,
@@ -6520,7 +6563,17 @@ fn resolveMediaDynamicOperandExpr(ctx: *Ctx, text: []const u8, span: Span) Resol
     if (isPlainCssStylesheetPath(ctx.module_path) and holdsSassKeywordWord(trimmed)) {
         return try appendStringLiteralExpr(ctx.prog, ctx.a, try ctx.pool.intern(trimmed), span);
     }
-    return try parseSubExpr(ctx, trimmed, span);
+    const saved = sub_expr_closer_message;
+    sub_expr_closer_message = "expected \")\".";
+    defer sub_expr_closer_message = saved;
+    // Where the operand is in the source, when the query read is a copy
+    // of it.
+    const base: ?u32 = if (media_query_origin) |origin| blk: {
+        const at = @intFromPtr(trimmed.ptr);
+        if (at < origin.ptr or at + trimmed.len > origin.ptr + origin.len) break :blk null;
+        break :blk origin.base + @as(u32, @intCast(at - origin.ptr));
+    } else null;
+    return try parseSubExprAt(ctx, trimmed, span, base);
 }
 
 /// Whether `and`, `or`, `not`, or `null` is written in `text` as a word of
@@ -6672,7 +6725,7 @@ fn mediaParenHoldsGroup(trimmed: []const u8) bool {
     return trimmed.len > 3 and std.ascii.eqlIgnoreCase(trimmed[0..3], "not") and isMediaSpace(trimmed[3]);
 }
 
-/// `text` with every comment of the source taken out of it, a space in its
+/// `text` with every comment of the source taken out of it, spaces in its
 /// place. A comment starts in no string, no interpolation, and no unquoted
 /// URL, and one that ends with its line only in parentheses. Returns `text` itself when it holds none; one that never ends stays.
 fn stripMediaSourceComments(a: std.mem.Allocator, text: []const u8) ResolveError![]const u8 {
@@ -6704,14 +6757,17 @@ fn stripMediaSourceComments(a: std.mem.Allocator, text: []const u8) ResolveError
             continue;
         } else if (c == '/' and i + 1 < text.len and text[i + 1] == '*') {
             if (std.mem.indexOfPos(u8, text, i + 2, "*/")) |end| {
-                try out.append(a, ' ');
+                // As long as the comment, so that what follows stays
+                // where the source has it.
+                try out.appendNTimes(a, ' ', end + 2 - i);
                 i = end + 2;
                 continue;
             }
         } else if (c == '/' and i + 1 < text.len and text[i + 1] == '/' and depth != 0) {
             // In parentheses a comment may run to the end of its line.
-            i = std.mem.indexOfAnyPos(u8, text, i + 2, "\n\r\x0c") orelse text.len;
-            try out.append(a, ' ');
+            const end = std.mem.indexOfAnyPos(u8, text, i + 2, "\n\r\x0c") orelse text.len;
+            try out.appendNTimes(a, ' ', end - i);
+            i = end;
             continue;
         } else if (c == '(') {
             depth += 1;
@@ -8303,6 +8359,8 @@ fn resolveCssSpecialCallExprFromSourceText(ctx: *Ctx, raw_text: []const u8, span
     if (std.mem.eql(u8, canonical_name, raw_name) and !has_interpolation and url_eval_mode == .none and !needs_inner_normalization) {
         return null;
     }
+    // `CALC()` is the calculation `calc()` is, however it is written.
+    if (std.ascii.eqlIgnoreCase(raw_name, "calc") and !has_interpolation) return null;
 
     if (url_eval_mode == .structured) {
         const inner_expr = parseSubExpr(ctx, normalized_inner, span) catch |err| blk: {
@@ -10984,6 +11042,7 @@ const AtRuleStmtDeps = struct {
     pub const mediaPreludeNeedsEvaluation = resolverMediaPreludeNeedsEvaluation;
     pub const stripMediaSourceComments = resolverStripMediaSourceComments;
     pub const resolveMediaPreludeExpr = resolverResolveMediaPreludeExpr;
+    pub const resolveMediaPreludeExprAt = resolverResolveMediaPreludeExprAt;
     pub const resolveSupportsPreludeExpr = resolverResolveSupportsPreludeExpr;
     pub const resolveExpr = resolverResolveExpr;
     pub const appendExpr = resolverAppendExpr;
@@ -10997,6 +11056,7 @@ const resolverCollapseStaticTextExprToIntern = collapseStaticTextExprToIntern;
 const resolverMediaPreludeNeedsEvaluation = mediaPreludeNeedsEvaluation;
 const resolverStripMediaSourceComments = stripMediaSourceComments;
 const resolverResolveMediaPreludeExpr = resolveMediaPreludeExpr;
+const resolverResolveMediaPreludeExprAt = resolveMediaPreludeExprAt;
 const resolverResolveSupportsPreludeExpr = resolveSupportsPreludeExpr;
 const resolverResolveExpr = resolveExpr;
 const resolverResolveStmt = resolveStmt;

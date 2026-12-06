@@ -227,6 +227,13 @@ pub const Parser = struct {
         };
     }
 
+    /// After the header of a rule with a block: what the header's
+    /// expression leaves unread is in the place of the block.
+    fn expectBlockAfterHeader(self: *Parser) ParseError!void {
+        if (self.is_indented_syntax) return;
+        if (self.isAtEnd() or self.current().tag != .lbrace) return self.failExpecting("expected \"{\".");
+    }
+
     /// `failExpecting` for a failure no alternative may recover from.
     fn failExpectingHard(self: *const Parser, comptime message: []const u8) ParseError {
         self.failExpecting(message) catch {};
@@ -2936,6 +2943,7 @@ pub const Parser = struct {
         self.skipWhitespaceAndComments();
 
         if (self.isAtEnd()) return error.SyntaxError;
+        const selector_pos = self.pos;
         const start = self.current().span.start;
         var last_significant_end: u32 = start;
         var last_significant_tag: ?Token.Tag = null;
@@ -3027,25 +3035,23 @@ pub const Parser = struct {
 
             // `!optional` trailing flag -- only recognized at depth 0.
             if (tok.tag == .bang) {
-                const saved = self.pos;
+                // The name of the flag follows the `!` at once, in any case.
                 self.advance();
-                if (self.is_indented_syntax) {
-                    self.skipInlineWhitespaceAndComments();
-                } else {
-                    self.skipWhitespaceAndComments();
-                }
-                if (!self.isAtEnd() and self.current().tag == .ident and
-                    std.mem.eql(u8, self.current().slice(self.source), "optional"))
-                {
+                const flag = if (!self.isAtEnd() and self.current().tag == .ident) self.current().slice(self.source) else "";
+                if (std.ascii.eqlIgnoreCase(flag, "optional")) {
                     is_optional = true;
                     self.advance();
+                    if (!self.is_indented_syntax) {
+                        self.skipWhitespaceAndComments();
+                        if (!self.isAtEnd() and self.current().tag != .semicolon and self.current().tag != .rbrace) {
+                            return self.failExpectingHard("expected \";\".");
+                        }
+                    }
                     break;
                 }
-                self.pos = saved;
-                last_significant_end = tok.span.end;
-                last_significant_tag = tok.tag;
-                self.advance();
-                continue;
+                // The official message for a longer name has no period.
+                if (std.ascii.startsWithIgnoreCase(flag, "optional")) return self.failExpectingHard("Expected \"optional\"");
+                return self.failExpectingHard("Expected \"optional\".");
             }
 
             if (tok.tag != .whitespace and tok.tag != .newline and tok.tag != .comment) {
@@ -3055,7 +3061,11 @@ pub const Parser = struct {
             self.advance();
         }
 
-        if (last_significant_end == start) return self.failExpectingHard("expected selector.");
+        if (last_significant_end == start) {
+            // Reported where the selector is to start.
+            self.pos = selector_pos;
+            return self.failExpectingHard("expected selector.");
+        }
 
         const sel_text = self.source[start..last_significant_end];
         const sel_id = try self.intern_pool.intern(sel_text);
@@ -5723,6 +5733,7 @@ pub const Parser = struct {
         else
             try self.parseExpression(ast);
         self.skipWhitespaceAndComments();
+        try self.expectBlockAfterHeader();
         const then_body = try self.parseBlockBodyAnchored(ast, at_tok.span.start);
 
         var elseif_conds: std.ArrayListUnmanaged(NodeIndex) = .empty;
@@ -5901,6 +5912,12 @@ pub const Parser = struct {
             defer sub.deinit();
 
             const node = try sub.parseExpression(ast);
+            sub.skipWhitespaceAndComments();
+            if (!sub.isAtEnd()) {
+                // What the list leaves unread is in the place of the block.
+                self.pos = value_start_pos + sub.pos;
+                return self.failExpecting("expected \"{\".");
+            }
             self.pos = block_pos;
             return node;
         }
@@ -6146,7 +6163,7 @@ pub const Parser = struct {
         // Discriminator: `to`  ->  exclusive, `through`  ->  inclusive.
         var exclusive: bool = false;
         if (self.isAtEnd() or self.current().tag != .ident) {
-            return error.SyntaxError;
+            return self.failExpecting("Expected \"to\" or \"through\".");
         }
         const kw = self.current().slice(self.source);
         if (std.mem.eql(u8, kw, "to")) {
@@ -6154,7 +6171,7 @@ pub const Parser = struct {
         } else if (std.mem.eql(u8, kw, "through")) {
             exclusive = false;
         } else {
-            return error.SyntaxError;
+            return self.failExpecting("Expected \"to\" or \"through\".");
         }
         self.advance();
         self.skipWhitespaceAndComments();
@@ -6164,6 +6181,7 @@ pub const Parser = struct {
         else
             try self.parseBinaryExpr(ast, 0);
         self.skipWhitespaceAndComments();
+        try self.expectBlockAfterHeader();
         const body = try self.parseBlockBodyAnchored(ast, at_tok.span.start);
 
         const extra_off = try ast.appendExtraU32(@backingInt(var_id));
@@ -6197,6 +6215,7 @@ pub const Parser = struct {
         else
             try self.parseExpression(ast);
         self.skipWhitespaceAndComments();
+        try self.expectBlockAfterHeader();
         const body = try self.parseBlockBody(ast);
 
         const extra_off = try ast.appendExtraU32(cond_node.toU32());
@@ -6498,6 +6517,12 @@ pub const Parser = struct {
 
         var end_pos: u32 = ast.getNode(value_node).span_end;
         self.skipWhitespaceAndComments();
+        // What the value leaves unread is no part of the statement.
+        if (!self.is_indented_syntax and !self.isAtEnd() and
+            self.current().tag != .semicolon and self.current().tag != .rbrace)
+        {
+            return self.failExpecting("expected \";\".");
+        }
         if (!self.isAtEnd() and self.current().tag == .semicolon) {
             // An @error's span, which its message points at, ends before
             // the `;`.
@@ -8219,6 +8244,9 @@ pub const Parser = struct {
         syntax_hint_offset += byte_offset;
         defer syntax_hint_offset = saved_offset;
         const result = try sub.parseExpression(ast);
+        // What the expression leaves unread is no part of the interpolation.
+        sub.skipWhitespaceAndComments();
+        if (!sub.isAtEnd()) return sub.failExpecting("expected \"}\".");
         const nodes_after = ast.nodes.len;
 
         if (byte_offset > 0) {
@@ -12318,7 +12346,7 @@ test "parse: indented @for keeps body after header" {
         \\  .n-#{$i}
         \\    x: y
     ;
-    var result = try parseFullSource(alloc, &pool, src);
+    var result = try parseFullSourceWithSyntax(alloc, &pool, src, true);
     defer result.ast.deinit();
 
     const stmt = rootChild(&result.ast, 0);

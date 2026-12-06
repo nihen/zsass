@@ -40,6 +40,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A quote that the value of a media feature writes stays
   (`(a: '"b"')` is `(a: "b")`), and a comment of the source is taken out
   of a query whose values are evaluated.
+- What an expression leaves unread is an error where it was accepted or
+  reported with another message: in an interpolation (`#{a ? b}`,
+  `expected "}".`), in the header of `@if`, `@while`, `@for`, and `@each`
+  (`expected "{".`), after the value of `@debug`, `@warn`, `@error`, and
+  `@return` (`expected ";".`), and in a media feature (`expected ")".`).
+- A variable in `calc()` is to exist: `calc($undefined)` was written as
+  text. `CALC()` is evaluated as `calc()` is.
+- An error in a media feature is reported where the source has it.
+- The flag of `@extend` follows its `!` at once and is read in any case;
+  another flag is an error (`Expected "optional".`), and so is anything
+  after it.
 - A media query that an unmatched `)` ends is an error
   (`expected no more input.`). Reading it never ended before.
 - An error for what a value lacks is reported where the line before ends
