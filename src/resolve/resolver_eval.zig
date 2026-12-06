@@ -240,6 +240,7 @@ fn evalUnary(env: anytype, prog: anytype, payload: u32) Error!Value {
             try unaryPrefixValue(env, "+", operand, .require_non_calc),
         .slash_prefix => try unaryPrefixValue(env, "/", operand, .allow_calc),
         .not_op => if (operand.isTruthy()) Value.false_v else Value.true_v,
+        .css_text => error.NonStaticExpr,
     };
 }
 

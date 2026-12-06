@@ -138,6 +138,9 @@ pub fn stripSupportsComments(allocator: std.mem.Allocator, text: []const u8) ![]
                 while (buf.items.len > 0 and (buf.items[buf.items.len - 1] == ' ' or buf.items[buf.items.len - 1] == '\t')) {
                     _ = buf.pop();
                 }
+                // An empty value, as `null` is written, keeps the space after
+                // its colon.
+                if (buf.items.len > 0 and buf.items[buf.items.len - 1] == ':') try buf.append(allocator, ' ');
             } else if (cur_ctx == .preserve_newline) {
                 // In function args or anything conditions: preserve all content
                 // before ), including trailing spaces. The newline trimming of

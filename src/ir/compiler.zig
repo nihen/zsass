@@ -2377,6 +2377,7 @@ fn mapUnaryOpcode(op: UnaryOp) Opcode {
         .pos => .pos,
         .slash_prefix => .slash_prefix,
         .not_op => .not_op,
+        .css_text => .css_text,
     };
 }
 

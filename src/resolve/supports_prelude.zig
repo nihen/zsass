@@ -267,6 +267,8 @@ pub fn prepare(
     const owned = allocator.dupe(u8, trimmed) catch return error.OutOfMemory;
     errdefer allocator.free(owned);
 
+    ir_validate.supports_text_is_evaluated = true;
+    defer ir_validate.supports_text_is_evaluated = false;
     ir_validate.validateSupportsPrelude(owned) catch return error.SassError;
     return owned;
 }
@@ -414,11 +416,8 @@ fn normalizeSupportsDeclarationAfterEval(
     const prop = std.mem.trim(u8, inner[0..colon_pos], " \t\n\r");
     const val_raw = inner[colon_pos + 1 ..];
 
-    if (prop.len == 0) {
-        error_format.setContextMessage("Expected identifier.");
-        return error.SassError;
-    }
-
+    // The name and the value may be empty here, as `null` is written: the
+    // resolver has checked that neither is left out in the source.
     const is_custom = prop.len >= 2 and prop[0] == '-' and prop[1] == '-';
     if (is_custom) {
         if (val_raw.len == 0) {
@@ -436,10 +435,6 @@ fn normalizeSupportsDeclarationAfterEval(
     }
 
     const val = std.mem.trim(u8, val_raw, " \t\n\r");
-    if (val.len == 0) {
-        error_format.setContextMessage("Expected expression.");
-        return error.SassError;
-    }
 
     return std.mem.concat(allocator, u8, &.{ prop, ": ", val }) catch
         return error.OutOfMemory;

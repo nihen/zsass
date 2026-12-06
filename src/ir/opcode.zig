@@ -45,6 +45,7 @@ pub const Opcode = enum(u8) {
     pos,
     slash_prefix,
     not_op,
+    css_text,
     eq,
     neq,
     lt,

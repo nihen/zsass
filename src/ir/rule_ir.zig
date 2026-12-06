@@ -6606,6 +6606,9 @@ pub const RuleIR = struct {
                             while (buf.items.len > 0 and (buf.items[buf.items.len - 1] == ' ' or buf.items[buf.items.len - 1] == '\t')) {
                                 _ = buf.pop();
                             }
+                            // An empty value, as `null` is written, keeps the space
+                            // after its colon.
+                            if (buf.items.len > 0 and buf.items[buf.items.len - 1] == ':') try buf.append(allocator, ' ');
                         }
                         if (ctx_depth > 0) {
                             ctx_depth -= 1;
@@ -6713,12 +6716,6 @@ pub const RuleIR = struct {
                                     try buf.append(allocator, ' ');
                                 } else {
                                     if (i < text.len and text[i] == '\n') {
-                                        if (buf.items.len > 0) {
-                                            const tail = buf.items[buf.items.len - 1];
-                                            if (tail != '(' and tail != '[' and tail != '\n' and tail != '\r' and tail != ' ') {
-                                                try buf.append(allocator, ' ');
-                                            }
-                                        }
                                         try buf.append(allocator, '\n');
                                         i += 1;
                                         while (i < text.len and (text[i] == ' ' or text[i] == '\t')) {
@@ -9173,6 +9170,8 @@ pub const RuleIR = struct {
                 }
 
                 if (isSupportsAtRuleName(name)) {
+                    ir_validate.supports_text_is_evaluated = true;
+                    defer ir_validate.supports_text_is_evaluated = false;
                     ir_validate.validateSupportsPrelude(prelude_text) catch return error.SassError;
                 }
                 return prelude_text;
@@ -9713,6 +9712,8 @@ pub const RuleIR = struct {
                         prelude_text = adjusted_custom_prop;
                         prelude_owned = adjusted_custom_prop;
                     }
+                    ir_validate.supports_text_is_evaluated = true;
+                    defer ir_validate.supports_text_is_evaluated = false;
                     ir_validate.validateSupportsPrelude(prelude_text) catch return error.SassError;
                 }
 

@@ -6705,7 +6705,7 @@ fn supportsOperandNeedsEvaluation(text: []const u8) bool {
     if (std.mem.indexOf(u8, trimmed, "#{") != null) return true;
     if (std.mem.indexOfScalar(u8, trimmed, '$') != null) return true;
     if (css_utils.containsCalcFunction(trimmed)) return false;
-    return css_utils.containsArithmeticOp(trimmed);
+    return true;
 }
 
 fn resolveSupportsDynamicOperandExpr(ctx: *Ctx, text: []const u8, span: Span) ResolveError!ExprIndex {
@@ -6738,7 +6738,21 @@ fn resolveSupportsDynamicOperandExpr(ctx: *Ctx, text: []const u8, span: Span) Re
     if (css_utils.containsCalcFunction(trimmed) and std.mem.indexOfScalar(u8, trimmed, '$') != null) {
         return try resolveInterpolatedTextExpr(ctx, trimmed, span, true);
     }
-    return try parseSubExpr(ctx, trimmed, span);
+    // The value is written as CSS: a string keeps its quotes.
+    return try appendUnaryResolvedExpr(ctx, try parseSubExpr(ctx, trimmed, span), .css_text, span);
+}
+
+/// Whether a declaration's value holds nothing but whitespace and comments.
+fn supportsValueIsEmpty(value: []const u8) bool {
+    var i: usize = 0;
+    while (i < value.len) {
+        if (std.ascii.isWhitespace(value[i])) {
+            i += 1;
+        } else if (std.mem.startsWith(u8, value[i..], "/*")) {
+            i = (std.mem.indexOfPos(u8, value, i + 2, "*/") orelse return false) + 2;
+        } else return false;
+    }
+    return true;
 }
 
 fn resolveSupportsDeclarationExpr(
@@ -6751,7 +6765,16 @@ fn resolveSupportsDeclarationExpr(
     const rhs_raw = inner[colon_pos + 1 ..];
     const lhs = std.mem.trim(u8, lhs_raw, " \t\r\n");
     const rhs = std.mem.trim(u8, rhs_raw, " \t\r\n");
-    const is_custom = std.mem.startsWith(u8, lhs, "--");
+    // A comment may come before the name.
+    var name_start: usize = 0;
+    while (name_start < lhs.len) {
+        if (std.ascii.isWhitespace(lhs[name_start])) {
+            name_start += 1;
+        } else if (std.mem.startsWith(u8, lhs[name_start..], "/*")) {
+            name_start = (std.mem.indexOfPos(u8, lhs, name_start + 2, "*/") orelse break) + 2;
+        } else break;
+    }
+    const is_custom = std.mem.startsWith(u8, lhs[name_start..], "--");
 
     if (is_custom) {
         if (std.mem.indexOf(u8, inner, "#{") != null or std.mem.indexOfScalar(u8, inner, '$') != null) {
@@ -6761,8 +6784,16 @@ fn resolveSupportsDeclarationExpr(
         return try appendStringLiteralExpr(ctx.prog, ctx.a, raw_id, span);
     }
 
-    // The name is read before the value.
-    if (lhs.len > 0) ir_validate.validateSupportsDeclarationName(lhs) catch return error.SassError;
+    // The name is read before the value; neither may be left out.
+    if (lhs[name_start..].len == 0) {
+        error_format.setContextMessage("Expected identifier.");
+        return error.SassError;
+    }
+    ir_validate.validateSupportsDeclarationName(lhs) catch return error.SassError;
+    if (supportsValueIsEmpty(rhs)) {
+        error_format.setContextMessage("Expected expression.");
+        return error.SassError;
+    }
     if (!supportsOperandNeedsEvaluation(lhs) and !supportsOperandNeedsEvaluation(rhs)) {
         const raw_id = try ctx.pool.intern(inner);
         return try appendStringLiteralExpr(ctx.prog, ctx.a, raw_id, span);
@@ -6785,20 +6816,26 @@ fn resolveSupportsDeclarationExpr(
     return finishConcatExprParts(ctx, parts.items, span);
 }
 
-fn resolveSupportsInnerExpr(ctx: *Ctx, inner: []const u8, span: Span) ResolveError!ExprIndex {
-    if (css_utils.findDeclarationColon(inner)) |colon_pos| {
-        return try resolveSupportsDeclarationExpr(ctx, inner, colon_pos, span);
-    }
-    return try resolveSupportsPreludeExpr(ctx, inner, span);
-}
-
 fn resolveSupportsPreludeExpr(ctx: *Ctx, text: []const u8, span: Span) ResolveError!ExprIndex {
     var parts: std.ArrayListUnmanaged(ExprIndex) = .empty;
     defer parts.deinit(ctx.a);
+    try appendSupportsPreludeParts(ctx, &parts, text, span);
+    return finishConcatExprParts(ctx, parts.items, span);
+}
 
+/// Appends the parts of a condition. A nested group adds its parts to the
+/// same list, so that its text is not read a second time as a value.
+fn appendSupportsPreludeParts(
+    ctx: *Ctx,
+    parts: *std.ArrayListUnmanaged(ExprIndex),
+    text: []const u8,
+    span: Span,
+) ResolveError!void {
+    try stack_guard.check();
     var start: usize = 0;
     var i: usize = 0;
     var in_string: u8 = 0;
+    var after_escape = false;
     while (i < text.len) {
         const c = text[i];
         if (in_string != 0) {
@@ -6815,18 +6852,32 @@ fn resolveSupportsPreludeExpr(ctx: *Ctx, text: []const u8, span: Span) ResolveEr
             i += 1;
             continue;
         }
+        if (c == '\\' and i + 1 < text.len) {
+            // An escaped character is part of a name.
+            i += 2;
+            after_escape = true;
+            continue;
+        }
+        const was_escape = after_escape;
+        after_escape = false;
         if (c == '(') {
             const is_func = blk: {
                 if (i == 0) break :blk false;
+                if (was_escape) break :blk true;
                 const prev = text[i - 1];
-                break :blk std.ascii.isAlphanumeric(prev) or prev == '-' or prev == '_';
+                break :blk std.ascii.isAlphanumeric(prev) or prev == '-' or prev == '_' or prev >= 0x80;
             };
             if (!is_func) {
                 const close = findMatchingParenSimple(text, i) orelse break;
-                try appendTextExprParts(ctx, &parts, text[start..i], span, false);
-                try appendLiteralExprPart(ctx, &parts, "(", span);
-                try parts.append(ctx.a, try resolveSupportsInnerExpr(ctx, text[i + 1 .. close], span));
-                try appendLiteralExprPart(ctx, &parts, ")", span);
+                try appendSupportsConditionText(ctx, parts, text[start..i], span);
+                try appendLiteralExprPart(ctx, parts, "(", span);
+                const inner = text[i + 1 .. close];
+                if (css_utils.findDeclarationColon(inner)) |colon_pos| {
+                    try parts.append(ctx.a, try resolveSupportsDeclarationExpr(ctx, inner, colon_pos, span));
+                } else {
+                    try appendSupportsPreludeParts(ctx, parts, inner, span);
+                }
+                try appendLiteralExprPart(ctx, parts, ")", span);
                 i = close + 1;
                 start = i;
                 continue;
@@ -6835,8 +6886,21 @@ fn resolveSupportsPreludeExpr(ctx: *Ctx, text: []const u8, span: Span) ResolveEr
         i += 1;
     }
 
-    try appendTextExprParts(ctx, &parts, text[start..], span, false);
-    return finishConcatExprParts(ctx, parts.items, span);
+    try appendSupportsConditionText(ctx, parts, text[start..], span);
+}
+
+/// The text of a condition outside its declarations, which is written as it
+/// is: an escape in it stays as written.
+fn appendSupportsConditionText(
+    ctx: *Ctx,
+    parts: *std.ArrayListUnmanaged(ExprIndex),
+    text: []const u8,
+    span: Span,
+) ResolveError!void {
+    if (text.len == 0) return;
+    if (std.mem.indexOf(u8, text, "#{") != null) return appendTextExprParts(ctx, parts, text, span, false);
+    const id = try ctx.pool.intern(text);
+    try parts.append(ctx.a, try appendRawTextLiteralExpr(ctx.prog, ctx.a, id, span));
 }
 
 const CssIfClause = struct {
@@ -7889,7 +7953,7 @@ fn resolveCssSpecialCallExprFromSourceText(ctx: *Ctx, raw_text: []const u8, span
     else
         has_interpolation_marker;
     const normalized_inner = if (cssIdentEquals(base, "url"))
-        std.mem.trim(u8, inner, " \t\r\n")
+        css_utils.trimUnquotedUrlContents(inner)
     else
         inner;
     const needs_inner_normalization = normalized_inner.len != inner.len;
