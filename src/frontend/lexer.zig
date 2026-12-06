@@ -1021,7 +1021,9 @@ fn startsWithFunctionAndColon(source: []const u8, from: usize) bool {
                 depth -= 1;
                 if (depth == 0) break;
             },
-            '{', ';' => return false,
+            '#' => if (i + 1 < source.len and source[i + 1] == '{') {
+                i = css_utils.interpolationEnd(source, i + 2, 0) orelse return false;
+            },
             else => {},
         }
     }
@@ -1078,6 +1080,8 @@ pub fn urlArgumentsAreWords(source: []const u8, from: usize) bool {
                 i = css_utils.interpolationEnd(source, i + 2, 0) orelse return false;
             },
             ')' => return false,
+            // A parenthesis is no text of a URL.
+            '(' => return true,
             ' ', '\t', '\n', '\r', '\x0c' => {
                 while (i < source.len and std.ascii.isWhitespace(source[i])) i += 1;
                 return i < source.len and source[i] != ')';

@@ -3048,6 +3048,19 @@ test "api: a URL in an @supports declaration is raw text next to keywords and co
     try expectCompileErrorMessage("@supports not(url(//x)) {@c}\n", "/tmp/in.scss", "expected \")\".");
 }
 
+test "api: a parenthesis in url() makes it a call, and a declaration name may hold an interpolation" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@supports foo(a:b url(//x)) {@c}\n", "@supports foo(a:b url(//x)) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (foo(#{1} url(//x)): c) {@c}\n", "@supports (foo(1 url(//x)): c) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (url(http://x;y): c) {@c}\n", "@supports (url(http://x;y): c) {\n  @c;\n}\n");
+    try expectCompilesTo("a {b: URL((1+2) c)}\n", "a {\n  b: URL(3 c);\n}\n");
+    try expectCompilesTo("a {b: url((1+2))}\n", "a {\n  b: url(3);\n}\n");
+    try expectCompilesTo("@supports (a: b) and foo(c:d url(//x)) {@c}\n", "@supports (a: b) and foo(c:d url(//x)) {\n  @c;\n}\n");
+    try expectCompilesTo("a {b: url(var(--x)); c: url(var(--x) y); d: URL(var(--x)); e: url(foo(1+2)); f: url(a(b)); g: url(calc(1px + 2px)); h: url(image-set(a b))}\n", "a {\n  b: url(var(--x));\n  c: url(var(--x) y);\n  d: URL(var(--x));\n  e: url(foo(3));\n  f: url(a(b));\n  g: url(3px);\n  h: url(image-set(a b));\n}\n");
+    try expectCompilesTo("$x: 1; a {b: url(fn($x)); c: url(a#{$x}(b)); d: url(#{$x}(1+2)); e: url((a)); f: url( (1+2) ); g: url(a\\(b)}\n", "a {\n  b: url(fn(1));\n  c: url(a1(b));\n  d: url(1(3));\n  e: url(a);\n  f: url(3);\n  g: url(a\\(b);\n}\n");
+    try expectCompilesTo("@use \"sass:math\"; a {b: url(math.div(4, 2)); c: url(if(true, a, b)); d: url(unquote(\"x\"))}\n", "a {\n  b: url(2);\n  c: url(a);\n  d: url(x);\n}\n");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");
