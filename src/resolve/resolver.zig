@@ -5977,6 +5977,11 @@ fn findNextBareVarReference(text: []const u8, start: usize) ?struct { start: usi
             in_string = c;
             continue;
         }
+        if (c == '\\') {
+            // An escaped `$` names no variable.
+            i += 1;
+            continue;
+        }
         if (c == '$') {
             var j = i + 1;
             if (j >= text.len or !isBareVarIdentChar(text[j])) continue;
@@ -6699,13 +6704,111 @@ fn resolveMediaPreludeExpr(ctx: *Ctx, text: []const u8, span: Span) ResolveError
     return finishConcatExprParts(ctx, parts.items, span);
 }
 
-fn supportsOperandNeedsEvaluation(text: []const u8) bool {
+/// The index after the comment that starts at `i`, or null when none does.
+fn supportsCommentEnd(text: []const u8, i: usize) ?usize {
+    if (i + 1 >= text.len or text[i] != '/') return null;
+    if (text[i + 1] == '*') return (std.mem.indexOfPos(u8, text, i + 2, "*/") orelse return text.len) + 2;
+    if (text[i + 1] == '/') return std.mem.indexOfAnyPos(u8, text, i + 2, "\n\r\x0c") orelse text.len;
+    return null;
+}
+
+/// The index of the `)` that closes the `(` at `open` in a condition. A
+/// parenthesis in a string, an escape, or a comment is none, and the
+/// contents of an unquoted URL are text in which no comment starts.
+fn supportsParenClose(text: []const u8, open: usize) ?usize {
+    var depth: u32 = 0;
+    var in_string: u8 = 0;
+    var i = open;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        if (c == '\\') {
+            i += 1;
+            continue;
+        }
+        if (in_string != 0) {
+            if (c == in_string) in_string = 0;
+            continue;
+        }
+        if (supportsCommentEnd(text, i)) |end| {
+            i = end - 1;
+            continue;
+        }
+        switch (c) {
+            '"', '\'' => in_string = c,
+            '(' => {
+                if (css_utils.unquotedUrlClose(text, i)) |url_close| {
+                    if (depth == 0) return url_close;
+                    i = url_close;
+                    continue;
+                }
+                depth += 1;
+            },
+            ')' => {
+                if (depth == 0) return null;
+                depth -= 1;
+                if (depth == 0) return i;
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+/// Whether `text` calls a CSS calculation function: one with no namespace
+/// that no function of the stylesheet or of a module used `as *` replaces.
+fn supportsValueHoldsCalculation(ctx: *Ctx, text: []const u8) bool {
+    var i: usize = 0;
+    while (i < text.len) {
+        const c = text[i];
+        if (c == '"' or c == '\'') {
+            i += 1;
+            while (i < text.len and text[i] != c) : (i += 1) {
+                if (text[i] == '\\') i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if (c == '(') {
+            // The contents of an unquoted URL are text.
+            if (css_utils.unquotedUrlClose(text, i)) |url_close| {
+                i = url_close + 1;
+                continue;
+            }
+        }
+        if (supportsCommentEnd(text, i)) |end| {
+            i = end;
+            continue;
+        }
+        if (c == '#' and i + 1 < text.len and text[i + 1] == '{') {
+            // An interpolation is evaluated on its own.
+            i = (css_utils.interpolationEnd(text, i + 2, 1) orelse return false) + 1;
+            continue;
+        }
+        if (std.ascii.isAlphabetic(c) or c == '-' or c == '_') {
+            const start = i;
+            while (i < text.len and (std.ascii.isAlphanumeric(text[i]) or text[i] == '-' or text[i] == '_')) i += 1;
+            if (i >= text.len or text[i] != '(') continue;
+            if (start > 0 and text[start - 1] == '.') continue;
+            const name = text[start..i];
+            if (!css_utils.isCalculationFunctionName(name)) continue;
+            if (lookupIdentifierIdInsensitive(&ctx.prog.function_names, name) != null) continue;
+            if (ctx.lookupStarFunction(name) != null) continue;
+            if (lookupIdentifierIdInsensitive(&ctx.star_builtin_fns, name) != null) continue;
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn supportsOperandNeedsEvaluation(ctx: *Ctx, text: []const u8) bool {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     if (trimmed.len == 0) return false;
     if (std.mem.indexOf(u8, trimmed, "#{") != null) return true;
     if (std.mem.indexOfScalar(u8, trimmed, '$') != null) return true;
-    if (css_utils.containsCalcFunction(trimmed)) return false;
-    return css_utils.containsArithmeticOp(trimmed);
+    // A calculation is written as it is, not as its result.
+    if (supportsValueHoldsCalculation(ctx, trimmed)) return false;
+    return true;
 }
 
 fn resolveSupportsDynamicOperandExpr(ctx: *Ctx, text: []const u8, span: Span) ResolveError!ExprIndex {
@@ -6733,12 +6836,37 @@ fn resolveSupportsDynamicOperandExpr(ctx: *Ctx, text: []const u8, span: Span) Re
                 }
             }
         }
+        // An interpolation is one part of the expression. A calculation
+        // is written as it is, so there only the interpolation is
+        // evaluated.
+        if (!supportsValueHoldsCalculation(ctx, trimmed)) {
+            if (parseSubExpr(ctx, trimmed, span)) |expr| {
+                return try appendUnaryResolvedExpr(ctx, expr, .css_text, span);
+            } else |err| switch (err) {
+                error.SassError => {},
+                else => return err,
+            }
+        }
         return try resolveInterpolatedTextExpr(ctx, trimmed, span, true);
     }
-    if (css_utils.containsCalcFunction(trimmed) and std.mem.indexOfScalar(u8, trimmed, '$') != null) {
+    if (supportsValueHoldsCalculation(ctx, trimmed) and std.mem.indexOfScalar(u8, trimmed, '$') != null) {
         return try resolveInterpolatedTextExpr(ctx, trimmed, span, true);
     }
-    return try parseSubExpr(ctx, trimmed, span);
+    // The value is written as CSS: a string keeps its quotes.
+    return try appendUnaryResolvedExpr(ctx, try parseSubExpr(ctx, trimmed, span), .css_text, span);
+}
+
+/// Whether a declaration's value holds nothing but whitespace and comments.
+fn supportsValueIsEmpty(value: []const u8) bool {
+    var i: usize = 0;
+    while (i < value.len) {
+        if (std.ascii.isWhitespace(value[i])) {
+            i += 1;
+        } else if (std.mem.startsWith(u8, value[i..], "/*")) {
+            i = (std.mem.indexOfPos(u8, value, i + 2, "*/") orelse return false) + 2;
+        } else return false;
+    }
+    return true;
 }
 
 fn resolveSupportsDeclarationExpr(
@@ -6751,7 +6879,16 @@ fn resolveSupportsDeclarationExpr(
     const rhs_raw = inner[colon_pos + 1 ..];
     const lhs = std.mem.trim(u8, lhs_raw, " \t\r\n");
     const rhs = std.mem.trim(u8, rhs_raw, " \t\r\n");
-    const is_custom = std.mem.startsWith(u8, lhs, "--");
+    // A comment may come before the name.
+    var name_start: usize = 0;
+    while (name_start < lhs.len) {
+        if (std.ascii.isWhitespace(lhs[name_start])) {
+            name_start += 1;
+        } else if (std.mem.startsWith(u8, lhs[name_start..], "/*")) {
+            name_start = (std.mem.indexOfPos(u8, lhs, name_start + 2, "*/") orelse break) + 2;
+        } else break;
+    }
+    const is_custom = std.mem.startsWith(u8, lhs[name_start..], "--");
 
     if (is_custom) {
         if (std.mem.indexOf(u8, inner, "#{") != null or std.mem.indexOfScalar(u8, inner, '$') != null) {
@@ -6761,9 +6898,17 @@ fn resolveSupportsDeclarationExpr(
         return try appendStringLiteralExpr(ctx.prog, ctx.a, raw_id, span);
     }
 
-    // The name is read before the value.
-    if (lhs.len > 0) ir_validate.validateSupportsDeclarationName(lhs) catch return error.SassError;
-    if (!supportsOperandNeedsEvaluation(lhs) and !supportsOperandNeedsEvaluation(rhs)) {
+    // The name is read before the value; neither may be left out.
+    if (lhs[name_start..].len == 0) {
+        error_format.setContextMessage("Expected identifier.");
+        return error.SassError;
+    }
+    ir_validate.validateSupportsDeclarationName(lhs) catch return error.SassError;
+    if (supportsValueIsEmpty(rhs)) {
+        error_format.setContextMessage("Expected expression.");
+        return error.SassError;
+    }
+    if (!supportsOperandNeedsEvaluation(ctx, lhs) and !supportsOperandNeedsEvaluation(ctx, rhs)) {
         const raw_id = try ctx.pool.intern(inner);
         return try appendStringLiteralExpr(ctx.prog, ctx.a, raw_id, span);
     }
@@ -6771,13 +6916,13 @@ fn resolveSupportsDeclarationExpr(
     var parts: std.ArrayListUnmanaged(ExprIndex) = .empty;
     defer parts.deinit(ctx.a);
 
-    if (supportsOperandNeedsEvaluation(lhs)) {
+    if (supportsOperandNeedsEvaluation(ctx, lhs)) {
         try parts.append(ctx.a, try resolveSupportsDynamicOperandExpr(ctx, lhs, span));
     } else {
         try appendTextExprParts(ctx, &parts, lhs, span, false);
     }
     try appendLiteralExprPart(ctx, &parts, ": ", span);
-    if (supportsOperandNeedsEvaluation(rhs)) {
+    if (supportsOperandNeedsEvaluation(ctx, rhs)) {
         try parts.append(ctx.a, try resolveSupportsDynamicOperandExpr(ctx, rhs, span));
     } else {
         try appendTextExprParts(ctx, &parts, rhs, span, false);
@@ -6785,20 +6930,26 @@ fn resolveSupportsDeclarationExpr(
     return finishConcatExprParts(ctx, parts.items, span);
 }
 
-fn resolveSupportsInnerExpr(ctx: *Ctx, inner: []const u8, span: Span) ResolveError!ExprIndex {
-    if (css_utils.findDeclarationColon(inner)) |colon_pos| {
-        return try resolveSupportsDeclarationExpr(ctx, inner, colon_pos, span);
-    }
-    return try resolveSupportsPreludeExpr(ctx, inner, span);
-}
-
 fn resolveSupportsPreludeExpr(ctx: *Ctx, text: []const u8, span: Span) ResolveError!ExprIndex {
     var parts: std.ArrayListUnmanaged(ExprIndex) = .empty;
     defer parts.deinit(ctx.a);
+    try appendSupportsPreludeParts(ctx, &parts, text, span);
+    return finishConcatExprParts(ctx, parts.items, span);
+}
 
+/// Appends the parts of a condition. A nested group adds its parts to the
+/// same list, so that its text is not read a second time as a value.
+fn appendSupportsPreludeParts(
+    ctx: *Ctx,
+    parts: *std.ArrayListUnmanaged(ExprIndex),
+    text: []const u8,
+    span: Span,
+) ResolveError!void {
+    try stack_guard.check();
     var start: usize = 0;
     var i: usize = 0;
     var in_string: u8 = 0;
+    var after_escape = false;
     while (i < text.len) {
         const c = text[i];
         if (in_string != 0) {
@@ -6815,28 +6966,71 @@ fn resolveSupportsPreludeExpr(ctx: *Ctx, text: []const u8, span: Span) ResolveEr
             i += 1;
             continue;
         }
+        if (c == '\\' and i + 1 < text.len) {
+            // An escaped character is part of a name.
+            i = css_utils.escapeEnd(text, i);
+            after_escape = true;
+            continue;
+        }
+        const was_escape = after_escape;
+        after_escape = false;
+        if (c == '#' and i + 1 < text.len and text[i + 1] == '{') {
+            // A parenthesis in an interpolation is its own.
+            // Where its end is not found, go on as before.
+            i = if (css_utils.interpolationEnd(text, i + 2, 1)) |end| end + 1 else i + 2;
+            continue;
+        }
+        if (supportsCommentEnd(text, i)) |end| {
+            // A comment is no part of the condition.
+            i = end;
+            continue;
+        }
         if (c == '(') {
             const is_func = blk: {
                 if (i == 0) break :blk false;
+                if (was_escape) break :blk true;
                 const prev = text[i - 1];
-                break :blk std.ascii.isAlphanumeric(prev) or prev == '-' or prev == '_';
+                // A name may end with an interpolation.
+                break :blk std.ascii.isAlphanumeric(prev) or prev == '-' or prev == '_' or prev == '}' or prev >= 0x80;
             };
             if (!is_func) {
-                const close = findMatchingParenSimple(text, i) orelse break;
-                try appendTextExprParts(ctx, &parts, text[start..i], span, false);
-                try appendLiteralExprPart(ctx, &parts, "(", span);
-                try parts.append(ctx.a, try resolveSupportsInnerExpr(ctx, text[i + 1 .. close], span));
-                try appendLiteralExprPart(ctx, &parts, ")", span);
+                const close = supportsParenClose(text, i) orelse break;
+                try appendSupportsConditionText(ctx, parts, text[start..i], span);
+                try appendLiteralExprPart(ctx, parts, "(", span);
+                const inner = text[i + 1 .. close];
+                if (css_utils.findDeclarationColon(inner)) |colon_pos| {
+                    try parts.append(ctx.a, try resolveSupportsDeclarationExpr(ctx, inner, colon_pos, span));
+                } else {
+                    try appendSupportsPreludeParts(ctx, parts, inner, span);
+                }
+                try appendLiteralExprPart(ctx, parts, ")", span);
                 i = close + 1;
                 start = i;
                 continue;
             }
+            // The arguments of a function are its own: a parenthesis in
+            // them is no group of the condition.
+            i = (supportsParenClose(text, i) orelse break) + 1;
+            continue;
         }
         i += 1;
     }
 
-    try appendTextExprParts(ctx, &parts, text[start..], span, false);
-    return finishConcatExprParts(ctx, parts.items, span);
+    try appendSupportsConditionText(ctx, parts, text[start..], span);
+}
+
+/// The text of a condition outside its declarations, which is written as it
+/// is: an escape in it stays as written.
+fn appendSupportsConditionText(
+    ctx: *Ctx,
+    parts: *std.ArrayListUnmanaged(ExprIndex),
+    text: []const u8,
+    span: Span,
+) ResolveError!void {
+    if (text.len == 0) return;
+    if (std.mem.indexOf(u8, text, "#{") != null) return appendTextExprParts(ctx, parts, text, span, false);
+    const id = try ctx.pool.intern(text);
+    try parts.append(ctx.a, try appendRawTextLiteralExpr(ctx.prog, ctx.a, id, span));
 }
 
 const CssIfClause = struct {
@@ -7889,11 +8083,14 @@ fn resolveCssSpecialCallExprFromSourceText(ctx: *Ctx, raw_text: []const u8, span
     else
         has_interpolation_marker;
     const normalized_inner = if (cssIdentEquals(base, "url"))
-        std.mem.trim(u8, inner, " \t\r\n")
+        css_utils.trimUnquotedUrlContents(inner)
     else
         inner;
     const needs_inner_normalization = normalized_inner.len != inner.len;
     const url_eval_mode: enum { none, basic, structured } = if (cssIdentEquals(base, "url")) blk: {
+        // An unquoted URL with interpolation is text: only the
+        // interpolations are evaluated, and `//` is part of it.
+        if (has_interpolation_marker and css_utils.isUnquotedUrlContents(inner)) break :blk .basic;
         if ((has_bare_var and !has_interpolation_marker) or css_utils.urlContentNeedsEval(normalized_inner, .structured)) {
             break :blk .structured;
         }
@@ -7949,9 +8146,17 @@ fn resolveCssSpecialCallExprFromSourceText(ctx: *Ctx, raw_text: []const u8, span
     }
 
     if (url_eval_mode == .basic) {
-        const normalized_text = try ctx.a.print("{s}({s})", .{ canonical_name, normalized_inner });
+        // In an unquoted URL only the interpolations are evaluated: an
+        // escaped `$` names no variable.
+        const is_url_text = has_interpolation_marker and css_utils.isUnquotedUrlContents(inner);
+        const canonical_inner = if (is_url_text)
+            try css_utils.canonicalizeUnquotedUrlLiterals(ctx.a, normalized_inner)
+        else
+            try ctx.a.dupe(u8, normalized_inner);
+        defer ctx.a.free(canonical_inner);
+        const normalized_text = try ctx.a.print("{s}({s})", .{ canonical_name, canonical_inner });
         defer ctx.a.free(normalized_text);
-        return try resolveInterpolatedTextExpr(ctx, normalized_text, span, true);
+        return try resolveInterpolatedTextExpr(ctx, normalized_text, span, !is_url_text);
     }
 
     if (!has_interpolation) {

@@ -165,6 +165,11 @@ pub const Parser = struct {
     /// Sub-parsers start from the parent's depth.
     syntax_depth: u32 = 0,
     max_syntax_depth: u32 = resource_budget.default_max_syntax_depth,
+    /// Set while an at-rule's prelude is read as text.
+    collapse_text_range_whitespace: bool = false,
+    /// The text range is an `@supports` condition, where a URL is written
+    /// in one way only in the arguments of a function.
+    text_range_is_supports: bool = false,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -4079,16 +4084,28 @@ pub const Parser = struct {
         }
 
         var prelude_slot: u32 = std.math.maxInt(u32);
-        if (try self.emitUnquotedTextExprFromTokenRange(
-            ast,
-            prelude_start_idx,
-            self.pos,
-            last_significant_idx,
-            preserve_line_comments_in_prelude,
-            false,
-            0,
-        )) |p_node| {
-            prelude_slot = p_node.toU32();
+        // A media query is written from its parts; any other prelude is
+        // text, in which a run of whitespace is one character.
+        {
+            const saved_collapse = self.collapse_text_range_whitespace;
+            const saved_is_supports = self.text_range_is_supports;
+            self.collapse_text_range_whitespace = !is_media_at_rule;
+            self.text_range_is_supports = is_supports_at_rule;
+            defer {
+                self.collapse_text_range_whitespace = saved_collapse;
+                self.text_range_is_supports = saved_is_supports;
+            }
+            if (try self.emitUnquotedTextExprFromTokenRange(
+                ast,
+                prelude_start_idx,
+                self.pos,
+                last_significant_idx,
+                preserve_line_comments_in_prelude,
+                false,
+                0,
+            )) |p_node| {
+                prelude_slot = p_node.toU32();
+            }
         }
 
         if (is_supports_at_rule and !self.is_indented_syntax) {
@@ -4374,11 +4391,112 @@ pub const Parser = struct {
         var span_end: u32 = 0;
         var lowercase_prefix_remaining = lowercase_prefix_len;
         var pending_dropped_line_comment_space = false;
+        var url_open_end: ?u32 = null;
+        var url_close: ?u32 = null;
+        // Whether each open parenthesis is in the arguments of a function.
+        var paren_in_function: [64]bool = undefined;
+        var paren_depth: usize = 0;
         var i = start_idx;
         while (i < stop) : (i += 1) {
             const tok = self.tokens[i];
+            const in_function_arguments = paren_depth > 0 and paren_in_function[@min(paren_depth, paren_in_function.len) - 1];
+            if (tok.tag == .lparen) {
+                // The name may end with an escape, whose last character
+                // says nothing.
+                const names_function = i > start_idx and self.tokens[i - 1].span.end == tok.span.start and blk: {
+                    if (self.tokens[i - 1].tag == .ident or self.tokens[i - 1].tag == .rbrace) break :blk true;
+                    const before = self.source[tok.span.start - 1];
+                    break :blk std.ascii.isAlphanumeric(before) or before == '-' or before == '_' or before >= 0x80;
+                };
+                if (paren_depth < paren_in_function.len) paren_in_function[paren_depth] = in_function_arguments or names_function;
+                paren_depth += 1;
+            } else if (tok.tag == .rparen) {
+                paren_depth -|= 1;
+            }
             if (!preserve_line_comments and self.tokenIsLineComment(tok)) {
                 pending_dropped_line_comment_space = collapse_dropped_line_comment_whitespace;
+                continue;
+            }
+            if (self.collapse_text_range_whitespace and tok.tag == .lparen and i > start_idx and
+                self.tokens[i - 1].span.end == tok.span.start and
+                std.mem.eql(u8, self.tokens[i - 1].slice(self.source), "url") and
+                // `#{x}url(` is the end of another name.
+                !(i - 1 > start_idx and self.tokens[i - 2].tag == .rbrace and self.tokens[i - 2].span.end == self.tokens[i - 1].span.start) and
+                (!self.text_range_is_supports or in_function_arguments))
+            {
+                // An unquoted URL has no whitespace at its ends.
+                if (rawUrlClose(self.source, tok.span.end)) |close| {
+                    // Where `//` is a comment, the text is no URL.
+                    var k = i + 1;
+                    var interp_depth: u32 = 0;
+                    while (k < stop and self.tokens[k].span.start < close) : (k += 1) {
+                        switch (self.tokens[k].tag) {
+                            .hash_lbrace => interp_depth += 1,
+                            .lbrace => if (interp_depth > 0) {
+                                interp_depth += 1;
+                            },
+                            .rbrace => interp_depth -|= 1,
+                            else => {},
+                        }
+                        if (interp_depth == 0 and self.tokenIsLineComment(self.tokens[k])) break;
+                        // A token that goes on after the URL is kept whole.
+                        if (self.tokens[k].span.end > close) break;
+                    }
+                    if (k >= stop or self.tokens[k].span.start >= close) {
+                        url_open_end = tok.span.end;
+                        url_close = close;
+                        const contents = css_utils.trimUnquotedUrlContents(self.source[tok.span.end..close]);
+                        if (std.mem.findScalar(u8, contents, '\\') != null) {
+                            // The escapes of a URL are written in one way.
+                            if (span_start_opt == null) span_start_opt = tok.span.start;
+                            try self.appendLiteralSliceWithLowercasePrefix(&lit_buf, "(", &lowercase_prefix_remaining);
+                            const contents_start: u32 = @intCast(@intFromPtr(contents.ptr) - @intFromPtr(self.source.ptr));
+                            var at: usize = 0;
+                            while (at < contents.len) {
+                                const literal_end = css_utils.unquotedUrlLiteralEnd(contents, at);
+                                const literal = css_utils.canonicalUnquotedUrlLiteral(self.allocator, contents[at..literal_end]) catch return error.OutOfMemory;
+                                defer self.allocator.free(literal);
+                                try self.appendLiteralSliceWithLowercasePrefix(&lit_buf, literal, &lowercase_prefix_remaining);
+                                if (literal_end >= contents.len) break;
+                                const interp_close = css_utils.interpolationEnd(contents, literal_end + 2, 1) orelse return error.SyntaxError;
+                                try self.flushPendingTextLiteral(&parts, &lit_buf);
+                                const expr_start = contents_start + @as(u32, @intCast(literal_end + 2));
+                                const sub_node = try self.parseInterpolationSubExpr(ast, contents[literal_end + 2 .. interp_close], expr_start);
+                                self.unquoteNodeForInterpolation(ast, sub_node);
+                                saw_interp = true;
+                                try parts.append(self.allocator, 1);
+                                try parts.append(self.allocator, sub_node.toU32());
+                                at = interp_close + 1;
+                            }
+                            // Go on from the parenthesis that closes it.
+                            while (i + 1 < stop and self.tokens[i + 1].span.start < close) i += 1;
+                            span_end = close;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if (self.collapse_text_range_whitespace and !pending_dropped_line_comment_space and
+                (tok.tag == .whitespace or tok.tag == .newline))
+            {
+                // The run is written as a line break and the indentation
+                // after it, or else as its last character.
+                var j = i + 1;
+                while (j < stop and (self.tokens[j].tag == .whitespace or self.tokens[j].tag == .newline)) j += 1;
+                const run = self.source[tok.span.start..self.tokens[j - 1].span.end];
+                if (span_start_opt == null) span_start_opt = tok.span.start;
+                span_end = self.tokens[j - 1].span.end;
+                if (tok.span.start == url_open_end or span_end == url_close) {
+                    i = j - 1;
+                    continue;
+                }
+                if (std.mem.lastIndexOfAny(u8, run, "\n\r\x0c")) |line_break| {
+                    try self.appendLiteralSliceWithLowercasePrefix(&lit_buf, "\n", &lowercase_prefix_remaining);
+                    try self.appendLiteralSliceWithLowercasePrefix(&lit_buf, run[line_break + 1 ..], &lowercase_prefix_remaining);
+                } else {
+                    try self.appendLiteralSliceWithLowercasePrefix(&lit_buf, run[run.len - 1 ..], &lowercase_prefix_remaining);
+                }
+                i = j - 1;
                 continue;
             }
             if (span_start_opt == null) span_start_opt = tok.span.start;
@@ -5155,6 +5273,15 @@ pub const Parser = struct {
         )) orelse return error.SyntaxError;
         self.text_range_head_override = prev_override;
         const cond_slot: u32 = if (entry.cond_start_idx) |cond_start_idx| blk: {
+            // A run of whitespace in the conditions is one character.
+            const saved_collapse = self.collapse_text_range_whitespace;
+            const saved_is_supports = self.text_range_is_supports;
+            self.collapse_text_range_whitespace = true;
+            self.text_range_is_supports = false;
+            defer {
+                self.collapse_text_range_whitespace = saved_collapse;
+                self.text_range_is_supports = saved_is_supports;
+            }
             const cond_node = try self.emitUnquotedTextExprFromTokenRange(
                 ast,
                 cond_start_idx,
@@ -7148,6 +7275,8 @@ pub const Parser = struct {
             if (t != .whitespace and t != .newline and t != .comment) break;
         }
         return switch (self.tokens[prev].tag) {
+            // Nothing but whitespace and comments comes before.
+            .whitespace, .newline, .comment => true,
             .lparen,
             .lbracket,
             .comma,
@@ -7195,7 +7324,8 @@ pub const Parser = struct {
     /// slash expression.
     fn isSlashUnaryPrefixContext(self: *const Parser) bool {
         if (!self.isUnaryContext()) return false;
-        if (self.pos == 0) return false;
+        // A fragment is a whole value, which `/` may start.
+        if (self.pos == 0) return true;
         var prev = self.pos - 1;
         while (prev > 0) : (prev -= 1) {
             const t = self.tokens[prev].tag;
@@ -7203,6 +7333,7 @@ pub const Parser = struct {
         }
         return switch (self.tokens[prev].tag) {
             .lparen, .comma, .slash, .colon => true,
+            .whitespace, .newline, .comment => true,
             else => false,
         };
     }
@@ -8610,6 +8741,13 @@ pub const Parser = struct {
                     .span_end = tok.span.end,
                 });
             }
+            if (std.ascii.eqlIgnoreCase(call_name, "url") and !self.isAtEnd() and self.current().tag == .lparen) {
+                // A line break cannot be escaped in a URL.
+                if (urlLineBreakEscape(self.source, self.current().span.end)) |at_byte| {
+                    noteSyntaxHint("Expected escape sequence.", at_byte, at_byte);
+                    return error.HardSyntaxError;
+                }
+            }
             // `url(a b)` is a call with arguments, not a URL.
             const url_with_words = std.ascii.eqlIgnoreCase(call_name, "url") and !self.isAtEnd() and
                 self.current().tag == .lparen and
@@ -8866,6 +9004,16 @@ pub const Parser = struct {
         const prev_override = self.text_range_head_override;
         defer self.text_range_head_override = prev_override;
         self.text_range_head_override = if (std.mem.eql(u8, head_tok_text, fn_name)) null else fn_name;
+        // The text of such a function is written as that of an at-rule: a
+        // run of whitespace in it is one character.
+        const saved_collapse = self.collapse_text_range_whitespace;
+        const saved_is_supports = self.text_range_is_supports;
+        self.collapse_text_range_whitespace = true;
+        self.text_range_is_supports = false;
+        defer {
+            self.collapse_text_range_whitespace = saved_collapse;
+            self.text_range_is_supports = saved_is_supports;
+        }
         return (try self.emitUnquotedTextExprFromTokenRange(
             ast,
             start_pos,
@@ -8904,9 +9052,88 @@ pub const Parser = struct {
         return has_interpolation and std.ascii.eqlIgnoreCase(base, "url");
     }
 
+    /// Whether the text after a `url(` is an unquoted URL up to its `)`:
+    /// nothing but URL characters and escapes, with whitespace only at the
+    /// ends.
+    fn isUnquotedUrlText(source: []const u8, from: usize) bool {
+        var i = from;
+        while (i < source.len and std.ascii.isWhitespace(source[i])) i += 1;
+        while (i < source.len) : (i += 1) {
+            const c = source[i];
+            switch (c) {
+                '\\' => {
+                    if (i + 1 >= source.len or source[i + 1] == '\n' or source[i + 1] == '\r' or source[i + 1] == 0x0c) return false;
+                    i = css_utils.escapeEnd(source, i) - 1;
+                },
+                ')' => return true,
+                '#' => if (i + 1 < source.len and source[i + 1] == '{') return false,
+                '!', '%', '&' => {},
+                else => {
+                    if (std.ascii.isWhitespace(c)) {
+                        while (i < source.len and std.ascii.isWhitespace(source[i])) i += 1;
+                        return i < source.len and source[i] == ')';
+                    }
+                    if (c < '*' or c == 0x7f) return false;
+                },
+            }
+        }
+        return false;
+    }
+
+    /// The index of the `)` that closes the unquoted URL whose contents
+    /// start at `from`, which may hold interpolation; null when the text is
+    /// not an unquoted URL.
+    fn rawUrlClose(source: []const u8, from: usize) ?u32 {
+        var i = from;
+        while (i < source.len and std.ascii.isWhitespace(source[i])) i += 1;
+        while (i < source.len) : (i += 1) {
+            const c = source[i];
+            switch (c) {
+                '\\' => {
+                    if (i + 1 >= source.len or source[i + 1] == '\n' or source[i + 1] == '\r' or source[i + 1] == 0x0c) return null;
+                    i = css_utils.escapeEnd(source, i) - 1;
+                },
+                ')' => return @intCast(i),
+                '#' => if (i + 1 < source.len and source[i + 1] == '{') {
+                    i = (css_utils.interpolationEnd(source, i + 2, 1) orelse return null);
+                },
+                '!', '%', '&' => {},
+                else => {
+                    if (std.ascii.isWhitespace(c)) {
+                        while (i < source.len and std.ascii.isWhitespace(source[i])) i += 1;
+                        return if (i < source.len and source[i] == ')') @intCast(i) else null;
+                    }
+                    if (c < '*' or c == 0x7f) return null;
+                },
+            }
+        }
+        return null;
+    }
+
+    /// The position after a backslash that comes before a line break in the
+    /// unquoted URL whose contents start at `from`; null when there is none.
+    fn urlLineBreakEscape(source: []const u8, from: usize) ?u32 {
+        var i = from;
+        while (i < source.len and std.ascii.isWhitespace(source[i])) i += 1;
+        while (i < source.len) : (i += 1) {
+            const c = source[i];
+            if (c == '\\') {
+                if (i + 1 >= source.len) return null;
+                switch (source[i + 1]) {
+                    '\n', '\r', 0x0c => return @intCast(i + 1),
+                    else => i = css_utils.escapeEnd(source, i) - 1,
+                }
+            } else if (c == '!' or c == '%' or c == '&' or c == '#') {
+                if (c == '#' and i + 1 < source.len and source[i + 1] == '{') return null;
+            } else if (c < '*' or c == 0x7f) return null;
+        }
+        return null;
+    }
+
     fn shouldTreatUrlRawPathAsOpaque(self: *Parser, name: []const u8) bool {
         if (!std.ascii.eqlIgnoreCase(cssFunctionBaseName(name), "url")) return false;
         if (self.isAtEnd() or self.current().tag != .lparen) return false;
+        if (isUnquotedUrlText(self.source, self.current().span.end)) return true;
         var p = self.pos;
         var paren_depth: i32 = 0;
         var saw_url_path_token = false;

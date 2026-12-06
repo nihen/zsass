@@ -267,6 +267,8 @@ pub fn prepare(
     const owned = allocator.dupe(u8, trimmed) catch return error.OutOfMemory;
     errdefer allocator.free(owned);
 
+    ir_validate.supports_text_is_evaluated = true;
+    defer ir_validate.supports_text_is_evaluated = false;
     ir_validate.validateSupportsPrelude(owned) catch return error.SassError;
     return owned;
 }
@@ -283,6 +285,7 @@ fn normalizeSupportsPreludeInner(
 
     var i: usize = 0;
     var in_string: u8 = 0;
+    var after_escape = false;
     while (i < text.len) {
         const c = text[i];
         if (in_string != 0) {
@@ -304,8 +307,26 @@ fn normalizeSupportsPreludeInner(
             i += 1;
             continue;
         }
+        if (c == '/' and i + 1 < text.len and text[i + 1] == '*') {
+            // A comment is written as it is.
+            const comment_end = if (std.mem.indexOfPos(u8, text, i + 2, "*/")) |end| end + 2 else text.len;
+            result.appendSlice(allocator, text[i..comment_end]) catch return error.OutOfMemory;
+            i = comment_end;
+            continue;
+        }
+        if (c == '\\' and i + 1 < text.len) {
+            // An escaped character is part of a name.
+            const escape_end = css_utils.escapeEnd(text, i);
+            result.appendSlice(allocator, text[i..escape_end]) catch return error.OutOfMemory;
+            i = escape_end;
+            after_escape = true;
+            continue;
+        }
+        const was_escape = after_escape;
+        after_escape = false;
         if (c == '(') {
             const is_func = blk: {
+                if (was_escape) break :blk true;
                 if (result.items.len == 0) break :blk false;
                 const last = result.items[result.items.len - 1];
                 break :blk std.ascii.isAlphanumeric(last) or last == '-' or last == '_';
@@ -414,11 +435,8 @@ fn normalizeSupportsDeclarationAfterEval(
     const prop = std.mem.trim(u8, inner[0..colon_pos], " \t\n\r");
     const val_raw = inner[colon_pos + 1 ..];
 
-    if (prop.len == 0) {
-        error_format.setContextMessage("Expected identifier.");
-        return error.SassError;
-    }
-
+    // The name and the value may be empty here, as `null` is written: the
+    // resolver has checked that neither is left out in the source.
     const is_custom = prop.len >= 2 and prop[0] == '-' and prop[1] == '-';
     if (is_custom) {
         if (val_raw.len == 0) {
@@ -436,10 +454,6 @@ fn normalizeSupportsDeclarationAfterEval(
     }
 
     const val = std.mem.trim(u8, val_raw, " \t\n\r");
-    if (val.len == 0) {
-        error_format.setContextMessage("Expected expression.");
-        return error.SassError;
-    }
 
     return std.mem.concat(allocator, u8, &.{ prop, ": ", val }) catch
         return error.OutOfMemory;

@@ -2950,6 +2950,12 @@ pub const VM = struct {
                 try self.push(result);
             },
             .not_op => try self.opNotOp(),
+            .css_text => {
+                const a = try self.maybeResolveParentSelectorValue(try self.pop());
+                try self.ensureCssDeclarationValue(a, false);
+                const id = try valueToInternIdDecl(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, a, false);
+                try self.push(Value.string(id, false));
+            },
 
             .eq => try self.cmpOp(.eq),
             .neq => try self.cmpOp(.neq),
@@ -7456,6 +7462,7 @@ pub const VM = struct {
                         try unaryPrefixValue(self, "+", value, .require_non_calc),
                     .slash_prefix => try unaryPrefixValue(self, "/", value, .allow_calc),
                     .not_op => if (value.isTruthy()) Value.false_v else Value.true_v,
+                    .css_text => return error.InternalError,
                 };
             },
         };

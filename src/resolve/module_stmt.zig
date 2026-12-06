@@ -479,16 +479,23 @@ fn emitImportAtRuleCssOnly(
         url_emit_text = adjusted;
     }
 
+    // In an unquoted URL with an interpolation only the interpolation is
+    // evaluated: an escaped `$` names no variable.
+    var url_is_interpolated_text = false;
     // An unquoted `url(...)` is written with no whitespace inside its
     // parentheses and with canonical escapes.
     if (std.mem.startsWith(u8, url_emit_text, "url(") and std.mem.endsWith(u8, url_emit_text, ")")) {
         const contents = url_emit_text[4 .. url_emit_text.len - 1];
         const trimmed = css_utils.trimUnquotedUrlContents(contents);
         const is_string = trimmed.len > 0 and (trimmed[0] == '"' or trimmed[0] == '\'');
+        url_is_interpolated_text = std.mem.indexOf(u8, trimmed, "#{") != null and css_utils.isUnquotedUrlContents(trimmed);
         const adjusted = if (is_string)
-            try ctx.a.print("url({s})", .{trimmed})
-        else
-            try css_utils.unquotedUrlText(ctx.a, contents);
+            try ctx.a.print("url({s})", .{stringWithoutTrailingComments(trimmed)})
+        else if (url_is_interpolated_text) blk: {
+            const canonical = try css_utils.canonicalizeUnquotedUrlLiterals(ctx.a, trimmed);
+            defer ctx.a.free(canonical);
+            break :blk try ctx.a.print("url({s})", .{canonical});
+        } else try css_utils.unquotedUrlText(ctx.a, contents);
         if (url_emit_storage) |owned| ctx.a.free(owned);
         url_emit_storage = @constCast(adjusted);
         url_emit_text = adjusted;
@@ -528,7 +535,7 @@ fn emitImportAtRuleCssOnly(
         if (url_is_string) {
             try deps.appendLiteralExprPart(ctx, &parts, url_emit_text, span);
         } else {
-            try parts.append(ctx.a, try deps.resolveInterpolatedTextExpr(ctx, url_emit_text, span, true));
+            try parts.append(ctx.a, try deps.resolveInterpolatedTextExpr(ctx, url_emit_text, span, !url_is_interpolated_text));
         }
         try deps.appendLiteralExprPart(ctx, &parts, " ", span);
         try parts.append(ctx.a, try resolveImportConditionExpr(ctx, cond_normalized, span, deps));
@@ -539,7 +546,7 @@ fn emitImportAtRuleCssOnly(
         const saved = ctx.allow_unknown_var_literal;
         ctx.allow_unknown_var_literal = false;
         defer ctx.allow_unknown_var_literal = saved;
-        break :blk try deps.resolveInterpolatedTextExpr(ctx, url_emit_text, span, true);
+        break :blk try deps.resolveInterpolatedTextExpr(ctx, url_emit_text, span, !url_is_interpolated_text);
     } else blk: {
         const prelude_id = try ctx.pool.intern(url_emit_text);
         break :blk try deps.appendExpr(ctx.prog, ctx.a, .{
@@ -718,4 +725,25 @@ fn appendModuleDep(ctx: anytype, module_id: u32, span: Span, rerun_each_call: bo
         .origin_id = ctx.currentOrigin(),
     });
     return idx;
+}
+
+/// `text`, which starts with a quoted string, without the whitespace and
+/// comments that follow the string; `text` itself when anything else does.
+fn stringWithoutTrailingComments(text: []const u8) []const u8 {
+    const quote = text[0];
+    var end: usize = 1;
+    while (end < text.len and text[end] != quote) : (end += 1) {
+        if (text[end] == '\\') end += 1;
+    }
+    if (end >= text.len) return text;
+    end += 1;
+    var i = end;
+    while (i < text.len) {
+        if (std.ascii.isWhitespace(text[i])) {
+            i += 1;
+        } else if (std.mem.startsWith(u8, text[i..], "/*")) {
+            i = (std.mem.indexOfPos(u8, text, i + 2, "*/") orelse return text) + 2;
+        } else return text;
+    }
+    return text[0..end];
 }

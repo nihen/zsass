@@ -93,6 +93,11 @@ pub fn stripSupportsComments(allocator: std.mem.Allocator, text: []const u8) ![]
                             pk += 1;
                             continue;
                         }
+                        if (text[pk] == '/' and pk + 1 < text.len and text[pk + 1] == '*') {
+                            // A comment holds no colon and no parenthesis.
+                            pk = (std.mem.indexOfPos(u8, text, pk + 2, "*/") orelse break) + 2;
+                            continue;
+                        }
                         if (text[pk] == '(') pd += 1 else if (text[pk] == ')') {
                             if (pd == 0) break;
                             pd -= 1;
@@ -138,6 +143,9 @@ pub fn stripSupportsComments(allocator: std.mem.Allocator, text: []const u8) ![]
                 while (buf.items.len > 0 and (buf.items[buf.items.len - 1] == ' ' or buf.items[buf.items.len - 1] == '\t')) {
                     _ = buf.pop();
                 }
+                // An empty value, as `null` is written, keeps the space after
+                // its colon.
+                if (buf.items.len > 0 and buf.items[buf.items.len - 1] == ':') try buf.append(allocator, ' ');
             } else if (cur_ctx == .preserve_newline) {
                 // In function args or anything conditions: preserve all content
                 // before ), including trailing spaces. The newline trimming of

@@ -1065,6 +1065,10 @@ pub fn urlArgumentsAreWords(source: []const u8, from: usize) bool {
         }
         if (i >= source.len) return false;
         i += 1;
+        // A comment after the string is removed as an argument's is.
+        const next = skipSpaceAndBlockComments(source, i);
+        if (next != i and std.mem.indexOf(u8, source[i..next], "/*") != null) return true;
+        if (std.mem.startsWith(u8, source[next..], "//")) return true;
     }
     while (i < source.len) : (i += 1) {
         switch (source[i]) {

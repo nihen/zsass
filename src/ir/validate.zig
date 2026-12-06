@@ -909,6 +909,11 @@ fn conditionError(comptime msg: []const u8) EvalError {
     return EvalError.SassError;
 }
 
+/// Set while a condition that has been evaluated is checked: a name or a
+/// value may then be empty, as `null` is written. In the source it may not,
+/// which the resolver checks.
+pub threadlocal var supports_text_is_evaluated: bool = false;
+
 pub fn validateSupportsPrelude(prelude: []const u8) EvalError!void {
     const t = std.mem.trim(u8, prelude, " \t\n\r");
     if (t.len == 0) return conditionError("expected \"(\".");
@@ -926,19 +931,14 @@ pub fn validateSupportsPrelude(prelude: []const u8) EvalError!void {
         if (after.len == 0) return conditionError("expected \"(\".");
         if (after[0] == '(') {
             // "not" takes exactly one condition - no trailing and/or
-            var not_depth: u32 = 1;
-            var not_idx: usize = 1;
-            while (not_idx < after.len and not_depth > 0) : (not_idx += 1) {
-                if (after[not_idx] == '(') not_depth += 1 else if (after[not_idx] == ')') not_depth -= 1;
-            }
+            const not_idx = matchingParenEnd(after, 0) orelse after.len;
             try validateSupportsParenCondition(after[0..not_idx]);
             const not_rest = std.mem.trim(u8, after[not_idx..], " \t\n\r");
             if (not_rest.len > 0) return conditionError("expected \"{\".");
             return;
         }
         // "not ident(...)" - function call form
-        var not_ident_end: usize = 0;
-        while (not_ident_end < after.len and (isIdentChar(after[not_ident_end]) or after[not_ident_end] == '-')) : (not_ident_end += 1) {}
+        const not_ident_end = supportsNameEnd(after);
         if (not_ident_end > 0 and not_ident_end < after.len and after[not_ident_end] == '(') {
             return;
         }
@@ -946,8 +946,7 @@ pub fn validateSupportsPrelude(prelude: []const u8) EvalError!void {
     }
 
     // Could be a function call: ident(...)
-    var ident_end: usize = 0;
-    while (ident_end < t.len and (isIdentChar(t[ident_end]) or t[ident_end] == '-')) : (ident_end += 1) {}
+    const ident_end = supportsNameEnd(t);
     if (ident_end > 0 and ident_end < t.len and t[ident_end] == '(') {
         return;
     }
@@ -955,11 +954,34 @@ pub fn validateSupportsPrelude(prelude: []const u8) EvalError!void {
     return conditionError("Expected @supports condition.");
 }
 
+/// The end of the name at the start of `s`, in which a character may be
+/// escaped.
+fn supportsNameEnd(s: []const u8) usize {
+    var i: usize = 0;
+    while (i < s.len) {
+        if (s[i] == '\\' and i + 1 < s.len) {
+            i += 1;
+            if (isHexDigit(s[i])) {
+                // Up to six digits, and one whitespace that ends them.
+                var digits: usize = 0;
+                while (i < s.len and digits < 6 and isHexDigit(s[i])) : (digits += 1) i += 1;
+                if (i < s.len and isWhitespace(s[i])) i += 1;
+            } else i += 1;
+        } else if (isIdentChar(s[i]) or s[i] == '-' or s[i] >= 0x80) {
+            i += 1;
+        } else break;
+    }
+    return i;
+}
+
 /// The index after the `)` that closes the `(` at `open`, skipping strings
 /// and escapes.
 fn matchingParenEnd(s: []const u8, open: usize) ?usize {
     var depth: u32 = 0;
     var in_string: u8 = 0;
+    // A URL is text only in the value of a declaration; as a condition
+    // its parentheses hold comments.
+    var in_value = false;
     var i = open;
     while (i < s.len) : (i += 1) {
         const c = s[i];
@@ -978,7 +1000,18 @@ fn matchingParenEnd(s: []const u8, open: usize) ?usize {
         }
         switch (c) {
             '"', '\'' => in_string = c,
-            '(' => depth += 1,
+            '(' => {
+                // The contents of an unquoted URL are text.
+                if (in_value) if (css_utils.unquotedUrlClose(s, i)) |url_close| {
+                    if (depth == 0) return url_close + 1;
+                    i = url_close;
+                    continue;
+                };
+                depth += 1;
+            },
+            ':' => if (depth == 1) {
+                in_value = true;
+            },
             ')' => {
                 depth -= 1;
                 if (depth == 0) return i + 1;
@@ -1005,8 +1038,7 @@ fn validateSupportsParenCondition(text: []const u8) EvalError!void {
     if (inner.len >= 4 and inner[0] == 'n' and inner[1] == 'o' and inner[2] == 't' and inner[3] == ' ') {
         const after_not = std.mem.trimStart(u8, inner[4..], " \t\n\r");
         // `not` takes one condition, a group or a function, which ends the group.
-        var open: usize = 0;
-        while (open < after_not.len and (isIdentChar(after_not[open]) or after_not[open] >= 0x80)) open += 1;
+        const open = supportsNameEnd(after_not);
         // A function's name is an identifier.
         const name_ok = open == 0 or (isIdentStart(after_not[0]) and
             !(after_not[0] == '-' and (open == 1 or std.ascii.isDigit(after_not[1]))));
@@ -1090,7 +1122,10 @@ fn validateSupportsDeclarationText(inner: []const u8) EvalError!void {
     const prop = std.mem.trim(u8, inner[0..colon_pos], " \t\n\r");
     const value_raw = inner[colon_pos + 1 ..];
 
-    if (prop.len == 0) return conditionError("Expected identifier.");
+    if (prop.len == 0) {
+        if (supports_text_is_evaluated) return;
+        return conditionError("Expected identifier.");
+    }
 
     const is_custom = prop.len >= 2 and prop[0] == '-' and prop[1] == '-';
     if (is_custom) {
@@ -1101,7 +1136,7 @@ fn validateSupportsDeclarationText(inner: []const u8) EvalError!void {
     // The name's syntax is checked in the source, before interpolation.
 
     const value = std.mem.trim(u8, value_raw, " \t\n\r");
-    if (value.len == 0) return EvalError.SassError;
+    if (value.len == 0 and !supports_text_is_evaluated) return EvalError.SassError;
 }
 
 /// Validate a @supports condition list; `prev_op` is the `and` (`a`) or
@@ -1112,8 +1147,7 @@ fn validateSupportsConditionListOp(t: []const u8, prev_op: u8, nested: bool) Eva
     if (s.len == 0) return conditionError("expected \"(\".");
 
     if (s[0] != '(') {
-        var ident_end: usize = 0;
-        while (ident_end < s.len and isIdentChar(s[ident_end])) : (ident_end += 1) {}
+        const ident_end = supportsNameEnd(s);
         if (ident_end == 3 and std.ascii.eqlIgnoreCase(s[0..3], "not")) {
             return conditionError("\"not\" is not a valid identifier here.");
         }
@@ -1123,12 +1157,7 @@ fn validateSupportsConditionListOp(t: []const u8, prev_op: u8, nested: bool) Eva
         return;
     }
 
-    var depth: u32 = 1;
-    var idx: usize = 1;
-    while (idx < s.len and depth > 0) : (idx += 1) {
-        if (s[idx] == '(') depth += 1 else if (s[idx] == ')') depth -= 1;
-    }
-    if (depth != 0) return EvalError.SassError;
+    const idx = matchingParenEnd(s, 0) orelse return EvalError.SassError;
 
     try validateSupportsParenCondition(s[0..idx]);
 

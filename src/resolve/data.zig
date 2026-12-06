@@ -102,6 +102,9 @@ pub const UnaryOp = enum(u8) {
     pos,
     slash_prefix,
     not_op,
+    /// The value written as CSS, a string with its quotes: an unquoted
+    /// string holding that text.
+    css_text,
 };
 
 pub const ExprKind = enum(u8) {

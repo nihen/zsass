@@ -724,6 +724,11 @@ pub fn supportsInnerHasTopLevelAndOr(text: []const u8) bool {
             i += 1;
             continue;
         }
+        if (c == '\\') {
+            // An escaped parenthesis is none.
+            i = escapeEnd(text, i);
+            continue;
+        }
         if (c == '(') {
             depth += 1;
             i += 1;
@@ -1807,6 +1812,35 @@ pub fn endsWithHexEscape(text: []const u8) bool {
 
 /// The contents of an unquoted URL without the whitespace around them; a
 /// space that a backslash escapes is part of the URL.
+/// Whether `contents`, the text between the parentheses of a `url(`, is an
+/// unquoted URL: nothing but URL characters, escapes, and interpolations,
+/// with whitespace only at its ends.
+pub fn isUnquotedUrlContents(contents: []const u8) bool {
+    var i: usize = 0;
+    while (i < contents.len and std.ascii.isWhitespace(contents[i])) i += 1;
+    while (i < contents.len) : (i += 1) {
+        const c = contents[i];
+        switch (c) {
+            '\\' => {
+                if (i + 1 >= contents.len or contents[i + 1] == '\n' or contents[i + 1] == '\r' or contents[i + 1] == 0x0c) return false;
+                i = escapeEnd(contents, i) - 1;
+            },
+            '#' => if (i + 1 < contents.len and contents[i + 1] == '{') {
+                i = interpolationEnd(contents, i + 2, 1) orelse return false;
+            },
+            '!', '%', '&' => {},
+            else => {
+                if (std.ascii.isWhitespace(c)) {
+                    while (i < contents.len and std.ascii.isWhitespace(contents[i])) i += 1;
+                    return i == contents.len;
+                }
+                if (c < '*' or c == 0x7f) return false;
+            },
+        }
+    }
+    return true;
+}
+
 pub fn trimUnquotedUrlContents(contents: []const u8) []const u8 {
     const trimmed = std.mem.trimStart(u8, contents, " \t\r\n\x0c");
     var end = trimmed.len;
@@ -1871,6 +1905,49 @@ pub fn unquotedUrlText(alloc: std.mem.Allocator, contents: []const u8) ![]const 
     if (canonical.ptr == written.ptr) return written;
     alloc.free(written);
     return canonical;
+}
+
+/// The index of the next `#{` in the contents of an unquoted URL at or after
+/// `from`, or the length of `contents` when there is none.
+pub fn unquotedUrlLiteralEnd(contents: []const u8, from: usize) usize {
+    var i = from;
+    while (i < contents.len) : (i += 1) {
+        if (contents[i] == '\\') {
+            i = escapeEnd(contents, i) - 1;
+        } else if (contents[i] == '#' and i + 1 < contents.len and contents[i + 1] == '{') return i;
+    }
+    return contents.len;
+}
+
+/// A part of the contents of an unquoted URL that holds no interpolation,
+/// with its escapes written in one way. The caller owns it.
+pub fn canonicalUnquotedUrlLiteral(alloc: std.mem.Allocator, literal: []const u8) ![]const u8 {
+    if (std.mem.findScalar(u8, literal, '\\') == null) return alloc.dupe(u8, literal);
+    const written = try std.fmt.allocPrint(alloc, "url({s})", .{literal});
+    defer alloc.free(written);
+    const canonical = try normalizeCssCallLiteralEscapes(alloc, written);
+    defer if (canonical.ptr != written.ptr) alloc.free(canonical);
+    if (canonical.len < 5 or !std.mem.startsWith(u8, canonical, "url(")) return alloc.dupe(u8, literal);
+    return alloc.dupe(u8, canonical[4 .. canonical.len - 1]);
+}
+
+/// The contents of an unquoted URL with the escapes outside its
+/// interpolations written in one way. The caller owns it.
+pub fn canonicalizeUnquotedUrlLiterals(alloc: std.mem.Allocator, contents: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var i: usize = 0;
+    while (i < contents.len) {
+        const literal_end = unquotedUrlLiteralEnd(contents, i);
+        const literal = try canonicalUnquotedUrlLiteral(alloc, contents[i..literal_end]);
+        defer alloc.free(literal);
+        try out.appendSlice(alloc, literal);
+        if (literal_end >= contents.len) break;
+        const interp_end = (interpolationEnd(contents, literal_end + 2, 1) orelse contents.len - 1) + 1;
+        try out.appendSlice(alloc, contents[literal_end..interp_end]);
+        i = interp_end;
+    }
+    return out.toOwnedSlice(alloc);
 }
 
 /// `text` with each unquoted URL written as the official CLI writes it:
@@ -2072,6 +2149,16 @@ pub fn isCalculationFunctionName(name: []const u8) bool {
 }
 
 pub fn containsCalcFunction(text: []const u8) bool {
+    return containsFunctionNamed(text, isCssCalculationFunctionName);
+}
+
+/// Whether `text` calls any function whose arguments are a calculation,
+/// `abs()` and `sin()` among them.
+pub fn containsCalculationFunction(text: []const u8) bool {
+    return containsFunctionNamed(text, isCalculationFunctionName);
+}
+
+fn containsFunctionNamed(text: []const u8, comptime matches: fn ([]const u8) bool) bool {
     // A calculation function requires `name(`; no parenthesis, no match.
     if (std.mem.findScalar(u8, text, '(') == null) return false;
     var i: usize = 0;
@@ -2101,7 +2188,7 @@ pub fn containsCalcFunction(text: []const u8) bool {
             var j = i;
             while (j < text.len and (text[j] == ' ' or text[j] == '\t')) j += 1;
             if (j < text.len and text[j] == '(') {
-                if (isCssCalculationFunctionName(text[start..i])) return true;
+                if (matches(text[start..i])) return true;
             }
             continue;
         }
@@ -2132,6 +2219,16 @@ pub fn findDeclarationColon(text: []const u8) ?usize {
         }
         if (c == '"' or c == '\'') {
             in_string = c;
+            continue;
+        }
+        if (c == '\\') {
+            // An escaped parenthesis is none.
+            i = escapeEnd(text, i) - 1;
+            continue;
+        }
+        if (c == '/' and i + 1 < text.len and text[i + 1] == '*') {
+            // A comment holds no colon and no parenthesis.
+            i = (std.mem.indexOfPos(u8, text, i + 2, "*/") orelse return null) + 1;
             continue;
         }
         if (c == '(') depth += 1;

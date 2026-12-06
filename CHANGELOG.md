@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- The name and the value of an `@supports` declaration are evaluated as
+  expressions whatever they hold: `@supports (a: (1 + 2) b)` is
+  `(a: 3 b)`, `(a: (b/**/c))` is `(a: b c)`, `(c: (d, e))` is
+  `(c: d, e)`, and `(a: url((1+2)))` is `(a: url(3))`. They were
+  evaluated only when they held a variable, an interpolation, or an
+  arithmetic operator, and an interpolation was put into the text
+  without the rest being evaluated (`(a: (1 + 2) #{$x})` is `(a: 3 y)`
+  for a `$x` of `y`). A value that holds a calculation is still written
+  as it is (`(a: abs(-1px))`). A string keeps its quotes (`(a: "b" + "c")` is
+  `(a: "bc")`), `null` is written as nothing (`(a: null)` is `(a: )`),
+  and a map or an empty list is an error (`() isn't a valid CSS value.`).
+- An escaped parenthesis in an `@supports` condition is no parenthesis:
+  `@supports (d: url(\(x))`, `(d: f\(g)`, `(d: \))`, `(d\(: e)`, and
+  `f\((x)` compile. They were errors.
+- An escape in an `@supports` condition is written in one way in a
+  declaration and left as it is elsewhere: `@supports f\62(x) and
+  (a\62: b)` is `f\62(x) and (ab: b)`. The function was reported as
+  `Expected @supports condition.`.
+- A run of whitespace in the text after the name of an at-rule other
+  than `@media` is written as one character, as the official CLI writes
+  it: `@a   b   c;` is `@a b c;`, and a line break is kept with the
+  indentation that follows it. This applies to `@supports` conditions as
+  well (`@supports foo(a  b)` is `foo(a b)`), where a `//` comment no
+  longer leaves a space behind. An unquoted `url(  b  )` in such text
+  is written `url(b)`.
+- `url(` followed by nothing but URL characters is a URL wherever an
+  expression is read: `@media (a: url(x!y))` and `#{url(x!y)}` compile.
+  They were errors outside a declaration. An escaped space that ends an
+  unquoted URL is kept (`url(a\ )` was written `url(a\)`).
+- An unquoted `url()` that holds an interpolation is text in which only
+  the interpolation is evaluated: `url(#{1 + 2}a//x)` is `url(3a//x)`
+  (it lost `//x`) and `url(//x#{1 + 2})` is `url(//x3)` (it was written
+  `url(url(//x3))`). A comment after the string of a quoted URL is
+  removed, in `@import` as well: `url("a"/*c*/)` is `url("a")`.
+- The escapes of an unquoted URL are written in one way also where the
+  URL holds an interpolation or stands in the text of an at-rule:
+  `url(#{1}\62 x)` is `url(1bx)` and `@a url(\62)` is `@a url(b)`.
+  A URL that is itself an `@supports` condition stays as written
+  (`@supports url( \62 )`).
+- A run of whitespace in the text of a special function (`element()`,
+  `expression()`, `-webkit-calc()`, ...) and in the conditions of an
+  `@import` is one character: `element(a   b)` is `element(a b)`.
+- A comment in an `@supports` condition holds no colon and no
+  parenthesis: `@supports (a: b /* ) */)` and `(/* : */ a)` compile.
+- A backslash before a line break in an unquoted URL is an error
+  (`Expected escape sequence.`). It was written as an escape.
+- A value that follows only whitespace may start with a unary operator:
+  `#{ -c}`, `#{ /c}`, and `@media (a: /b)` compile. They were reported
+  as `Expected expression.`.
 - `url()` with arguments is a function call: `URL($x)`, `URL("x")`, and
   `url(a b)` keep the name they are written with and have their
   arguments evaluated, so `url(a 1+2)` is `url(a 3)` and a comment
