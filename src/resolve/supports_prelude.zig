@@ -15,11 +15,16 @@ const findDeclarationColon = css_utils.findDeclarationColon;
 const supportsInnerHasTopLevelAndOr = css_utils.supportsInnerHasTopLevelAndOr;
 const supportsInnerStartsWithNot = css_utils.supportsInnerStartsWithNot;
 
-/// `not(...)` written in the source is the `not` keyword before a group,
-/// which reads `not (...)`. Only a condition's `not` is the keyword: one in
-/// a function's arguments, a declaration's value, a string, or an
-/// interpolation is left as written.
-pub fn spaceNotBeforeGroups(allocator: std.mem.Allocator, text: []const u8) Error![]const u8 {
+/// The `not`, `and`, and `or` of a condition written in the source are
+/// keywords in any case and need no space before or after a group: `NOT(a)`
+/// reads `not (a)` and `(a)AND(b)` reads `(a) and (b)`. Only a condition's
+/// words are keywords: one in a function's arguments, a declaration, a
+/// string, or an interpolation is left as written. `not` starts a condition
+/// or follows `and`; `and` and `or` follow a group or a function, or an
+/// interpolation and a space. A `:` outside parentheses makes the text a
+/// declaration (the argument of an `@import`'s `supports()`).
+pub fn canonicalizeKeywords(allocator: std.mem.Allocator, text: []const u8) Error![]const u8 {
+    const Prev = enum { start, open, close, interpolation, keyword, other };
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(allocator);
     // Per open parenthesis: whether it holds a condition (a group whose
@@ -27,8 +32,11 @@ pub fn spaceNotBeforeGroups(allocator: std.mem.Allocator, text: []const u8) Erro
     var conditions: [64]bool = undefined;
     var depth: usize = 0;
     var copied: usize = 0;
+    var changed = false;
     var in_string: u8 = 0;
     var interp_depth: usize = 0;
+    var prev: Prev = .start;
+    var top_is_condition = true;
     var i: usize = 0;
     while (i < text.len) : (i += 1) {
         const c = text[i];
@@ -38,38 +46,102 @@ pub fn spaceNotBeforeGroups(allocator: std.mem.Allocator, text: []const u8) Erro
             } else if (c == in_string) in_string = 0;
             continue;
         }
-        const in_condition = depth == 0 or (depth <= conditions.len and conditions[depth - 1]);
+        if (interp_depth > 0) {
+            switch (c) {
+                '"', '\'' => in_string = c,
+                '#' => if (i + 1 < text.len and text[i + 1] == '{') {
+                    interp_depth += 1;
+                    i += 1;
+                },
+                '}' => {
+                    interp_depth -= 1;
+                    if (interp_depth == 0) prev = .interpolation;
+                },
+                else => {},
+            }
+            continue;
+        }
+        if (std.ascii.isWhitespace(c)) continue;
+        const in_condition = if (depth == 0) top_is_condition else (depth <= conditions.len and conditions[depth - 1]);
         switch (c) {
-            '"', '\'' => in_string = c,
+            '"', '\'' => {
+                in_string = c;
+                prev = .other;
+            },
             '#' => if (i + 1 < text.len and text[i + 1] == '{') {
                 interp_depth += 1;
                 i += 1;
+            } else {
+                prev = .other;
             },
-            '}' => interp_depth -|= 1,
+            '\\' => {
+                i += 1;
+                prev = .other;
+            },
             '(' => {
-                const is_function = i > 0 and (std.ascii.isAlphanumeric(text[i - 1]) or text[i - 1] == '-' or text[i - 1] == '_');
+                const is_function = i > 0 and isNameByte(text[i - 1]);
                 if (depth < conditions.len) conditions[depth] = in_condition and !is_function;
                 depth += 1;
+                prev = if (in_condition and !is_function) .open else .other;
             },
-            ')' => depth -|= 1,
-            ':' => if (depth > 0 and depth <= conditions.len) {
-                conditions[depth - 1] = false;
+            ')' => {
+                depth -|= 1;
+                prev = .close;
             },
-            'n', 'N' => {
-                if (interp_depth > 0 or !in_condition or i + 3 >= text.len) continue;
-                if (!std.ascii.eqlIgnoreCase(text[i .. i + 3], "not") or text[i + 3] != '(') continue;
-                if (i > 0 and !std.ascii.isWhitespace(text[i - 1]) and text[i - 1] != '(') continue;
+            ':' => {
+                if (depth == 0) {
+                    top_is_condition = false;
+                } else if (depth <= conditions.len) conditions[depth - 1] = false;
+                prev = .other;
+            },
+            else => {
+                if (!isNameByte(c) or (i > 0 and (isNameByte(text[i - 1]) or text[i - 1] == '\\'))) {
+                    prev = .other;
+                    continue;
+                }
+                var end = i;
+                while (end < text.len and isNameByte(text[end])) end += 1;
+                const word = text[i..end];
+                const before = prev;
+                prev = .other;
+                defer i = end - 1;
+                if (!in_condition) continue;
+                const next: u8 = if (end < text.len) text[end] else 0;
+                const interpolation_next = next == '#' and end + 1 < text.len and text[end + 1] == '{';
+                if (next != '(' and !interpolation_next and !std.ascii.isWhitespace(next)) continue;
+                const keyword: []const u8 = if (std.ascii.eqlIgnoreCase(word, "not"))
+                    "not"
+                else if (std.ascii.eqlIgnoreCase(word, "and"))
+                    "and"
+                else if (std.ascii.eqlIgnoreCase(word, "or"))
+                    "or"
+                else
+                    continue;
+                const is_not = keyword.len == 3 and keyword[0] == 'n';
+                if (is_not) {
+                    if (before != .start and before != .open and before != .keyword) continue;
+                } else if (before != .close and
+                    !(before == .interpolation and std.ascii.isWhitespace(text[i - 1]))) continue;
+                prev = .keyword;
+                const space_before = !is_not and i > 0 and !std.ascii.isWhitespace(text[i - 1]);
+                const space_after = next == '(' or interpolation_next;
+                if (!space_before and !space_after and std.mem.eql(u8, word, keyword)) continue;
+                changed = true;
                 out.appendSlice(allocator, text[copied..i]) catch return error.OutOfMemory;
-                out.appendSlice(allocator, "not ") catch return error.OutOfMemory;
-                copied = i + 3;
-                i += 2;
+                if (space_before) out.append(allocator, ' ') catch return error.OutOfMemory;
+                out.appendSlice(allocator, keyword) catch return error.OutOfMemory;
+                if (space_after) out.append(allocator, ' ') catch return error.OutOfMemory;
+                copied = end;
             },
-            else => {},
         }
     }
-    if (copied == 0) return text;
+    if (!changed) return text;
     out.appendSlice(allocator, text[copied..]) catch return error.OutOfMemory;
     return out.toOwnedSlice(allocator) catch return error.OutOfMemory;
+}
+
+fn isNameByte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c >= 0x80;
 }
 
 pub fn prepare(

@@ -25,6 +25,7 @@ const css_utils = @import("../runtime/css_utils.zig");
 const resource_budget = @import("../runtime/resource_budget.zig");
 const stack_guard = @import("../runtime/stack_guard.zig");
 const ir_validate = @import("../ir/validate.zig");
+const supports_prelude = @import("../resolve/supports_prelude.zig");
 const syntax_nesting_message = resource_budget.syntax_nesting_message;
 
 /// The furthest failure's message, kept until the parse ends; see
@@ -995,6 +996,7 @@ pub const Parser = struct {
             const trimmed = std.mem.trim(u8, sel_text, " \t\n\r");
             if (trimmed.len == 1 and trimmed[0] == '%') return self.failExpecting("Expected identifier.");
         }
+        try self.checkSelectorInterpolations(ast, sel_span.start, sel_span.end);
         const sel_id = try self.intern_pool.intern(sel_text);
 
         const sel_node = try ast.addNode(.{
@@ -2067,8 +2069,10 @@ pub const Parser = struct {
         const start = self.tokens[first_idx].span.start;
         const text = self.source[start..self.tokens[last_idx].span.end];
         if (std.mem.indexOfAny(u8, text, "$#\\\"'") != null) return;
+        const canonical = supports_prelude.canonicalizeKeywords(self.allocator, text) catch return error.OutOfMemory;
+        defer if (canonical.ptr != text.ptr) self.allocator.free(canonical);
         // The checker reads single spaces.
-        const spaced = self.allocator.dupe(u8, text) catch return error.OutOfMemory;
+        const spaced = self.allocator.dupe(u8, canonical) catch return error.OutOfMemory;
         defer self.allocator.free(spaced);
         for (spaced) |*c| {
             if (c.* == '\t' or c.* == '\n' or c.* == '\r' or c.* == 0x0c) c.* = ' ';
@@ -7809,6 +7813,63 @@ pub const Parser = struct {
 
     /// Parse the expression an interpolation holds, `source[start..end]`,
     /// for its syntax error; what it builds is dropped.
+    /// Check each interpolation of a selector, in or out of a string, as it
+    /// is parsed: the official CLI reports an interpolation that holds no
+    /// expression before any error in the rule's block.
+    fn checkSelectorInterpolations(self: *Parser, ast: *Ast, start: u32, end: u32) ParseError!void {
+        const text = self.source[start..end];
+        var i: usize = 0;
+        while (i + 1 < text.len) : (i += 1) {
+            switch (text[i]) {
+                '\\' => i += 1,
+                '/' => if (text[i + 1] == '*') {
+                    const close = std.mem.indexOfPos(u8, text, i + 2, "*/") orelse return;
+                    i = close + 1;
+                },
+                '#' => if (text[i + 1] == '{') {
+                    const close = interpolationEnd(text, i + 2) orelse return;
+                    try self.checkInterpolationExpression(ast, start + @as(u32, @intCast(i + 2)), start + @as(u32, @intCast(close)));
+                    i = close;
+                },
+                else => {},
+            }
+        }
+    }
+
+    /// The index of the `}` that closes the interpolation whose expression
+    /// starts at `from`, past the strings and interpolations in it.
+    fn interpolationEnd(text: []const u8, from: usize) ?usize {
+        var depth: usize = 1;
+        var in_string: u8 = 0;
+        var i = from;
+        while (i < text.len) : (i += 1) {
+            const c = text[i];
+            if (c == '\\') {
+                i += 1;
+                continue;
+            }
+            if (in_string != 0) {
+                if (c == in_string) {
+                    in_string = 0;
+                } else if (c == '#' and i + 1 < text.len and text[i + 1] == '{') {
+                    const close = interpolationEnd(text, i + 2) orelse return null;
+                    i = close;
+                }
+                continue;
+            }
+            switch (c) {
+                '"', '\'' => in_string = c,
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if (depth == 0) return i;
+                },
+                else => {},
+            }
+        }
+        return null;
+    }
+
     fn checkInterpolationExpression(self: *Parser, ast: *Ast, start: u32, end: u32) ParseError!void {
         const text = self.source[start..end];
         var lexer = lexer_mod.Lexer.init(self.allocator, text);
@@ -8499,10 +8560,10 @@ pub const Parser = struct {
             try self.checkProgidName(self.tokens[self.pos].span.end);
         }
         // Legacy CSS special form: progid:foo(...)
-        // Treat as unquoted CSS function text in declaration values so silent
-        // comments inside the arg list normalize the same way as other special
-        // functions.
-        if (self.in_declaration_value_context and std.ascii.eqlIgnoreCase(cssFunctionBaseName(text), "progid")) {
+        // Treat as unquoted CSS function text wherever an expression is
+        // read, so silent comments inside the arg list normalize the same
+        // way as other special functions.
+        if (std.ascii.eqlIgnoreCase(cssFunctionBaseName(text), "progid")) {
             if (self.pos < self.tokens.len and
                 self.tokens[self.pos].tag == .colon and
                 tok.span.end == self.tokens[self.pos].span.start)

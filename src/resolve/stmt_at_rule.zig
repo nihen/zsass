@@ -71,13 +71,12 @@ pub fn resolveAtRuleStmt(ctx: anytype, n: AstNode, span: Span, comptime deps: an
     if (in_plain_css_module and has_interpolated_name) return plainCssInterpolation();
     if (has_interpolated_name and std.mem.indexOf(u8, interpolated_at_rule_name, "#{") != null) {
         deps.validateAtRuleNameInterpolation(interpolated_at_rule_name) catch return error.SassError;
-        if (deps.resolveInterpolatedTextExpr(ctx, interpolated_at_rule_name, span, false) catch null) |name_expr| {
-            if (deps.collapseStaticTextExprToIntern(ctx, name_expr)) |collapsed| {
-                effective_name_id = collapsed;
-                at_rule_name = ctx.pool.get(collapsed);
-            } else {
-                dynamic_at_rule_name_expr = name_expr;
-            }
+        const name_expr = try deps.resolveInterpolatedTextExpr(ctx, interpolated_at_rule_name, span, false);
+        if (deps.collapseStaticTextExprToIntern(ctx, name_expr)) |collapsed| {
+            effective_name_id = collapsed;
+            at_rule_name = ctx.pool.get(collapsed);
+        } else {
+            dynamic_at_rule_name_expr = name_expr;
         }
     }
     const raw_name = atRuleNameRaw(at_rule_name);
@@ -146,7 +145,7 @@ pub fn resolveAtRuleStmt(ctx: anytype, n: AstNode, span: Span, comptime deps: an
         if (is_media_at_rule and deps.mediaPreludeNeedsEvaluation(raw_prelude)) {
             prelude_expr = try deps.resolveMediaPreludeExpr(ctx, raw_prelude, span);
         } else if (is_supports_at_rule) {
-            const spaced = try supports_prelude.spaceNotBeforeGroups(ctx.a, raw_prelude);
+            const spaced = try supports_prelude.canonicalizeKeywords(ctx.a, raw_prelude);
             defer if (spaced.ptr != raw_prelude.ptr) ctx.a.free(spaced);
             prelude_expr = try deps.resolveSupportsPreludeExpr(ctx, spaced, span);
         } else if (is_keyframes_at_rule and prelude_is_text) {
@@ -182,9 +181,17 @@ pub fn resolveAtRuleStmt(ctx: anytype, n: AstNode, span: Span, comptime deps: an
         }
     }
     if (dynamic_at_rule_name_expr) |name_expr| {
-        if (prelude_slot == std.math.maxInt(u32)) {
-            effective_name_id = try ctx.pool.intern("");
-            at_rule_name = "";
+        // The rule is written out as its evaluated name and then its prelude.
+        effective_name_id = try ctx.pool.intern("");
+        at_rule_name = "";
+        if (prelude_expr) |written_prelude| {
+            var parts: std.ArrayListUnmanaged(ExprIndex) = .empty;
+            defer parts.deinit(ctx.a);
+            try parts.append(ctx.a, name_expr);
+            try deps.appendLiteralExprPart(ctx, &parts, " ", span);
+            try parts.append(ctx.a, written_prelude);
+            prelude_expr = try deps.finishConcatExprParts(ctx, parts.items, span);
+        } else {
             prelude_expr = name_expr;
         }
     }

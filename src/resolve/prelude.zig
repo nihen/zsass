@@ -642,6 +642,15 @@ pub fn isMediaRatioLiteral(text: []const u8) bool {
     return true;
 }
 
+/// Whether the text after a `not` starts a condition in parentheses. A
+/// `not` before a media type is that query's modifier, which is written
+/// out as it is in the source; the end of the text is where a
+/// parenthesized condition was cut off.
+fn notNegatesCondition(after: []const u8) bool {
+    const rest = std.mem.trimStart(u8, after, " \t\n\r");
+    return rest.len == 0 or rest[0] == '(';
+}
+
 /// Normalize media/supports keywords (and, or, not) to lowercase.
 /// Also ensures space between ) and keyword, and space between keyword and (.
 /// Returns the original slice if no changes were needed.
@@ -670,7 +679,7 @@ pub fn normalizeMediaKeywords(allocator: std.mem.Allocator, text: []const u8) ![
         if (remaining.len >= 3 and std.ascii.eqlIgnoreCase(remaining[0..3], "not") and
             (remaining.len == 3 or !isIdentChar(remaining[3])))
         {
-            if (!std.mem.eql(u8, remaining[0..3], "not")) {
+            if (!std.mem.eql(u8, remaining[0..3], "not") and notNegatesCondition(remaining[3..])) {
                 needs_normalize = true;
                 break;
             }
@@ -730,7 +739,7 @@ pub fn normalizeMediaKeywords(allocator: std.mem.Allocator, text: []const u8) ![
             if (buf.items.len > 0 and buf.items[buf.items.len - 1] == ')') {
                 try buf.append(allocator, ' ');
             }
-            try buf.appendSlice(allocator, "not");
+            try buf.appendSlice(allocator, if (notNegatesCondition(remaining[3..])) "not" else remaining[0..3]);
             i += 3;
             continue;
         }

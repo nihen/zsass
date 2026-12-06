@@ -278,7 +278,12 @@ pub fn normalizeImportConditionText(allocator: std.mem.Allocator, cond: []const 
                 continue;
             };
             try out.appendSlice(allocator, work[copy_from..i]);
-            const inner_raw = work[open_paren + 1 .. close];
+            const inner_source = work[open_paren + 1 .. close];
+            const inner_raw = supports_prelude.canonicalizeKeywords(allocator, inner_source) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.SassError => inner_source,
+            };
+            defer if (inner_raw.ptr != inner_source.ptr) allocator.free(inner_raw);
             const inner = try collapseImportSupportsWhitespace(allocator, inner_raw);
             defer if (!(inner.ptr == inner_raw.ptr and inner.len == inner_raw.len)) allocator.free(inner);
             const trimmed_inner = std.mem.trim(u8, inner, " \t\n\r");

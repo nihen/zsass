@@ -2900,6 +2900,82 @@ test "api: progid needs a name of letters and dots before its parenthesis" {
     try std.testing.expectEqualStrings("a {\n  b: progid:a.B(c=1);\n}\n", out);
 }
 
+fn expectCompilesTo(source: []const u8, want: []const u8) !void {
+    const alloc = std.testing.allocator;
+    const out = try compileSourceToCss(alloc, source, "/tmp/in.scss", &.{}, .{});
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings(want, out);
+}
+
+test "api: @supports keywords are read in any case and need no space by a group" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@supports NOT (a: b) {@c}\n", "@supports not (a: b) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports Not fn(x) {@c}\n", "@supports not fn(x) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports ((a) AND (b)) {@c}\n", "@supports (a) and (b) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports ((a: b) OR (c: d)) AND (NOT (e: f)) {@c}\n", "@supports ((a: b) or (c: d)) and (not (e: f)) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: b)AND(c: d) {@c}\n", "@supports (a: b) and (c: d) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: b) and(c: d) {@c}\n", "@supports (a: b) and (c: d) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: b) aNd #{\"(c: d)\"} {@c}\n", "@supports (a: b) and (c: d) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a) and#{\"(b)\"} {@c}\n", "@supports (a) and (b) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports NOT #{\"(a: b)\"} {@c}\n", "@supports not (a: b) {\n  @c;\n}\n");
+    // A word that is no keyword of the condition is left as written.
+    try expectCompilesTo("@supports (AND: c) {@c}\n", "@supports (AND: c) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports fn((a) AND (b)) {@c}\n", "@supports fn((a) AND (b)) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports Selector(a) {@c}\n", "@supports Selector(a) {\n  @c;\n}\n");
+    try expectCompileErrorMessage("@supports (a: b) OR NOT (c: d) {@c}\n", "/tmp/in.scss", "\"not\" is not a valid identifier here.");
+    try expectCompileErrorMessage("@supports (a) ANDY (b) {@c}\n", "/tmp/in.scss", "Expected \"and\".");
+}
+
+test "api: @import supports() keywords are read in any case" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@import \"a.css\" supports(NOT (a: b));\n", "@import \"a.css\" supports(not (a: b));\n");
+    try expectCompilesTo("@import \"a.css\" supports((a: b)OR(c: d));\n", "@import \"a.css\" supports((a: b) or (c: d));\n");
+    try expectCompilesTo("@import \"a.css\" supports(NOT(a: b)) NOT screen;\n", "@import \"a.css\" supports(not (a: b)) NOT screen;\n");
+}
+
+test "api: a media query's not modifier keeps its case" {
+    // Verified with the official CLI: `not` before a condition in
+    // parentheses and `and` are lower case, the modifier is as written.
+    try expectCompilesTo("@media NOT ALL AND (a: b) {@c}\n", "@media NOT ALL and (a: b) {\n  @c;\n}\n");
+    try expectCompilesTo("@media Not all {@c}\n", "@media Not all {\n  @c;\n}\n");
+    try expectCompilesTo("@media NOT (a: b) {@c}\n", "@media not (a: b) {\n  @c;\n}\n");
+}
+
+test "api: an interpolated at-rule name is evaluated with a prelude after it" {
+    // Verified with the official CLI.
+    try expectCompilesTo("$x: 1; @a#{$x} b {c: d}\n", "@a1 b {\n  c: d;\n}\n");
+    try expectCompilesTo("@a#{1 + 1}b c;\n", "@a2b c;\n");
+    try expectCompilesTo("@#{2} c {d: e}\n", "@2 c {\n  d: e;\n}\n");
+    try expectCompilesTo("$x: 1; a {@b#{$x} c#{$x} {d: e}}\n", "@b1 c1 {\n  a {\n    d: e;\n  }\n}\n");
+    try expectCompilesTo("@a#{progid:foo(a)} b {c: d}\n", "@aprogid:foo(a) b {\n  c: d;\n}\n");
+    // An undefined variable in the name is an error, not text.
+    for ([_][]const u8{ "@a#{$x} b {c: d}\n", "@a#{$x};\n" }) |source| {
+        if (compileSourceToCss(std.testing.allocator, source, "/tmp/in.scss", &.{}, .{})) |css| {
+            std.testing.allocator.free(css);
+            return error.TestUnexpectedResult;
+        } else |_| {}
+    }
+}
+
+test "api: progid is read wherever an expression is" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@function f() {@return progid:foo(a)}\na {b: f()}\n", "a {\n  b: progid:foo(a);\n}\n");
+    try expectCompilesTo("@each $i in progid:foo(a) {a {b: $i}}\n", "a {\n  b: progid:foo(a);\n}\n");
+    try expectCompilesTo("@if progid:foo(a) {a {b: c}}\n", "a {\n  b: c;\n}\n");
+    try expectCompilesTo("a {b: \"x#{progid:foo(a)}\"}\n", "a {\n  b: \"xprogid:foo(a)\";\n}\n");
+    try expectCompilesTo("a#{progid:foo(a)} {b: c}\n", "aprogid:foo(a) {\n  b: c;\n}\n");
+    try expectCompilesTo("a {#{progid:foo(a)}: c}\n", "a {\n  progid:foo(a): c;\n}\n");
+    try expectCompilesTo("@a #{progid:foo(a)} {c: d}\n", "@a progid:foo(a) {\n  c: d;\n}\n");
+}
+
+test "api: a selector's interpolation is an expression" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("\"#{)}\"{a: b}\n", "/tmp/in.scss", "Expected expression.");
+    try expectCompileErrorMessage("a#{}{a: b}\n", "/tmp/in.scss", "Expected expression.");
+    try expectCompileErrorMessage("[a=\"#{1 +}\"]{a: b}\n", "/tmp/in.scss", "Expected expression.");
+    try expectCompilesTo("$x: 1; a#{\"x#{$x + 1}\"} > .c-#{$x * 2} {a: b}\n", "ax2 > .c-2 {\n  a: b;\n}\n");
+}
+
 test "api: inconsistent indentation in the indented syntax" {
     try expectCompileErrorMessage("a\n    b: c\n d: e\n", "/tmp/in.sass", "Inconsistent indentation, expected 4 spaces.");
 }
