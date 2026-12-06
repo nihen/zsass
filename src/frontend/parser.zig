@@ -6839,6 +6839,8 @@ pub const Parser = struct {
             self.skipWhitespaceAndComments();
             if (self.isAtEnd()) break;
             if (isExpressionTerminator(self.current().tag)) break;
+            // Only the first value of a list may start with `%`.
+            if (self.current().tag == .percent) return self.failExpectingHard("Expected expression.");
             const next = try self.parseSpaceListOrSingle(ast);
             try items.append(self.allocator, next);
             self.skipWhitespaceAndComments();
@@ -6957,12 +6959,22 @@ pub const Parser = struct {
                 return false;
             }
         }
+        if (self.percentEndsValue(self.pos)) return false;
         if (infixBindingPower(tok.tag) != null) return true;
         if (tok.tag == .ident) {
             const text = tok.slice(self.source);
             if (std.mem.eql(u8, text, "or") or std.mem.eql(u8, text, "and")) return true;
         }
         return false;
+    }
+
+    /// Whether the token at `pos` is a `%` with no value after it: it is
+    /// then a value of its own (`a %`), not the modulo operator.
+    fn percentEndsValue(self: *const Parser, pos: usize) bool {
+        if (pos >= self.tokens.len or self.tokens[pos].tag != .percent) return false;
+        const next_idx = self.nextSignificantTokenIndex(pos + 1) orelse return true;
+        const next = self.tokens[next_idx].tag;
+        return next != .bang and (next == .comma or isExpressionTerminator(next));
     }
 
     /// Infix operator binding powers.  Left-associative (left < right).
@@ -7104,6 +7116,7 @@ pub const Parser = struct {
                 // `parseTrailingSchema`, so reaching this point with a
                 // `-` immediately before `#{...}` means the right
                 // operand is unary-prefixed.
+                if (self.percentEndsValue(self.pos)) break;
                 if (cur.tag == .minus and self.pos + 1 < self.tokens.len) {
                     const next_tok = self.tokens[self.pos + 1];
                     if (next_tok.tag == .hash_lbrace and
@@ -7381,7 +7394,9 @@ pub const Parser = struct {
                 // fold with an adjacent ident (`&bar`  ->  `& bar`, not `"&bar"`).
                 return try self.parseAmpersandAtom(ast);
             },
-            .percent => try self.parsePercentIdentAtom(ast),
+            // `%` with no value before it is a value of its own, which
+            // what follows does not join: `%b` is `% b`.
+            .percent => return try self.parsePercentIdentAtom(ast),
             // A leading `.` in expression position is only valid as the
             // start of a number literal (e.g. `.5`), and the lexer emits
             // `.number` for that case.  A bare `.dot` is otherwise
@@ -8343,6 +8358,8 @@ pub const Parser = struct {
                     flags |= LIST_FLAG_TRAILING_COMMA;
                     break;
                 }
+                // Only the first value of a list may start with `%`.
+                if (self.current().tag == .percent) return self.failExpectingHard("Expected expression.");
             }
         }
 
@@ -13678,7 +13695,7 @@ test "parse: leading slash after a colon is unary" {
     try std.testing.expectEqual(AstTag.expr_unary_op, result.ast.getNode(value_node).tag);
 }
 
-test "parse: trailing percent in declaration keeps raw fallback" {
+test "parse: trailing percent in declaration is a value of its own" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -13694,9 +13711,7 @@ test "parse: trailing percent in declaration keeps raw fallback" {
     const decl: NodeIndex = @fromBackingInt(@intCast(result.ast.getExtraU32(body.first)));
     const decl_node = result.ast.getNode(decl);
     const value_node: NodeIndex = @fromBackingInt(@intCast(result.ast.getExtraU32(decl_node.payload + 1)));
-    try std.testing.expectEqual(AstTag.expr_text_template, result.ast.getNode(value_node).tag);
-    const lit_id = textTemplateLiteralId(&result.ast, value_node);
-    try std.testing.expectEqualStrings("c %", pool.get(lit_id));
+    try std.testing.expectEqual(AstTag.expr_space_list, result.ast.getNode(value_node).tag);
 }
 
 test "parse: indented `=` shorthand mixin with newline before name" {

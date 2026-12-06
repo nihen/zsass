@@ -6477,6 +6477,13 @@ fn mediaOperandHasTopLevelGroupedSyntax(text: []const u8) bool {
     return false;
 }
 
+/// Whether the name or the value of a media feature is evaluated: it is
+/// an expression whatever it holds.
+fn mediaFeatureOperandNeedsParse(text: []const u8) bool {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    return trimmed.len != 0 and !media_prelude.isMediaRatioLiteral(trimmed);
+}
+
 fn mediaOperandNeedsParse(text: []const u8) bool {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     if (trimmed.len == 0) return false;
@@ -6556,14 +6563,16 @@ fn resolveMediaParenExpression(ctx: *Ctx, inner: []const u8, span: Span) Resolve
         const lhs = std.mem.trim(u8, lhs_raw, " \t\r\n");
         const rhs = std.mem.trim(u8, inner[colon_pos + 1 ..], " \t\r\n");
 
-        if (mediaOperandNeedsParse(lhs)) {
+        if (mediaFeatureOperandNeedsParse(lhs)) {
             try parts.append(ctx.a, try resolveMediaDynamicOperandExpr(ctx, lhs, span));
         } else {
             try appendTextExprParts(ctx, &parts, lhs, span, true);
         }
         try appendLiteralExprPart(ctx, &parts, ": ", span);
-        if (mediaOperandNeedsParse(rhs)) {
-            try parts.append(ctx.a, try resolveMediaDynamicOperandExpr(ctx, rhs, span));
+        if (mediaFeatureOperandNeedsParse(rhs)) {
+            // A value that is null is written as nothing, after the space.
+            const rhs_expr = try resolveMediaDynamicOperandExpr(ctx, rhs, span);
+            try parts.append(ctx.a, try appendUnaryResolvedExpr(ctx, rhs_expr, .css_text, span));
         } else {
             try appendTextExprParts(ctx, &parts, rhs, span, true);
         }
@@ -6634,6 +6643,8 @@ fn mediaPreludeNeedsEvaluation(text: []const u8) bool {
         }
         if (c == '(') {
             const close = findMatchingParenSimple(text, i) orelse return false;
+            // The name and the value of a feature are expressions.
+            if (css_utils.findDeclarationColon(text[i + 1 .. close]) != null) return true;
             if (mediaOperandNeedsParse(text[i + 1 .. close])) return true;
             i = close + 1;
             continue;

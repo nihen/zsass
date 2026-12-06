@@ -3306,6 +3306,36 @@ test "api: a @supports function name may end with an interpolation" {
     try expectCompilesTo("@supports #{url(a{b)} and (b: 1 + 1) {@c}\n", "@supports url(a{b) and (b: 2) {\n  @c;\n}\n");
 }
 
+test "api: a percent sign with no value before or after it is a value of its own" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {a: %b; b: a%; c: %1px; d: foo(%b); e: %%; f: (%b); g: %b, c; h: #{%b}; i: %#{b}}\n", "a {\n  a: % b;\n  b: a %;\n  c: % 1px;\n  d: foo(% b);\n  e: % %;\n  f: % b;\n  g: % b, c;\n  h: % b;\n  i: % b;\n}\n");
+    try expectCompilesTo("a {a: %-b; b: [%b]; c: %b !important; d: foo(a, %b); e: %b + 1; f: %b c d; g: (a, %b)}\n", "a {\n  a: % -b;\n  b: [% b];\n  c: % b !important;\n  d: foo(a, % b);\n  e: % b1;\n  f: % b c d;\n  g: a, % b;\n}\n");
+    try expectCompilesTo("a {a: c %; b: c(d %); c: (% b) %; d: a b %; e: a, b %; f: a %, b; g: 1 % , 2}\n", "a {\n  a: c %;\n  b: c(d %);\n  c: % b %;\n  d: a b %;\n  e: a, b %;\n  f: a %, b;\n  g: 1 %, 2;\n}\n");
+    try expectCompilesTo("$x: 1;\na {a: 5 % 3; b: 10% b; c: 1%b; d: %$x; e: %\"b\"; f: %(b); g: 1px %2; h: $x % 2; i: -%; j: %/b}\n", "a {\n  a: 2;\n  b: 10% b;\n  c: 1% b;\n  d: % 1;\n  e: % \"b\";\n  f: % b;\n  g: 1px;\n  h: 1;\n  i: -%;\n  j: %/b;\n}\n");
+    try expectCompilesTo("@use \"sass:list\";\n$y: %b;\na {l: list.length($y); n: list.nth($y, 1)}\n", "a {\n  l: 2;\n  n: %;\n}\n");
+    try expectCompileErrorMessage("a {b: c, %b}\n", "/tmp/in.scss", "Expected expression.");
+    try expectCompileErrorMessage("a {b: [a, %b]}\n", "/tmp/in.scss", "Expected expression.");
+    try expectCompileErrorMessage("a {b: %b, %c}\n", "/tmp/in.scss", "Expected expression.");
+    try expectCompileErrorMessage("a {b: a %b c}\n", "/tmp/in.scss", "Undefined operation \"a % b\".");
+    try expectCompileErrorMessage("a {b: a % %}\n", "/tmp/in.scss", "Undefined operation \"a % %\".");
+    try expectCompileErrorMessage("a {b: %%%}\n", "/tmp/in.scss", "Undefined operation \"% % %\".");
+    try expectCompileErrorMessage("a {b: %b %c}\n", "/tmp/in.scss", "Undefined operation \"b % c\".");
+}
+
+test "api: the name and the value of a media feature are expressions" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@media (a: null b) {c {d: e}}\n@media (b: null) {c {d: e}}\n@media (a: #{null}) {c {d: e}}\n", "@media (a: b) {\n  c {\n    d: e;\n  }\n}\n@media (b: ) {\n  c {\n    d: e;\n  }\n}\n@media (a: ) {\n  c {\n    d: e;\n  }\n}\n");
+    try expectCompilesTo("@media (a: %b) {c {d: e}}\n@media (a: (b c)) {c {d: e}}\n@media (a: 1.0px) and (b: 2.50em) {c {d: e}}\n", "@media (a: % b) {\n  c {\n    d: e;\n  }\n}\n@media (a: b c) {\n  c {\n    d: e;\n  }\n}\n@media (a: 1px) and (b: 2.5em) {\n  c {\n    d: e;\n  }\n}\n");
+    try expectCompilesTo("@media (a: not b) {c {d: e}}\n@media (a: b and c) {c {d: e}}\n@media (a: 1e2) {c {d: e}}\n", "@media (a: false) {\n  c {\n    d: e;\n  }\n}\n@media (a: c) {\n  c {\n    d: e;\n  }\n}\n@media (a: 100) {\n  c {\n    d: e;\n  }\n}\n");
+    try expectCompilesTo("@media (null: b) {c {d: e}}\n@media (\"a\": b) {c {d: e}}\n@media (a: &) {c {d: e}}\n", "@media (: b) {\n  c {\n    d: e;\n  }\n}\n@media (a: b) {\n  c {\n    d: e;\n  }\n}\n@media (a: ) {\n  c {\n    d: e;\n  }\n}\n");
+    try expectCompilesTo("@media (a: \"b\" c) {c {d: e}}\n@media (a: \"\") {c {d: e}}\n@media (a: #{\"\"}) {c {d: e}}\n", "@media (a: b c) {\n  c {\n    d: e;\n  }\n}\n@media (a: ) {\n  c {\n    d: e;\n  }\n}\n@media (a: ) {\n  c {\n    d: e;\n  }\n}\n");
+    try expectCompilesTo("$n: null;\n@media (a: #{$n}) {c {d: e}}\n@media (a: $n) {c {d: e}}\n@media screen and (a: #{null} ) and (b: c) {c {d: e}}\n", "@media (a: ) {\n  c {\n    d: e;\n  }\n}\n@media (a: ) {\n  c {\n    d: e;\n  }\n}\n@media screen and (a: ) and (b: c) {\n  c {\n    d: e;\n  }\n}\n");
+    try expectCompilesTo("@media (a: 16/9) {c {d: e}}\n@media (min-aspect-ratio: 16 / 9) {c {d: e}}\n@media (a: 1/2) {c {d: e}}\n", "@media (a: 16/9) {\n  c {\n    d: e;\n  }\n}\n@media (min-aspect-ratio: 16/9) {\n  c {\n    d: e;\n  }\n}\n@media (a: 1/2) {\n  c {\n    d: e;\n  }\n}\n");
+    try expectCompilesTo("@media (a: #FFF) and (a: RED) and (A: B) and (width >= 600PX) {c {d: e}}\n", "@media (a: #FFF) and (a: RED) and (A: B) and (width >= 600PX) {\n  c {\n    d: e;\n  }\n}\n");
+    try expectCompileErrorMessage("@media (a: ()) {c {d: e}}\n", "/tmp/in.scss", "() isn't a valid CSS value.");
+    try expectCompileErrorMessage("@media (a: (b: c)) {c {d: e}}\n", "/tmp/in.scss", "(b: c) isn't a valid CSS value.");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

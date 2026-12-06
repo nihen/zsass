@@ -6287,6 +6287,14 @@ pub const VM = struct {
             current = unquoted;
         }
 
+        // A value that is written as nothing leaves the space after its
+        // colon: `(a: )`.
+        if (std.mem.indexOf(u8, current, ":)") != null) {
+            const spaced = try spaceAfterColonOfEmptyMediaValue(self.allocator, current);
+            self.allocator.free(current);
+            current = spaced;
+        }
+
         if (compact_dynamic_feature_colon) {
             const compacted_colon = try compactWhitespaceAfterColon(self.allocator, current);
             if (compacted_colon.ptr != current.ptr) {
@@ -6442,6 +6450,28 @@ pub const VM = struct {
             }
         }
         return null;
+    }
+
+    fn spaceAfterColonOfEmptyMediaValue(alloc: std.mem.Allocator, text: []const u8) VMError![]const u8 {
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer out.deinit(alloc);
+        var in_string: u8 = 0;
+        var i: usize = 0;
+        while (i < text.len) : (i += 1) {
+            const c = text[i];
+            try out.append(alloc, c);
+            if (c == '\\' and i + 1 < text.len) {
+                i += 1;
+                try out.append(alloc, text[i]);
+            } else if (in_string != 0) {
+                if (c == in_string) in_string = 0;
+            } else if (c == '"' or c == '\'') {
+                in_string = c;
+            } else if (c == ':' and i + 1 < text.len and text[i + 1] == ')') {
+                try out.append(alloc, ' ');
+            }
+        }
+        return try out.toOwnedSlice(alloc);
     }
 
     fn compactWhitespaceAfterColon(alloc: std.mem.Allocator, text: []const u8) VMError![]const u8 {

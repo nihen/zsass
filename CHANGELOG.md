@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- A `%` with no value before it or after it is a value of its own, not
+  part of a name: `%b` is `% b`, `a%` is `a %`, and `foo(%b)` is
+  `foo(% b)`. A later value of a comma-separated list that starts with
+  `%` is an error (`Expected expression.`), as in `c, %b`.
+- The name and the value of a media feature are evaluated as expressions
+  whatever they hold: `@media (a: null b)` is `(a: b)`, `(a: 1.0px)` is
+  `(a: 1px)`, `(a: (b c))` is `(a: b c)`, and `("a": b)` is `(a: b)`.
+  They were evaluated only when they held a variable, an interpolation,
+  or an operator. A value that is null is written as nothing, after the
+  space (`(a: )`), and a map or an empty list is an error.
 - The name and the value of an `@supports` declaration are evaluated as
   expressions whatever they hold: `@supports (a: (1 + 2) b)` is
   `(a: 3 b)`, `(a: (b/**/c))` is `(a: b c)`, `(c: (d, e))` is

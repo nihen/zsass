@@ -8195,9 +8195,8 @@ pub const RuleIR = struct {
                         try out.append(allocator, ':');
                         i += 1;
                         while (i < text.len and (isWhitespaceChar(text[i]) or text[i] == '\x0c')) : (i += 1) {}
-                        if (i < text.len and text[i] != ')') {
-                            try out.append(allocator, ' ');
-                        }
+                        // A value that is written as nothing leaves the space.
+                        if (i < text.len) try out.append(allocator, ' ');
                         pending_ws = false;
                         continue;
                     }
@@ -8245,7 +8244,11 @@ pub const RuleIR = struct {
 
                     if (c == ')') {
                         trimTrailingValueSpaces(&out);
-                        if (endsWithCssHexEscapeForMedia(out.items)) {
+                        // A value that is written as nothing leaves the
+                        // space after its colon.
+                        if (endsWithCssHexEscapeForMedia(out.items) or
+                            (out.items.len > 0 and out.items[out.items.len - 1] == ':'))
+                        {
                             try out.append(allocator, ' ');
                         }
                     }

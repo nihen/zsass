@@ -851,8 +851,10 @@ pub fn normalizePreludeWhitespaceWithOptions(
                 const last = buf.items[buf.items.len - 1];
                 // Don't add space before ) or ] or :
                 const next_char = if (i < text.len) text[i] else 0;
+                // A value that is written as nothing leaves the space
+                // after its colon: `(a: )`.
                 if (last != '(' and last != '[' and
-                    next_char != ')' and next_char != ']' and
+                    (next_char != ')' or last == ':') and next_char != ']' and
                     (preserve_space_before_colon or next_char != ':'))
                 {
                     try buf.append(allocator, ' ');
