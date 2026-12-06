@@ -4,6 +4,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+- `not`, `and`, and `or` in an `@supports` condition, and in the
+  `supports()` of an `@import`, are keywords in any case and need no
+  space beside a group: `@supports NOT (a: b)`, `(a: b)AND(c: d)`, and
+  `(a: b) and(c: d)` were rejected, and `(a) AND (b)` kept its upper case.
+  They compile as the official CLI compiles them (`not (a: b)`,
+  `(a: b) and (c: d)`).
+- A media query's `not` modifier keeps the case it is written in
+  (`@media NOT ALL`), as the official CLI keeps it; zsass wrote `not`.
+- An at-rule whose name holds an interpolation that is not plain text
+  (`@a#{$x} b`, `@a#{1 + 1} b`) was written out with the interpolation
+  unevaluated when a prelude followed the name, and an undefined variable
+  in the name was no error.
+- `progid:name(...)` is read wherever an expression is, as the official
+  CLI reads it. Outside a declaration's value zsass kept only `progid`
+  (`@each $i in progid:foo(a)`, `"#{progid:foo(a)}"`) or reported an error
+  (`@return progid:foo(a)`, `@if progid:foo(a)`, `a#{progid:foo(a)} {}`).
+- An interpolation in a selector that holds no expression (`a#{} {}`,
+  `"#{)}" {}`) is reported as `Expected expression.`.
+
 ## 0.5.4 (2026-11-29)
 
 ### Security

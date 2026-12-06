@@ -15,11 +15,16 @@ const findDeclarationColon = css_utils.findDeclarationColon;
 const supportsInnerHasTopLevelAndOr = css_utils.supportsInnerHasTopLevelAndOr;
 const supportsInnerStartsWithNot = css_utils.supportsInnerStartsWithNot;
 
-/// `not(...)` written in the source is the `not` keyword before a group,
-/// which reads `not (...)`. Only a condition's `not` is the keyword: one in
-/// a function's arguments, a declaration's value, a string, or an
-/// interpolation is left as written.
-pub fn spaceNotBeforeGroups(allocator: std.mem.Allocator, text: []const u8) Error![]const u8 {
+/// The `not`, `and`, and `or` of a condition written in the source are
+/// keywords in any case and need no space before or after a group: `NOT(a)`
+/// reads `not (a)` and `(a)AND(b)` reads `(a) and (b)`. Only a condition's
+/// words are keywords: one in a function's arguments, a declaration, a
+/// string, or an interpolation is left as written. `not` starts a condition
+/// or follows `and`; `and` and `or` follow a group or a function, or an
+/// interpolation and a space. A `:` outside parentheses makes the text a
+/// declaration (the argument of an `@import`'s `supports()`).
+pub fn canonicalizeKeywords(allocator: std.mem.Allocator, text: []const u8) Error![]const u8 {
+    const Prev = enum { start, open, close, interpolation, keyword, other };
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(allocator);
     // Per open parenthesis: whether it holds a condition (a group whose
@@ -27,8 +32,11 @@ pub fn spaceNotBeforeGroups(allocator: std.mem.Allocator, text: []const u8) Erro
     var conditions: [64]bool = undefined;
     var depth: usize = 0;
     var copied: usize = 0;
+    var changed = false;
     var in_string: u8 = 0;
     var interp_depth: usize = 0;
+    var prev: Prev = .start;
+    var top_is_condition = true;
     var i: usize = 0;
     while (i < text.len) : (i += 1) {
         const c = text[i];
@@ -38,38 +46,200 @@ pub fn spaceNotBeforeGroups(allocator: std.mem.Allocator, text: []const u8) Erro
             } else if (c == in_string) in_string = 0;
             continue;
         }
-        const in_condition = depth == 0 or (depth <= conditions.len and conditions[depth - 1]);
+        if (interp_depth > 0) {
+            switch (c) {
+                '"', '\'' => in_string = c,
+                '#' => if (i + 1 < text.len and text[i + 1] == '{') {
+                    interp_depth += 1;
+                    i += 1;
+                },
+                '/' => if (i + 1 < text.len and text[i + 1] == '*') {
+                    const close = std.mem.indexOfPos(u8, text, i + 2, "*/") orelse break;
+                    i = close + 1;
+                } else if (i + 1 < text.len and text[i + 1] == '/') {
+                    i = std.mem.indexOfScalarPos(u8, text, i + 2, '\n') orelse break;
+                },
+                '}' => {
+                    interp_depth -= 1;
+                    if (interp_depth == 0) prev = .interpolation;
+                },
+                else => {},
+            }
+            continue;
+        }
+        if (std.ascii.isWhitespace(c)) continue;
+        // A comment stands between two tokens as whitespace does.
+        if (c == '/' and i + 1 < text.len and text[i + 1] == '*') {
+            const close = std.mem.indexOfPos(u8, text, i + 2, "*/") orelse break;
+            i = close + 1;
+            continue;
+        }
+        const in_condition = if (depth == 0) top_is_condition else (depth <= conditions.len and conditions[depth - 1]);
+        if (c == '/' and i + 1 < text.len and text[i + 1] == '/') {
+            i = std.mem.indexOfScalarPos(u8, text, i + 2, '\n') orelse break;
+            continue;
+        }
         switch (c) {
-            '"', '\'' => in_string = c,
+            '"', '\'' => {
+                in_string = c;
+                prev = .other;
+            },
             '#' => if (i + 1 < text.len and text[i + 1] == '{') {
                 interp_depth += 1;
                 i += 1;
+            } else {
+                prev = .other;
             },
-            '}' => interp_depth -|= 1,
+            '\\' => {
+                i += 1;
+                prev = .other;
+            },
             '(' => {
-                const is_function = i > 0 and (std.ascii.isAlphanumeric(text[i - 1]) or text[i - 1] == '-' or text[i - 1] == '_');
+                // A keyword written against its group is no function name.
+                const is_function = prev != .keyword and i > 0 and isNameByte(text[i - 1]);
                 if (depth < conditions.len) conditions[depth] = in_condition and !is_function;
                 depth += 1;
+                prev = if (in_condition and !is_function) .open else .other;
             },
-            ')' => depth -|= 1,
-            ':' => if (depth > 0 and depth <= conditions.len) {
-                conditions[depth - 1] = false;
+            ')' => {
+                depth -|= 1;
+                prev = .close;
             },
-            'n', 'N' => {
-                if (interp_depth > 0 or !in_condition or i + 3 >= text.len) continue;
-                if (!std.ascii.eqlIgnoreCase(text[i .. i + 3], "not") or text[i + 3] != '(') continue;
-                if (i > 0 and !std.ascii.isWhitespace(text[i - 1]) and text[i - 1] != '(') continue;
+            ':' => {
+                if (depth == 0) {
+                    top_is_condition = false;
+                } else if (depth <= conditions.len) conditions[depth - 1] = false;
+                prev = .other;
+            },
+            else => {
+                if (!isNameByte(c) or (i > 0 and (isNameByte(text[i - 1]) or text[i - 1] == '\\'))) {
+                    prev = .other;
+                    continue;
+                }
+                var end = i;
+                while (end < text.len and isNameByte(text[end])) end += 1;
+                const word = text[i..end];
+                const before = prev;
+                prev = .other;
+                const next: u8 = if (end < text.len) text[end] else 0;
+                // A group that starts with a function is no condition: it
+                // is written out as it is.
+                if (before == .open and next == '(' and depth > 0 and depth <= conditions.len and
+                    !std.ascii.eqlIgnoreCase(word, "not")) conditions[depth - 1] = false;
+                // An unquoted URL is raw text that may hold `//`.
+                if (unquotedUrlEnd(text, i, end)) |close| {
+                    i = close;
+                    prev = .close;
+                    continue;
+                }
+                defer i = end - 1;
+                if (!in_condition) continue;
+                const interpolation_next = next == '#' and end + 1 < text.len and text[end + 1] == '{';
+                const comment_next = next == '/' and end + 1 < text.len and (text[end + 1] == '*' or text[end + 1] == '/');
+                if (next != '(' and !interpolation_next and !comment_next and !std.ascii.isWhitespace(next)) continue;
+                const keyword: []const u8 = if (std.ascii.eqlIgnoreCase(word, "not"))
+                    "not"
+                else if (std.ascii.eqlIgnoreCase(word, "and"))
+                    "and"
+                else if (std.ascii.eqlIgnoreCase(word, "or"))
+                    "or"
+                else
+                    continue;
+                const is_not = keyword.len == 3 and keyword[0] == 'n';
+                if (is_not) {
+                    if (before != .start and before != .open and before != .keyword) continue;
+                } else if (before != .close and
+                    !(before == .interpolation and separatedBefore(text, i))) continue;
+                prev = .keyword;
+                const space_before = !is_not and i > 0 and !std.ascii.isWhitespace(text[i - 1]);
+                const space_after = next == '(' or interpolation_next or comment_next;
+                if (!space_before and !space_after and std.mem.eql(u8, word, keyword)) continue;
+                changed = true;
                 out.appendSlice(allocator, text[copied..i]) catch return error.OutOfMemory;
-                out.appendSlice(allocator, "not ") catch return error.OutOfMemory;
-                copied = i + 3;
-                i += 2;
+                if (space_before) out.append(allocator, ' ') catch return error.OutOfMemory;
+                out.appendSlice(allocator, keyword) catch return error.OutOfMemory;
+                if (space_after) out.append(allocator, ' ') catch return error.OutOfMemory;
+                copied = end;
+            },
+        }
+    }
+    if (!changed) return text;
+    out.appendSlice(allocator, text[copied..]) catch return error.OutOfMemory;
+    return out.toOwnedSlice(allocator) catch return error.OutOfMemory;
+}
+
+/// The index of the `)` that closes the unquoted `url(` whose name is
+/// `text[start..name_end]`, or null when that is no unquoted URL.
+fn unquotedUrlEnd(text: []const u8, start: usize, name_end: usize) ?usize {
+    if (!std.ascii.eqlIgnoreCase(text[start..name_end], "url")) return null;
+    if (name_end >= text.len or text[name_end] != '(') return null;
+    var i = name_end + 1;
+    while (i < text.len and std.ascii.isWhitespace(text[i])) i += 1;
+    if (i < text.len and (text[i] == '"' or text[i] == '\'')) return null;
+    while (i < text.len) : (i += 1) {
+        switch (text[i]) {
+            '\\' => i += 1,
+            '#' => if (i + 1 < text.len and text[i + 1] == '{') {
+                i = interpolationEnd(text, i + 2, 0) orelse return null;
+            },
+            ')' => return i,
+            // These are in no unquoted URL: the name is a plain function's.
+            '(', '"', '\'' => return null,
+            else => {},
+        }
+    }
+    return null;
+}
+
+/// The index of the `}` that closes the interpolation whose expression
+/// starts at `from`, past the strings, comments, and interpolations in it.
+fn interpolationEnd(text: []const u8, from: usize, nesting: usize) ?usize {
+    if (nesting >= 64) return null;
+    var in_string: u8 = 0;
+    var braces: usize = 1;
+    var i = from;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        if (c == '\\') {
+            i += 1;
+            continue;
+        }
+        if (c == '#' and i + 1 < text.len and text[i + 1] == '{') {
+            i = interpolationEnd(text, i + 2, nesting + 1) orelse return null;
+            continue;
+        }
+        if (in_string != 0) {
+            if (c == in_string) in_string = 0;
+            continue;
+        }
+        switch (c) {
+            '"', '\'' => in_string = c,
+            '/' => if (i + 1 < text.len and text[i + 1] == '*') {
+                const close = std.mem.indexOfPos(u8, text, i + 2, "*/") orelse return null;
+                i = close + 1;
+            } else if (i + 1 < text.len and text[i + 1] == '/') {
+                i = std.mem.indexOfScalarPos(u8, text, i + 2, '\n') orelse return null;
+            },
+            '{' => braces += 1,
+            '}' => {
+                braces -= 1;
+                if (braces == 0) return i;
             },
             else => {},
         }
     }
-    if (copied == 0) return text;
-    out.appendSlice(allocator, text[copied..]) catch return error.OutOfMemory;
-    return out.toOwnedSlice(allocator) catch return error.OutOfMemory;
+    return null;
+}
+
+/// Whether whitespace or a comment ends just before `pos`.
+fn separatedBefore(text: []const u8, pos: usize) bool {
+    if (pos == 0) return false;
+    if (std.ascii.isWhitespace(text[pos - 1])) return true;
+    return pos >= 2 and text[pos - 1] == '/' and text[pos - 2] == '*';
+}
+
+fn isNameByte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c >= 0x80;
 }
 
 pub fn prepare(

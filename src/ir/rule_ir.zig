@@ -8204,10 +8204,15 @@ pub const RuleIR = struct {
                             } else if (pending_ws and out.items.len > 0 and out.items[out.items.len - 1] != ' ') {
                                 try out.append(allocator, ' ');
                             }
-                            try appendMediaKeywordNormalized(allocator, &out, word);
-
                             var j = i;
                             while (j < text.len and (isWhitespaceChar(text[j]) or text[j] == '\x0c')) : (j += 1) {}
+                            // A `not` before a media type is that query's
+                            // modifier, written out as it is in the source.
+                            if (std.ascii.eqlIgnoreCase(word, "not") and j < text.len and text[j] != '(') {
+                                try out.appendSlice(allocator, word);
+                            } else {
+                                try appendMediaKeywordNormalized(allocator, &out, word);
+                            }
                             if (j < text.len and text[j] != ')' and text[j] != ',' and text[j] != ';') {
                                 try out.append(allocator, ' ');
                             }
