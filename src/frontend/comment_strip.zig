@@ -93,6 +93,11 @@ pub fn stripSupportsComments(allocator: std.mem.Allocator, text: []const u8) ![]
                             pk += 1;
                             continue;
                         }
+                        if (text[pk] == '/' and pk + 1 < text.len and text[pk + 1] == '*') {
+                            // A comment holds no colon and no parenthesis.
+                            pk = (std.mem.indexOfPos(u8, text, pk + 2, "*/") orelse break) + 2;
+                            continue;
+                        }
                         if (text[pk] == '(') pd += 1 else if (text[pk] == ')') {
                             if (pd == 0) break;
                             pd -= 1;

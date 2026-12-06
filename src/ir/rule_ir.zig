@@ -6263,30 +6263,7 @@ pub const RuleIR = struct {
                 return null;
             }
 
-            fn findDeclarationColon(text: []const u8) ?usize {
-                var depth: i32 = 0;
-                var in_string: u8 = 0;
-                var i: usize = 0;
-                while (i < text.len) : (i += 1) {
-                    const c = text[i];
-                    if (in_string != 0) {
-                        if (c == '\\' and i + 1 < text.len) {
-                            i += 1;
-                            continue;
-                        }
-                        if (c == in_string) in_string = 0;
-                        continue;
-                    }
-                    if (c == '"' or c == '\'') {
-                        in_string = c;
-                        continue;
-                    }
-                    if (c == '(') depth += 1;
-                    if (c == ')') depth -= 1;
-                    if (c == ':' and depth == 0) return i;
-                }
-                return null;
-            }
+            const findDeclarationColon = css_utils.findDeclarationColon;
 
             fn supportsInnerHasTopLevelAndOr(text: []const u8) bool {
                 var depth: i32 = 0;
@@ -6566,6 +6543,11 @@ pub const RuleIR = struct {
                                     if (text[pk] == '"' or text[pk] == '\'') {
                                         ps = text[pk];
                                         pk += 1;
+                                        continue;
+                                    }
+                                    if (text[pk] == '/' and pk + 1 < text.len and text[pk + 1] == '*') {
+                                        // A comment holds no colon and no parenthesis.
+                                        pk = (std.mem.indexOfPos(u8, text, pk + 2, "*/") orelse break) + 2;
                                         continue;
                                     }
                                     if (text[pk] == '(') pd += 1 else if (text[pk] == ')') {

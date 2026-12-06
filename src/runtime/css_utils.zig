@@ -1818,7 +1818,7 @@ pub fn isUnquotedUrlContents(contents: []const u8) bool {
         switch (c) {
             '\\' => {
                 if (i + 1 >= contents.len or contents[i + 1] == '\n' or contents[i + 1] == '\r' or contents[i + 1] == 0x0c) return false;
-                i += 1;
+                i = escapeEnd(contents, i) - 1;
             },
             '#' => if (i + 1 < contents.len and contents[i + 1] == '{') {
                 i = interpolationEnd(contents, i + 2, 1) orelse return false;
@@ -1900,6 +1900,49 @@ pub fn unquotedUrlText(alloc: std.mem.Allocator, contents: []const u8) ![]const 
     if (canonical.ptr == written.ptr) return written;
     alloc.free(written);
     return canonical;
+}
+
+/// The index of the next `#{` in the contents of an unquoted URL at or after
+/// `from`, or the length of `contents` when there is none.
+pub fn unquotedUrlLiteralEnd(contents: []const u8, from: usize) usize {
+    var i = from;
+    while (i < contents.len) : (i += 1) {
+        if (contents[i] == '\\') {
+            i = escapeEnd(contents, i) - 1;
+        } else if (contents[i] == '#' and i + 1 < contents.len and contents[i + 1] == '{') return i;
+    }
+    return contents.len;
+}
+
+/// A part of the contents of an unquoted URL that holds no interpolation,
+/// with its escapes written in one way. The caller owns it.
+pub fn canonicalUnquotedUrlLiteral(alloc: std.mem.Allocator, literal: []const u8) ![]const u8 {
+    if (std.mem.findScalar(u8, literal, '\\') == null) return alloc.dupe(u8, literal);
+    const written = try std.fmt.allocPrint(alloc, "url({s})", .{literal});
+    defer alloc.free(written);
+    const canonical = try normalizeCssCallLiteralEscapes(alloc, written);
+    defer if (canonical.ptr != written.ptr) alloc.free(canonical);
+    if (canonical.len < 5 or !std.mem.startsWith(u8, canonical, "url(")) return alloc.dupe(u8, literal);
+    return alloc.dupe(u8, canonical[4 .. canonical.len - 1]);
+}
+
+/// The contents of an unquoted URL with the escapes outside its
+/// interpolations written in one way. The caller owns it.
+pub fn canonicalizeUnquotedUrlLiterals(alloc: std.mem.Allocator, contents: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var i: usize = 0;
+    while (i < contents.len) {
+        const literal_end = unquotedUrlLiteralEnd(contents, i);
+        const literal = try canonicalUnquotedUrlLiteral(alloc, contents[i..literal_end]);
+        defer alloc.free(literal);
+        try out.appendSlice(alloc, literal);
+        if (literal_end >= contents.len) break;
+        const interp_end = (interpolationEnd(contents, literal_end + 2, 1) orelse contents.len - 1) + 1;
+        try out.appendSlice(alloc, contents[literal_end..interp_end]);
+        i = interp_end;
+    }
+    return out.toOwnedSlice(alloc);
 }
 
 /// `text` with each unquoted URL written as the official CLI writes it:
@@ -2171,6 +2214,11 @@ pub fn findDeclarationColon(text: []const u8) ?usize {
         }
         if (c == '"' or c == '\'') {
             in_string = c;
+            continue;
+        }
+        if (c == '/' and i + 1 < text.len and text[i + 1] == '*') {
+            // A comment holds no colon and no parenthesis.
+            i = (std.mem.indexOfPos(u8, text, i + 2, "*/") orelse return null) + 1;
             continue;
         }
         if (c == '(') depth += 1;

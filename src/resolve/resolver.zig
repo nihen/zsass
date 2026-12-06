@@ -6699,6 +6699,56 @@ fn resolveMediaPreludeExpr(ctx: *Ctx, text: []const u8, span: Span) ResolveError
     return finishConcatExprParts(ctx, parts.items, span);
 }
 
+/// The index after the comment that starts at `i`, or null when none does.
+fn supportsCommentEnd(text: []const u8, i: usize) ?usize {
+    if (i + 1 >= text.len or text[i] != '/') return null;
+    if (text[i + 1] == '*') return (std.mem.indexOfPos(u8, text, i + 2, "*/") orelse return text.len) + 2;
+    if (text[i + 1] == '/') return std.mem.indexOfAnyPos(u8, text, i + 2, "\n\r\x0c") orelse text.len;
+    return null;
+}
+
+/// The index of the `)` that closes the `(` at `open` in a condition. A
+/// parenthesis in a string, an escape, or a comment is none, and the
+/// contents of an unquoted URL are text in which no comment starts.
+fn supportsParenClose(text: []const u8, open: usize) ?usize {
+    var depth: u32 = 0;
+    var in_string: u8 = 0;
+    var i = open;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        if (c == '\\') {
+            i += 1;
+            continue;
+        }
+        if (in_string != 0) {
+            if (c == in_string) in_string = 0;
+            continue;
+        }
+        if (supportsCommentEnd(text, i)) |end| {
+            i = end - 1;
+            continue;
+        }
+        switch (c) {
+            '"', '\'' => in_string = c,
+            '(' => {
+                if (css_utils.unquotedUrlClose(text, i)) |url_close| {
+                    if (depth == 0) return url_close;
+                    i = url_close;
+                    continue;
+                }
+                depth += 1;
+            },
+            ')' => {
+                if (depth == 0) return null;
+                depth -= 1;
+                if (depth == 0) return i;
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
 /// Whether `text` calls a CSS calculation function: one with no namespace
 /// that no function of the stylesheet or of a module used `as *` replaces.
 fn supportsValueHoldsCalculation(ctx: *Ctx, text: []const u8) bool {
@@ -6711,6 +6761,22 @@ fn supportsValueHoldsCalculation(ctx: *Ctx, text: []const u8) bool {
                 if (text[i] == '\\') i += 1;
             }
             i += 1;
+            continue;
+        }
+        if (c == '(') {
+            // The contents of an unquoted URL are text.
+            if (css_utils.unquotedUrlClose(text, i)) |url_close| {
+                i = url_close + 1;
+                continue;
+            }
+        }
+        if (supportsCommentEnd(text, i)) |end| {
+            i = end;
+            continue;
+        }
+        if (c == '#' and i + 1 < text.len and text[i + 1] == '{') {
+            // An interpolation is evaluated on its own.
+            i = (css_utils.interpolationEnd(text, i + 2, 1) orelse return false) + 1;
             continue;
         }
         if (std.ascii.isAlphabetic(c) or c == '-' or c == '_') {
@@ -6903,9 +6969,9 @@ fn appendSupportsPreludeParts(
         }
         const was_escape = after_escape;
         after_escape = false;
-        if (c == '/' and i + 1 < text.len and text[i + 1] == '*') {
+        if (supportsCommentEnd(text, i)) |end| {
             // A comment is no part of the condition.
-            i = (std.mem.indexOfPos(u8, text, i + 2, "*/") orelse break) + 2;
+            i = end;
             continue;
         }
         if (c == '(') {
@@ -6916,7 +6982,7 @@ fn appendSupportsPreludeParts(
                 break :blk std.ascii.isAlphanumeric(prev) or prev == '-' or prev == '_' or prev >= 0x80;
             };
             if (!is_func) {
-                const close = findMatchingParenSimple(text, i) orelse break;
+                const close = supportsParenClose(text, i) orelse break;
                 try appendSupportsConditionText(ctx, parts, text[start..i], span);
                 try appendLiteralExprPart(ctx, parts, "(", span);
                 const inner = text[i + 1 .. close];
@@ -6932,7 +6998,7 @@ fn appendSupportsPreludeParts(
             }
             // The arguments of a function are its own: a parenthesis in
             // them is no group of the condition.
-            i = (findMatchingParenSimple(text, i) orelse break) + 1;
+            i = (supportsParenClose(text, i) orelse break) + 1;
             continue;
         }
         i += 1;
@@ -8068,7 +8134,12 @@ fn resolveCssSpecialCallExprFromSourceText(ctx: *Ctx, raw_text: []const u8, span
     }
 
     if (url_eval_mode == .basic) {
-        const normalized_text = try ctx.a.print("{s}({s})", .{ canonical_name, normalized_inner });
+        const canonical_inner = if (has_interpolation_marker and css_utils.isUnquotedUrlContents(inner))
+            try css_utils.canonicalizeUnquotedUrlLiterals(ctx.a, normalized_inner)
+        else
+            try ctx.a.dupe(u8, normalized_inner);
+        defer ctx.a.free(canonical_inner);
+        const normalized_text = try ctx.a.print("{s}({s})", .{ canonical_name, canonical_inner });
         defer ctx.a.free(normalized_text);
         return try resolveInterpolatedTextExpr(ctx, normalized_text, span, true);
     }

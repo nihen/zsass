@@ -487,8 +487,11 @@ fn emitImportAtRuleCssOnly(
         const is_string = trimmed.len > 0 and (trimmed[0] == '"' or trimmed[0] == '\'');
         const adjusted = if (is_string)
             try ctx.a.print("url({s})", .{stringWithoutTrailingComments(trimmed)})
-        else
-            try css_utils.unquotedUrlText(ctx.a, contents);
+        else if (std.mem.indexOf(u8, trimmed, "#{") != null and css_utils.isUnquotedUrlContents(trimmed)) blk: {
+            const canonical = try css_utils.canonicalizeUnquotedUrlLiterals(ctx.a, trimmed);
+            defer ctx.a.free(canonical);
+            break :blk try ctx.a.print("url({s})", .{canonical});
+        } else try css_utils.unquotedUrlText(ctx.a, contents);
         if (url_emit_storage) |owned| ctx.a.free(owned);
         url_emit_storage = @constCast(adjusted);
         url_emit_text = adjusted;

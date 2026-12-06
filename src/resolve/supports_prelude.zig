@@ -307,6 +307,13 @@ fn normalizeSupportsPreludeInner(
             i += 1;
             continue;
         }
+        if (c == '/' and i + 1 < text.len and text[i + 1] == '*') {
+            // A comment is written as it is.
+            const comment_end = if (std.mem.indexOfPos(u8, text, i + 2, "*/")) |end| end + 2 else text.len;
+            result.appendSlice(allocator, text[i..comment_end]) catch return error.OutOfMemory;
+            i = comment_end;
+            continue;
+        }
         if (c == '\\' and i + 1 < text.len) {
             // An escaped character is part of a name.
             const escape_end = css_utils.escapeEnd(text, i);

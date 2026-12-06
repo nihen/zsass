@@ -41,6 +41,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (it lost `//x`) and `url(//x#{1 + 2})` is `url(//x3)` (it was written
   `url(url(//x3))`). A comment after the string of a quoted URL is
   removed, in `@import` as well: `url("a"/*c*/)` is `url("a")`.
+- The escapes of an unquoted URL are written in one way also where the
+  URL holds an interpolation or stands in the text of an at-rule:
+  `url(#{1}\62 x)` is `url(1bx)` and `@a url(\62)` is `@a url(b)`.
+  A URL that is itself an `@supports` condition stays as written
+  (`@supports url( \62 )`).
+- A comment in an `@supports` condition holds no colon and no
+  parenthesis: `@supports (a: b /* ) */)` and `(/* : */ a)` compile.
 - A backslash before a line break in an unquoted URL is an error
   (`Expected escape sequence.`). It was written as an escape.
 - A value that follows only whitespace may start with a unary operator:
