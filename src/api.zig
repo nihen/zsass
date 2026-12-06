@@ -3226,6 +3226,13 @@ test "api: an escape in a @supports name is read whole, and a group may hold an 
     try expectCompileErrorMessage("$u: url(a\\\x0c); a { b: $u; }\n", "/tmp/in.scss", "Expected escape sequence.");
 }
 
+test "api: a Sass function named as a calculation is called in a @supports declaration" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@use \"sass:math\";\n@supports (width: math.abs(-1px)) and (a: abs(-1px)) {@c}\n", "@supports (width: 1px) and (a: abs(-1px)) {\n  @c;\n}\n");
+    try expectCompilesTo("@function abs($x) {@return 42px}\n@supports (width: abs(-1px)) {@c}\n", "@supports (width: 42px) {\n  @c;\n}\n");
+    try expectCompilesTo("@use \"sass:math\" as *;\n@supports (width: abs(-1px)) and (a: sqrt(4)) and (a: calc(1px + 1px)) {@c}\n", "@supports (width: 1px) and (a: 2) and (a: calc(1px + 1px)) {\n  @c;\n}\n");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

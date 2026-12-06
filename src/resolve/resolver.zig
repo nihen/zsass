@@ -6699,13 +6699,44 @@ fn resolveMediaPreludeExpr(ctx: *Ctx, text: []const u8, span: Span) ResolveError
     return finishConcatExprParts(ctx, parts.items, span);
 }
 
-fn supportsOperandNeedsEvaluation(text: []const u8) bool {
+/// Whether `text` calls a CSS calculation function: one with no namespace
+/// that no function of the stylesheet or of a module used `as *` replaces.
+fn supportsValueHoldsCalculation(ctx: *Ctx, text: []const u8) bool {
+    var i: usize = 0;
+    while (i < text.len) {
+        const c = text[i];
+        if (c == '"' or c == '\'') {
+            i += 1;
+            while (i < text.len and text[i] != c) : (i += 1) {
+                if (text[i] == '\\') i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if (std.ascii.isAlphabetic(c) or c == '-' or c == '_') {
+            const start = i;
+            while (i < text.len and (std.ascii.isAlphanumeric(text[i]) or text[i] == '-' or text[i] == '_')) i += 1;
+            if (i >= text.len or text[i] != '(') continue;
+            if (start > 0 and text[start - 1] == '.') continue;
+            const name = text[start..i];
+            if (!css_utils.isCalculationFunctionName(name)) continue;
+            if (lookupIdentifierIdInsensitive(&ctx.prog.function_names, name) != null) continue;
+            if (ctx.lookupStarFunction(name) != null) continue;
+            if (lookupIdentifierIdInsensitive(&ctx.star_builtin_fns, name) != null) continue;
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn supportsOperandNeedsEvaluation(ctx: *Ctx, text: []const u8) bool {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     if (trimmed.len == 0) return false;
     if (std.mem.indexOf(u8, trimmed, "#{") != null) return true;
     if (std.mem.indexOfScalar(u8, trimmed, '$') != null) return true;
     // A calculation is written as it is, not as its result.
-    if (css_utils.containsCalculationFunction(trimmed)) return false;
+    if (supportsValueHoldsCalculation(ctx, trimmed)) return false;
     return true;
 }
 
@@ -6737,7 +6768,7 @@ fn resolveSupportsDynamicOperandExpr(ctx: *Ctx, text: []const u8, span: Span) Re
         // An interpolation is one part of the expression. A calculation
         // is written as it is, so there only the interpolation is
         // evaluated.
-        if (!css_utils.containsCalculationFunction(trimmed)) {
+        if (!supportsValueHoldsCalculation(ctx, trimmed)) {
             if (parseSubExpr(ctx, trimmed, span)) |expr| {
                 return try appendUnaryResolvedExpr(ctx, expr, .css_text, span);
             } else |err| switch (err) {
@@ -6747,7 +6778,7 @@ fn resolveSupportsDynamicOperandExpr(ctx: *Ctx, text: []const u8, span: Span) Re
         }
         return try resolveInterpolatedTextExpr(ctx, trimmed, span, true);
     }
-    if (css_utils.containsCalculationFunction(trimmed) and std.mem.indexOfScalar(u8, trimmed, '$') != null) {
+    if (supportsValueHoldsCalculation(ctx, trimmed) and std.mem.indexOfScalar(u8, trimmed, '$') != null) {
         return try resolveInterpolatedTextExpr(ctx, trimmed, span, true);
     }
     // The value is written as CSS: a string keeps its quotes.
@@ -6806,7 +6837,7 @@ fn resolveSupportsDeclarationExpr(
         error_format.setContextMessage("Expected expression.");
         return error.SassError;
     }
-    if (!supportsOperandNeedsEvaluation(lhs) and !supportsOperandNeedsEvaluation(rhs)) {
+    if (!supportsOperandNeedsEvaluation(ctx, lhs) and !supportsOperandNeedsEvaluation(ctx, rhs)) {
         const raw_id = try ctx.pool.intern(inner);
         return try appendStringLiteralExpr(ctx.prog, ctx.a, raw_id, span);
     }
@@ -6814,13 +6845,13 @@ fn resolveSupportsDeclarationExpr(
     var parts: std.ArrayListUnmanaged(ExprIndex) = .empty;
     defer parts.deinit(ctx.a);
 
-    if (supportsOperandNeedsEvaluation(lhs)) {
+    if (supportsOperandNeedsEvaluation(ctx, lhs)) {
         try parts.append(ctx.a, try resolveSupportsDynamicOperandExpr(ctx, lhs, span));
     } else {
         try appendTextExprParts(ctx, &parts, lhs, span, false);
     }
     try appendLiteralExprPart(ctx, &parts, ": ", span);
-    if (supportsOperandNeedsEvaluation(rhs)) {
+    if (supportsOperandNeedsEvaluation(ctx, rhs)) {
         try parts.append(ctx.a, try resolveSupportsDynamicOperandExpr(ctx, rhs, span));
     } else {
         try appendTextExprParts(ctx, &parts, rhs, span, false);
