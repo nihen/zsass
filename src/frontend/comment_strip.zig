@@ -20,11 +20,13 @@ pub fn stripSupportsComments(allocator: std.mem.Allocator, text: []const u8) ![]
     while (i < text.len) {
         if (try string_scan.consumeStringQuoting(allocator, &buf, text, &i, &in_string)) continue;
         const c = text[i];
-        if (css_utils.unquotedUrlClose(text, i)) |close| {
+        // A URL that is a condition itself is a function, whose `//` is a
+        // comment.
+        if (ctx_depth > 0) if (css_utils.unquotedUrlClose(text, i)) |close| {
             try buf.appendSlice(allocator, text[i .. close + 1]);
             i = close + 1;
             continue;
-        }
+        };
         if (c == '(') {
             if (ctx_depth < ctx_stack.len) {
                 ctx_stack[ctx_depth] = cur_ctx;

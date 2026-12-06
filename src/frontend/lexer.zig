@@ -51,6 +51,12 @@ pub const Lexer = struct {
     allow_silent_comments: bool = true,
     /// Depth of url(...) nesting. When > 0, "//" is not treated as a line comment.
     url_paren_depth: u32 = 0,
+    /// True from `@supports` to the `{` or `;` that ends its condition, and
+    /// the depth of the parentheses open in that condition. A function that
+    /// is a condition itself holds text in which `//` starts a comment,
+    /// `url(` included.
+    in_supports_condition: bool = false,
+    supports_paren_depth: u32 = 0,
     /// Depth of CSS special function nesting (calc, element, expression, progid, etc.)
     /// When > 0, `//` is still lexed as a line-comment token so downstream
     /// raw-expression fallback can strip it with CSS special-function rules.
@@ -265,13 +271,20 @@ pub const Lexer = struct {
 
         switch (c) {
             '(' => {
+                const supports_function = self.in_supports_condition and self.supports_paren_depth == 0 and self.interp_depth == 0;
+                if (self.in_supports_condition and self.interp_depth == 0) self.supports_paren_depth += 1;
+                if (supports_function) return self.single(.lparen);
                 if (self.url_paren_depth > 0) {
                     self.url_paren_depth += 1;
                 } else if (self.css_special_paren_depth > 0) {
                     self.css_special_paren_depth += 1;
                 } else {
                     switch (self.escapedParenFunctionKind() orelse parenFunctionKindBefore(self.source, self.pos)) {
-                        .url => self.url_paren_depth = 1,
+                        // More than one word in the parentheses is a plain
+                        // call's arguments, where a comment is a comment.
+                        .url => if (!urlArgumentsAreWords(self.source, self.pos + 1)) {
+                            self.url_paren_depth = 1;
+                        },
                         .css_special => self.css_special_paren_depth = 1,
                         .none => {},
                     }
@@ -279,6 +292,7 @@ pub const Lexer = struct {
                 return self.single(.lparen);
             },
             ')' => {
+                if (self.in_supports_condition and self.interp_depth == 0) self.supports_paren_depth -|= 1;
                 if (self.url_paren_depth > 0) {
                     self.url_paren_depth -= 1;
                 } else if (self.css_special_paren_depth > 0) {
@@ -286,7 +300,10 @@ pub const Lexer = struct {
                 }
                 return self.single(.rparen);
             },
-            '{' => return self.single(.lbrace),
+            '{' => {
+                if (self.interp_depth == 0) self.in_supports_condition = false;
+                return self.single(.lbrace);
+            },
             '}' => {
                 if (self.interp_depth > 0) {
                     self.interp_depth -= 1;
@@ -295,7 +312,10 @@ pub const Lexer = struct {
             },
             '[' => return self.single(.lbracket),
             ']' => return self.single(.rbracket),
-            ';' => return self.single(.semicolon),
+            ';' => {
+                if (self.interp_depth == 0) self.in_supports_condition = false;
+                return self.single(.semicolon);
+            },
             ',' => return self.single(.comma),
             '~' => return self.single(.tilde),
             '|' => return self.single(.pipe),
@@ -431,6 +451,10 @@ pub const Lexer = struct {
                     defer self.allocator.free(name);
                     break :blk lookupAtKeyword(name);
                 } else lookupAtKeyword(raw_name);
+                if (self.interp_depth == 0) {
+                    self.in_supports_condition = std.ascii.eqlIgnoreCase(raw_name, "supports");
+                    self.supports_paren_depth = 0;
+                }
                 return Token{ .tag = tag, .span = .{ .start = start, .end = self.pos } };
             },
             '\'' => return self.lexString('\''),
@@ -935,6 +959,48 @@ fn isIdentChar(ch: u8) bool {
 }
 
 const ParenFunctionKind = enum { none, url, css_special };
+
+/// Whether the text that follows a `(`, starting with `from`, holds a word
+/// after whitespace before its `)`: `url(a b)` is a call, `url( a )` a URL.
+/// So is a string with a word after it. Text that never closes is no call.
+pub fn urlArgumentsAreWords(source: []const u8, from: usize) bool {
+    var i = from;
+    while (i < source.len and std.ascii.isWhitespace(source[i])) i += 1;
+    if (i < source.len and (source[i] == '"' or source[i] == '\'')) {
+        const quote = source[i];
+        i += 1;
+        while (i < source.len and source[i] != quote) : (i += 1) {
+            if (source[i] == '\\') i += 1;
+        }
+        if (i >= source.len) return false;
+        i += 1;
+    }
+    var interpolations: usize = 0;
+    while (i < source.len) : (i += 1) {
+        switch (source[i]) {
+            '\\' => {
+                i += 1;
+                if (i < source.len and std.ascii.isHex(source[i])) {
+                    var digits: usize = 1;
+                    while (i + 1 < source.len and digits < 6 and std.ascii.isHex(source[i + 1])) : (digits += 1) i += 1;
+                    if (i + 1 < source.len and std.ascii.isWhitespace(source[i + 1])) i += 1;
+                }
+            },
+            '#' => if (i + 1 < source.len and source[i + 1] == '{') {
+                interpolations += 1;
+                i += 1;
+            },
+            '}' => interpolations -|= 1,
+            ')' => if (interpolations == 0) return false,
+            ' ', '\t', '\n', '\r', '\x0c' => if (interpolations == 0) {
+                while (i < source.len and std.ascii.isWhitespace(source[i])) i += 1;
+                return i < source.len and source[i] != ')';
+            },
+            else => {},
+        }
+    }
+    return false;
+}
 
 fn parenFunctionKindBefore(source: []const u8, paren_pos: u32) ParenFunctionKind {
     if (paren_pos == 0) return .none;

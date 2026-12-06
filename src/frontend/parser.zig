@@ -4059,6 +4059,25 @@ pub const Parser = struct {
             self.advance();
         }
 
+        // A @supports condition whose parenthesis never closes: a `//` in a
+        // function's arguments has hidden the rest of its line.
+        if (is_supports_at_rule and !self.is_indented_syntax and depth > 0 and interp_depth == 0) {
+            var p = self.pos;
+            var stop: u32 = if (p < self.tokens.len) self.tokens[p].span.start else @intCast(self.source.len);
+            while (p > prelude_start_idx) {
+                p -= 1;
+                switch (self.tokens[p].tag) {
+                    .whitespace, .newline, .eof => {},
+                    else => {
+                        stop = self.tokens[p].span.end;
+                        break;
+                    },
+                }
+            }
+            noteSyntaxHint("expected \")\".", stop, stop);
+            return error.HardSyntaxError;
+        }
+
         var prelude_slot: u32 = std.math.maxInt(u32);
         if (try self.emitUnquotedTextExprFromTokenRange(
             ast,
@@ -5119,7 +5138,9 @@ pub const Parser = struct {
         const head_tok = self.tokens[entry.url_start_idx];
         if (head_tok.tag == .ident) {
             const head_text = head_tok.slice(self.source);
-            if (std.mem.findScalar(u8, head_text, '\\') != null and identEqlIgnoreCaseUnescaped(head_text, "url")) {
+            // So is `URL(...)`: an import's URL is written lower-case.
+            const is_call = entry.url_start_idx + 1 < self.tokens.len and self.tokens[entry.url_start_idx + 1].tag == .lparen;
+            if (is_call and !std.mem.eql(u8, head_text, "url") and identEqlIgnoreCaseUnescaped(head_text, "url")) {
                 self.text_range_head_override = "url";
             }
         }
@@ -8589,7 +8610,13 @@ pub const Parser = struct {
                     .span_end = tok.span.end,
                 });
             }
-            if ((self.in_declaration_value_context and shouldTreatAsOpaqueCssFunctionInDecl(call_name)) or
+            // `url(a b)` is a call with arguments, not a URL.
+            const url_with_words = std.ascii.eqlIgnoreCase(call_name, "url") and !self.isAtEnd() and
+                self.current().tag == .lparen and
+                lexer_mod.urlArgumentsAreWords(self.source, self.current().span.end);
+            if (url_with_words) {
+                // Falls through to the function call below.
+            } else if ((self.in_declaration_value_context and shouldTreatAsOpaqueCssFunctionInDecl(call_name)) or
                 shouldTreatAsOpaqueCssFunctionInScript(call_name, self.hasInterpolationInCurrentCallParens()) or
                 self.shouldTreatUrlRawPathAsOpaque(call_name))
             {

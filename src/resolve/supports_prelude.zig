@@ -143,14 +143,13 @@ pub fn canonicalizeKeywords(allocator: std.mem.Allocator, text: []const u8) Erro
                 if (unquotedUrlEnd(text, i, end)) |close| {
                     // The URL is written with a lower-case name and no
                     // space inside its parentheses.
-                    const inner = css_utils.trimUnquotedUrlContents(text[end + 1 .. close]);
+                    const written = css_utils.unquotedUrlText(allocator, text[end + 1 .. close]) catch return error.OutOfMemory;
+                    defer allocator.free(written);
                     const in_value = if (depth == 0) top_is_value else (depth <= values.len and values[depth - 1]);
-                    if (in_value and (!std.mem.eql(u8, word, "url") or inner.len != close - end - 1)) {
+                    if (in_value and !std.mem.eql(u8, written, text[i .. close + 1])) {
                         changed = true;
                         out.appendSlice(allocator, text[copied..i]) catch return error.OutOfMemory;
-                        out.appendSlice(allocator, "url(") catch return error.OutOfMemory;
-                        out.appendSlice(allocator, inner) catch return error.OutOfMemory;
-                        out.append(allocator, ')') catch return error.OutOfMemory;
+                        out.appendSlice(allocator, written) catch return error.OutOfMemory;
                         copied = close + 1;
                     }
                     i = close;

@@ -4011,13 +4011,21 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         }
         return error.SassError;
     }
-    if (ns_id == .none and !has_custom_function_binding and span.start <= span.end and span.end <= ast.source.len) {
+    // `url(a b)` and `url("a" b)` are calls with arguments: they are
+    // evaluated as any CSS function is, under the name they are written with.
+    const url_with_arguments = ns_id == .none and !has_custom_function_binding and
+        cssIdentEquals(name_slice, "url") and span.start <= span.end and span.end <= ast.source.len and blk: {
+        const call_text = ast.source[span.start..span.end];
+        const open = std.mem.findScalar(u8, call_text, '(') orelse break :blk false;
+        break :blk lexer_mod.urlArgumentsAreWords(call_text, open + 1);
+    };
+    if (!url_with_arguments and ns_id == .none and !has_custom_function_binding and span.start <= span.end and span.end <= ast.source.len) {
         if (try resolveCssSpecialCallExprFromSourceText(ctx, ast.source[span.start..span.end], span)) |expr_idx| {
             return expr_idx;
         }
     }
-    if (ns_id == .none and !has_custom_function_binding and isCssSpecialPassthroughFunction(name_slice)) {
-        // A plain call keeps the name written in the source.
+    if (!url_with_arguments and ns_id == .none and !has_custom_function_binding and isCssSpecialPassthroughFunction(name_slice)) {
+        // `URL("x")` is a call too, and keeps the name it is written with.
         const written_name: ?[]const u8 = if (cssIdentEquals(name_slice, "url") and span.start <= span.end and span.end <= ast.source.len) blk: {
             const call_text = std.mem.trim(u8, ast.source[span.start..span.end], " \t\r\n");
             const open = std.mem.findScalar(u8, call_text, '(') orelse break :blk null;
@@ -9639,9 +9647,11 @@ fn resolvePlainCssDeclarationStmtFast(
     var hex_alpha_expanded = false;
     const raw_id: InternId = if (is_custom_property)
         try ctx.pool.intern(raw_val)
-    else if (plainCssValueNeedsNoNormalize(raw_val))
-        try ctx.pool.intern(raw_val)
-    else id: {
+    else if (plainCssValueNeedsNoNormalize(raw_val)) id: {
+        const urls_written = try css_utils.canonicalizeUnquotedUrls(ctx.a, raw_val);
+        defer if (urls_written.ptr != raw_val.ptr) ctx.a.free(urls_written);
+        break :id try ctx.pool.intern(urls_written);
+    } else id: {
         const compacted = try compactAdjacentSlashWhitespace(ctx.a, raw_val);
         defer ctx.a.free(compacted);
         const zero_filled = try value_format.normalizeLeadingZeros(ctx.a, compacted);
@@ -9649,7 +9659,9 @@ fn resolvePlainCssDeclarationStmtFast(
         const hex_expanded = try value_format.expandHexAlphaColors(ctx.a, zero_filled);
         defer ctx.a.free(hex_expanded);
         hex_alpha_expanded = !std.mem.eql(u8, hex_expanded, zero_filled);
-        break :id try ctx.pool.intern(hex_expanded);
+        const urls_written = try css_utils.canonicalizeUnquotedUrls(ctx.a, hex_expanded);
+        defer if (urls_written.ptr != hex_expanded.ptr) ctx.a.free(urls_written);
+        break :id try ctx.pool.intern(urls_written);
     };
 
     const val_e = try appendExpr(ctx.prog, ctx.a, .{

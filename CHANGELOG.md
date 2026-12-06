@@ -4,6 +4,35 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+- `url()` with arguments is a function call: `URL($x)`, `URL("x")`, and
+  `url(a b)` keep the name they are written with and have their
+  arguments evaluated, so `url(a 1+2)` is `url(a 3)` and a comment
+  between the arguments is removed. They were written `url(...)` with
+  the text between the parentheses left as it was. In an `@media` query
+  an evaluated call that makes up an unquoted URL is still written
+  `url(`, as the official CLI writes it.
+- A comment in the arguments of a function in an `@supports` condition
+  is removed, as it is in a declaration: `@supports (a: foo(a/*c*/b))`
+  is `foo(a b)`, and `@media (a: url(a b// c` followed by a line break
+  and `))` no longer loses its closing parentheses.
+- A function that is an `@supports` condition itself reads `//` as a
+  comment, in `url(` too: `@supports url(//x) {...}` and `@supports
+  foo(//x) {...}` are errors (`expected ")".`) where the first was
+  accepted and the second wrote `@supports foo(;`.
+- The escapes of an unquoted URL in an `@supports` condition, an
+  `@import`, and plain CSS are written in one way (`url(a\20 b)` is
+  `url(a\ b)`, `url(a\62)` is `url(ab)`), as they were in a declaration.
+- `@import URL(foo.css)` is a plain CSS import written `url(foo.css)`; it
+  was looked up as a Sass file. No whitespace is written inside the
+  parentheses of an imported `url( ... )`, and a quoted import URL is
+  written as it is: `@import "a#{$x}.css"` keeps its `#{$x}`.
+- An unquoted URL in a plain CSS file is written with a lower-case name
+  and no whitespace inside its parentheses, in a declaration, an
+  `@import`, and an `@media` query.
+
 ## 0.5.5 (2026-12-06)
 
 ### Fixed

@@ -1805,9 +1805,6 @@ pub fn endsWithHexEscape(text: []const u8) bool {
     return backslashes % 2 == 1;
 }
 
-/// Whether the last character of `text` is whitespace that belongs to an
-/// escape: the character a backslash escapes, or the one that ends a hex
-/// escape. Such whitespace is part of a name, not a separator.
 /// The contents of an unquoted URL without the whitespace around them; a
 /// space that a backslash escapes is part of the URL.
 pub fn trimUnquotedUrlContents(contents: []const u8) []const u8 {
@@ -1822,13 +1819,27 @@ pub fn trimUnquotedUrlContents(contents: []const u8) []const u8 {
     return trimmed[0..end];
 }
 
+/// The text of an unquoted URL with the contents `contents`, as the official
+/// CLI writes it: a lower-case `url`, no whitespace inside the parentheses,
+/// and canonical escapes where no interpolation is left. The caller owns it.
+pub fn unquotedUrlText(alloc: std.mem.Allocator, contents: []const u8) ![]const u8 {
+    const inner = trimUnquotedUrlContents(contents);
+    const written = try std.fmt.allocPrint(alloc, "url({s})", .{inner});
+    if (std.mem.findScalar(u8, inner, '\\') == null or std.mem.find(u8, inner, "#{") != null) return written;
+    errdefer alloc.free(written);
+    const canonical = try normalizeCssCallLiteralEscapes(alloc, written);
+    if (canonical.ptr == written.ptr) return written;
+    alloc.free(written);
+    return canonical;
+}
+
 /// `text` with each unquoted URL written as the official CLI writes it:
-/// a lower-case `url` and no whitespace inside the parentheses. Strings
-/// are left alone. Returns `text` itself when nothing changes.
+/// see `unquotedUrlText`. Strings are left alone. Returns `text` itself when nothing changes.
 pub fn canonicalizeUnquotedUrls(alloc: std.mem.Allocator, text: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var copied: usize = 0;
+    var changed = false;
     var in_string: u8 = 0;
     var i: usize = 0;
     while (i < text.len) : (i += 1) {
@@ -1847,17 +1858,17 @@ pub fn canonicalizeUnquotedUrls(alloc: std.mem.Allocator, text: []const u8) ![]c
         }
         if (c != '(') continue;
         const close = unquotedUrlClose(text, i) orelse continue;
-        const inner = trimUnquotedUrlContents(text[i + 1 .. close]);
-        if (!std.mem.eql(u8, text[i - 3 .. i], "url") or inner.len != close - i - 1) {
+        const written = try unquotedUrlText(alloc, text[i + 1 .. close]);
+        defer alloc.free(written);
+        if (!std.mem.eql(u8, written, text[i - 3 .. close + 1])) {
             try out.appendSlice(alloc, text[copied .. i - 3]);
-            try out.appendSlice(alloc, "url(");
-            try out.appendSlice(alloc, inner);
-            try out.append(alloc, ')');
+            try out.appendSlice(alloc, written);
             copied = close + 1;
+            changed = true;
         }
         i = close;
     }
-    if (copied == 0) return text;
+    if (!changed) return text;
     try out.appendSlice(alloc, text[copied..]);
     return out.toOwnedSlice(alloc);
 }
@@ -1907,6 +1918,9 @@ pub fn unquotedUrlClose(text: []const u8, open: usize) ?usize {
     return null;
 }
 
+/// Whether the last character of `text` is whitespace that belongs to an
+/// escape: the character a backslash escapes, or the one that ends a hex
+/// escape. Such whitespace is part of a name, not a separator.
 pub fn endsWithEscapeWhitespace(text: []const u8) bool {
     if (text.len < 2) return false;
     const last = text[text.len - 1];

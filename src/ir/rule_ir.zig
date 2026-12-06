@@ -6500,11 +6500,11 @@ pub const RuleIR = struct {
                         i += 1;
                         continue;
                     }
-                    if (css_utils.unquotedUrlClose(text, i)) |close| {
+                    if (ctx_depth > 0) if (css_utils.unquotedUrlClose(text, i)) |close| {
                         try buf.appendSlice(allocator, text[i .. close + 1]);
                         i = close + 1;
                         continue;
-                    }
+                    };
                     if (c == '(') {
                         if (ctx_depth < ctx_stack.len) {
                             ctx_stack[ctx_depth] = cur_ctx;
@@ -8189,10 +8189,10 @@ pub const RuleIR = struct {
                     // An unquoted URL is raw text: its colon is no feature's.
                     // It is written `url(` with no space inside.
                     if (css_utils.unquotedUrlClose(text, i)) |close| {
-                        if (out.items.len >= 3) @memcpy(out.items[out.items.len - 3 ..], "url");
-                        try out.append(allocator, '(');
-                        try out.appendSlice(allocator, css_utils.trimUnquotedUrlContents(text[i + 1 .. close]));
-                        try out.append(allocator, ')');
+                        const written = try css_utils.unquotedUrlText(allocator, text[i + 1 .. close]);
+                        defer allocator.free(written);
+                        out.items.len -|= 3;
+                        try out.appendSlice(allocator, written);
                         i = close + 1;
                         pending_ws = false;
                         continue;
