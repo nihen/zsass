@@ -24,6 +24,9 @@ pub const StmtIndex = u32;
 pub const call_arg_splat_sentinel: InternId = @fromBackingInt(@intCast(std.math.maxInt(u32)));
 pub const media_prelude_has_interp_flag: u8 = 1;
 pub const media_prelude_interp_at_start_flag: u8 = 2;
+/// The features of the query were evaluated: the quotes in its text are
+/// ones a value wrote, and stay.
+pub const media_prelude_evaluated_flag: u8 = 8;
 
 pub const Span = struct { start: u32, end: u32 };
 

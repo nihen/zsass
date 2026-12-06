@@ -34,6 +34,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A group of media conditions is evaluated as the conditions in it are:
   `@media ((a: null b) and (c: 1.0px))` is `((a: b) and (c: 1px))`, and
   the operands of a range (`(width > 1.0px)`) are expressions.
+- A media condition that is no feature is an expression: `("a")` is
+  `(a)`, `(a == b)` is `(false)`. An empty one is an error, and so is a
+  `not` that no parenthesized condition follows.
+- A quote that the value of a media feature writes stays
+  (`(a: '"b"')` is `(a: "b")`), and a comment of the source is taken out
+  of a query whose values are evaluated.
 - A media query that an unmatched `)` ends is an error
   (`expected no more input.`). Reading it never ended before.
 - An error for what a value lacks is reported where the line before ends

@@ -520,7 +520,13 @@ pub fn findTopLevelMediaRangeOperator(text: []const u8) ?usize {
             ']' => {
                 if (bracket_depth > 0) bracket_depth -= 1;
             },
-            '<', '>', '=' => if (paren_depth == 0 and bracket_depth == 0) return i,
+            '<', '>' => if (paren_depth == 0 and bracket_depth == 0) return i,
+            // `==` and `!=` are operators of an expression.
+            '=' => if (i + 1 < text.len and text[i + 1] == '=') {
+                i += 1;
+            } else if (i > 0 and text[i - 1] == '!') {
+                // Part of `!=`.
+            } else if (paren_depth == 0 and bracket_depth == 0) return i,
             else => {},
         }
     }
@@ -569,7 +575,9 @@ pub fn matchTopLevelMediaRangeOperator(text: []const u8, pos: usize) ?usize {
     if (interp_depth != 0 or paren_depth != 0 or bracket_depth != 0 or pos >= text.len) return null;
     return switch (text[pos]) {
         '<', '>' => if (pos + 1 < text.len and text[pos + 1] == '=') 2 else 1,
-        '=' => 1,
+        // `==` and `!=` are operators of an expression.
+        '=' => if ((pos + 1 < text.len and text[pos + 1] == '=') or
+            (pos > 0 and (text[pos - 1] == '=' or text[pos - 1] == '!'))) null else 1,
         else => null,
     };
 }

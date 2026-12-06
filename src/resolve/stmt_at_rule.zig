@@ -143,12 +143,17 @@ pub fn resolveAtRuleStmt(ctx: anytype, n: AstNode, span: Span, comptime deps: an
             }
         }
 
-        if (is_media_at_rule and deps.mediaPreludeNeedsEvaluation(raw_prelude)) {
+        // The comments of the source go before anything is evaluated: what
+        // an expression writes is no comment, whatever it looks like.
+        const media_source = if (is_media_at_rule) try deps.stripMediaSourceComments(ctx.a, raw_prelude) else raw_prelude;
+        defer if (media_source.ptr != raw_prelude.ptr) ctx.a.free(media_source);
+        if (is_media_at_rule and deps.mediaPreludeNeedsEvaluation(media_source)) {
+            media_flags |= data.media_prelude_evaluated_flag;
             // What a string, a function, or the parent selector gives is
             // text of the query as what an interpolation writes is, and is
             // not read again as source.
-            if (mediaPreludeHoldsComputedText(raw_prelude)) media_flags |= media_prelude_has_interp_flag;
-            prelude_expr = try deps.resolveMediaPreludeExpr(ctx, raw_prelude, span);
+            if (mediaPreludeHoldsComputedText(media_source)) media_flags |= media_prelude_has_interp_flag;
+            prelude_expr = try deps.resolveMediaPreludeExpr(ctx, media_source, span);
         } else if (is_supports_at_rule) {
             const spaced = try supports_prelude.canonicalizeKeywords(ctx.a, raw_prelude);
             defer if (spaced.ptr != raw_prelude.ptr) ctx.a.free(spaced);

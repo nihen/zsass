@@ -62,6 +62,7 @@ const call_arg_splat_sentinel = resolver_mod.call_arg_splat_sentinel;
 const media_prelude_has_interp_flag: u8 = 1;
 const media_prelude_interp_at_start_flag: u8 = 2;
 const media_prelude_compact_dynamic_feature_colon_flag: u8 = 4;
+const media_prelude_evaluated_flag: u8 = 8;
 const rule_flag_plain_css_preserve: u16 = 1 << 0;
 const rule_flag_plain_css_combine_parent: u16 = 1 << 1;
 const rule_flag_selector_validation_failed: u16 = 1 << 2;
@@ -6280,7 +6281,9 @@ pub const VM = struct {
             current = escape_separated;
         }
 
-        const unquoted = try unquoteQuotedMediaFeatureStrings(self.allocator, current);
+        // The quotes an evaluated value wrote are text of the query.
+        const evaluated = (media_flags & media_prelude_evaluated_flag) != 0;
+        const unquoted = if (evaluated) current else try unquoteQuotedMediaFeatureStrings(self.allocator, current);
         const unquoted_media_feature = !(unquoted.ptr == current.ptr and unquoted.len == current.len);
         if (unquoted.ptr != current.ptr) {
             self.allocator.free(current);
@@ -6295,6 +6298,11 @@ pub const VM = struct {
             }
         }
 
+        // A condition whose expression wrote nothing is none.
+        if (evaluated and holdsEmptyMediaCondition(current)) {
+            error_format.setContextMessage("Expected token.");
+            return error.SassError;
+        }
         media_prelude.validateMediaQueryPrelude(current, interp_at_start) catch return error.SassError;
         if (had_interp or unquoted_media_feature) {
             const marked = try std.mem.concat(self.allocator, u8, &.{ media_prelude_preserve_case_marker, current });
@@ -6423,6 +6431,19 @@ pub const VM = struct {
 
         if (!changed) return text;
         return try acc.toOwnedSlice(alloc);
+    }
+
+    /// Whether `()` is written in `text` where a condition stands: after no
+    /// name, which would make it a function call.
+    fn holdsEmptyMediaCondition(text: []const u8) bool {
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, text, from, "()")) |at| {
+            if (at == 0) return true;
+            const prev = text[at - 1];
+            if (prev == ' ' or prev == '(' or prev == ',') return true;
+            from = at + 2;
+        }
+        return false;
     }
 
     fn unwrapSingleQuotedToken(text: []const u8) ?[]const u8 {

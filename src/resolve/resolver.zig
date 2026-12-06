@@ -6497,6 +6497,7 @@ fn mediaOperandNeedsParse(text: []const u8) bool {
     if (trimmed[0] == '(') {
         if (findMatchingParenSimple(trimmed, 0)) |close| {
             if (close == trimmed.len - 1) {
+                if (stack_guard.overflowed()) return false;
                 return mediaOperandNeedsParse(trimmed[1 .. trimmed.len - 1]);
             }
         }
@@ -6514,7 +6515,96 @@ fn mediaOperandNeedsParse(text: []const u8) bool {
 }
 
 fn resolveMediaDynamicOperandExpr(ctx: *Ctx, text: []const u8, span: Span) ResolveError!ExprIndex {
-    return try parseSubExpr(ctx, std.mem.trim(u8, text, " \t\r\n"), span);
+    const trimmed = std.mem.trim(u8, text, " \t\r\n\x0c");
+    // In plain CSS `and`, `or`, `not`, and `null` are names.
+    if (isPlainCssStylesheetPath(ctx.module_path) and holdsSassKeywordWord(trimmed)) {
+        return try appendStringLiteralExpr(ctx.prog, ctx.a, try ctx.pool.intern(trimmed), span);
+    }
+    return try parseSubExpr(ctx, trimmed, span);
+}
+
+/// Whether `and`, `or`, `not`, or `null` is written in `text` as a word of
+/// its own outside its strings.
+fn holdsSassKeywordWord(text: []const u8) bool {
+    var in_string: u8 = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const c = text[i];
+        if (c == '\\') {
+            i += 2;
+            continue;
+        }
+        if (in_string != 0) {
+            if (c == in_string) in_string = 0;
+            i += 1;
+            continue;
+        }
+        if (c == '"' or c == '\'') {
+            in_string = c;
+            i += 1;
+            continue;
+        }
+        if (isMediaNameByte(c)) {
+            const start = i;
+            while (i < text.len and isMediaNameByte(text[i])) i += 1;
+            const word = text[start..i];
+            for ([_][]const u8{ "and", "or", "not", "null" }) |keyword| {
+                if (std.mem.eql(u8, word, keyword)) return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn isMediaNameByte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c >= 0x80;
+}
+
+fn isMediaSpace(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == '\x0c';
+}
+
+/// The official CLI's message for what is written between the conditions of
+/// a group when it is neither `and` nor `or` with a parenthesized condition
+/// after it, or null when the group is well formed. An interpolation may
+/// stand for any part.
+fn mediaGroupSyntaxError(group: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    // Whether a condition is to come: at the start and after a keyword.
+    var wants_condition = true;
+    // `not` takes one condition, and `and` and `or` do not mix.
+    var negated = false;
+    var operator: []const u8 = "";
+    while (i < group.len) {
+        const c = group[i];
+        if (isMediaSpace(c)) {
+            i += 1;
+        } else if (c == '(') {
+            if (!wants_condition) return "expected \")\".";
+            i = (findMatchingParenSimple(group, i) orelse return null) + 1;
+            wants_condition = false;
+        } else if (c == '#' and i + 1 < group.len and group[i + 1] == '{') {
+            return null;
+        } else if (isMediaNameByte(c)) {
+            const start = i;
+            while (i < group.len and isMediaNameByte(group[i])) i += 1;
+            const word = group[start..i];
+            if (wants_condition) {
+                if (start != 0 or !std.ascii.eqlIgnoreCase(word, "not")) return "expected media condition in parentheses.";
+                negated = true;
+            } else if (!negated and (std.ascii.eqlIgnoreCase(word, "and") or std.ascii.eqlIgnoreCase(word, "or"))) {
+                if (operator.len != 0 and !std.ascii.eqlIgnoreCase(word, operator)) return "expected \")\".";
+                if (i == group.len or !isMediaSpace(group[i])) return "Expected whitespace.";
+                operator = word;
+                wants_condition = true;
+            } else return "expected \")\".";
+        } else {
+            return if (wants_condition) "expected media condition in parentheses." else "expected \")\".";
+        }
+    }
+    return if (wants_condition) "expected media condition in parentheses." else null;
 }
 
 /// Appends what is written between the parentheses of a media query to
@@ -6539,49 +6629,99 @@ fn resolveMediaParenExpression(ctx: *Ctx, out: *std.ArrayListUnmanaged(ExprIndex
             }
             return;
         }
-    } else if (mediaGroupHoldsCondition(inner)) {
-        // A group of conditions: each one in it is read as a query is.
-        try out.append(ctx.a, try resolveMediaPreludeExpr(ctx, std.mem.trim(u8, inner, " \t\r\n"), span));
-        return;
+    } else if (media_prelude.findTopLevelMediaRangeOperator(inner) == null) {
+        const trimmed = std.mem.trim(u8, inner, " \t\r\n\x0c");
+        if (trimmed.len == 0) return mediaConditionError("Expected expression.");
+        if (trimmed.len >= 3 and std.ascii.eqlIgnoreCase(trimmed[0..3], "not")) {
+            // `not` is the keyword unless a longer name starts with it.
+            const names_more = trimmed.len > 3 and (std.ascii.isAlphanumeric(trimmed[3]) or
+                trimmed[3] == '-' or trimmed[3] == '_' or trimmed[3] == '\\' or trimmed[3] >= 0x80);
+            if (!names_more) {
+                if (!mediaParenHoldsGroup(trimmed)) return mediaConditionError("Expected whitespace.");
+            }
+        }
+        if (mediaParenHoldsGroup(trimmed)) {
+            if (mediaGroupSyntaxError(std.mem.trimStart(u8, inner, " \t\r\n\x0c"))) |msg| {
+                error_format.setContextMessage(msg);
+                return error.SassError;
+            }
+            // A group of conditions: each one in it is read as a query is.
+            try out.append(ctx.a, try resolveMediaPreludeExpr(ctx, trimmed, span));
+            return;
+        }
+        // A condition that is no feature is one expression.
+        if (mediaFeatureOperandNeedsParse(trimmed)) {
+            try out.append(ctx.a, try resolveMediaDynamicOperandExpr(ctx, trimmed, span));
+            return;
+        }
     }
     try out.append(ctx.a, try resolveMediaParenText(ctx, inner, span));
 }
 
-/// Whether the text between two parentheses holds a parenthesized condition
-/// of its own that is to be evaluated, as `(a: b) and (c: d)` does.
-fn mediaGroupHoldsCondition(inner: []const u8) bool {
-    var i: usize = 0;
+fn mediaConditionError(comptime msg: []const u8) ResolveError {
+    error_format.setContextMessage(msg);
+    return error.SassError;
+}
+
+/// Whether what is written between two parentheses is a group of
+/// conditions and no expression: it starts with a parenthesis or with `not`
+/// and whitespace.
+fn mediaParenHoldsGroup(trimmed: []const u8) bool {
+    if (trimmed.len == 0) return false;
+    if (trimmed[0] == '(') return true;
+    return trimmed.len > 3 and std.ascii.eqlIgnoreCase(trimmed[0..3], "not") and isMediaSpace(trimmed[3]);
+}
+
+/// `text` with every comment of the source taken out of it, a space in its
+/// place. A comment starts in no string, no interpolation, and no unquoted
+/// URL, and one that ends with its line only in parentheses. Returns `text` itself when it holds none; one that never ends stays.
+fn stripMediaSourceComments(a: std.mem.Allocator, text: []const u8) ResolveError![]const u8 {
+    if (std.mem.indexOf(u8, text, "/*") == null and std.mem.indexOf(u8, text, "//") == null) return text;
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(a);
     var in_string: u8 = 0;
-    var prev: u8 = ' ';
-    while (i < inner.len) {
-        const c = inner[i];
-        if (in_string != 0) {
-            if (c == '\\' and i + 1 < inner.len) {
-                i += 2;
-                continue;
-            }
-            if (c == in_string) in_string = 0;
-            i += 1;
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const c = text[i];
+        if (c == '\\' and i + 1 < text.len) {
+            try out.appendSlice(a, text[i .. i + 2]);
+            i += 2;
             continue;
         }
-        if (c == '"' or c == '\'') {
+        if (in_string != 0) {
+            if (c == in_string) in_string = 0;
+        } else if (c == '"' or c == '\'') {
             in_string = c;
-        } else if (c == '(') {
-            const close = findMatchingParenSimple(inner, i) orelse return false;
-            // A parenthesis after a name is a function call.
-            const starts_group = prev == ' ' or prev == '\t' or prev == '\n' or prev == '\r' or prev == '(';
-            if (starts_group) {
-                const group = inner[i + 1 .. close];
-                if (css_utils.findDeclarationColon(group) != null or mediaGroupHoldsCondition(group)) return true;
-            }
-            prev = ')';
+        } else if (c == '#' and i + 1 < text.len and text[i + 1] == '{') {
+            const end = findInterpExprEnd(text, i + 2) orelse text.len - 1;
+            try out.appendSlice(a, text[i .. end + 1]);
+            i = end + 1;
+            continue;
+        } else if (css_utils.unquotedUrlClose(text, i)) |close| {
+            try out.appendSlice(a, text[i .. close + 1]);
             i = close + 1;
             continue;
+        } else if (c == '/' and i + 1 < text.len and text[i + 1] == '*') {
+            if (std.mem.indexOfPos(u8, text, i + 2, "*/")) |end| {
+                try out.append(a, ' ');
+                i = end + 2;
+                continue;
+            }
+        } else if (c == '/' and i + 1 < text.len and text[i + 1] == '/' and depth != 0) {
+            // In parentheses a comment may run to the end of its line.
+            i = std.mem.indexOfAnyPos(u8, text, i + 2, "\n\r\x0c") orelse text.len;
+            try out.append(a, ' ');
+            continue;
+        } else if (c == '(') {
+            depth += 1;
+        } else if (c == ')') {
+            depth -|= 1;
         }
-        prev = c;
+        try out.append(a, c);
         i += 1;
     }
-    return false;
+    return try out.toOwnedSlice(a);
 }
 
 fn resolveMediaParenText(ctx: *Ctx, inner: []const u8, span: Span) ResolveError!ExprIndex {
@@ -6681,13 +6821,8 @@ fn mediaPreludeNeedsEvaluation(text: []const u8) bool {
             continue;
         }
         if (c == '(') {
-            const close = findMatchingParenSimple(text, i) orelse return false;
-            // The name and the value of a feature are expressions.
-            if (css_utils.findDeclarationColon(text[i + 1 .. close]) != null) return true;
-            if (mediaGroupHoldsCondition(text[i + 1 .. close])) return true;
-            if (mediaOperandNeedsParse(text[i + 1 .. close])) return true;
-            i = close + 1;
-            continue;
+            // What a condition holds is an expression or a group of them.
+            return findMatchingParenSimple(text, i) != null;
         }
         i += 1;
     }
@@ -6695,6 +6830,9 @@ fn mediaPreludeNeedsEvaluation(text: []const u8) bool {
 }
 
 fn resolveMediaPreludeExpr(ctx: *Ctx, text: []const u8, span: Span) ResolveError!ExprIndex {
+    // A group in a group is read by this function again.
+    try stack_guard.check();
+    if (!stack_guard.chargeWork(text.len)) return error.OutOfMemory;
     var parts: std.ArrayListUnmanaged(ExprIndex) = .empty;
     defer parts.deinit(ctx.a);
 
@@ -10844,6 +10982,7 @@ const AtRuleStmtDeps = struct {
     pub const appendLiteralExprPart = resolverAppendLiteralExprPart;
     pub const finishConcatExprParts = resolverFinishConcatExprParts;
     pub const mediaPreludeNeedsEvaluation = resolverMediaPreludeNeedsEvaluation;
+    pub const stripMediaSourceComments = resolverStripMediaSourceComments;
     pub const resolveMediaPreludeExpr = resolverResolveMediaPreludeExpr;
     pub const resolveSupportsPreludeExpr = resolverResolveSupportsPreludeExpr;
     pub const resolveExpr = resolverResolveExpr;
@@ -10856,6 +10995,7 @@ const AtRuleStmtDeps = struct {
 const resolverValidateAtRuleNameInterpolation = validateAtRuleNameInterpolation;
 const resolverCollapseStaticTextExprToIntern = collapseStaticTextExprToIntern;
 const resolverMediaPreludeNeedsEvaluation = mediaPreludeNeedsEvaluation;
+const resolverStripMediaSourceComments = stripMediaSourceComments;
 const resolverResolveMediaPreludeExpr = resolveMediaPreludeExpr;
 const resolverResolveSupportsPreludeExpr = resolveSupportsPreludeExpr;
 const resolverResolveExpr = resolveExpr;

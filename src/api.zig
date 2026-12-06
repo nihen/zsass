@@ -3483,6 +3483,46 @@ test "api: what a function gives a media feature is not read again as source" {
     try expectCompilesTo("a {@media (a: &) {b {c: d}}}\n", "@media (a: a) {\n  a b {\n    c: d;\n  }\n}\n");
 }
 
+test "api: quotes a media feature value writes stay and comments of the source go" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@media (a: '\"b\"') {c {d: e}}\n@media (a: \"'b'\") {c {d: e}}\n@media (a: '\"b\" c') {c {d: e}}\n@media (a: #{'\"b\"'}) {c {d: e}}\n", "@media (a: \"b\") {\n  c {\n    d: e;\n  }\n}\n@media (a: 'b') {\n  c {\n    d: e;\n  }\n}\n@media (a: \"b\" c) {\n  c {\n    d: e;\n  }\n}\n@media (a: \"b\") {\n  c {\n    d: e;\n  }\n}\n");
+    try expectCompilesTo("@media (a: b /*)*/) {c {d: e}}\n@media (a /*)*/ : b) {c {d: e}}\n@media (a: \"b\") /* c */ {x {y: z}}\n@media (a: \"b\") /* c */ and (c: d) {x {y: z}}\n", "@media (a: b) {\n  c {\n    d: e;\n  }\n}\n@media (a: b) {\n  c {\n    d: e;\n  }\n}\n@media (a: b) {\n  x {\n    y: z;\n  }\n}\n@media (a: b) and (c: d) {\n  x {\n    y: z;\n  }\n}\n");
+    try expectCompilesTo("@media (a: #{b}) /* c */ {x {y: z}}\n@media screen /* c */ and (a: \"b\") {x {y: z}}\n@media #{a} /* c */ and (b: c) {c {d: e}}\n@media (a: \"/* x */\") /* y */ {c {d: e}}\n", "@media (a: b) {\n  x {\n    y: z;\n  }\n}\n@media screen and (a: b) {\n  x {\n    y: z;\n  }\n}\n@media a and (b: c) {\n  c {\n    d: e;\n  }\n}\n@media (a: /* x */) {\n  c {\n    d: e;\n  }\n}\n");
+    try expectCompilesTo("@media screen/**/and (a: b) {c {d: e}}\n@media (a: b/**/c) {c {d: e}}\n@media (a: 1/**/+ 2) {c {d: e}}\n@media ((a: b)/**/and (c: d)) {c {d: e}}\n", "@media screen and (a: b) {\n  c {\n    d: e;\n  }\n}\n@media (a: b c) {\n  c {\n    d: e;\n  }\n}\n@media (a: 3) {\n  c {\n    d: e;\n  }\n}\n@media ((a: b) and (c: d)) {\n  c {\n    d: e;\n  }\n}\n");
+}
+
+test "api: a range in a group of media conditions is evaluated" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@media ((width >= 1 + 2) and (height > 2.0px)) {c {d: e}}\n@media (not (width >= 1.0px)) {c {d: e}}\n@media (width >= (1 + 2)) {c {d: e}}\n", "@media ((width >= 3) and (height > 2px)) {\n  c {\n    d: e;\n  }\n}\n@media not (width >= 1px) {\n  c {\n    d: e;\n  }\n}\n@media (width >= 3) {\n  c {\n    d: e;\n  }\n}\n");
+    try expectCompilesTo("@media ((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((a: 1.0)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) {c {d: e}}\n", "@media ((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((a: 1)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) {\n  c {\n    d: e;\n  }\n}\n");
+}
+
+test "api: a media condition that is no feature is an expression" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@media (\"a\") and (b: c) {x {y: z}}\n@media (1 + 2) {x {y: z}}\n@media (a and b) {x {y: z}}\n@media (1.0) {x {y: z}}\n@media (\"a\" \"b\") and (\"c\") {x {y: z}}\n", "@media (a) and (b: c) {\n  x {\n    y: z;\n  }\n}\n@media (3) {\n  x {\n    y: z;\n  }\n}\n@media (b) {\n  x {\n    y: z;\n  }\n}\n@media (1) {\n  x {\n    y: z;\n  }\n}\n@media (a b) and (c) {\n  x {\n    y: z;\n  }\n}\n");
+    try expectCompilesTo("@media (a or b) {x {y: z}}\n@media ((a)) {x {y: z}}\n@media ((\"a\") and (\"b\")) {x {y: z}}\n@media ((1 + 2) and (b)) {x {y: z}}\n@media (RED) {x {y: z}}\n@media (#FFF) {x {y: z}}\n", "@media (a) {\n  x {\n    y: z;\n  }\n}\n@media ((a)) {\n  x {\n    y: z;\n  }\n}\n@media ((a) and (b)) {\n  x {\n    y: z;\n  }\n}\n@media ((3) and (b)) {\n  x {\n    y: z;\n  }\n}\n@media (RED) {\n  x {\n    y: z;\n  }\n}\n@media (#FFF) {\n  x {\n    y: z;\n  }\n}\n");
+    try expectCompilesTo("@media (a == b) {x {y: z}}\n@media (a != b) {x {y: z}}\n@media (a >= b == c) {x {y: z}}\n@media (a = b) {x {y: z}}\n@media (1 <= 2 < 3) {x {y: z}}\n", "@media (false) {\n  x {\n    y: z;\n  }\n}\n@media (true) {\n  x {\n    y: z;\n  }\n}\n@media (a >= false) {\n  x {\n    y: z;\n  }\n}\n@media (a = b) {\n  x {\n    y: z;\n  }\n}\n@media (1 <= 2 < 3) {\n  x {\n    y: z;\n  }\n}\n");
+    try expectCompilesTo("@media (nota) {x {y: z}}\n@media (not-a) {x {y: z}}\n@media (NOT (a)) {x {y: z}}\n@media (a !important) {x {y: z}}\n", "@media (nota) {\n  x {\n    y: z;\n  }\n}\n@media (not-a) {\n  x {\n    y: z;\n  }\n}\n@media not (a) {\n  x {\n    y: z;\n  }\n}\n@media (a !important) {\n  x {\n    y: z;\n  }\n}\n");
+    try expectCompilesTo("@media (a: b // /*\n c /**/) {x {y: z}}\n@media (a: b // )\n c) {x {y: z}}\n@media (a: b // \"\n c) {x {y: z}}\n@media (a: url(//x)) {x {y: z}}\n", "@media (a: b c) {\n  x {\n    y: z;\n  }\n}\n@media (a: b c) {\n  x {\n    y: z;\n  }\n}\n@media (a: b c) {\n  x {\n    y: z;\n  }\n}\n@media (a: url(//x)) {\n  x {\n    y: z;\n  }\n}\n");
+    try expectCompileErrorMessage("@media () {x {y: z}}\n", "/tmp/in.scss", "Expected expression.");
+    try expectCompileErrorMessage("@media screen and ( ) {x {y: z}}\n", "/tmp/in.scss", "Expected expression.");
+    try expectCompileErrorMessage("@media (not a) {x {y: z}}\n", "/tmp/in.scss", "expected media condition in parentheses.");
+    try expectCompileErrorMessage("@media (not) {x {y: z}}\n", "/tmp/in.scss", "Expected whitespace.");
+    try expectCompileErrorMessage("@media (not(a)) {x {y: z}}\n", "/tmp/in.scss", "Expected whitespace.");
+}
+
+test "api: a group of media conditions is checked as the official CLI checks it" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@media (not\x0c(a)) {x {y: z}}\n@media ((a) AND (b) and (c)) {x {y: z}}\n@media ((a) or (b) or (c)) {x {y: z}}\n@media (not #{\"(a)\"}) {x {y: z}}\n", "@media not (a) {\n  x {\n    y: z;\n  }\n}\n@media ((a) and (b) and (c)) {\n  x {\n    y: z;\n  }\n}\n@media ((a) or (b) or (c)) {\n  x {\n    y: z;\n  }\n}\n@media not (a) {\n  x {\n    y: z;\n  }\n}\n");
+    try expectCompileErrorMessage("@media ((a) != b) {x {y: z}}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("@media ((a) and b) {x {y: z}}\n", "/tmp/in.scss", "expected media condition in parentheses.");
+    try expectCompileErrorMessage("@media ((a) b) {x {y: z}}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("@media ((a) or (b) and (c)) {x {y: z}}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("@media ((a) and) {x {y: z}}\n", "/tmp/in.scss", "Expected whitespace.");
+    try expectCompileErrorMessage("@media (null) {x {y: z}}\n", "/tmp/in.scss", "Expected token.");
+    try expectCompileErrorMessage("$n: null;\n@media screen and ($n) {x {y: z}}\n", "/tmp/in.scss", "Expected token.");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");
