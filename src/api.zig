@@ -3028,6 +3028,11 @@ test "api: a function that is a condition in a group keeps its comments" {
     try expectCompilesTo("@supports ((a: foo(b/**/c)) and (d: url(//x))) or selector(a/**/b) {@c}\n", "@supports ((a: foo(b c)) and (d: url(//x))) or selector(a/**/b) {\n  @c;\n}\n");
     try expectCompilesTo("@supports (not foo(a/*c*/b)) {@c}\n", "@supports not foo(a/*c*/b) {\n  @c;\n}\n");
     try expectCompilesTo("@supports (a: foo(url(//x))) {@c}\n", "@supports (a: foo(url(//x))) {\n  @c;\n}\n");
+    // A function that is a declaration's name is evaluated as a value is.
+    try expectCompilesTo("@supports (foo(url(//x)): c) {@c}\n", "@supports (foo(url(//x)): c) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (foo(a/**/b): c) {@c}\n", "@supports (foo(a b): c) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (url(//x): c) {@c}\n", "@supports (url(//x): c) {\n  @c;\n}\n");
+    try expectCompileErrorMessage("@supports (url(//x)) {@c}\n", "/tmp/in.scss", "expected \")\".");
     // A `}` in a string of an interpolation does not end it.
     try expectCompilesTo("a {x: url(#{\"} \"}1+2)}\n", "a {\n  x: url(} 1+2);\n}\n");
 }

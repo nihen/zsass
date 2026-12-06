@@ -61,6 +61,9 @@ pub const Lexer = struct {
     /// Whether the parentheses at each depth of that condition are inside a
     /// declaration's value: past the colon of their group, or opened there.
     supports_in_value: [64]bool = @splat(false),
+    /// Whether the parentheses at each depth group conditions; the others
+    /// hold a function's arguments.
+    supports_is_group: [64]bool = @splat(false),
     /// Depth of CSS special function nesting (calc, element, expression, progid, etc.)
     /// When > 0, `//` is still lexed as a line-comment token so downstream
     /// raw-expression fallback can strip it with CSS special-function rules.
@@ -281,11 +284,21 @@ pub const Lexer = struct {
             '(' => {
                 if (self.in_supports_condition and self.interp_depth == 0) {
                     const last = self.supports_in_value.len - 1;
-                    const in_value = self.supports_in_value[@min(self.supports_paren_depth, last)];
+                    const outer = @min(self.supports_paren_depth, last);
+                    const in_value = self.supports_in_value[outer];
+                    const of_function = self.pos > 0 and (isIdentChar(self.source[self.pos - 1]) or self.source[self.pos - 1] == '-');
+                    const in_group = self.supports_paren_depth == 0 or self.supports_is_group[outer];
                     self.supports_paren_depth += 1;
-                    self.supports_in_value[@min(self.supports_paren_depth, last)] = in_value;
-                    // Not in a value, a function is a condition.
-                    if (!in_value and self.url_paren_depth == 0 and self.css_special_paren_depth == 0) return self.single(.lparen);
+                    const inner = @min(self.supports_paren_depth, last);
+                    self.supports_is_group[inner] = in_group and !in_value and !of_function;
+                    // A group whose first word is a function with a colon
+                    // after it is a declaration: its name is evaluated too.
+                    self.supports_in_value[inner] = in_value or
+                        (self.supports_is_group[inner] and startsWithFunctionAndColon(self.source, self.pos + 1));
+                    // Not in a declaration, a function is a condition.
+                    if (!in_value and of_function and self.url_paren_depth == 0 and self.css_special_paren_depth == 0) {
+                        return self.single(.lparen);
+                    }
                 }
                 if (self.url_paren_depth > 0) {
                     self.url_paren_depth += 1;
@@ -978,6 +991,39 @@ fn isIdentChar(ch: u8) bool {
 }
 
 const ParenFunctionKind = enum { none, url, css_special };
+
+/// Whether `source` holds, from `from`, a function call and then a colon:
+/// the start of a declaration whose name is a function, as in
+/// `(foo(a): b)`.
+fn startsWithFunctionAndColon(source: []const u8, from: usize) bool {
+    var i = from;
+    while (i < source.len and std.ascii.isWhitespace(source[i])) i += 1;
+    const name_start = i;
+    while (i < source.len and (isIdentChar(source[i]) or source[i] == '-')) i += 1;
+    if (i == name_start or i >= source.len or source[i] != '(') return false;
+    var depth: usize = 0;
+    var in_string: u8 = 0;
+    while (i < source.len) : (i += 1) {
+        const c = source[i];
+        if (c == '\\') {
+            i += 1;
+        } else if (in_string != 0) {
+            if (c == in_string) in_string = 0;
+        } else switch (c) {
+            '"', '\'' => in_string = c,
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if (depth == 0) break;
+            },
+            '{', ';' => return false,
+            else => {},
+        }
+    }
+    i += 1;
+    while (i < source.len and std.ascii.isWhitespace(source[i])) i += 1;
+    return i < source.len and source[i] == ':';
+}
 
 /// Whether the text that follows a `(`, starting with `from`, holds a word
 /// after whitespace before its `)`: `url(a b)` is a call, `url( a )` a URL.

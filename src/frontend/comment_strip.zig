@@ -118,6 +118,8 @@ pub fn stripSupportsComments(allocator: std.mem.Allocator, text: []const u8) ![]
                         const after_ws = std.mem.trimStart(u8, text[j..], " \t\n\r");
                         break :blk_not after_ws.len >= 4 and after_ws[0] == 'n' and after_ws[1] == 'o' and after_ws[2] == 't' and isWs(after_ws[3]);
                     };
+                    // A declaration's name is evaluated as its value is.
+                    if (has_colon) in_value[ctx_depth] = true;
                     if (!has_colon and !has_and_or and !starts_with_not) cur_ctx = .preserve_newline;
                 }
             }
