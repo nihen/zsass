@@ -2438,3 +2438,70 @@ test "unescapeSassString ends a hex escape at a newline or form feed" {
         try std.testing.expectEqualStrings(case[1], out);
     }
 }
+
+/// The index after what starts at `i` in the text of a media query and
+/// holds no parenthesis of the query: an escape, a string, a comment, or an
+/// unquoted URL. Null when none of them starts there. A quote that nothing
+/// closes is a character of its own, and a comment that never ends runs to
+/// the end of the text.
+pub fn mediaOpaqueEnd(text: []const u8, i: usize) ?usize {
+    const c = text[i];
+    if (c == '\\') return @min(i + 2, text.len);
+    if (c == '"' or c == '\'') {
+        var j = i + 1;
+        while (j < text.len) : (j += 1) {
+            if (text[j] == '\\') {
+                j += 1;
+            } else if (text[j] == c) return j + 1;
+        }
+        return i + 1;
+    }
+    if (c == '/' and i + 1 < text.len and text[i + 1] == '*') {
+        return (std.mem.indexOfPos(u8, text, i + 2, "*/") orelse return text.len) + 2;
+    }
+    if (c == '(') if (unquotedUrlClose(text, i)) |close| return close + 1;
+    return null;
+}
+
+/// The official CLI's message for the first thing in the text of an
+/// evaluated media query that makes it no query, or null: a quote in
+/// parentheses that nothing closes, a comment that never ends, a condition
+/// that is empty, or a parenthesis that nothing closes.
+pub fn mediaEvaluatedTextError(text: []const u8) ?[]const u8 {
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const c = text[i];
+        if (mediaOpaqueEnd(text, i)) |end| {
+            if ((c == '"' or c == '\'') and end == i + 1 and depth != 0) {
+                return if (c == '"') "Expected \"." else "Expected '.";
+            }
+            if (c == '/' and !(end >= i + 4 and std.mem.eql(u8, text[end - 2 .. end], "*/"))) return "expected more input.";
+            i = end;
+            continue;
+        }
+        if (c == ')') {
+            depth -|= 1;
+        } else if (c == '(') {
+            depth += 1;
+            if (depth == 1 and i + 1 < text.len and text[i + 1] == ')') return "Expected token.";
+        }
+        i += 1;
+    }
+    return if (depth != 0) "expected \")\"." else null;
+}
+
+test "css_utils: what makes an evaluated media query no query is found in order" {
+    const eql = std.testing.expectEqualStrings;
+    try std.testing.expectEqual(@as(?usize, 5), mediaOpaqueEnd("\"x)y\" z", 0));
+    try std.testing.expectEqual(@as(?usize, 5), mediaOpaqueEnd("/*(*/)", 0));
+    try std.testing.expectEqual(@as(?usize, 2), mediaOpaqueEnd("\\)a", 0));
+    try std.testing.expectEqual(@as(?usize, 1), mediaOpaqueEnd("'s (a)", 0));
+    try std.testing.expectEqual(@as(?usize, null), mediaOpaqueEnd("(a)", 0));
+    try eql("Expected \".", mediaEvaluatedTextError("(a: \")").?);
+    try eql("Expected token.", mediaEvaluatedTextError("(), (a: ')").?);
+    try eql("Expected token.", mediaEvaluatedTextError("it's and ()").?);
+    try eql("expected more input.", mediaEvaluatedTextError("(a: x /* y)").?);
+    try eql("expected \")\".", mediaEvaluatedTextError("(a: ( ())").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), mediaEvaluatedTextError("(a: \"x)y\") and (b: url(x/*y)) and (c: /* ' */ (()))"));
+}

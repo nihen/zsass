@@ -1,5 +1,6 @@
 /// Pure evaluator helpers for interpolation detection and at-rule prelude handling.
 const std = @import("std");
+const css_utils = @import("../runtime/css_utils.zig");
 const expr_scan = @import("../runtime/expr_scan.zig");
 const string_scan = @import("../frontend/string_scan.zig");
 
@@ -520,7 +521,13 @@ pub fn findTopLevelMediaRangeOperator(text: []const u8) ?usize {
             ']' => {
                 if (bracket_depth > 0) bracket_depth -= 1;
             },
-            '<', '>', '=' => if (paren_depth == 0 and bracket_depth == 0) return i,
+            '<', '>' => if (paren_depth == 0 and bracket_depth == 0) return i,
+            // `==` and `!=` are operators of an expression.
+            '=' => if (i + 1 < text.len and text[i + 1] == '=') {
+                i += 1;
+            } else if (i > 0 and text[i - 1] == '!') {
+                // Part of `!=`.
+            } else if (paren_depth == 0 and bracket_depth == 0) return i,
             else => {},
         }
     }
@@ -569,7 +576,9 @@ pub fn matchTopLevelMediaRangeOperator(text: []const u8, pos: usize) ?usize {
     if (interp_depth != 0 or paren_depth != 0 or bracket_depth != 0 or pos >= text.len) return null;
     return switch (text[pos]) {
         '<', '>' => if (pos + 1 < text.len and text[pos + 1] == '=') 2 else 1,
-        '=' => 1,
+        // `==` and `!=` are operators of an expression.
+        '=' => if ((pos + 1 < text.len and text[pos + 1] == '=') or
+            (pos > 0 and (text[pos - 1] == '=' or text[pos - 1] == '!'))) null else 1,
         else => null,
     };
 }
@@ -851,8 +860,10 @@ pub fn normalizePreludeWhitespaceWithOptions(
                 const last = buf.items[buf.items.len - 1];
                 // Don't add space before ) or ] or :
                 const next_char = if (i < text.len) text[i] else 0;
+                // A value that is written as nothing leaves the space
+                // after its colon: `(a: )`.
                 if (last != '(' and last != '[' and
-                    next_char != ')' and next_char != ']' and
+                    (next_char != ')' or last == ':') and next_char != ']' and
                     (preserve_space_before_colon or next_char != ':'))
                 {
                     try buf.append(allocator, ' ');
@@ -948,12 +959,18 @@ fn unwrapSingleMediaNot(allocator: std.mem.Allocator, text: []const u8, lowercas
     // by finding the matching close paren for the opening one
     var depth: u32 = 1;
     var i: usize = 1;
-    while (i < trimmed.len - 1) : (i += 1) {
+    while (i < trimmed.len - 1) {
+        // A parenthesis in a string, a comment, or an escape is text.
+        if (css_utils.mediaOpaqueEnd(trimmed, i)) |end| {
+            i = end;
+            continue;
+        }
         if (trimmed[i] == '(') depth += 1;
         if (trimmed[i] == ')') {
             depth -= 1;
             if (depth == 0) break;
         }
+        i += 1;
     }
     // If depth reached 0 before the last char, the outer parens don't match
     if (i < trimmed.len - 1) return text;

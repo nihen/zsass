@@ -143,8 +143,17 @@ pub fn resolveAtRuleStmt(ctx: anytype, n: AstNode, span: Span, comptime deps: an
             }
         }
 
-        if (is_media_at_rule and deps.mediaPreludeNeedsEvaluation(raw_prelude)) {
-            prelude_expr = try deps.resolveMediaPreludeExpr(ctx, raw_prelude, span);
+        // The comments of the source go before anything is evaluated: what
+        // an expression writes is no comment, whatever it looks like.
+        const media_source = if (is_media_at_rule) try deps.stripMediaSourceComments(ctx.a, raw_prelude) else raw_prelude;
+        defer if (media_source.ptr != raw_prelude.ptr) ctx.a.free(media_source);
+        if (is_media_at_rule and deps.mediaPreludeNeedsEvaluation(media_source)) {
+            media_flags |= data.media_prelude_evaluated_flag;
+            // What a string, a function, or the parent selector gives is
+            // text of the query as what an interpolation writes is, and is
+            // not read again as source.
+            if (mediaPreludeHoldsComputedText(media_source)) media_flags |= media_prelude_has_interp_flag;
+            prelude_expr = try deps.resolveMediaPreludeExpr(ctx, media_source, span);
         } else if (is_supports_at_rule) {
             const spaced = try supports_prelude.canonicalizeKeywords(ctx.a, raw_prelude);
             defer if (spaced.ptr != raw_prelude.ptr) ctx.a.free(spaced);
@@ -441,4 +450,20 @@ pub fn resolveAtRootStmt(ctx: anytype, n: AstNode, span: Span, comptime deps: an
 fn plainCssInterpolation() error{SassError} {
     error_format.setContextMessage("Interpolation isn't allowed in plain CSS.");
     return error.SassError;
+}
+
+/// Whether a media query holds something whose value is text that the query
+/// does not spell: a string, a function call, or the parent selector.
+fn mediaPreludeHoldsComputedText(text: []const u8) bool {
+    for (text, 0..) |c, i| {
+        switch (c) {
+            '"', '\'', '&' => return true,
+            '(' => if (i > 0) {
+                const prev = text[i - 1];
+                if (std.ascii.isAlphanumeric(prev) or prev == '-' or prev == '_' or prev == '\\' or prev >= 0x80) return true;
+            },
+            else => {},
+        }
+    }
+    return false;
 }

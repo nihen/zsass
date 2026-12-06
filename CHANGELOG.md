@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- A `%` with no value before it or after it is a value of its own, not
+  part of a name: `%b` is `% b`, `a%` is `a %`, and `foo(%b)` is
+  `foo(% b)`. A later value of a comma-separated list that starts with
+  `%` is an error (`Expected expression.`), as in `c, %b`.
+- The name and the value of a media feature are evaluated as expressions
+  whatever they hold: `@media (a: null b)` is `(a: b)`, `(a: 1.0px)` is
+  `(a: 1px)`, `(a: (b c))` is `(a: b c)`, and `("a": b)` is `(a: b)`.
+  They were evaluated only when they held a variable, an interpolation,
+  or an operator. A value that is null is written as nothing, after the
+  space (`(a: )`), and a map or an empty list is an error.
+- A declaration value that is not an expression is an error instead of
+  being kept as text: `a: b ? c`, `a: foo(b:c)`, `a: url(b c:d)`, and
+  `a: b = c` are refused as the official CLI refuses them, with its
+  message (`expected ";".`, `expected ")".`, `expected "]".`).
+- `!important` is a value that operators take: `1 + !important` is
+  `1!important`, `-!important` is `-!important`, and
+  `!important == !important` is `true`. A `!` that starts no
+  `!important` ends the value (`a !b` is `expected ";".`), and where a
+  value is wanted it is `Expected "important".`.
+- A quoted string in a list keeps its quotes when an operator joins the
+  list to something else: `("x y", c) + d` is `"x y", cd`.
+- `@return` outside a function is refused before its value is read.
+- A bracketed list is interpolated with its brackets: `#{[a b]}` is
+  `[a b]`, in a declaration, a string, a selector, and an at-rule.
+- A group of media conditions is evaluated as the conditions in it are:
+  `@media ((a: null b) and (c: 1.0px))` is `((a: b) and (c: 1px))`, and
+  the operands of a range (`(width > 1.0px)`) are expressions.
+- A media condition that is no feature is an expression: `("a")` is
+  `(a)`, `(a == b)` is `(false)`. An empty one is an error, and so is a
+  `not` that no parenthesized condition follows.
+- A quote that the value of a media feature writes stays
+  (`(a: '"b"')` is `(a: "b")`), and a comment of the source is taken out
+  of a query whose values are evaluated.
+- A media query that an unmatched `)` ends is an error
+  (`expected no more input.`). Reading it never ended before.
+- An error for what a value lacks is reported where the line before ends
+  when only whitespace follows it, and errors for a number that ends
+  with a dot and for a comment that is never closed carry a position.
 - The name and the value of an `@supports` declaration are evaluated as
   expressions whatever they hold: `@supports (a: (1 + 2) b)` is
   `(a: 3 b)`, `(a: (b/**/c))` is `(a: b c)`, `(c: (d, e))` is

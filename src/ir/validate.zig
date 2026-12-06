@@ -675,8 +675,13 @@ pub fn validateMediaQueryPrelude(prelude: []const u8, had_interpolation: bool) E
             var depth: u32 = 1;
             const paren_start = vi;
             vi += 1;
-            while (vi < t.len and depth > 0) : (vi += 1) {
+            while (vi < t.len and depth > 0) {
+                if (css_utils.mediaOpaqueEnd(t, vi)) |end| {
+                    vi = end;
+                    continue;
+                }
                 if (t[vi] == '(') depth += 1 else if (t[vi] == ')') depth -= 1;
+                vi += 1;
             }
             // Validate the content of this paren group as a potential
             // range-format media feature (e.g., (value < ident < value))
@@ -720,10 +725,16 @@ fn skipParenGroupMedia(text: []const u8) []const u8 {
     }
     var depth: u32 = 1;
     var idx: usize = 1;
-    while (idx < text.len and depth > 0) : (idx += 1) {
+    // A parenthesis in a string, in a comment, or after a backslash is text.
+    while (idx < text.len and depth > 0) {
+        if (css_utils.mediaOpaqueEnd(text, idx)) |end| {
+            idx = end;
+            continue;
+        }
         if (text[idx] == '(') depth += 1 else if (text[idx] == ')') depth -= 1;
+        idx += 1;
     }
-    return text[idx..];
+    return text[@min(idx, text.len)..];
 }
 
 /// Validate @media query logic: detect and/or mixing, trailing keywords, etc.
@@ -895,6 +906,9 @@ fn validateSingleMediaQuery(t: []const u8, had_interpolation: bool) EvalError!vo
         {
             pos += 1;
         }
+        // A parenthesis that closes nothing ends the query, and nothing
+        // may follow it. Without this the scan would never move on.
+        if (pos < s.len and s[pos] == ')') return conditionError("expected no more input.");
     }
 }
 

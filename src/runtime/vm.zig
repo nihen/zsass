@@ -62,6 +62,7 @@ const call_arg_splat_sentinel = resolver_mod.call_arg_splat_sentinel;
 const media_prelude_has_interp_flag: u8 = 1;
 const media_prelude_interp_at_start_flag: u8 = 2;
 const media_prelude_compact_dynamic_feature_colon_flag: u8 = 4;
+const media_prelude_evaluated_flag: u8 = 8;
 const rule_flag_plain_css_preserve: u16 = 1 << 0;
 const rule_flag_plain_css_combine_parent: u16 = 1 << 1;
 const rule_flag_selector_validation_failed: u16 = 1 << 2;
@@ -6238,6 +6239,15 @@ pub const VM = struct {
             current = fixed_commas;
         }
 
+        // A condition whose expression wrote nothing is none. A group
+        // that `not` is taken out of is still a group here.
+        if ((media_flags & media_prelude_evaluated_flag) != 0) {
+            if (css_utils.mediaEvaluatedTextError(current)) |msg| {
+                error_format.setContextMessage(msg);
+                return error.SassError;
+            }
+        }
+
         const unwrapped = try media_prelude.unwrapMediaNot(self.allocator, current, had_interp);
         if (unwrapped.ptr != current.ptr) {
             self.allocator.free(current);
@@ -6280,7 +6290,9 @@ pub const VM = struct {
             current = escape_separated;
         }
 
-        const unquoted = try unquoteQuotedMediaFeatureStrings(self.allocator, current);
+        // The quotes an evaluated value wrote are text of the query.
+        const evaluated = (media_flags & media_prelude_evaluated_flag) != 0;
+        const unquoted = if (evaluated) current else try unquoteQuotedMediaFeatureStrings(self.allocator, current);
         const unquoted_media_feature = !(unquoted.ptr == current.ptr and unquoted.len == current.len);
         if (unquoted.ptr != current.ptr) {
             self.allocator.free(current);
@@ -9760,7 +9772,14 @@ fn unaryPrefixValue(self: *VM, prefix: []const u8, v: Value, calc_policy: UnaryC
     const merged = try self.allocator.print("{s}{s}", .{ prefix, raw });
     defer self.allocator.free(merged);
     const id = try self.intern_pool.intern(merged);
-    return Value.string(id, false);
+    return operatorJoinedString(id, merged);
+}
+
+/// The text an operator wrote is kept as it is: `-!important` gets no space
+/// before its `!`, which text read from a source would.
+fn operatorJoinedString(id: InternId, text: []const u8) Value {
+    const out = Value.string(id, false);
+    return if (std.mem.indexOfScalar(u8, text, '!') != null) out.withPreserveLiteralText() else out;
 }
 
 const CallArgNamesSeen = struct { named: bool, splat: bool };
@@ -10535,7 +10554,7 @@ fn subValues(
     defer alloc.free(merged);
     if (mark_result) return internCalcString(pool, alloc, merged, true);
     const id = try internGeneratedString(pool, merged);
-    return Value.string(id, false);
+    return operatorJoinedString(id, merged);
 }
 
 fn unitTextLooksComposite(text: []const u8) bool {
@@ -11042,7 +11061,7 @@ fn divValues(
     const merged = try alloc.print("{s}/{s}", .{ sa, sb });
     defer alloc.free(merged);
     const id = try internGeneratedString(pool, merged);
-    return Value.string(id, false);
+    return operatorJoinedString(id, merged);
 }
 
 fn modValues(
@@ -11130,7 +11149,12 @@ fn valueToOpString(
         for (items) |item| {
             if (item.kind() == .nil) continue;
             if (wrote_any) try out.appendSlice(alloc, sep);
-            const item_text = try valueToOpString(pool, number_pool, alloc, list_pool, color_pool, callable_payload_pool, item);
+            // A string inside a list keeps its quotes: `("a", b) + c` is
+            // `"a", bc`.
+            const item_text = if (item.kind() == .string and item.stringQuoted(value_mod.empty_string_flags_pool))
+                try serializeQuotedDeclString(alloc, calc_utils.stripCalcArgMarker(pool.get(item.stringIntern())))
+            else
+                try valueToOpString(pool, number_pool, alloc, list_pool, color_pool, callable_payload_pool, item);
             defer alloc.free(item_text);
             try out.appendSlice(alloc, item_text);
             wrote_any = true;
@@ -12349,6 +12373,9 @@ fn valueToInternIdRawWithMode(
 
         const sep = listSeparatorCssForEmission(v, items, slash_list_preserve);
         const preserve_trailing_empty_slot = shouldPreserveTrailingEmptyCommaSlot(v, items);
+        // A bracketed list is written with its brackets.
+        const bracketed = v.listBracketed(value_mod.empty_list_meta_pool);
+        if (bracketed) try acc.append(alloc, '[');
         var wrote_any = false;
         for (items, 0..) |item, item_index| {
             if (item.kind() == .nil and !(preserve_trailing_empty_slot and item_index + 1 == items.len)) continue;
@@ -12360,6 +12387,7 @@ fn valueToInternIdRawWithMode(
             }
             wrote_any = true;
         }
+        if (bracketed) try acc.append(alloc, ']');
         return pool.intern(acc.items) catch error.OutOfMemory;
     }
     return error.SassError;
@@ -12865,6 +12893,9 @@ fn valueToInternIdInterpolated(
             .slash => " / ",
             .space, .undecided => " ",
         };
+        // A bracketed list is written with its brackets.
+        const bracketed = value.listBracketed(value_mod.empty_list_meta_pool);
+        if (bracketed) try acc.append(alloc, '[');
         var wrote_any = false;
         for (items) |item| {
             if (item.kind() == .nil) continue;
@@ -12875,6 +12906,7 @@ fn valueToInternIdInterpolated(
             try acc.appendSlice(alloc, item_text);
             wrote_any = true;
         }
+        if (bracketed) try acc.append(alloc, ']');
         const maybe_normalized = try normalizeCalcDeclString(alloc, acc.items);
         defer if (maybe_normalized) |normalized| alloc.free(normalized);
         const effective = if (maybe_normalized) |normalized| normalized else acc.items;
@@ -14420,6 +14452,7 @@ test "vm: skipped flow-control branch can contain unresolved mixin" {
 }
 
 test "vm: legacy plus important evaluates value expression" {
+    // Verified with the official CLI: `+` joins the two as strings.
     try expectVmCss(
         \\$brand-face: "Helvetica Neue", sans-serif;
         \\$brand-color: #4a8ec2;
@@ -14429,8 +14462,8 @@ test "vm: legacy plus important evaluates value expression" {
         \\}
     ,
         \\.brand {
-        \\  font-family: "Helvetica Neue", sans-serif !important;
-        \\  color: #4a8ec2 !important;
+        \\  font-family: "Helvetica Neue", sans-serif!important;
+        \\  color: #4a8ec2!important;
         \\}
         \\
     );

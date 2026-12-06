@@ -6477,6 +6477,13 @@ fn mediaOperandHasTopLevelGroupedSyntax(text: []const u8) bool {
     return false;
 }
 
+/// Whether the name or the value of a media feature is evaluated: it is
+/// an expression whatever it holds.
+fn mediaFeatureOperandNeedsParse(text: []const u8) bool {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    return trimmed.len != 0 and !media_prelude.isMediaRatioLiteral(trimmed);
+}
+
 fn mediaOperandNeedsParse(text: []const u8) bool {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     if (trimmed.len == 0) return false;
@@ -6490,6 +6497,7 @@ fn mediaOperandNeedsParse(text: []const u8) bool {
     if (trimmed[0] == '(') {
         if (findMatchingParenSimple(trimmed, 0)) |close| {
             if (close == trimmed.len - 1) {
+                if (stack_guard.overflowed()) return false;
                 return mediaOperandNeedsParse(trimmed[1 .. trimmed.len - 1]);
             }
         }
@@ -6507,36 +6515,216 @@ fn mediaOperandNeedsParse(text: []const u8) bool {
 }
 
 fn resolveMediaDynamicOperandExpr(ctx: *Ctx, text: []const u8, span: Span) ResolveError!ExprIndex {
-    const trimmed = std.mem.trim(u8, text, " \t\r\n");
-    if (trimmed.len >= 2 and trimmed[0] == '[') {
-        if (findMatchingBracketSimple(trimmed, 0)) |close| {
-            if (close == trimmed.len - 1) {
-                var parts: std.ArrayListUnmanaged(ExprIndex) = .empty;
-                defer parts.deinit(ctx.a);
-                try appendLiteralExprPart(ctx, &parts, "[", span);
-                const inner = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t\r\n");
-                if (inner.len > 0) {
-                    if (mediaOperandNeedsParse(inner)) {
-                        try parts.append(ctx.a, try resolveMediaDynamicOperandExpr(ctx, inner, span));
-                    } else {
-                        try appendTextExprParts(ctx, &parts, inner, span, true);
-                    }
-                }
-                try appendLiteralExprPart(ctx, &parts, "]", span);
-                return finishConcatExprParts(ctx, parts.items, span);
-            }
-        }
-    }
-    if (std.mem.indexOf(u8, trimmed, "#{") != null) {
-        var parts: std.ArrayListUnmanaged(ExprIndex) = .empty;
-        defer parts.deinit(ctx.a);
-        try appendTextExprParts(ctx, &parts, trimmed, span, true);
-        return finishConcatExprParts(ctx, parts.items, span);
+    const trimmed = std.mem.trim(u8, text, " \t\r\n\x0c");
+    // In plain CSS `and`, `or`, `not`, and `null` are names.
+    if (isPlainCssStylesheetPath(ctx.module_path) and holdsSassKeywordWord(trimmed)) {
+        return try appendStringLiteralExpr(ctx.prog, ctx.a, try ctx.pool.intern(trimmed), span);
     }
     return try parseSubExpr(ctx, trimmed, span);
 }
 
-fn resolveMediaParenExpression(ctx: *Ctx, inner: []const u8, span: Span) ResolveError!ExprIndex {
+/// Whether `and`, `or`, `not`, or `null` is written in `text` as a word of
+/// its own outside its strings.
+fn holdsSassKeywordWord(text: []const u8) bool {
+    var in_string: u8 = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const c = text[i];
+        if (c == '\\') {
+            i += 2;
+            continue;
+        }
+        if (in_string != 0) {
+            if (c == in_string) in_string = 0;
+            i += 1;
+            continue;
+        }
+        if (c == '"' or c == '\'') {
+            in_string = c;
+            i += 1;
+            continue;
+        }
+        if (isMediaNameByte(c)) {
+            const start = i;
+            while (i < text.len and isMediaNameByte(text[i])) i += 1;
+            const word = text[start..i];
+            for ([_][]const u8{ "and", "or", "not", "null" }) |keyword| {
+                if (std.mem.eql(u8, word, keyword)) return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn isMediaNameByte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c >= 0x80;
+}
+
+fn isMediaSpace(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == '\x0c';
+}
+
+/// The official CLI's message for what is written between the conditions of
+/// a group when it is neither `and` nor `or` with a parenthesized condition
+/// after it, or null when the group is well formed. An interpolation may
+/// stand for any part.
+fn mediaGroupSyntaxError(group: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    // Whether a condition is to come: at the start and after a keyword.
+    var wants_condition = true;
+    // `not` takes one condition, and `and` and `or` do not mix.
+    var negated = false;
+    var operator: []const u8 = "";
+    while (i < group.len) {
+        const c = group[i];
+        if (isMediaSpace(c)) {
+            i += 1;
+        } else if (c == '(') {
+            if (!wants_condition) return "expected \")\".";
+            i = (findMatchingParenSimple(group, i) orelse return null) + 1;
+            wants_condition = false;
+        } else if (c == '#' and i + 1 < group.len and group[i + 1] == '{') {
+            return null;
+        } else if (isMediaNameByte(c)) {
+            const start = i;
+            while (i < group.len and isMediaNameByte(group[i])) i += 1;
+            const word = group[start..i];
+            if (wants_condition) {
+                if (start != 0 or !std.ascii.eqlIgnoreCase(word, "not")) return "expected media condition in parentheses.";
+                negated = true;
+            } else if (!negated and (std.ascii.eqlIgnoreCase(word, "and") or std.ascii.eqlIgnoreCase(word, "or"))) {
+                if (operator.len != 0 and !std.ascii.eqlIgnoreCase(word, operator)) return "expected \")\".";
+                if (i == group.len or !isMediaSpace(group[i])) return "Expected whitespace.";
+                operator = word;
+                wants_condition = true;
+            } else return "expected \")\".";
+        } else {
+            return if (wants_condition) "expected media condition in parentheses." else "expected \")\".";
+        }
+    }
+    return if (wants_condition) "expected media condition in parentheses." else null;
+}
+
+/// Appends what is written between the parentheses of a media query to
+/// `out`. The parts of a feature go to `out` one by one, so that the space
+/// after the colon stays when the value is written as nothing: `(a: )`.
+fn resolveMediaParenExpression(ctx: *Ctx, out: *std.ArrayListUnmanaged(ExprIndex), inner: []const u8, span: Span) ResolveError!void {
+    if (css_utils.findDeclarationColon(inner)) |colon_pos| {
+        const lhs_raw = inner[0..colon_pos];
+        if (media_prelude.findTopLevelMediaRangeOperator(lhs_raw) == null) {
+            const lhs = std.mem.trim(u8, lhs_raw, " \t\r\n");
+            const rhs = std.mem.trim(u8, inner[colon_pos + 1 ..], " \t\r\n");
+            if (mediaFeatureOperandNeedsParse(lhs)) {
+                try out.append(ctx.a, try resolveMediaDynamicOperandExpr(ctx, lhs, span));
+            } else {
+                try appendTextExprParts(ctx, out, lhs, span, true);
+            }
+            try appendLiteralExprPart(ctx, out, ": ", span);
+            if (mediaFeatureOperandNeedsParse(rhs)) {
+                try out.append(ctx.a, try resolveMediaDynamicOperandExpr(ctx, rhs, span));
+            } else {
+                try appendTextExprParts(ctx, out, rhs, span, true);
+            }
+            return;
+        }
+    } else if (media_prelude.findTopLevelMediaRangeOperator(inner) == null) {
+        const trimmed = std.mem.trim(u8, inner, " \t\r\n\x0c");
+        if (trimmed.len == 0) return mediaConditionError("Expected expression.");
+        if (trimmed.len >= 3 and std.ascii.eqlIgnoreCase(trimmed[0..3], "not")) {
+            // `not` is the keyword unless a longer name starts with it.
+            const names_more = trimmed.len > 3 and (std.ascii.isAlphanumeric(trimmed[3]) or
+                trimmed[3] == '-' or trimmed[3] == '_' or trimmed[3] == '\\' or trimmed[3] >= 0x80);
+            if (!names_more) {
+                if (!mediaParenHoldsGroup(trimmed)) return mediaConditionError("Expected whitespace.");
+            }
+        }
+        if (mediaParenHoldsGroup(trimmed)) {
+            if (mediaGroupSyntaxError(std.mem.trimStart(u8, inner, " \t\r\n\x0c"))) |msg| {
+                error_format.setContextMessage(msg);
+                return error.SassError;
+            }
+            // A group of conditions: each one in it is read as a query is.
+            try out.append(ctx.a, try resolveMediaPreludeExpr(ctx, trimmed, span));
+            return;
+        }
+        // A condition that is no feature is one expression.
+        if (mediaFeatureOperandNeedsParse(trimmed)) {
+            try out.append(ctx.a, try resolveMediaDynamicOperandExpr(ctx, trimmed, span));
+            return;
+        }
+    }
+    try out.append(ctx.a, try resolveMediaParenText(ctx, inner, span));
+}
+
+fn mediaConditionError(comptime msg: []const u8) ResolveError {
+    error_format.setContextMessage(msg);
+    return error.SassError;
+}
+
+/// Whether what is written between two parentheses is a group of
+/// conditions and no expression: it starts with a parenthesis or with `not`
+/// and whitespace.
+fn mediaParenHoldsGroup(trimmed: []const u8) bool {
+    if (trimmed.len == 0) return false;
+    if (trimmed[0] == '(') return true;
+    return trimmed.len > 3 and std.ascii.eqlIgnoreCase(trimmed[0..3], "not") and isMediaSpace(trimmed[3]);
+}
+
+/// `text` with every comment of the source taken out of it, a space in its
+/// place. A comment starts in no string, no interpolation, and no unquoted
+/// URL, and one that ends with its line only in parentheses. Returns `text` itself when it holds none; one that never ends stays.
+fn stripMediaSourceComments(a: std.mem.Allocator, text: []const u8) ResolveError![]const u8 {
+    if (std.mem.indexOf(u8, text, "/*") == null and std.mem.indexOf(u8, text, "//") == null) return text;
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(a);
+    var in_string: u8 = 0;
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const c = text[i];
+        if (c == '\\' and i + 1 < text.len) {
+            try out.appendSlice(a, text[i .. i + 2]);
+            i += 2;
+            continue;
+        }
+        if (in_string != 0) {
+            if (c == in_string) in_string = 0;
+        } else if (c == '"' or c == '\'') {
+            in_string = c;
+        } else if (c == '#' and i + 1 < text.len and text[i + 1] == '{') {
+            const end = findInterpExprEnd(text, i + 2) orelse text.len - 1;
+            try out.appendSlice(a, text[i .. end + 1]);
+            i = end + 1;
+            continue;
+        } else if (css_utils.unquotedUrlClose(text, i)) |close| {
+            try out.appendSlice(a, text[i .. close + 1]);
+            i = close + 1;
+            continue;
+        } else if (c == '/' and i + 1 < text.len and text[i + 1] == '*') {
+            if (std.mem.indexOfPos(u8, text, i + 2, "*/")) |end| {
+                try out.append(a, ' ');
+                i = end + 2;
+                continue;
+            }
+        } else if (c == '/' and i + 1 < text.len and text[i + 1] == '/' and depth != 0) {
+            // In parentheses a comment may run to the end of its line.
+            i = std.mem.indexOfAnyPos(u8, text, i + 2, "\n\r\x0c") orelse text.len;
+            try out.append(a, ' ');
+            continue;
+        } else if (c == '(') {
+            depth += 1;
+        } else if (c == ')') {
+            depth -|= 1;
+        }
+        try out.append(a, c);
+        i += 1;
+    }
+    return try out.toOwnedSlice(a);
+}
+
+fn resolveMediaParenText(ctx: *Ctx, inner: []const u8, span: Span) ResolveError!ExprIndex {
     const trimmed_inner = std.mem.trim(u8, inner, " \t\r\n");
     if (trimmed_inner.len == 0) {
         const empty_id = try ctx.pool.intern("");
@@ -6556,13 +6744,13 @@ fn resolveMediaParenExpression(ctx: *Ctx, inner: []const u8, span: Span) Resolve
         const lhs = std.mem.trim(u8, lhs_raw, " \t\r\n");
         const rhs = std.mem.trim(u8, inner[colon_pos + 1 ..], " \t\r\n");
 
-        if (mediaOperandNeedsParse(lhs)) {
+        if (mediaFeatureOperandNeedsParse(lhs)) {
             try parts.append(ctx.a, try resolveMediaDynamicOperandExpr(ctx, lhs, span));
         } else {
             try appendTextExprParts(ctx, &parts, lhs, span, true);
         }
         try appendLiteralExprPart(ctx, &parts, ": ", span);
-        if (mediaOperandNeedsParse(rhs)) {
+        if (mediaFeatureOperandNeedsParse(rhs)) {
             try parts.append(ctx.a, try resolveMediaDynamicOperandExpr(ctx, rhs, span));
         } else {
             try appendTextExprParts(ctx, &parts, rhs, span, true);
@@ -6579,7 +6767,7 @@ fn resolveMediaParenExpression(ctx: *Ctx, inner: []const u8, span: Span) Resolve
         while (i < inner.len) {
             if (media_prelude.matchTopLevelMediaRangeOperator(inner, i)) |op_len| {
                 const operand = std.mem.trim(u8, inner[start..i], " \t\r\n");
-                if (mediaOperandNeedsParse(operand)) {
+                if (mediaFeatureOperandNeedsParse(operand)) {
                     try parts.append(ctx.a, try resolveMediaDynamicOperandExpr(ctx, operand, span));
                 } else {
                     try appendTextExprParts(ctx, &parts, operand, span, true);
@@ -6595,7 +6783,7 @@ fn resolveMediaParenExpression(ctx: *Ctx, inner: []const u8, span: Span) Resolve
         }
 
         const operand = std.mem.trim(u8, inner[start..], " \t\r\n");
-        if (mediaOperandNeedsParse(operand)) {
+        if (mediaFeatureOperandNeedsParse(operand)) {
             try parts.append(ctx.a, try resolveMediaDynamicOperandExpr(ctx, operand, span));
         } else {
             try appendTextExprParts(ctx, &parts, operand, span, true);
@@ -6633,10 +6821,8 @@ fn mediaPreludeNeedsEvaluation(text: []const u8) bool {
             continue;
         }
         if (c == '(') {
-            const close = findMatchingParenSimple(text, i) orelse return false;
-            if (mediaOperandNeedsParse(text[i + 1 .. close])) return true;
-            i = close + 1;
-            continue;
+            // What a condition holds is an expression or a group of them.
+            return findMatchingParenSimple(text, i) != null;
         }
         i += 1;
     }
@@ -6644,6 +6830,9 @@ fn mediaPreludeNeedsEvaluation(text: []const u8) bool {
 }
 
 fn resolveMediaPreludeExpr(ctx: *Ctx, text: []const u8, span: Span) ResolveError!ExprIndex {
+    // A group in a group is read by this function again.
+    try stack_guard.check();
+    if (!stack_guard.chargeWork(text.len)) return error.OutOfMemory;
     var parts: std.ArrayListUnmanaged(ExprIndex) = .empty;
     defer parts.deinit(ctx.a);
 
@@ -6682,7 +6871,7 @@ fn resolveMediaPreludeExpr(ctx: *Ctx, text: []const u8, span: Span) ResolveError
                 try appendTextExprParts(ctx, &parts, text[start..i], span, true);
             }
             try appendLiteralExprPart(ctx, &parts, "(", span);
-            try parts.append(ctx.a, try resolveMediaParenExpression(ctx, text[i + 1 .. close], span));
+            try resolveMediaParenExpression(ctx, &parts, text[i + 1 .. close], span);
             try appendLiteralExprPart(ctx, &parts, ")", span);
             i = close + 1;
             start = i;
@@ -10025,13 +10214,9 @@ fn resolveDeclarationStmt(ctx: *Ctx, n: AstNode, span: Span, in_plain_css_module
     const val_start: usize = @min(ctx.ast.source.len, @as(usize, val_ast.span_start));
     const val_end: usize = @min(ctx.ast.source.len, @as(usize, val_ast.span_end));
     const value_source = if (val_end > val_start) ctx.ast.source[val_start..val_end] else "";
-    const source_has_legacy_plus_important = declarationSourceHasLegacyPlusImportant(ctx.ast.source, span);
-    const legacy_plus_important_expr = try resolveLegacyPlusImportantValue(ctx, value_source, .{ .start = val_ast.span_start, .end = val_ast.span_end });
-    const important = (n.flags & 2) != 0 or source_has_legacy_plus_important or legacy_plus_important_expr != null;
+    const important = (n.flags & 2) != 0;
     var hex_alpha_expanded = false;
-    const base_val_e = if (legacy_plus_important_expr) |expr_idx|
-        expr_idx
-    else if (in_plain_css_module) blk: {
+    const base_val_e = if (in_plain_css_module) blk: {
         const raw_val = value_source;
         const raw_id = if (plain_css_is_custom_property) id: {
             // official Sass CLI uses plain CSS custom property (`--foo:`) value
@@ -10063,16 +10248,7 @@ fn resolveDeclarationStmt(ctx: *Ctx, n: AstNode, span: Span, in_plain_css_module
         }
         break :blk try resolveExpr(ctx.ast, ctx, val_n);
     };
-    const val_e = if (source_has_legacy_plus_important) blk: {
-        const important_id = try ctx.pool.intern("!important");
-        const important_expr = try appendExpr(ctx.prog, ctx.a, .{
-            .kind = .literal_string,
-            .payload = packLiteralStringPayload(important_id, false, false),
-            .span = .{ .start = val_ast.span_end, .end = val_ast.span_end },
-        });
-        const elems = [_]ExprIndex{ base_val_e, important_expr };
-        break :blk try appendListExprFromElems(ctx, &elems, .space, false, false, false, span);
-    } else base_val_e;
+    const val_e = base_val_e;
     var emit_decl_flags: u16 = 0;
     if (hex_alpha_expanded) emit_decl_flags |= opcode_mod.emit_decl_flag_hex_alpha_expanded;
     if (sourceSliceHasTopLevelComma(value_source)) {
@@ -10750,7 +10926,7 @@ const resolverMarkInterpExprErrorOnUndeclaredVar = markInterpExprErrorOnUndeclar
 const resolverAppendStringLiteralExpr = appendStringLiteralExpr;
 const resolverAppendTextExprParts = appendTextExprParts;
 const resolverParseSubExpr = parseSubExpr;
-const resolverResolveMediaParenExpression = resolveMediaParenExpression;
+const resolverResolveMediaParenExpression = resolveMediaParenText;
 const resolverFindMatchingParenSimple = findMatchingParenSimple;
 const resolverResolverStderrPrint = resolverStderrPrint;
 const resolverCaptureImportConfigSnapshot = captureImportConfigSnapshot;
@@ -10806,6 +10982,7 @@ const AtRuleStmtDeps = struct {
     pub const appendLiteralExprPart = resolverAppendLiteralExprPart;
     pub const finishConcatExprParts = resolverFinishConcatExprParts;
     pub const mediaPreludeNeedsEvaluation = resolverMediaPreludeNeedsEvaluation;
+    pub const stripMediaSourceComments = resolverStripMediaSourceComments;
     pub const resolveMediaPreludeExpr = resolverResolveMediaPreludeExpr;
     pub const resolveSupportsPreludeExpr = resolverResolveSupportsPreludeExpr;
     pub const resolveExpr = resolverResolveExpr;
@@ -10818,6 +10995,7 @@ const AtRuleStmtDeps = struct {
 const resolverValidateAtRuleNameInterpolation = validateAtRuleNameInterpolation;
 const resolverCollapseStaticTextExprToIntern = collapseStaticTextExprToIntern;
 const resolverMediaPreludeNeedsEvaluation = mediaPreludeNeedsEvaluation;
+const resolverStripMediaSourceComments = stripMediaSourceComments;
 const resolverResolveMediaPreludeExpr = resolveMediaPreludeExpr;
 const resolverResolveSupportsPreludeExpr = resolveSupportsPreludeExpr;
 const resolverResolveExpr = resolveExpr;
@@ -10985,34 +11163,6 @@ fn resolveExprFromSourceText(ctx: *Ctx, raw_src: []const u8) ResolveError!ExprIn
     const result = try resolveExprMaybeStaticLiteral(&sub_ast, &sub_ctx, expr_root);
     rebaseSubExprSpans(ctx, raw_src, 0, null, expr_base, call_base);
     return result;
-}
-
-fn resolveLegacyPlusImportantValue(ctx: *Ctx, value_source: []const u8, span: Span) ResolveError!?ExprIndex {
-    _ = span;
-    const trimmed = std.mem.trimEnd(u8, value_source, " \t\r\n");
-    if (trimmed.len == 0) return null;
-    const before_plus = blk: {
-        if (trimmed[trimmed.len - 1] == '+') break :blk trimmed[0 .. trimmed.len - 1];
-        if (trimmed.len > "!important".len and std.ascii.endsWithIgnoreCase(trimmed, "!important")) {
-            const before_bang = std.mem.trimEnd(u8, trimmed[0 .. trimmed.len - "!important".len], " \t\r\n");
-            if (before_bang.len != 0 and before_bang[before_bang.len - 1] == '+') break :blk before_bang[0 .. before_bang.len - 1];
-        }
-        return null;
-    };
-    const expr_src = std.mem.trim(u8, before_plus, " \t\r\n");
-    if (expr_src.len == 0) return null;
-    return try resolveExprFromSourceText(ctx, expr_src);
-}
-
-fn declarationSourceHasLegacyPlusImportant(source: []const u8, span: Span) bool {
-    const start: usize = @min(source.len, @as(usize, span.start));
-    const end: usize = @min(source.len, @as(usize, span.end));
-    if (end <= start) return false;
-    const text = std.mem.trimEnd(u8, source[start..end], " \t\r\n;}");
-    if (text.len <= "!important".len) return false;
-    if (!std.ascii.endsWithIgnoreCase(text, "!important")) return false;
-    const before_bang = std.mem.trimEnd(u8, text[0 .. text.len - "!important".len], " \t\r\n");
-    return before_bang.len != 0 and before_bang[before_bang.len - 1] == '+';
 }
 
 fn resolveIncludeArgsFromSource(ctx: *Ctx, inner_src: []const u8) ResolveError!ResolvedCallArgs {
