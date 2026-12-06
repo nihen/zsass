@@ -6704,7 +6704,8 @@ fn supportsOperandNeedsEvaluation(text: []const u8) bool {
     if (trimmed.len == 0) return false;
     if (std.mem.indexOf(u8, trimmed, "#{") != null) return true;
     if (std.mem.indexOfScalar(u8, trimmed, '$') != null) return true;
-    if (css_utils.containsCalcFunction(trimmed)) return false;
+    // A calculation is written as it is, not as its result.
+    if (css_utils.containsCalculationFunction(trimmed)) return false;
     return true;
 }
 
@@ -6733,9 +6734,20 @@ fn resolveSupportsDynamicOperandExpr(ctx: *Ctx, text: []const u8, span: Span) Re
                 }
             }
         }
+        // An interpolation is one part of the expression. A calculation
+        // is written as it is, so there only the interpolation is
+        // evaluated.
+        if (!css_utils.containsCalculationFunction(trimmed)) {
+            if (parseSubExpr(ctx, trimmed, span)) |expr| {
+                return try appendUnaryResolvedExpr(ctx, expr, .css_text, span);
+            } else |err| switch (err) {
+                error.SassError => {},
+                else => return err,
+            }
+        }
         return try resolveInterpolatedTextExpr(ctx, trimmed, span, true);
     }
-    if (css_utils.containsCalcFunction(trimmed) and std.mem.indexOfScalar(u8, trimmed, '$') != null) {
+    if (css_utils.containsCalculationFunction(trimmed) and std.mem.indexOfScalar(u8, trimmed, '$') != null) {
         return try resolveInterpolatedTextExpr(ctx, trimmed, span, true);
     }
     // The value is written as CSS: a string keeps its quotes.
@@ -6854,12 +6866,17 @@ fn appendSupportsPreludeParts(
         }
         if (c == '\\' and i + 1 < text.len) {
             // An escaped character is part of a name.
-            i += 2;
+            i = css_utils.escapeEnd(text, i);
             after_escape = true;
             continue;
         }
         const was_escape = after_escape;
         after_escape = false;
+        if (c == '/' and i + 1 < text.len and text[i + 1] == '*') {
+            // A comment is no part of the condition.
+            i = (std.mem.indexOfPos(u8, text, i + 2, "*/") orelse break) + 2;
+            continue;
+        }
         if (c == '(') {
             const is_func = blk: {
                 if (i == 0) break :blk false;
@@ -6882,6 +6899,10 @@ fn appendSupportsPreludeParts(
                 start = i;
                 continue;
             }
+            // The arguments of a function are its own: a parenthesis in
+            // them is no group of the condition.
+            i = (findMatchingParenSimple(text, i) orelse break) + 1;
+            continue;
         }
         i += 1;
     }
@@ -7958,6 +7979,9 @@ fn resolveCssSpecialCallExprFromSourceText(ctx: *Ctx, raw_text: []const u8, span
         inner;
     const needs_inner_normalization = normalized_inner.len != inner.len;
     const url_eval_mode: enum { none, basic, structured } = if (cssIdentEquals(base, "url")) blk: {
+        // An unquoted URL with interpolation is text: only the
+        // interpolations are evaluated, and `//` is part of it.
+        if (has_interpolation_marker and css_utils.isUnquotedUrlContents(inner)) break :blk .basic;
         if ((has_bare_var and !has_interpolation_marker) or css_utils.urlContentNeedsEval(normalized_inner, .structured)) {
             break :blk .structured;
         }

@@ -12,7 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `(a: 3 b)`, `(a: (b/**/c))` is `(a: b c)`, `(c: (d, e))` is
   `(c: d, e)`, and `(a: url((1+2)))` is `(a: url(3))`. They were
   evaluated only when they held a variable, an interpolation, or an
-  arithmetic operator. A string keeps its quotes (`(a: "b" + "c")` is
+  arithmetic operator, and an interpolation was put into the text
+  without the rest being evaluated (`(a: (1 + 2) #{$x})` is `(a: 3 y)`
+  for a `$x` of `y`). A value that holds a calculation is still written
+  as it is (`(a: abs(-1px))`). A string keeps its quotes (`(a: "b" + "c")` is
   `(a: "bc")`), `null` is written as nothing (`(a: null)` is `(a: )`),
   and a map or an empty list is an error (`() isn't a valid CSS value.`).
 - An escaped parenthesis in an `@supports` condition is no parenthesis:
@@ -33,6 +36,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   expression is read: `@media (a: url(x!y))` and `#{url(x!y)}` compile.
   They were errors outside a declaration. An escaped space that ends an
   unquoted URL is kept (`url(a\ )` was written `url(a\)`).
+- An unquoted `url()` that holds an interpolation is text in which only
+  the interpolation is evaluated: `url(#{1 + 2}a//x)` is `url(3a//x)`
+  (it lost `//x`) and `url(//x#{1 + 2})` is `url(//x3)` (it was written
+  `url(url(//x3))`). A comment after the string of a quoted URL is
+  removed, in `@import` as well: `url("a"/*c*/)` is `url("a")`.
+- A backslash before a line break in an unquoted URL is an error
+  (`Expected escape sequence.`). It was written as an escape.
 - A value that follows only whitespace may start with a unary operator:
   `#{ -c}`, `#{ /c}`, and `@media (a: /b)` compile. They were reported
   as `Expected expression.`.

@@ -1807,6 +1807,35 @@ pub fn endsWithHexEscape(text: []const u8) bool {
 
 /// The contents of an unquoted URL without the whitespace around them; a
 /// space that a backslash escapes is part of the URL.
+/// Whether `contents`, the text between the parentheses of a `url(`, is an
+/// unquoted URL: nothing but URL characters, escapes, and interpolations,
+/// with whitespace only at its ends.
+pub fn isUnquotedUrlContents(contents: []const u8) bool {
+    var i: usize = 0;
+    while (i < contents.len and std.ascii.isWhitespace(contents[i])) i += 1;
+    while (i < contents.len) : (i += 1) {
+        const c = contents[i];
+        switch (c) {
+            '\\' => {
+                if (i + 1 >= contents.len or contents[i + 1] == '\n' or contents[i + 1] == '\r' or contents[i + 1] == 0x0c) return false;
+                i += 1;
+            },
+            '#' => if (i + 1 < contents.len and contents[i + 1] == '{') {
+                i = interpolationEnd(contents, i + 2, 1) orelse return false;
+            },
+            '!', '%', '&' => {},
+            else => {
+                if (std.ascii.isWhitespace(c)) {
+                    while (i < contents.len and std.ascii.isWhitespace(contents[i])) i += 1;
+                    return i == contents.len;
+                }
+                if (c < '*' or c == 0x7f) return false;
+            },
+        }
+    }
+    return true;
+}
+
 pub fn trimUnquotedUrlContents(contents: []const u8) []const u8 {
     const trimmed = std.mem.trimStart(u8, contents, " \t\r\n\x0c");
     var end = trimmed.len;
@@ -2072,6 +2101,16 @@ pub fn isCalculationFunctionName(name: []const u8) bool {
 }
 
 pub fn containsCalcFunction(text: []const u8) bool {
+    return containsFunctionNamed(text, isCssCalculationFunctionName);
+}
+
+/// Whether `text` calls any function whose arguments are a calculation,
+/// `abs()` and `sin()` among them.
+pub fn containsCalculationFunction(text: []const u8) bool {
+    return containsFunctionNamed(text, isCalculationFunctionName);
+}
+
+fn containsFunctionNamed(text: []const u8, comptime matches: fn ([]const u8) bool) bool {
     // A calculation function requires `name(`; no parenthesis, no match.
     if (std.mem.findScalar(u8, text, '(') == null) return false;
     var i: usize = 0;
@@ -2101,7 +2140,7 @@ pub fn containsCalcFunction(text: []const u8) bool {
             var j = i;
             while (j < text.len and (text[j] == ' ' or text[j] == '\t')) j += 1;
             if (j < text.len and text[j] == '(') {
-                if (isCssCalculationFunctionName(text[start..i])) return true;
+                if (matches(text[start..i])) return true;
             }
             continue;
         }

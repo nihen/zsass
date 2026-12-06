@@ -285,6 +285,7 @@ fn normalizeSupportsPreludeInner(
 
     var i: usize = 0;
     var in_string: u8 = 0;
+    var after_escape = false;
     while (i < text.len) {
         const c = text[i];
         if (in_string != 0) {
@@ -306,8 +307,19 @@ fn normalizeSupportsPreludeInner(
             i += 1;
             continue;
         }
+        if (c == '\\' and i + 1 < text.len) {
+            // An escaped character is part of a name.
+            const escape_end = css_utils.escapeEnd(text, i);
+            result.appendSlice(allocator, text[i..escape_end]) catch return error.OutOfMemory;
+            i = escape_end;
+            after_escape = true;
+            continue;
+        }
+        const was_escape = after_escape;
+        after_escape = false;
         if (c == '(') {
             const is_func = blk: {
+                if (was_escape) break :blk true;
                 if (result.items.len == 0) break :blk false;
                 const last = result.items[result.items.len - 1];
                 break :blk std.ascii.isAlphanumeric(last) or last == '-' or last == '_';

@@ -4397,8 +4397,19 @@ pub const Parser = struct {
                 if (rawUrlClose(self.source, tok.span.end)) |close| {
                     // Where `//` is a comment, the text is no URL.
                     var k = i + 1;
-                    while (k < stop and self.tokens[k].span.start < close and self.tokens[k].tag != .comment) k += 1;
-                    if (k >= stop or self.tokens[k].tag != .comment) {
+                    var interp_depth: u32 = 0;
+                    while (k < stop and self.tokens[k].span.start < close) : (k += 1) {
+                        switch (self.tokens[k].tag) {
+                            .hash_lbrace => interp_depth += 1,
+                            .lbrace => if (interp_depth > 0) {
+                                interp_depth += 1;
+                            },
+                            .rbrace => interp_depth -|= 1,
+                            else => {},
+                        }
+                        if (interp_depth == 0 and self.tokenIsLineComment(self.tokens[k])) break;
+                    }
+                    if (k >= stop or self.tokens[k].span.start >= close) {
                         url_open_end = tok.span.end;
                         url_close = close;
                     }
@@ -8658,6 +8669,13 @@ pub const Parser = struct {
                     .span_end = tok.span.end,
                 });
             }
+            if (std.ascii.eqlIgnoreCase(call_name, "url") and !self.isAtEnd() and self.current().tag == .lparen) {
+                // A line break cannot be escaped in a URL.
+                if (urlLineBreakEscape(self.source, self.current().span.end)) |at_byte| {
+                    noteSyntaxHint("Expected escape sequence.", at_byte, at_byte);
+                    return error.HardSyntaxError;
+                }
+            }
             // `url(a b)` is a call with arguments, not a URL.
             const url_with_words = std.ascii.eqlIgnoreCase(call_name, "url") and !self.isAtEnd() and
                 self.current().tag == .lparen and
@@ -8962,7 +8980,7 @@ pub const Parser = struct {
             const c = source[i];
             switch (c) {
                 '\\' => {
-                    if (i + 1 >= source.len or source[i + 1] == '\n') return false;
+                    if (i + 1 >= source.len or source[i + 1] == '\n' or source[i + 1] == '\r' or source[i + 1] == 0x0c) return false;
                     i += 1;
                 },
                 ')' => return true,
@@ -8990,7 +9008,7 @@ pub const Parser = struct {
             const c = source[i];
             switch (c) {
                 '\\' => {
-                    if (i + 1 >= source.len or source[i + 1] == '\n') return null;
+                    if (i + 1 >= source.len or source[i + 1] == '\n' or source[i + 1] == '\r' or source[i + 1] == 0x0c) return null;
                     i += 1;
                 },
                 ')' => return @intCast(i),
@@ -9006,6 +9024,26 @@ pub const Parser = struct {
                     if (c < '*' or c == 0x7f) return null;
                 },
             }
+        }
+        return null;
+    }
+
+    /// The position after a backslash that comes before a line break in the
+    /// unquoted URL whose contents start at `from`; null when there is none.
+    fn urlLineBreakEscape(source: []const u8, from: usize) ?u32 {
+        var i = from;
+        while (i < source.len and std.ascii.isWhitespace(source[i])) i += 1;
+        while (i < source.len) : (i += 1) {
+            const c = source[i];
+            if (c == '\\') {
+                if (i + 1 >= source.len) return null;
+                switch (source[i + 1]) {
+                    '\n', '\r', 0x0c => return @intCast(i + 1),
+                    else => i += 1,
+                }
+            } else if (c == '!' or c == '%' or c == '&' or c == '#') {
+                if (c == '#' and i + 1 < source.len and source[i + 1] == '{') return null;
+            } else if (c < '*' or c == 0x7f) return null;
         }
         return null;
     }

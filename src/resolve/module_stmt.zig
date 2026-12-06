@@ -486,7 +486,7 @@ fn emitImportAtRuleCssOnly(
         const trimmed = css_utils.trimUnquotedUrlContents(contents);
         const is_string = trimmed.len > 0 and (trimmed[0] == '"' or trimmed[0] == '\'');
         const adjusted = if (is_string)
-            try ctx.a.print("url({s})", .{trimmed})
+            try ctx.a.print("url({s})", .{stringWithoutTrailingComments(trimmed)})
         else
             try css_utils.unquotedUrlText(ctx.a, contents);
         if (url_emit_storage) |owned| ctx.a.free(owned);
@@ -718,4 +718,25 @@ fn appendModuleDep(ctx: anytype, module_id: u32, span: Span, rerun_each_call: bo
         .origin_id = ctx.currentOrigin(),
     });
     return idx;
+}
+
+/// `text`, which starts with a quoted string, without the whitespace and
+/// comments that follow the string; `text` itself when anything else does.
+fn stringWithoutTrailingComments(text: []const u8) []const u8 {
+    const quote = text[0];
+    var end: usize = 1;
+    while (end < text.len and text[end] != quote) : (end += 1) {
+        if (text[end] == '\\') end += 1;
+    }
+    if (end >= text.len) return text;
+    end += 1;
+    var i = end;
+    while (i < text.len) {
+        if (std.ascii.isWhitespace(text[i])) {
+            i += 1;
+        } else if (std.mem.startsWith(u8, text[i..], "/*")) {
+            i = (std.mem.indexOfPos(u8, text, i + 2, "*/") orelse return text) + 2;
+        } else return text;
+    }
+    return text[0..end];
 }

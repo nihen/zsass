@@ -960,7 +960,13 @@ fn supportsNameEnd(s: []const u8) usize {
     var i: usize = 0;
     while (i < s.len) {
         if (s[i] == '\\' and i + 1 < s.len) {
-            i += 2;
+            i += 1;
+            if (isHexDigit(s[i])) {
+                // Up to six digits, and one whitespace that ends them.
+                var digits: usize = 0;
+                while (i < s.len and digits < 6 and isHexDigit(s[i])) : (digits += 1) i += 1;
+                if (i < s.len and isWhitespace(s[i])) i += 1;
+            } else i += 1;
         } else if (isIdentChar(s[i]) or s[i] == '-' or s[i] >= 0x80) {
             i += 1;
         } else break;
