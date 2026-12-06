@@ -62,7 +62,17 @@ pub fn canonicalizeKeywords(allocator: std.mem.Allocator, text: []const u8) Erro
             continue;
         }
         if (std.ascii.isWhitespace(c)) continue;
+        // A comment stands between two tokens as whitespace does.
+        if (c == '/' and i + 1 < text.len and text[i + 1] == '*') {
+            const close = std.mem.indexOfPos(u8, text, i + 2, "*/") orelse break;
+            i = close + 1;
+            continue;
+        }
         const in_condition = if (depth == 0) top_is_condition else (depth <= conditions.len and conditions[depth - 1]);
+        if (c == '/' and i + 1 < text.len and text[i + 1] == '/') {
+            i = std.mem.indexOfScalarPos(u8, text, i + 2, '\n') orelse break;
+            continue;
+        }
         switch (c) {
             '"', '\'' => {
                 in_string = c;
@@ -79,7 +89,8 @@ pub fn canonicalizeKeywords(allocator: std.mem.Allocator, text: []const u8) Erro
                 prev = .other;
             },
             '(' => {
-                const is_function = i > 0 and isNameByte(text[i - 1]);
+                // A keyword written against its group is no function name.
+                const is_function = prev != .keyword and i > 0 and isNameByte(text[i - 1]);
                 if (depth < conditions.len) conditions[depth] = in_condition and !is_function;
                 depth += 1;
                 prev = if (in_condition and !is_function) .open else .other;
@@ -104,11 +115,17 @@ pub fn canonicalizeKeywords(allocator: std.mem.Allocator, text: []const u8) Erro
                 const word = text[i..end];
                 const before = prev;
                 prev = .other;
+                // An unquoted URL is raw text that may hold `//`.
+                if (unquotedUrlEnd(text, i, end)) |close| {
+                    i = close;
+                    continue;
+                }
                 defer i = end - 1;
                 if (!in_condition) continue;
                 const next: u8 = if (end < text.len) text[end] else 0;
                 const interpolation_next = next == '#' and end + 1 < text.len and text[end + 1] == '{';
-                if (next != '(' and !interpolation_next and !std.ascii.isWhitespace(next)) continue;
+                const comment_next = next == '/' and end + 1 < text.len and (text[end + 1] == '*' or text[end + 1] == '/');
+                if (next != '(' and !interpolation_next and !comment_next and !std.ascii.isWhitespace(next)) continue;
                 const keyword: []const u8 = if (std.ascii.eqlIgnoreCase(word, "not"))
                     "not"
                 else if (std.ascii.eqlIgnoreCase(word, "and"))
@@ -121,10 +138,10 @@ pub fn canonicalizeKeywords(allocator: std.mem.Allocator, text: []const u8) Erro
                 if (is_not) {
                     if (before != .start and before != .open and before != .keyword) continue;
                 } else if (before != .close and
-                    !(before == .interpolation and std.ascii.isWhitespace(text[i - 1]))) continue;
+                    !(before == .interpolation and separatedBefore(text, i))) continue;
                 prev = .keyword;
                 const space_before = !is_not and i > 0 and !std.ascii.isWhitespace(text[i - 1]);
-                const space_after = next == '(' or interpolation_next;
+                const space_after = next == '(' or interpolation_next or comment_next;
                 if (!space_before and !space_after and std.mem.eql(u8, word, keyword)) continue;
                 changed = true;
                 out.appendSlice(allocator, text[copied..i]) catch return error.OutOfMemory;
@@ -138,6 +155,37 @@ pub fn canonicalizeKeywords(allocator: std.mem.Allocator, text: []const u8) Erro
     if (!changed) return text;
     out.appendSlice(allocator, text[copied..]) catch return error.OutOfMemory;
     return out.toOwnedSlice(allocator) catch return error.OutOfMemory;
+}
+
+/// The index of the `)` that closes the unquoted `url(` whose name is
+/// `text[start..name_end]`, or null when that is no unquoted URL.
+fn unquotedUrlEnd(text: []const u8, start: usize, name_end: usize) ?usize {
+    if (!std.ascii.eqlIgnoreCase(text[start..name_end], "url")) return null;
+    if (name_end >= text.len or text[name_end] != '(') return null;
+    var i = name_end + 1;
+    while (i < text.len and std.ascii.isWhitespace(text[i])) i += 1;
+    if (i < text.len and (text[i] == '"' or text[i] == '\'')) return null;
+    var interp_depth: usize = 0;
+    while (i < text.len) : (i += 1) {
+        switch (text[i]) {
+            '\\' => i += 1,
+            '#' => if (i + 1 < text.len and text[i + 1] == '{') {
+                interp_depth += 1;
+                i += 1;
+            },
+            '}' => interp_depth -|= 1,
+            ')' => if (interp_depth == 0) return i,
+            else => {},
+        }
+    }
+    return null;
+}
+
+/// Whether whitespace or a comment ends just before `pos`.
+fn separatedBefore(text: []const u8, pos: usize) bool {
+    if (pos == 0) return false;
+    if (std.ascii.isWhitespace(text[pos - 1])) return true;
+    return pos >= 2 and text[pos - 1] == '/' and text[pos - 2] == '*';
 }
 
 fn isNameByte(c: u8) bool {

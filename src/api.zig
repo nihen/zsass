@@ -2918,6 +2918,14 @@ test "api: @supports keywords are read in any case and need no space by a group"
     try expectCompilesTo("@supports (a: b) aNd #{\"(c: d)\"} {@c}\n", "@supports (a: b) and (c: d) {\n  @c;\n}\n");
     try expectCompilesTo("@supports (a) and#{\"(b)\"} {@c}\n", "@supports (a) and (b) {\n  @c;\n}\n");
     try expectCompilesTo("@supports NOT #{\"(a: b)\"} {@c}\n", "@supports not (a: b) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports NOT(NOT(a: b)) {@c}\n", "@supports not (not (a: b)) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: b)AND((c: d)OR(e: f)) {@c}\n", "@supports (a: b) and ((c: d) or (e: f)) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: b) /* c */ AND (c: d) {@c}\n", "@supports (a: b) and (c: d) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: b)/*x*/AND/*y*/(c: d) {@c}\n", "@supports (a: b) and (c: d) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports NOT/**/(a: b) {@c}\n", "@supports not (a: b) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports #{\"(a)\"}/**/AND(b) {@c}\n", "@supports (a) and (b) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports NOT//c\n(a: b) {@c}\n", "@supports not (a: b) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: b // (\n)AND(c: d) {@c}\n", "@supports (a: b) and (c: d) {\n  @c;\n}\n");
     // A word that is no keyword of the condition is left as written.
     try expectCompilesTo("@supports (AND: c) {@c}\n", "@supports (AND: c) {\n  @c;\n}\n");
     try expectCompilesTo("@supports fn((a) AND (b)) {@c}\n", "@supports fn((a) AND (b)) {\n  @c;\n}\n");
@@ -2948,6 +2956,8 @@ test "api: an interpolated at-rule name is evaluated with a prelude after it" {
     try expectCompilesTo("@#{2} c {d: e}\n", "@2 c {\n  d: e;\n}\n");
     try expectCompilesTo("$x: 1; a {@b#{$x} c#{$x} {d: e}}\n", "@b1 c1 {\n  a {\n    d: e;\n  }\n}\n");
     try expectCompilesTo("@a#{progid:foo(a)} b {c: d}\n", "@aprogid:foo(a) b {\n  c: d;\n}\n");
+    // Where no at-rule is allowed, the name is not evaluated.
+    try expectCompileErrorMessage("a {b: {@a#{$x};}}\n", "/tmp/in.scss", "This at-rule is not allowed here.");
     // An undefined variable in the name is an error, not text.
     for ([_][]const u8{ "@a#{$x} b {c: d}\n", "@a#{$x};\n" }) |source| {
         if (compileSourceToCss(std.testing.allocator, source, "/tmp/in.scss", &.{}, .{})) |css| {
@@ -2974,6 +2984,24 @@ test "api: a selector's interpolation is an expression" {
     try expectCompileErrorMessage("a#{}{a: b}\n", "/tmp/in.scss", "Expected expression.");
     try expectCompileErrorMessage("[a=\"#{1 +}\"]{a: b}\n", "/tmp/in.scss", "Expected expression.");
     try expectCompilesTo("$x: 1; a#{\"x#{$x + 1}\"} > .c-#{$x * 2} {a: b}\n", "ax2 > .c-2 {\n  a: b;\n}\n");
+    // A comment in the interpolation may hold a brace.
+    try expectCompilesTo("a#{1 /* } */ + 1} {b: c}\n", "a2 {\n  b: c;\n}\n");
+    try expectCompilesTo("a#{1 // }\n + 1} {b: c}\n", "a2 {\n  b: c;\n}\n");
+    // A comment in the selector holds no interpolation, and a string no comment.
+    try expectCompilesTo("a, // #{)}\nb {c: d}\n", "a,\nb {\n  c: d;\n}\n");
+    try expectCompileErrorMessage("[a=\"/*\"] #{)} {c: d}\n", "/tmp/in.scss", "Expected expression.");
+    // Nested URLs that do not close are each scanned once, not once per level.
+    var unclosed: std.ArrayListUnmanaged(u8) = .empty;
+    defer unclosed.deinit(std.testing.allocator);
+    try unclosed.appendSlice(std.testing.allocator, "a#{");
+    for (0..60) |_| try unclosed.appendSlice(std.testing.allocator, "url(#{");
+    try unclosed.appendSlice(std.testing.allocator, "x // ");
+    for (0..60) |_| try unclosed.appendSlice(std.testing.allocator, "})");
+    try unclosed.appendSlice(std.testing.allocator, "} {b: c}\n");
+    if (compileSourceToCss(std.testing.allocator, unclosed.items, "/tmp/in.scss", &.{}, .{})) |css| {
+        std.testing.allocator.free(css);
+        return error.TestUnexpectedResult;
+    } else |_| {}
 }
 
 test "api: inconsistent indentation in the indented syntax" {

@@ -69,6 +69,17 @@ pub fn resolveAtRuleStmt(ctx: anytype, n: AstNode, span: Span, comptime deps: an
     var dynamic_at_rule_name_expr: ?ExprIndex = null;
     const in_plain_css_module = isPlainCssStylesheetPath(ctx.module_path);
     if (in_plain_css_module and has_interpolated_name) return plainCssInterpolation();
+    // Where no at-rule is allowed, that is reported before the name is
+    // evaluated. A name that starts with interpolation is reported as no identifier.
+    const name_starts_interpolated = has_interpolated_name and std.mem.startsWith(u8, std.mem.trimStart(u8, interpolated_at_rule_name, "@"), "#{");
+    if (!name_starts_interpolated and (ctx.callable_decl_context == .function or ctx.property_namespace_depth > 0)) {
+        error_format.setContextMessage("This at-rule is not allowed here.");
+        return error.SassError;
+    }
+    if (ctx.callable_decl_context == .function or ctx.property_namespace_depth > 0) {
+        error_format.setContextMessage("Expected identifier.");
+        return error.SassError;
+    }
     if (has_interpolated_name and std.mem.indexOf(u8, interpolated_at_rule_name, "#{") != null) {
         deps.validateAtRuleNameInterpolation(interpolated_at_rule_name) catch return error.SassError;
         const name_expr = try deps.resolveInterpolatedTextExpr(ctx, interpolated_at_rule_name, span, false);
@@ -83,16 +94,6 @@ pub fn resolveAtRuleStmt(ctx: anytype, n: AstNode, span: Span, comptime deps: an
     const is_keyframes_at_rule = isKeyframesAtRuleRawName(raw_name);
     const is_media_at_rule = cssIdentEquals(raw_name, "media") and !has_interpolated_name;
     const is_supports_at_rule = cssIdentEquals(raw_name, "supports") and !has_interpolated_name;
-    // A name that starts with interpolation is reported as no identifier.
-    const name_starts_interpolated = has_interpolated_name and std.mem.startsWith(u8, std.mem.trimStart(u8, interpolated_at_rule_name, "@"), "#{");
-    if (!name_starts_interpolated and (ctx.callable_decl_context == .function or ctx.property_namespace_depth > 0)) {
-        error_format.setContextMessage("This at-rule is not allowed here.");
-        return error.SassError;
-    }
-    if (ctx.callable_decl_context == .function or ctx.property_namespace_depth > 0) {
-        error_format.setContextMessage("Expected identifier.");
-        return error.SassError;
-    }
     const allow_unknown_var_in_prelude = is_supports_at_rule or has_interpolated_name;
     var allow_unknown_var_in_body = false;
     var media_flags: u8 = 0;

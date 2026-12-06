@@ -7818,16 +7818,25 @@ pub const Parser = struct {
     /// expression before any error in the rule's block.
     fn checkSelectorInterpolations(self: *Parser, ast: *Ast, start: u32, end: u32) ParseError!void {
         const text = self.source[start..end];
+        var in_string: u8 = 0;
         var i: usize = 0;
         while (i + 1 < text.len) : (i += 1) {
-            switch (text[i]) {
+            const c = text[i];
+            if (in_string != 0 and c != '\\' and c != '#') {
+                if (c == in_string) in_string = 0;
+                continue;
+            }
+            switch (c) {
                 '\\' => i += 1,
+                '"', '\'' => in_string = c,
                 '/' => if (text[i + 1] == '*') {
                     const close = std.mem.indexOfPos(u8, text, i + 2, "*/") orelse return;
                     i = close + 1;
+                } else if (text[i + 1] == '/') {
+                    i = std.mem.indexOfScalarPos(u8, text, i + 2, '\n') orelse return;
                 },
                 '#' => if (text[i + 1] == '{') {
-                    const close = interpolationEnd(text, i + 2) orelse return;
+                    const close = interpolationEnd(text, i + 2, 0) orelse return;
                     try self.checkInterpolationExpression(ast, start + @as(u32, @intCast(i + 2)), start + @as(u32, @intCast(close)));
                     i = close;
                 },
@@ -7838,7 +7847,8 @@ pub const Parser = struct {
 
     /// The index of the `}` that closes the interpolation whose expression
     /// starts at `from`, past the strings and interpolations in it.
-    fn interpolationEnd(text: []const u8, from: usize) ?usize {
+    fn interpolationEnd(text: []const u8, from: usize, nesting: usize) ?usize {
+        if (nesting >= resource_budget.default_max_syntax_depth) return null;
         var depth: usize = 1;
         var in_string: u8 = 0;
         var i = from;
@@ -7852,13 +7862,22 @@ pub const Parser = struct {
                 if (c == in_string) {
                     in_string = 0;
                 } else if (c == '#' and i + 1 < text.len and text[i + 1] == '{') {
-                    const close = interpolationEnd(text, i + 2) orelse return null;
+                    const close = interpolationEnd(text, i + 2, nesting + 1) orelse return null;
                     i = close;
                 }
                 continue;
             }
             switch (c) {
                 '"', '\'' => in_string = c,
+                '/' => if (i + 1 < text.len and text[i + 1] == '*') {
+                    const close = std.mem.indexOfPos(u8, text, i + 2, "*/") orelse return null;
+                    i = close + 1;
+                } else if (i + 1 < text.len and text[i + 1] == '/') {
+                    i = std.mem.indexOfScalarPos(u8, text, i + 2, '\n') orelse return null;
+                },
+                'u', 'U' => if (unquotedUrlEnd(text, i, nesting) catch return null) |close| {
+                    i = close;
+                },
                 '{' => depth += 1,
                 '}' => {
                     depth -= 1;
@@ -7868,6 +7887,33 @@ pub const Parser = struct {
             }
         }
         return null;
+    }
+
+    /// The index of the `)` that closes the unquoted `url(` starting at
+    /// `from`, whose contents are raw text that may hold `//` and `}`; null
+    /// when no unquoted `url(` starts there. A URL that does not close is an
+    /// error, so that the caller does not scan its contents a second time.
+    fn unquotedUrlEnd(text: []const u8, from: usize, nesting: usize) error{Unclosed}!?usize {
+        if (from > 0 and isSelectorNameByte(text[from - 1])) return null;
+        if (from + 4 > text.len or !std.ascii.eqlIgnoreCase(text[from .. from + 4], "url(")) return null;
+        var i = from + 4;
+        while (i < text.len and std.ascii.isWhitespace(text[i])) i += 1;
+        if (i < text.len and (text[i] == '"' or text[i] == '\'')) return null;
+        while (i < text.len) : (i += 1) {
+            switch (text[i]) {
+                '\\' => i += 1,
+                ')' => return i,
+                '#' => if (i + 1 < text.len and text[i + 1] == '{') {
+                    i = interpolationEnd(text, i + 2, nesting + 1) orelse return error.Unclosed;
+                },
+                else => {},
+            }
+        }
+        return error.Unclosed;
+    }
+
+    fn isSelectorNameByte(c: u8) bool {
+        return std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c >= 0x80;
     }
 
     fn checkInterpolationExpression(self: *Parser, ast: *Ast, start: u32, end: u32) ParseError!void {
