@@ -2944,6 +2944,20 @@ test "api: @supports keywords are read in any case and need no space by a group"
     try expectCompileErrorMessage("@supports (a) ANDY (b) {@c}\n", "/tmp/in.scss", "Expected \"and\".");
 }
 
+test "api: an unquoted URL in a condition is raw text" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@supports (a: url(//x)) {@c}\n", "@supports (a: url(//x)) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: url(http://x/y)) AND (b: c) {@c}\n", "@supports (a: url(http://x/y)) and (b: c) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: url(//x#{1 + 1})) {@c}\n", "@supports (a: url(//x2)) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: URL( //x )) {@c}\n", "@supports (a: url(//x)) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: Url(x) FOO) {@c}\n", "@supports (a: url(x) FOO) {\n  @c;\n}\n");
+    try expectCompilesTo("@supports (a: URL(a b)) {@c}\n", "@supports (a: URL(a b)) {\n  @c;\n}\n");
+    try expectCompilesTo("@media (a: url(//x)) and (b: url(http://y)) {@c}\n", "@media (a: url(//x)) and (b: url(http://y)) {\n  @c;\n}\n");
+    try expectCompilesTo("@media (a: url(http:y)) {@c}\n", "@media (a: url(http:y)) {\n  @c;\n}\n");
+    // A comment after the URL is still a comment.
+    try expectCompilesTo("@supports (a: url(//x)) // c\n{@c}\n", "@supports (a: url(//x)) {\n  @c;\n}\n");
+}
+
 test "api: @import supports() keywords are read in any case" {
     // Verified with the official CLI.
     try expectCompilesTo("@import \"a.css\" supports(NOT (a: b));\n", "@import \"a.css\" supports(not (a: b));\n");

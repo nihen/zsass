@@ -128,6 +128,18 @@ pub fn canonicalizeKeywords(allocator: std.mem.Allocator, text: []const u8) Erro
                     !std.ascii.eqlIgnoreCase(word, "not")) conditions[depth - 1] = false;
                 // An unquoted URL is raw text that may hold `//`.
                 if (unquotedUrlEnd(text, i, end)) |close| {
+                    // The URL is written with a lower-case name and no
+                    // space inside its parentheses.
+                    const inner = std.mem.trim(u8, text[end + 1 .. close], " \t\r\n\x0c");
+                    const plain = std.mem.indexOfAny(u8, inner, " \t\r\n\x0c") == null;
+                    if (plain and (!std.mem.eql(u8, word, "url") or inner.len != close - end - 1)) {
+                        changed = true;
+                        out.appendSlice(allocator, text[copied..i]) catch return error.OutOfMemory;
+                        out.appendSlice(allocator, "url(") catch return error.OutOfMemory;
+                        out.appendSlice(allocator, inner) catch return error.OutOfMemory;
+                        out.append(allocator, ')') catch return error.OutOfMemory;
+                        copied = close + 1;
+                    }
                     i = close;
                     prev = .close;
                     continue;
@@ -184,7 +196,7 @@ fn unquotedUrlEnd(text: []const u8, start: usize, name_end: usize) ?usize {
             },
             ')' => return i,
             // These are in no unquoted URL: the name is a plain function's.
-            '(', '"', '\'' => return null,
+            '(', '"', '\'', '$' => return null,
             else => {},
         }
     }

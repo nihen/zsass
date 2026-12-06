@@ -1808,6 +1808,35 @@ pub fn endsWithHexEscape(text: []const u8) bool {
 /// Whether the last character of `text` is whitespace that belongs to an
 /// escape: the character a backslash escapes, or the one that ends a hex
 /// escape. Such whitespace is part of a name, not a separator.
+/// The index of the `)` that closes an unquoted `url(` whose `(` is at
+/// `open`, or null when the parenthesis opens no unquoted URL. The contents
+/// of an unquoted URL are raw text: a `//` in them starts no comment.
+pub fn unquotedUrlClose(text: []const u8, open: usize) ?usize {
+    if (open < 3 or open >= text.len or text[open] != '(') return null;
+    if (!std.ascii.eqlIgnoreCase(text[open - 3 .. open], "url")) return null;
+    if (open > 3) {
+        const before = text[open - 4];
+        if (std.ascii.isAlphanumeric(before) or before == '_' or before == '-' or before == '\\' or before >= 0x80) return null;
+    }
+    var i = open + 1;
+    while (i < text.len and std.ascii.isWhitespace(text[i])) i += 1;
+    var interpolations: usize = 0;
+    while (i < text.len) : (i += 1) {
+        switch (text[i]) {
+            '\\' => i += 1,
+            '#' => if (i + 1 < text.len and text[i + 1] == '{') {
+                interpolations += 1;
+                i += 1;
+            },
+            '}' => interpolations -|= 1,
+            ')' => if (interpolations == 0) return i,
+            '(', '"', '\'', '$' => if (interpolations == 0) return null,
+            else => {},
+        }
+    }
+    return null;
+}
+
 pub fn endsWithEscapeWhitespace(text: []const u8) bool {
     if (text.len < 2) return false;
     const last = text[text.len - 1];

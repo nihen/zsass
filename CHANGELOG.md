@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- An unquoted `url()` in an `@supports` or `@media` condition is raw
+  text: `@supports (a: url(//x))` failed to compile and `@media (a:
+  url(//x))` lost the rest of its line, because the `//` was read as a
+  comment, and `@media (a: url(http://y))` gained a space after the
+  colon. In an `@supports` condition the URL is written with a lower-case
+  name and no space inside its parentheses, as the official CLI writes it.
 - `not`, `and`, and `or` in an `@supports` condition, and in the
   `supports()` of an `@import`, are keywords in any case and need no
   space beside a group: `@supports NOT (a: b)`, `(a: b)AND(c: d)`, and

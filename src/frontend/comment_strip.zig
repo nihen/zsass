@@ -1,5 +1,6 @@
 const std = @import("std");
 const string_scan = @import("string_scan.zig");
+const css_utils = @import("../runtime/css_utils.zig");
 
 fn isWs(ch: u8) bool {
     return ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r';
@@ -19,6 +20,11 @@ pub fn stripSupportsComments(allocator: std.mem.Allocator, text: []const u8) ![]
     while (i < text.len) {
         if (try string_scan.consumeStringQuoting(allocator, &buf, text, &i, &in_string)) continue;
         const c = text[i];
+        if (css_utils.unquotedUrlClose(text, i)) |close| {
+            try buf.appendSlice(allocator, text[i .. close + 1]);
+            i = close + 1;
+            continue;
+        }
         if (c == '(') {
             if (ctx_depth < ctx_stack.len) {
                 ctx_stack[ctx_depth] = cur_ctx;
@@ -308,6 +314,11 @@ pub fn stripPreludeComments(allocator: std.mem.Allocator, text: []const u8) ![]c
     while (i < text.len) {
         if (try string_scan.consumeStringQuoting(allocator, &buf, text, &i, &in_string)) continue;
         const c = text[i];
+        if (css_utils.unquotedUrlClose(text, i)) |close| {
+            try buf.appendSlice(allocator, text[i .. close + 1]);
+            i = close + 1;
+            continue;
+        }
         if (c == '(') {
             paren_depth += 1;
             try buf.append(allocator, c);
