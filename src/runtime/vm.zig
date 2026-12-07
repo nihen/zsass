@@ -2787,7 +2787,10 @@ pub const VM = struct {
     fn checkStrictCalculationSum(self: *VM, chunk: *const Chunk, a: Value, b: Value) VMError!void {
         if (self.pc == 0 or self.pc > chunk.code.len) return;
         const inst = chunk.code[self.pc - 1];
-        const fallback: u32 = (inst.arg_b >> 4) & 7;
+        // Only a plain sum carries these bits; a fused one's arg_b is a
+        // constant index (fusion skips sums that have them).
+        const plain = inst.opcode() == .add or inst.opcode() == .sub;
+        const fallback: u32 = if (plain) (inst.arg_b >> 4) & 7 else 0;
         if (fallback != 0) try self.warnFallbackCalculationSum(fallback, a, b);
         if ((inst.flags & opcode_mod.instruction_flag_strict_calculation_sum) == 0) return;
         try self.checkStrictSumValues(a, b);

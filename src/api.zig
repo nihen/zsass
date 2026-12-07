@@ -5528,3 +5528,32 @@ test "api: if() in another case is the CSS if(), whose conditions are checked" {
     try expectCompileErrorMessage("a {b: if(foo: 1)}\n", "/tmp/in.scss", "expected \"(\".");
     try expectCompileErrorMessage("a {b: If(1 2)}\n", "/tmp/in.scss", "Expected identifier.");
 }
+
+test "api: @-moz-document reads escapes and comments in its functions" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@-moz-document u\\72l(x) { a { x: y } }\n", "@-moz-document url(x) {\n  a {\n    x: y;\n  }\n}\n");
+    try expectCompilesTo("@-moz-document url-prefix(#{1 /* } */}) { a { x: y } }\n", "@-moz-document url-prefix(1) {\n  a {\n    x: y;\n  }\n}\n");
+    try expectCompileErrorMessage("@-moz-document \\", "/tmp/in.scss", "Invalid function name.");
+    try expectCompileErrorMessage("@-moz-document \\\n", "/tmp/in.scss", "Expected escape sequence.");
+}
+
+test "api: a sum of a variable and a constant warns of no calculation" {
+    // Verified with the official CLI: a fused sum's constant index is no flag.
+    var src: std.ArrayListUnmanaged(u8) = .empty;
+    defer src.deinit(std.testing.allocator);
+    try src.appendSlice(std.testing.allocator, "a {");
+    for (0..16) |i| try src.print(std.testing.allocator, "p{d}: {d};", .{ i, i });
+    try src.appendSlice(std.testing.allocator, "$x: 1px; y: $x + 1}\n");
+    const Counter = struct {
+        fn sink(diag: *const Diagnostic, ctx: ?*anyopaque) void {
+            const warnings: *usize = @ptrCast(@alignCast(ctx.?));
+            if (diag.level != .err) warnings.* += 1;
+        }
+    };
+    var warnings: usize = 0;
+    const alloc = std.testing.allocator;
+    const out = try compileSourceToCss(alloc, src.items, "/tmp/in.scss", &.{}, .{ .diagnostic_sink = Counter.sink, .diagnostic_ctx = &warnings });
+    defer alloc.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "y: 2px;") != null);
+    try std.testing.expectEqual(@as(usize, 0), warnings);
+}

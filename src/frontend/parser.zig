@@ -183,6 +183,7 @@ pub const Parser = struct {
     collapse_text_range_whitespace: bool = false,
     /// Whitespace and comments a prelude's text leaves out.
     text_range_drops: []const moz_document.Range = &.{},
+    text_range_renames: []const moz_document.Rename = &.{},
     /// The text range is an `@supports` condition, where a URL is written
     /// in one way only in the arguments of a function.
     text_range_is_supports: bool = false,
@@ -4242,7 +4243,12 @@ pub const Parser = struct {
             // `@-moz-document` is written as it is, but for what its scan drops.
             self.collapse_text_range_whitespace = !is_media_at_rule and moz_document_scan == null;
             self.text_range_is_supports = is_supports_at_rule;
-            if (moz_document_scan) |*md| self.text_range_drops = md.drops[0..md.drop_count];
+            const saved_renames = self.text_range_renames;
+            if (moz_document_scan) |*md| {
+                self.text_range_drops = md.drops[0..md.drop_count];
+                self.text_range_renames = md.renames[0..md.rename_count];
+            }
+            defer self.text_range_renames = saved_renames;
             defer {
                 self.collapse_text_range_whitespace = saved_collapse;
                 self.text_range_is_supports = saved_is_supports;
@@ -4572,6 +4578,10 @@ pub const Parser = struct {
                 continue;
             }
             if (self.text_range_drops.len != 0 and dropsCover(self.text_range_drops, tok.span.start, tok.span.end)) continue;
+            if (renameAt(self.text_range_renames, tok.span.start, tok.span.end)) |rename| {
+                if (rename.start == tok.span.start) try self.appendLiteralSliceWithLowercasePrefix(&lit_buf, rename.name, &lowercase_prefix_remaining);
+                continue;
+            }
             if (self.collapse_text_range_whitespace and tok.tag == .lparen and i > start_idx and
                 self.tokens[i - 1].span.end == tok.span.start and
                 std.mem.eql(u8, self.tokens[i - 1].slice(self.source), "url") and
@@ -4743,6 +4753,13 @@ pub const Parser = struct {
             .span_start = span_start,
             .span_end = span_end,
         });
+    }
+
+    fn renameAt(renames: []const moz_document.Rename, start: u32, end: u32) ?moz_document.Rename {
+        for (renames) |r| {
+            if (r.start <= start and end <= r.end) return r;
+        }
+        return null;
     }
 
     fn dropsCover(drops: []const moz_document.Range, start: u32, end: u32) bool {

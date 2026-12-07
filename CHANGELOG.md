@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- `@-moz-document` reads escapes in its function names (`u\72l(x)` is
+  `url(x)`) and comments in its interpolations, and a backslash at its end
+  is an error rather than a crash.
 - `if()` named in any other case than `if` is the CSS `if()`, and a CSS
   `if()` condition that is none is an error, as Sass reports it.
 - Taking a division as written out of a bracketed or comma list warns, and

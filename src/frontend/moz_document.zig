@@ -20,6 +20,9 @@ pub const Scan = struct {
     /// parentheses around an unquoted URL, and before each comma and the block.
     drops: [max_drops]Range = undefined,
     drop_count: usize = 0,
+    /// Function names written with escapes, written as they read.
+    renames: [max_drops]Rename = undefined,
+    rename_count: usize = 0,
 
     fn drop(self: *Scan, start: u32, end: u32) void {
         if (start >= end or self.drop_count == max_drops) return;
@@ -29,6 +32,9 @@ pub const Scan = struct {
 };
 
 pub const Range = struct { start: u32, end: u32 };
+pub const Rename = struct { start: u32, end: u32, name: []const u8 };
+
+const known_names = [_][]const u8{ "url", "url-prefix", "domain", "regexp" };
 const max_drops = 64;
 
 fn isNameChar(c: u8) bool {
@@ -58,6 +64,42 @@ fn skipBlanks(src: []const u8, start: u32) u32 {
     return i;
 }
 
+/// The end of the escape that starts at `start` (`\\`): up to six hex
+/// digits and one whitespace after them, or one character.
+fn escapeEnd(src: []const u8, start: u32) u32 {
+    var i = start + 1;
+    if (i >= src.len) return i;
+    if (!std.ascii.isHex(src[i])) return i + 1;
+    const hex_start = i;
+    while (i < src.len and i - hex_start < 6 and std.ascii.isHex(src[i])) i += 1;
+    if (i < src.len and (src[i] == ' ' or src[i] == '\t' or src[i] == '\n')) i += 1;
+    return i;
+}
+
+/// A name with its escapes read, in `buf`; empty when it does not fit.
+fn unescapeName(name: []const u8, buf: []u8) []const u8 {
+    var len: usize = 0;
+    var i: u32 = 0;
+    while (i < name.len) {
+        var c: u21 = name[i];
+        var next = i + 1;
+        if (name[i] == '\\') {
+            next = escapeEnd(name, i);
+            if (i + 1 >= name.len) return "";
+            if (std.ascii.isHex(name[i + 1])) {
+                var j = i + 1;
+                c = 0;
+                while (j < next and std.ascii.isHex(name[j])) : (j += 1) c = c *% 16 + @as(u21, std.fmt.charToDigit(name[j], 16) catch 0);
+            } else c = name[i + 1];
+        }
+        if (c > 0x7f or len >= buf.len) return "";
+        buf[len] = @intCast(c);
+        len += 1;
+        i = next;
+    }
+    return buf[0..len];
+}
+
 /// The end of the interpolation that starts at `start` (`#{`), or null.
 fn interpolationEnd(src: []const u8, start: u32) ?u32 {
     var depth: usize = 0;
@@ -73,6 +115,10 @@ fn interpolationEnd(src: []const u8, start: u32) ?u32 {
         }
         switch (c) {
             '"', '\'' => quote = c,
+            '/' => if (i + 1 < src.len and src[i + 1] == '*') {
+                const close = std.mem.indexOfPos(u8, src, i + 2, "*/") orelse return null;
+                i = @intCast(close + 1);
+            },
             '{' => depth += 1,
             '}' => {
                 depth -= 1;
@@ -138,8 +184,12 @@ pub fn scan(src: []const u8, start: u32) Scan {
                 i = interpolationEnd(src, i) orelse break;
                 interpolated = true;
             } else if (isNameChar(src[i]) or src[i] == '\\') {
-                if (src[i] == '\\') i += 1;
-                i += 1;
+                if (src[i] == '\\' and i + 1 < src.len and (src[i + 1] == '\n' or src[i + 1] == '\r' or src[i + 1] == '\x0c')) {
+                    result.failure = .{ .message = "Expected escape sequence.", .start = i + 1, .end = i + 1 };
+                    result.end = i;
+                    return result;
+                }
+                i = if (src[i] == '\\') escapeEnd(src, i) else i + 1;
                 plain = true;
             } else break;
         }
@@ -151,9 +201,17 @@ pub fn scan(src: []const u8, start: u32) Scan {
         if (interpolated and !plain) {
             result.only_empty_prefix = false;
         } else {
-            const name = src[name_start..i];
-            const known = !interpolated and (std.mem.eql(u8, name, "url") or std.mem.eql(u8, name, "url-prefix") or
-                std.mem.eql(u8, name, "domain") or std.mem.eql(u8, name, "regexp"));
+            var name_buf: [16]u8 = undefined;
+            const name = unescapeName(src[name_start..i], &name_buf);
+            var known_name: ?[]const u8 = null;
+            if (!interpolated) for (known_names) |k| {
+                if (std.mem.eql(u8, name, k)) known_name = k;
+            };
+            const known = known_name != null;
+            if (known_name) |k| if (!std.mem.eql(u8, src[name_start..i], k) and result.rename_count < max_drops) {
+                result.renames[result.rename_count] = .{ .start = name_start, .end = i, .name = k };
+                result.rename_count += 1;
+            };
             if (!known) {
                 result.failure = .{ .message = "Invalid function name.", .start = name_start, .end = if (interpolated) name_start + 1 else i };
                 result.end = i;
