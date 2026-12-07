@@ -547,6 +547,9 @@ pub const VM = struct {
     /// The file a style rule whose selector is pushed before its block is
     /// opened is written in, by selector, for a source map.
     rule_files_by_selector: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// What the two maps above held for a selector before a rule with the
+    /// same text was entered: given back when that rule's scope ends.
+    shadowed_rule_maps: std.ArrayListUnmanaged(ShadowedRuleMap) = .empty,
     /// Where the text of the selector joined last starts, for a source map.
     selector_text_start: ?u32 = null,
     /// Where each variable's value comes from, by module and slot.
@@ -1013,6 +1016,7 @@ pub const VM = struct {
         self.frame_origin_gens.deinit(self.allocator);
         self.rule_spans_by_selector.deinit(self.allocator);
         self.rule_files_by_selector.deinit(self.allocator);
+        self.shadowed_rule_maps.deinit(self.allocator);
         self.arglist_keyword_lists.deinit(self.allocator);
         self.arglist_keywords_read.deinit(self.allocator);
         self.slash_list_preserve.deinit(self.allocator);
@@ -3559,6 +3563,32 @@ pub const VM = struct {
         self.setFrameOrigin(to, @intCast(to_slot), o);
     }
 
+    /// Keeps what the source-map maps hold for `id` before a rule at
+    /// selector depth `depth` replaces it.
+    fn shadowRuleMaps(self: *VM, id: u32, depth: usize) VMError!void {
+        try self.shadowed_rule_maps.append(self.allocator, .{
+            .id = id,
+            .depth = depth,
+            .span = self.rule_spans_by_selector.get(id),
+            .file = self.rule_files_by_selector.get(id),
+        });
+    }
+
+    /// The rule whose scope ends now gives back what it replaced.
+    fn restoreShadowedRuleMaps(self: *VM) void {
+        const depth = self.selector_stack.items.len;
+        if (depth == 0 or self.shadowed_rule_maps.items.len == 0) return;
+        const top = self.shadowed_rule_maps.items[self.shadowed_rule_maps.items.len - 1];
+        if (top.depth != depth or top.id != @backingInt(self.selector_stack.items[depth - 1])) return;
+        _ = self.shadowed_rule_maps.pop();
+        if (top.span) |span| {
+            self.rule_spans_by_selector.put(self.allocator, top.id, span) catch {};
+        } else _ = self.rule_spans_by_selector.remove(top.id);
+        if (top.file) |file| {
+            self.rule_files_by_selector.put(self.allocator, top.id, file) catch {};
+        } else _ = self.rule_files_by_selector.remove(top.id);
+    }
+
     fn setVarOrigin(self: *VM, module: u32, slot_raw: u32, origin: ?ValueOrigin) void {
         if (resolver_mod.decodeCrossAssignSlot(slot_raw) == null) {
             if (self.callableFrameLocals(slot_raw)) |locals| {
@@ -4881,6 +4911,7 @@ pub const VM = struct {
             },
             .emit_rule_end_pop => {
                 try self.closeRuleBlock();
+                self.restoreShadowedRuleMaps();
                 self.recent_popped_selector = self.selector_stack.pop();
                 self.recent_popped_selector_owner = self.selector_owner_stack.pop() orelse self.currentEmitModuleTag();
                 self.suppressParentReopenMergeAfterSameSelectorChild();
@@ -4888,6 +4919,7 @@ pub const VM = struct {
             },
             .pop_rule_scope => {
                 try self.closeOpenMaybeCurrentRuleBeforeBoundary();
+                self.restoreShadowedRuleMaps();
                 self.recent_popped_selector = self.selector_stack.pop();
                 self.recent_popped_selector_owner = self.selector_owner_stack.pop() orelse self.currentEmitModuleTag();
                 self.suppressParentReopenMergeAfterSameSelectorChild();
@@ -6128,6 +6160,7 @@ pub const VM = struct {
             if (self.selector_text_start) |start| span.start = start;
             self.selector_text_start = null;
             if (self.track_value_origins) {
+                try self.shadowRuleMaps(@backingInt(out_id), self.selector_stack.items.len);
                 try self.rule_spans_by_selector.put(self.allocator, @backingInt(out_id), span);
                 try self.rule_files_by_selector.put(self.allocator, @backingInt(out_id), self.currentMapFile());
             }
@@ -6145,6 +6178,7 @@ pub const VM = struct {
             self.open_block_depth += 1;
         } else {
             if (self.track_value_origins) {
+                try self.shadowRuleMaps(@backingInt(out_id), self.selector_stack.items.len + 1);
                 try self.rule_files_by_selector.put(self.allocator, @backingInt(out_id), self.currentMapFile());
                 var span = self.current_source_span;
                 if (self.selector_text_start) |start| span.start = start;
@@ -7663,7 +7697,8 @@ pub const VM = struct {
     /// that text, beside the interpolation it is in.
     fn noteInterpolatedSelectorError(self: *VM, v: Value) void {
         const msg = error_format.currentContextMessage() orelse return;
-        if (!std.mem.eql(u8, msg, "expected selector.")) return;
+        const unterminated = std.mem.eql(u8, msg, "expected more input.");
+        if (!unterminated and !std.mem.eql(u8, msg, "expected selector.")) return;
         if (!v.isString()) return;
         const out = self.intern_pool.get(v.stringIntern());
         const fid: usize = self.diagnosticModuleIndex();
@@ -7679,6 +7714,12 @@ pub const VM = struct {
             while (src_start < span.end and std.ascii.isWhitespace(source[src_start])) src_start += 1;
         }
         const brace = selector_helpers_mod.selectorBlockStart(source, src_start, span.end) orelse return;
+        // A comment left open runs to where the block starts.
+        if (unterminated) {
+            self.failure_span = .{ .start = @intCast(brace), .end = @intCast(brace), .file_id = span.file_id };
+            error_format.recordErrorSpan(@intCast(brace), @intCast(brace), span.file_id);
+            return;
+        }
         const written = source[src_start..brace];
         const trailing = written.len - std.mem.trimEnd(u8, written, " \t\r\n").len;
         var text_buf: [512]u8 = undefined;
@@ -13747,6 +13788,10 @@ fn selectorHasBlockDelimiter(selector: []const u8) bool {
 }
 
 fn validateDynamicSelectorForScope(selector: []const u8, has_parent_context: bool) VMError!void {
+    if (selector_helpers_mod.hasUnterminatedComment(selector)) {
+        error_format.setContextMessage("expected more input.");
+        return error.SassError;
+    }
     if (!has_parent_context and selectorHasAmpersandWithSuffixLegacy(selector)) {
         return error.SassError;
     }
@@ -25018,3 +25063,5 @@ pub fn sourceMapLocationsAlloc(allocator: std.mem.Allocator, program: *const Pro
 }
 
 const FrameSlotKey = struct { locals: usize, gen: u32, slot: u32 };
+
+const ShadowedRuleMap = struct { id: u32, depth: usize, span: ?Span, file: ?u32 };

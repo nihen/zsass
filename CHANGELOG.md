@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- `meta.type-of()` calls an unquoted string that only reads like a
+  calculation a string; `meta.calc-args()` gives nested calculations as
+  calculations; argument errors show written divisions as written; an
+  unknown keyword name too long for the message still fails the call; and
+  an interpolated selector reads comments, reporting one left open.
 - A statement in a block that is neither a declaration nor a style rule
   reports the error Sass does: a declaration with no space after its
   colon (`a:b)`), or with no colon at all, reports why it is not a

@@ -5607,6 +5607,30 @@ test "an @at-root query left open reports what Sass expected" {
     try expectCompileErrorMessage("@media a {b {@at-root (with: {x {y: z}}}}\n", "/tmp/in.scss", "Expected expression.");
 }
 
+test "built-in results and calculation arguments keep their types" {
+    try expectCompilesTo(
+        "@use \"sass:string\"; @use \"sass:meta\"; $v: string.unquote(\"calc(1px + 1%)\"); a {b: string.length($v); c: meta.type-of($v)}\n",
+        "a {\n  b: 14;\n  c: string;\n}\n",
+    );
+    try expectCompilesTo(
+        "@use \"sass:meta\"; $a: meta.calc-args(min(1px, max(2px, 3%))); a {b: meta.calc-name(nth($a, 2))}\n",
+        "a {\n  b: \"max\";\n}\n",
+    );
+}
+
+test "an argument error shows a written division as written" {
+    try expectCompileErrorMessage("@use \"sass:string\"; a {b: string.length([1/2])}\n", "/tmp/in.scss", "$string: [1/2] is not a string.");
+}
+
+test "a long unknown keyword name still fails the call" {
+    try expectCompileErrorMessage("@use \"sass:selector\"; a {b: selector.nest(\"a\", $xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: \"b\")}\n", "/tmp/in.scss", "No parameter named $xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.");
+}
+
+test "an interpolated selector reads comments" {
+    try expectCompilesTo("#{\"a/*;*/\"} {b: c}\n", "a {\n  b: c;\n}\n");
+    try expectCompileErrorMessage("#{\"a/*\"} {b: c}\n", "/tmp/in.scss", "expected more input.");
+}
+
 fn expectSourceMapMappings(source: []const u8, style: OutputStyle, want: []const u8) !void {
     const alloc = std.testing.allocator;
     var out = try compileSourceToCssWithSourceMap(alloc, source, "t.scss", &.{}, null, .{ .output_style = style });

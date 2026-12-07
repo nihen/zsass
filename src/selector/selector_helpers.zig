@@ -1213,6 +1213,29 @@ pub fn interpolationWriting(written: []const u8, text: []const u8, offset: usize
     return null;
 }
 
+/// A `/*` comment, outside strings, that does not end.
+pub fn hasUnterminatedComment(selector: []const u8) bool {
+    var i: usize = 0;
+    while (i < selector.len) : (i += 1) {
+        const c = selector[i];
+        switch (c) {
+            '"', '\'' => {
+                i += 1;
+                while (i < selector.len and selector[i] != c) : (i += 1) {
+                    if (selector[i] == '\\') i += 1;
+                }
+            },
+            '\\' => i += 1,
+            '/' => if (i + 1 < selector.len and selector[i + 1] == '*') {
+                const close = std.mem.indexOfPos(u8, selector, i + 2, "*/") orelse return true;
+                i = close + 1;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
 /// Where a selector stops being one: a parenthesis that is no pseudo
 /// selector's, or a brace or semicolon. Null when there is none.
 pub fn selectorErrorOffset(selector: []const u8) ?usize {
@@ -1228,6 +1251,11 @@ pub fn selectorErrorOffset(selector: []const u8) ?usize {
                 }
             },
             '\\' => i += 1,
+            // A comment's text is no part of the selector.
+            '/' => if (i + 1 < selector.len and selector[i + 1] == '*') {
+                const close = std.mem.indexOfPos(u8, selector, i + 2, "*/") orelse return null;
+                i = close + 1;
+            },
             '[' => bracket_depth += 1,
             ']' => bracket_depth -|= 1,
             '{', '}', ';' => return i,

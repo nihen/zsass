@@ -363,7 +363,7 @@ fn fullSignatureMismatch(pool: anytype, row: *const signatures.Row, args_len: us
         if (i >= arg_names.len or arg_names[i] == .none) positional += 1 else named += 1;
     }
     const o: Overload = .{ .params = row.required, .required = row.required.len };
-    var buf: [256]u8 = undefined;
+    var buf: [512]u8 = undefined;
     const msg = bindError(pool, o, positional, named, arg_names, &buf) orelse return false;
     error_format.setContextMessage(msg);
     return true;
@@ -588,14 +588,19 @@ fn bindError(pool: anytype, o: Overload, positional: usize, named: usize, arg_na
         }
     }
     if (n_unknown == 0) return null;
-    if (n_unknown == 1) return std.fmt.bufPrint(buf, "No parameter named ${s}.", .{unknown[0]}) catch null;
+    // A message too long for `buf` is cut short, never dropped: the call
+    // still fails.
     var w: std.Io.Writer = .fixed(buf);
-    w.writeAll("No parameters named ") catch return null;
-    for (unknown[0..n_unknown], 0..) |u, i| {
-        if (i > 0) w.writeAll(if (i == n_unknown - 1) " or " else ", ") catch return null;
-        w.print("${s}", .{u}) catch return null;
+    if (n_unknown == 1) {
+        w.print("No parameter named ${s}.", .{unknown[0]}) catch {};
+        return w.buffered();
     }
-    w.writeAll(".") catch return null;
+    w.writeAll("No parameters named ") catch return w.buffered();
+    for (unknown[0..n_unknown], 0..) |u, i| {
+        if (i > 0) w.writeAll(if (i == n_unknown - 1) " or " else ", ") catch return w.buffered();
+        w.print("${s}", .{u}) catch return w.buffered();
+    }
+    w.writeAll(".") catch return w.buffered();
     return w.buffered();
 }
 
@@ -727,14 +732,19 @@ fn unknownKeywordsIn(pool: anytype, text: []const u8, arg_names: []const InternI
         }
     }
     if (n_unknown == 0) return null;
-    if (n_unknown == 1) return std.fmt.bufPrint(buf, "No parameter named ${s}.", .{unknown[0]}) catch null;
+    // A message too long for `buf` is cut short, never dropped: the call
+    // still fails.
     var w: std.Io.Writer = .fixed(buf);
-    w.writeAll("No parameters named ") catch return null;
-    for (unknown[0..n_unknown], 0..) |u, i| {
-        if (i > 0) w.writeAll(if (i == n_unknown - 1) " or " else ", ") catch return null;
-        w.print("${s}", .{u}) catch return null;
+    if (n_unknown == 1) {
+        w.print("No parameter named ${s}.", .{unknown[0]}) catch {};
+        return w.buffered();
     }
-    w.writeAll(".") catch return null;
+    w.writeAll("No parameters named ") catch return w.buffered();
+    for (unknown[0..n_unknown], 0..) |u, i| {
+        if (i > 0) w.writeAll(if (i == n_unknown - 1) " or " else ", ") catch return w.buffered();
+        w.print("${s}", .{u}) catch return w.buffered();
+    }
+    w.writeAll(".") catch return w.buffered();
     return w.buffered();
 }
 

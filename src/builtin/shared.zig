@@ -295,6 +295,7 @@ pub fn valueToInspectionString(ctx: *BuiltinContext, v: Value) BuiltinError![]co
         .list_meta_pool = ctx.list_meta_pool,
         .color_pool = ctx.color_pool,
         .callable_payload_pool = ctx.callable_payload_pool,
+        .slash_list_preserve = ctx.slash_list_preserve,
     };
     const text = value_inspect.formatValueForArgMismatch(&inspect_ctx, v) catch return error.OutOfMemory;
     // The marks a calculation's text is carried with are no part of it.

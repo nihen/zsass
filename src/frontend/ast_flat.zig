@@ -333,6 +333,8 @@ pub const Ast = struct {
         self.nodes.deinit(self.arena);
         self.extra.deinit(self.arena);
         self.const_pool.deinit(self.arena);
+        self.moz_document_rules.deinit(self.arena);
+        self.misplaced_rest_args.deinit(self.arena);
     }
 
     // -- node pool ------------------------------------------------------------

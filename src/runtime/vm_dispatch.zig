@@ -208,7 +208,7 @@ pub fn dispatchBuiltinArgs(self: anytype, builtin_id: u32, args: []const Value, 
     };
     // Arguments named for no parameter are reported once the function
     // has run.
-    var unknown_buf: [256]u8 = undefined;
+    var unknown_buf: [512]u8 = undefined;
     if (builtin_mod.unknownKeywordMessage(self.intern_pool, builtin_id, arg_names, &unknown_buf)) |msg| {
         error_format.setContextMessage(msg);
         noteBuiltinDeclaration(self, builtin_id, args.len, arg_names);

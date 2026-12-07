@@ -476,6 +476,8 @@ fn calcArgToValue(ctx: *BuiltinContext, raw: []const u8, simplify_number: bool) 
         if (try parseSimpleNumber(ctx, trimmed)) |num_v| return num_v;
     }
     const id = try internString(ctx, trimmed);
+    // An argument that is itself a calculation stays one.
+    if (parseCalculationCall(trimmed, true) != null) return Value.string(id, false).withCalculation();
     return Value.string(id, false);
 }
 
@@ -499,8 +501,10 @@ fn calcTypeTagForString(ctx: *BuiltinContext, v: Value) BuiltinError!?[]const u8
 
     const raw = shared.stripCalcArgMarker(ctx.intern_pool.get(v.stringIntern()));
     if (color_mod.lookupNamedColor(raw) != null) return "color";
+    // An unquoted string that only reads like a calculation is a string.
+    if (!v.stringIsCalculation()) return null;
 
-    const calc = parseCalculationCall(raw, v.stringIsCalculation()) orelse return null;
+    const calc = parseCalculationCall(raw, true) orelse return null;
     if (shared.identifierEq(calc.name, "calc")) {
         var args: std.ArrayListUnmanaged([]const u8) = .empty;
         defer args.deinit(ctx.allocator);

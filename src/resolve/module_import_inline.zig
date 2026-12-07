@@ -168,7 +168,6 @@ pub fn resolveImportedFile(ctx: anytype, url_text: []const u8, span: Span, url_s
         error_format.stderr_capture = outer_capture;
         error_format.stderrPrint("{s}", .{deferred_warnings.written()});
     };
-    try deps.warnOnParse(ctx);
     defer {
         ctx.ast = saved_ast;
         ctx.module_path = saved_path;
@@ -181,6 +180,9 @@ pub fn resolveImportedFile(ctx: anytype, url_text: []const u8, span: Span, url_s
             std.log.warn("restoreStringMap (use_map) failed during defer: {s}", .{@errorName(err)});
         };
     }
+    // After the restore is registered: a fatal warning leaves the parent's
+    // context as it was.
+    try deps.warnOnParse(ctx);
 
     const parent_import_origin = if (ctx.origin_stack.items.len > 0)
         ctx.origin_stack.items[ctx.origin_stack.items.len - 1]

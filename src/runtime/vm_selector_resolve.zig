@@ -1,6 +1,7 @@
 const std = @import("std");
 const error_format = @import("error_format.zig");
 const selector_mod = @import("../selector/selector.zig");
+const selector_helpers_mod = @import("../selector/selector_helpers.zig");
 const value_mod = @import("value.zig");
 const intern_pool_mod = @import("intern_pool.zig");
 
@@ -164,6 +165,10 @@ pub fn internDynamicSelectorValueWithMode(self: anytype, v: Value, mode: anytype
     const raw = self.intern_pool.get(raw_id);
     if (std.mem.trim(u8, raw, " \t\r\n").len == 0) {
         error_format.setContextMessage("expected selector.");
+        return error.SassError;
+    }
+    if (selector_helpers_mod.hasUnterminatedComment(raw)) {
+        error_format.setContextMessage("expected more input.");
         return error.SassError;
     }
     switch (mode) {

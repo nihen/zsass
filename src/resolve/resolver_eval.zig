@@ -130,7 +130,7 @@ pub fn eval(env: anytype, prog: anytype, expr_idx: anytype) Error!Value {
         .interp => try evalInterp(env, prog, ex.payload),
         .list => try evalList(env, prog, ex.payload),
         .if_builtin => try evalIfBuiltin(env, prog, ex.payload),
-        .builtin_call => markCalculationCall(env, try evalBuiltinCall(env, prog, ex.payload)),
+        .builtin_call => try evalBuiltinCall(env, prog, ex.payload),
         .call => markCalculationCall(env, try evalCssCall(env, prog, ex.payload)),
         .sass_error => blk: {
             // Only an evaluation that is the value's own reports why.
