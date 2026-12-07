@@ -2795,6 +2795,15 @@ pub const VM = struct {
     }
 
     fn calcParenValue(self: *VM, value: Value) VMError!Value {
+        // A space-separated list in parentheses keeps them.
+        if (value.kind() == .list and !value.listBracketed(self.list_meta_pool.items) and
+            self.list_pool.items[value.listHandle()].len > 1 and self.calcSpaceListNeedsPassthrough(value))
+        {
+            const id = try valueToInternIdDecl(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, value, false);
+            const kept = try std.fmt.allocPrint(self.allocator, "({s})", .{self.intern_pool.get(id)});
+            defer self.allocator.free(kept);
+            return Value.string(try internGeneratedString(self.intern_pool, kept), false).withPreserveLiteralText();
+        }
         if (value.kind() != .string or value.stringQuoted(value_mod.empty_string_flags_pool)) return value;
         const raw = self.intern_pool.get(value.stringIntern());
         // What one interpolation gave is text, whatever it reads as.
@@ -8821,6 +8830,9 @@ pub const VM = struct {
                 // An identifier or a call of a function that is no
                 // calculation is text the browser reads: calc(a b).
                 if (calcTextIsOpaqueIdentifier(t)) saw_special_text = true;
+                // So is text in parentheses that reads as no number.
+                if (t[0] == '(' and item.stringPreserveLiteralText(self.string_flags_pool.items) and
+                    std.mem.indexOfAny(u8, t, "+*/") == null) saw_special_text = true;
                 const head = t[0];
                 const tail = t[t.len - 1];
                 if (head == '+' or head == '-' or head == '*' or head == '/' or
@@ -9063,6 +9075,14 @@ pub const VM = struct {
             // a custom CSS calculation into a Sass error.
             if (calcTextContainsUnknownFunctionLike(trimmed)) {
                 return try self.preserveUnparsedCalcText(trimmed);
+            }
+            // A space-separated list in parentheses is written as it is.
+            if (source_arg.kind() == .string and source_arg.stringPreserveLiteralText(self.string_flags_pool.items) and
+                hasOuterWrappingParensVm(trimmed) and std.mem.indexOfScalar(u8, trimmed, ' ') != null)
+            {
+                const kept = try self.allocator.print("calc({s})", .{trimmed});
+                defer self.allocator.free(kept);
+                return Value.string(try self.intern_pool.intern(kept), false);
             }
             // Two values with no operator between them.
             if (parse_err == error.TrailingTokens and !source_interp_marked) error_format.setContextMessage("Missing math operator.");

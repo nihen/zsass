@@ -5280,6 +5280,44 @@ test "api: an @media in another at-rule in an @media takes the outer query too" 
     try expectCompilesTo("@media screen {a {@foo {@media (min-width: 1px) {b: c}}}}\n", "@media screen {\n  @foo {\n    @media screen and (min-width: 1px) {\n      a {\n        b: c;\n      }\n    }\n  }\n}\n");
 }
 
+test "api: a calculation keeps parentheses around text and writes one an operation holds in a math function in parentheses" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("$l: a b; a {b: calc(($l))}\n", "/tmp/in.scss", "Value (a b) can't be used in a calculation.");
+    try expectCompilesTo("a {b: calc(1 + (foo(x) bar))}\n", "a {\n  b: calc(1 + (foo(x) bar));\n}\n");
+    try expectCompileErrorMessage("a {b: calc((1px + 2px) 3px)}\n", "/tmp/in.scss", "Missing math operator.");
+    try expectCompilesTo("a {b: calc(1px + (var(--a) var(--b)))}\n", "a {\n  b: calc(1px + (var(--a) var(--b)));\n}\n");
+    try expectCompileErrorMessage("a {b: calc((1px 2px))}\n", "/tmp/in.scss", "Missing math operator.");
+    try expectCompileErrorMessage("a {b: calc((1px) (2px))}\n", "/tmp/in.scss", "Missing math operator.");
+    try expectCompileErrorMessage("a {b: calc((1px 2px) + 1)}\n", "/tmp/in.scss", "Missing math operator.");
+    try expectCompilesTo("a {b: calc((1px foo))}\n", "a {\n  b: calc((1px foo));\n}\n");
+    try expectCompilesTo("a {b: calc(1px (foo bar))}\n", "a {\n  b: calc(1px (foo bar));\n}\n");
+    try expectCompilesTo("a {b: calc(calc(2px + 1%) * 2)}\n", "a {\n  b: calc((2px + 1%) * 2);\n}\n");
+    try expectCompilesTo("a {b: calc((foo))}\n", "a {\n  b: calc((foo));\n}\n");
+    try expectCompilesTo("a {b: calc((foo 1px))}\n", "a {\n  b: calc((foo 1px));\n}\n");
+    try expectCompilesTo("a {b: calc((foo) 3px)}\n", "a {\n  b: calc((foo) 3px);\n}\n");
+    try expectCompilesTo("a {b: calc(((foo bar)))}\n", "a {\n  b: calc(((foo bar)));\n}\n");
+    try expectCompilesTo("a {b: calc((foo bar))}\n", "a {\n  b: calc((foo bar));\n}\n");
+    try expectCompilesTo("a {b: calc((foo-bar))}\n", "a {\n  b: calc((foo-bar));\n}\n");
+    try expectCompileErrorMessage("a {b: calc((foo, bar))}\n", "/tmp/in.scss", "This expression can't be used in a calculation.");
+    try expectCompilesTo("a {b: calc((foo) (bar))}\n", "a {\n  b: calc((foo) (bar));\n}\n");
+    try expectCompilesTo("a {b: calc((foo bar) * 2)}\n", "a {\n  b: calc((foo bar) * 2);\n}\n");
+    try expectCompilesTo("a {b: calc((foo(x)))}\n", "a {\n  b: calc((foo(x)));\n}\n");
+    try expectCompilesTo("a {b: calc((foo(x) bar))}\n", "a {\n  b: calc((foo(x) bar));\n}\n");
+    try expectCompilesTo("a {b: calc((var(--x)))}\n", "a {\n  b: calc((var(--x)));\n}\n");
+    try expectCompilesTo("a {b: calc((var(--x) bar))}\n", "a {\n  b: calc((var(--x) bar));\n}\n");
+    try expectCompilesTo("a {b: calc((#{x} y))}\n", "a {\n  b: calc((x y));\n}\n");
+    try expectCompilesTo("a {b: clamp(1px, 2 * calc(2px + 1%), 3px)}\n", "a {\n  b: clamp(1px, 2 * (2px + 1%), 3px);\n}\n");
+    try expectCompilesTo("a {b: clamp(1px, calc(2px + 1%) * 2, 3px)}\n", "a {\n  b: clamp(1px, (2px + 1%) * 2, 3px);\n}\n");
+    try expectCompilesTo("a {b: clamp(1px, calc(2px + 1%), 3px)}\n", "a {\n  b: clamp(1px, 2px + 1%, 3px);\n}\n");
+    try expectCompilesTo("a {b: max(calc(2px + 1%) * 2, 1px)}\n", "a {\n  b: max((2px + 1%) * 2, 1px);\n}\n");
+    try expectCompilesTo("a {b: min(1px, calc(2px + 1%) * 2)}\n", "a {\n  b: min(1px, (2px + 1%) * 2);\n}\n");
+    try expectCompilesTo("a {b: min(1px, #{\"calc(1px)\"} * 2)}\n", "a {\n  b: min(1px, calc(1px) * 2);\n}\n");
+    try expectCompilesTo("@use \"sass:string\"; a {b: min(1px, string.unquote(\"calc(1px + 1%) * 2\"))}\n", "a {\n  b: min(1px, calc(1px + 1%) * 2);\n}\n");
+    try expectCompilesTo("a {b: min(1px, calc(1px + 1%) * 2 + 1px)}\n", "a {\n  b: min(1px, (1px + 1%) * 2 + 1px);\n}\n");
+    try expectCompilesTo("a {b: min(var(--a), calc(1px + 1%))}\n", "a {\n  b: min(var(--a), 1px + 1%);\n}\n");
+    try expectCompilesTo("$c: calc(1px + 1%); a {b: min(1px, $c * 2, $c)}\n", "a {\n  b: min(1px, (1px + 1%) * 2, 1px + 1%);\n}\n");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

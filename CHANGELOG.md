@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- A calculation keeps the parentheses around a space-separated list
+  that is not all numbers (`calc((foo bar))`, `calc(1px (foo bar))`).
+- In `min()`, `max()` and `clamp()`, a calculation that an operation
+  holds is written in parentheses: `min(1px, calc(2px + 1%) * 2)` is
+  `min(1px, (2px + 1%) * 2)`.
 - A declaration needs a style rule around it only where the innermost
   at-rules are `@media` and `@supports`: `@media m {@layer l {x: y}}`
   and `@foo {@media n {x: y}}` compile, and `@supports (a: b) {x: y}`

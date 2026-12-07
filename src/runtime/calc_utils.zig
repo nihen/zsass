@@ -2005,7 +2005,7 @@ pub fn calcKnownIncompatibleTerms(a: std.mem.Allocator, expr: []const u8) error{
     return null;
 }
 
-fn findMatchingParen(text: []const u8, open: usize) ?usize {
+pub fn findMatchingParen(text: []const u8, open: usize) ?usize {
     var depth: u32 = 0;
     var j = open;
     while (j < text.len) : (j += 1) {

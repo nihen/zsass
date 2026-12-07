@@ -1058,8 +1058,18 @@ fn buildCssMathCall(ctx: *BuiltinContext, name: []const u8, args: []const Value)
             try text.appendSlice(ctx.allocator, inner);
             continue;
         }
-        const rendered = try renderCssMathArg(ctx, arg);
-        defer ctx.allocator.free(rendered);
+        const rendered_raw = try renderCssMathArg(ctx, arg);
+        defer ctx.allocator.free(rendered_raw);
+        // A calculation an operation holds is written in parentheses there:
+        // `calc(2px + 1%) * 2` is `(2px + 1%) * 2`.
+        const flattened = if (arg.kind() == .string and !arg.stringQuoted(ctx.string_flags_pool.items) and
+            !arg.stringPreserveLiteralText(ctx.string_flags_pool.items) and
+            !(std.mem.startsWith(u8, rendered_raw, "calc(") and calc_utils.findMatchingParen(rendered_raw, 4) == rendered_raw.len - 1))
+            try calc_utils.flattenNestedCalc(ctx.allocator, rendered_raw)
+        else
+            rendered_raw;
+        defer if (flattened.ptr != rendered_raw.ptr) ctx.allocator.free(flattened);
+        const rendered = flattened;
         // A string an interpolation made, not a calculation kept as one.
         if (arg.kind() == .string and !arg.stringQuoted(ctx.string_flags_pool.items) and
             arg.stringPreserveLiteralText(ctx.string_flags_pool.items) and
