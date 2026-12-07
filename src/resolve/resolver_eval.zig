@@ -730,6 +730,9 @@ fn divValues(env: anytype, a: Value, b: Value, lhs_written_as_slash: bool) Error
         else => false,
     };
     const lhs_written_slash = lhs_written_as_slash and a.kind() == .list and lhs.kind() == .number and rhs_plain;
+    // A written run that is no number is not put together here: it is
+    // written without spaces around its slashes at run time.
+    if (lhs_written_as_slash and lhs.kind() == .list) return error.NonStaticExpr;
     const sa_raw = try valueToArithmeticOperandText(env, if (lhs_written_slash) a else lhs);
     defer env.allocator().free(sa_raw);
     const sb_raw = try valueToArithmeticOperandText(env, rhs);

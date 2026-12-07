@@ -2093,6 +2093,20 @@ pub fn math_abs(ctx: *BuiltinContext, args: []const Value, arg_names: []const In
 }
 
 /// `math.abs()`: takes a percentage without a warning.
+/// `math.clamp()` takes numbers; only the bare `clamp()` is the CSS
+/// calculation that keeps what the browser works out.
+pub fn math_clamp_module(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
+    if (args.len == 3) {
+        const param_names = [_][]const u8{ "min", "number", "max" };
+        const bound = bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &param_names, 3) catch return error.SassError;
+        for (bound, param_names) |maybe, param| {
+            const v = maybe orelse continue;
+            if (v.kind() != .number) return reportArgumentTypeMismatch(ctx, param, v, "number");
+        }
+    }
+    return math_clamp(ctx, args, arg_names);
+}
+
 pub fn math_abs_module(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
     return mathAbs(ctx, args, arg_names, false);
 }

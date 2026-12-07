@@ -2701,7 +2701,10 @@ pub const VM = struct {
     fn checkStrictCalculationSum(self: *VM, chunk: *const Chunk, a: Value, b: Value) VMError!void {
         if (self.pc == 0 or self.pc > chunk.code.len) return;
         if ((chunk.code[self.pc - 1].flags & opcode_mod.instruction_flag_strict_calculation_sum) == 0) return;
-        try checkCalculationSumOperands(self.intern_pool, &self.number_pool, self.allocator, a, b);
+        // Numbers written with a slash between them are their quotient here.
+        const lhs = if (a.kind() == .list) try coerceCalcStringToNumberish(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, a) else a;
+        const rhs = if (b.kind() == .list) try coerceCalcStringToNumberish(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, b) else b;
+        try checkCalculationSumOperands(self.intern_pool, &self.number_pool, self.allocator, lhs, rhs);
     }
 
     fn pendingCssMathCallPreserveContext(self: *VM, chunk: *const Chunk) bool {
@@ -11015,15 +11018,30 @@ fn divValues(
     // Numbers written with a slash between them (`1/2`) are still that
     // text when what follows is not a number: `1/2/x`.
     const rhs_text_like = switch (rhs.kind()) {
-        .string, .boolean, .nil, .color => true,
+        .string, .boolean, .nil, .color, .list => true,
         else => false,
     };
     const lhs_written_slash = lhs_written_as_slash and a.kind() == .list and lhs.kind() == .number and rhs_text_like and !mark_result;
-    const sa_raw = try valueToArithmeticOperandText(pool, number_pool, alloc, list_pool, color_pool, slash_list_preserve, if (lhs_written_slash) a else lhs);
+    // A written run that is no number (`calc(var(--x))/2`) is written as
+    // it is in a declaration, with nothing around its slashes.
+    const lhs_written_text = lhs_written_as_slash and !mark_result and rhs_text_like and lhs.kind() == .list and
+        lhs.listSlash(value_mod.empty_list_meta_pool) and !lhs.listBracketed(value_mod.empty_list_meta_pool);
+    const sa_raw = if (lhs_written_text or lhs_written_slash) blk: {
+        var joined: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer joined.deinit(alloc);
+        const written = if (lhs_written_slash) a else lhs;
+        for (list_pool.items[written.listHandle()], 0..) |item, i| {
+            if (i != 0) try joined.append(alloc, '/');
+            const text = try valueToArithmeticOperandText(pool, number_pool, alloc, list_pool, color_pool, slash_list_preserve, item);
+            defer alloc.free(text);
+            try joined.appendSlice(alloc, text);
+        }
+        break :blk try joined.toOwnedSlice(alloc);
+    } else try valueToArithmeticOperandText(pool, number_pool, alloc, list_pool, color_pool, slash_list_preserve, lhs);
     defer alloc.free(sa_raw);
     const sb_raw = try valueToArithmeticOperandText(pool, number_pool, alloc, list_pool, color_pool, slash_list_preserve, rhs);
     defer alloc.free(sb_raw);
-    const sa = if (lhs_written_slash) try alloc.dupe(u8, sa_raw) else try simplifySlashOperandText(pool, number_pool, alloc, sa_raw);
+    const sa = if (lhs_written_slash or lhs_written_text) try alloc.dupe(u8, sa_raw) else try simplifySlashOperandText(pool, number_pool, alloc, sa_raw);
     defer alloc.free(sa);
     const sb = try simplifySlashOperandText(pool, number_pool, alloc, sb_raw);
     defer alloc.free(sb);

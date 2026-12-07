@@ -3817,6 +3817,24 @@ test "api: a clamp() kept for its product still checks its numbers" {
     try expectCompileErrorMessage("a {b: clamp(1s, 2px * var(--a), 3px)}\n", "/tmp/in.scss", "1s and 3px are incompatible.");
 }
 
+test "api: a written slash run keeps what is no number and the calculations after it" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {b: calc(1)/2/sqrt(4); c: 1/2/sqrt(4); d: 1/2/clamp(1,2,3); e: 1/2/sin(0); f: 1/2/SQRT(4)}\n", "a {\n  b: 1/2/2;\n  c: 1/2/2;\n  d: 1/2/2;\n  e: 1/2/0;\n  f: 1/2/2;\n}\n");
+    try expectCompilesTo("@function f() {@return 1 2}\na {b: calc(1)/2/f(); c: 1/2/f(); d: 1/2/(a b)}\n", "a {\n  b: 1/2/1 2;\n  c: 1/2/1 2;\n  d: 1/2/a b;\n}\n");
+    try expectCompilesTo("a {grid-area: 1/calc(var(--c) + 1)/var(--r); b: calc(var(--x))/2/foo(); c: calc(100% - 1px)/2/var(--y); d: calc(var(--x))/2/3}\n", "a {\n  grid-area: 1/calc(var(--c) + 1)/var(--r);\n  b: calc(var(--x))/2/foo();\n  c: calc(100% - 1px)/2/var(--y);\n  d: calc(var(--x))/2/3;\n}\n");
+    try expectCompilesTo("a {b: 1/2/calc(2); c: 1/min(1, 2); d: min(1, 2)/2}\n", "a {\n  b: 1/2/2;\n  c: 1;\n  d: 0.5;\n}\n");
+}
+
+test "api: a calculation in a written slash run stays in it for what follows" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {b: 1/2/sqrt(4)/foo(); c: calc(1)/2/sqrt(4)/foo(); d: 1/2/sqrt(4)/var(--x); e: 1/2/sqrt(4)/3/foo()}\n", "a {\n  b: 1/2/2/foo();\n  c: 1/2/2/foo();\n  d: 1/2/2/var(--x);\n  e: 1/2/2/3/foo();\n}\n");
+    try expectCompilesTo("a {grid-area: 1/2/clamp(1, 2, 3)/foo(); b: 1/2/sqrt(var(--x))/foo()}\n", "a {\n  grid-area: 1/2/2/foo();\n  b: 1/2/sqrt(var(--x))/foo();\n}\n");
+    try expectCompilesTo("a {b: calc(1)/sqrt(4); c: sqrt(4)/calc(2); d: calc(1)/clamp(1,2,3); e: clamp(1,2,3)/calc(2); f: calc(1)/sqrt(4)/foo()}\n", "a {\n  b: 1/2;\n  c: 2/2;\n  d: 1/2;\n  e: 2/2;\n  f: 1/2/foo();\n}\n");
+    try expectCompilesTo("a {b: calc(1)/abs(-2); c: calc(1)/min(1, 2); d: (calc(1))/2}\n", "a {\n  b: 0.5;\n  c: 1;\n  d: 0.5;\n}\n");
+    try expectCompilesTo("$x: 1px;\na {b: calc(#{\"1px\"})/2/foo(); c: calc(#{$x})/2/var(--x); d: 1/2/3/foo(); e: 1px/2em/foo()}\n", "a {\n  b: calc(1px)/2/foo();\n  c: calc(1px)/2/var(--x);\n  d: 1/2/3/foo();\n  e: 1px/2em/foo();\n}\n");
+    try expectCompilesTo("@use \"sass:list\";\n$v: list.slash(a, b);\na {b: $v/c}\n", "a {\n  b: a / b/c;\n}\n");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

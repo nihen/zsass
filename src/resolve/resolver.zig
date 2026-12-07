@@ -1651,6 +1651,19 @@ fn shouldPreserveCalcParensNode(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeI
     };
 }
 
+/// A call of a calculation that is no Sass function for plain numbers
+/// (`sqrt()`, `clamp()`, not `min()`): after a written slash run it is
+/// one more part of the run.
+fn nodeIsStrictCalculationCall(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) bool {
+    const n = ast.getNode(node);
+    if (n.tag != .expr_func_call) return false;
+    const off: ExtraIndex = n.payload;
+    const ns_id: InternId = @fromBackingInt(@intCast(ast.getExtraU32(off + 1)));
+    if (ns_id != .none) return false;
+    const raw_name = ctx.pool.get(@fromBackingInt(@intCast(ast.getExtraU32(off))));
+    return isCalculationCallName(ctx, raw_name) and !isSassFallbackCalculationName(raw_name);
+}
+
 fn nodeIsCalcFunctionCall(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) bool {
     const n = ast.getNode(node);
     return switch (n.tag) {
@@ -1945,13 +1958,19 @@ const SlashSim = struct {
 };
 
 /// Whether `node` is literal numbers with a slash between them: `1/2/3`.
-fn nodeIsLiteralNumberSlashRun(ast: *const ast_flat.Ast, node: NodeIndex) bool {
+/// A calc() call counts as a written number: `calc(1)/2`.
+fn nodeIsLiteralNumberSlashRun(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) bool {
     const n = ast.getNode(node);
     if (n.tag != .expr_slash_expr) return false;
     const off: ExtraIndex = n.payload;
     const lhs: NodeIndex = @fromBackingInt(@intCast(ast.getExtraU32(off)));
     const rhs: NodeIndex = @fromBackingInt(@intCast(ast.getExtraU32(off + 1)));
-    return isLiteralNumberNode(ast, rhs) and (isLiteralNumberNode(ast, lhs) or nodeIsLiteralNumberSlashRun(ast, lhs));
+    return nodeIsWrittenSlashOperand(ast, ctx, rhs) and
+        (nodeIsWrittenSlashOperand(ast, ctx, lhs) or nodeIsLiteralNumberSlashRun(ast, ctx, lhs));
+}
+
+fn nodeIsWrittenSlashOperand(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) bool {
+    return isLiteralNumberNode(ast, node) or nodeIsStrictCalculationCall(ast, ctx, node);
 }
 
 fn nodeIsSlashLiteralOperand(ast: *const ast_flat.Ast, node: NodeIndex) bool {
@@ -3664,8 +3683,11 @@ fn resolveExprSlashExpr(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: S
     // Outside a calculation, calc() beside a slash is an operand as a
     // written number is: `calc(1)/2` stays `1/2` until it is used as a number.
     const calc_operands = !ctx.in_calculation_args;
-    const lhs_lit_number = isLiteralNumberNode(ast, lhs) or (calc_operands and lhs_calc_like);
-    const rhs_lit_number = isLiteralNumberNode(ast, rhs) or (calc_operands and rhs_calc_like);
+    // Another calculation beside calc() is an operand as well.
+    const lhs_lit_number = isLiteralNumberNode(ast, lhs) or (calc_operands and
+        (lhs_calc_like or (rhs_calc_like and nodeIsStrictCalculationCall(ast, ctx, lhs))));
+    const rhs_lit_number = isLiteralNumberNode(ast, rhs) or (calc_operands and
+        (rhs_calc_like or (lhs_calc_like and nodeIsStrictCalculationCall(ast, ctx, rhs))));
     if (lhs_lit_number and rhs_lit_number) {
         var elems = [_]ExprIndex{ li, ri };
         return try appendListExprFromElems(ctx, elems[0..], .slash, false, false, true, span);
@@ -3698,10 +3720,25 @@ fn resolveExprSlashExpr(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: S
         return try appendListExprFromElems(ctx, elems.items, .slash, ll.bracketed, false, ll.slash_coercible, span);
     }
 
+    if (calc_operands and isSlashListExpr(ctx.prog, li) and nodeIsStrictCalculationCall(ast, ctx, rhs)) {
+        const lex = ctx.prog.exprs.items[li];
+        const ll = ctx.prog.list_exprs.items[lex.payload];
+        const existing = ctx.prog.list_elems.items[ll.elem_start .. ll.elem_start + ll.elem_count];
+        var elems: std.ArrayListUnmanaged(ExprIndex) = .empty;
+        defer elems.deinit(ctx.a);
+        try elems.ensureTotalCapacity(ctx.a, existing.len + 1);
+        try elems.appendSlice(ctx.a, existing);
+        try elems.append(ctx.a, ri);
+        return try appendListExprFromElems(ctx, elems.items, .slash, ll.bracketed, false, ll.slash_coercible, span);
+    }
+
     // A variable of another module resolves to such a list as well; the
     // numbers have to be written here.
-    const lhs_written_slash = outside_parens and nodeIsLiteralNumberSlashRun(ast, lhs) and isSlashListExpr(ctx.prog, li) and
-        ctx.prog.list_exprs.items[ctx.prog.exprs.items[li].payload].slash_coercible;
+    // A run that is kept as a list without being numbers
+    // (`calc(#{$x})/2`) is written here as well.
+    const lhs_written_slash = outside_parens and isSlashListExpr(ctx.prog, li) and
+        ((nodeIsLiteralNumberSlashRun(ast, ctx, lhs) and ctx.prog.list_exprs.items[ctx.prog.exprs.items[li].payload].slash_coercible) or
+            (ast.getNode(lhs).tag == .expr_slash_expr and !ctx.prog.list_exprs.items[ctx.prog.exprs.items[li].payload].slash_coercible));
     const bidx: u32 = @intCast(ctx.prog.binary_exprs.items.len);
     try ctx.prog.binary_exprs.append(ctx.a, .{ .lhs = li, .rhs = ri, .op = .div, .lhs_written_slash = lhs_written_slash, .in_calculation = ctx.in_calculation_args });
     return try appendExpr(ctx.prog, ctx.a, .{ .kind = .binary, .payload = bidx, .span = span });
@@ -5237,9 +5274,10 @@ fn calcArgBinaryNeedsLiteralPreserve(
     const r_is_percent = std.mem.eql(u8, ru, "%");
     if (l_is_percent != r_is_percent) return true;
 
-    const li = comparableUnitInfo(lu) orelse return true;
-    const ri = comparableUnitInfo(ru) orelse return true;
-    return li.family != ri.family;
+    // Units known not to go together are for the arithmetic to refuse.
+    _ = comparableUnitInfo(lu) orelse return true;
+    _ = comparableUnitInfo(ru) orelse return true;
+    return false;
 }
 
 fn calcArgMathOpText(op: AstBinOp) ?[]const u8 {

@@ -80,6 +80,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   colour is the two with a slash between them (`1/red`).
 - `clamp()` with a product left to the browser is kept instead of failing:
   `clamp(1rem, 2vw * var(--s), 3rem)`. Its numbers are still checked.
+- A sum of units known not to go together is an error in every
+  calculation instead of text: `clamp(1px + 1s, 2px, 3px)` and
+  `min(1px + 1s, 2px)` are "1px and 1s are incompatible."
+- `math.clamp()` takes numbers only: `math.clamp(1px, var(--x), 3px)` is
+  "$number: var(--x) is not a number." where it was written as CSS.
+- A written slash run keeps a calculation after it (`1/2/sqrt(4)` is
+  `1/2/2`) and stays as written before what is no number, a list
+  included; a run that is no number is written without spaces around
+  its slashes (`calc(var(--x))/2/foo()`).
 - An error in a media feature is reported where the source has it.
 - The flag of `@extend` follows its `!` at once and is read in any case;
   another flag is an error (`Expected "optional".`), and so is anything

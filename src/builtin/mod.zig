@@ -633,7 +633,7 @@ fn buildResolveTable() []const ResolveRow {
         .{ .m = "math", .n = "atan2", .id = 20 },
         .{ .m = "math", .n = "hypot", .id = 21 },
         .{ .m = "math", .n = "random", .id = 109 },
-        .{ .m = "math", .n = "clamp", .id = 110 },
+        .{ .m = "math", .n = "clamp", .id = 119 },
         // legacy global aliases (via resolveLegacyGlobal)
         .{ .m = "math", .n = "math-ceil", .id = 111 },
         .{ .m = "math", .n = "math-floor", .id = 112 },
@@ -818,6 +818,7 @@ pub fn dispatch(ctx: *BuiltinContext, id: Id, args: []const Value, arg_names: []
     return switch (id) {
         0 => math.math_abs(ctx, args, arg_names),
         118 => math.math_abs_module(ctx, args, arg_names),
+        119 => math.math_clamp_module(ctx, args, arg_names),
         1 => math.math_floor(ctx, args, arg_names),
         2 => math.math_ceil(ctx, args, arg_names),
         3 => math.math_round(ctx, args, arg_names),
@@ -955,7 +956,8 @@ test "resolveLegacyGlobal: css math names are case-insensitive" {
     try testing.expectEqual(@as(?Id, 5), resolveLegacyGlobal("MaX"));
     try testing.expectEqual(@as(?Id, 116), resolve("math", "min"));
     try testing.expectEqual(@as(?Id, 117), resolve("math", "max"));
-    try testing.expectEqual(resolve("math", "clamp"), resolveLegacyGlobal("ClAmP"));
+    try testing.expectEqual(@as(?Id, 110), resolveLegacyGlobal("ClAmP"));
+    try testing.expectEqual(@as(?Id, 119), resolve("math", "clamp"));
     try testing.expectEqual(resolve("math", "hypot"), resolveLegacyGlobal("hYpOt"));
     // mod/rem/exp/sign exist only as bare CSS L4 globals, not as sass:math members.
     try testing.expectEqual(@as(?Id, null), resolve("math", "mod"));
