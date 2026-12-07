@@ -99,7 +99,7 @@ pub const VarTarget = struct {
     slot: SlotId,
 };
 
-pub const BinOp = enum(u8) { add, sub, mul, div, mod, eq, neq, lt, gt, le, ge, and_op, or_op };
+pub const BinOp = enum(u8) { add, sub, mul, div, mod, eq, neq, lt, gt, le, ge, and_op, or_op, single_eq };
 pub const UnaryOp = enum(u8) {
     neg,
     pos,

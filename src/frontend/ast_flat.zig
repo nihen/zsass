@@ -75,6 +75,8 @@ pub const BinOp = enum(u8) {
     mul,
     div,
     mod,
+    /// `a=b` in the arguments of a call: the text of both with `=` between.
+    single_eq,
 };
 
 /// Unary operator kinds used by expr_unary_op.

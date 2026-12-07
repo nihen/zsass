@@ -89,6 +89,7 @@ pub fn builtinContext(self: anytype) builtin_mod.BuiltinContext {
     return .{
         .call_name = self.current_builtin_call_name,
         .global_call = self.current_builtin_global_call,
+        .sass_function = self.current_builtin_sass_function,
         .allocator = self.allocator,
         .intern_pool = self.intern_pool,
         .list_pool = &self.list_pool,

@@ -50,6 +50,9 @@ pub const BuiltinContext = struct {
     /// Whether it was called by a global name rather than a module's, which
     /// some errors are worded after.
     global_call: bool = false,
+    /// min(), max(), round(), or abs() called as the Sass function its
+    /// arguments make it.
+    sass_function: bool = false,
     allocator: std.mem.Allocator,
     intern_pool: *InternPool,
     list_pool: *std.ArrayListUnmanaged([]Value),

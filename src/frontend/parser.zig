@@ -127,6 +127,9 @@ pub const Parser = struct {
     /// (inside `url(blah.css)` etc.) or rejected as an ill-formed Sass
     /// namespace reference (top-level value position).
     call_arg_depth: u32 = 0,
+    /// Whether a single `=` is an operator here: between the values of a
+    /// function call's argument, outside any parentheses in it.
+    single_equals_operator: bool = false,
 
     /// True when parsing indented-syntax `.sass` input.
     ///
@@ -3558,6 +3561,8 @@ pub const Parser = struct {
                     continue;
                 }
                 if (tok.tag == .eof) return error.SyntaxError;
+                // A single `=` is an operator in a function's arguments only.
+                if (depth == 1 and tok.tag == .equal) return self.failExpecting("expected \"=\".");
                 if (depth == 1 and tok.tag == .comma) {
                     if (expect_value) return self.failExpecting("expected \")\".");
                     expect_value = true;
@@ -3780,6 +3785,8 @@ pub const Parser = struct {
                     continue;
                 }
                 if (tok.tag == .eof) return error.SyntaxError;
+                // A single `=` is an operator in a function's arguments only.
+                if (depth == 1 and tok.tag == .equal) return self.failExpecting("expected \"=\".");
                 if (depth == 1 and tok.tag == .comma) {
                     if (expect_value) return self.failExpecting("expected \")\".");
                     expect_value = true;
@@ -5473,7 +5480,7 @@ pub const Parser = struct {
 
         if (!self.isAtEnd() and self.current().tag == .lparen) {
             var rp_end: u32 = 0;
-            try self.parseCallArgsListRaw(ast, &arg_nodes, &arg_names, &rp_end, false, false);
+            try self.parseCallArgsListRaw(ast, &arg_nodes, &arg_names, &rp_end, false, false, false);
             end_pos = rp_end;
             self.skipWhitespaceAndComments();
         }
@@ -7165,6 +7172,14 @@ pub const Parser = struct {
             // recognition.  See `operators/minus.hrx::syntax/comment/*`.
             self.skipWhitespaceAndComments();
             if (self.isAtEnd()) break;
+            // A single `=` binds its two values last of all.
+            if (self.current().tag == .equal and self.single_equals_operator and min_bp == 0) {
+                self.advance();
+                try self.enterSyntax();
+                const right = try self.parseBinaryExpr(ast, 1);
+                left = try emitBinaryOp(ast, .single_eq, left, right);
+                continue;
+            }
             if (isExpressionTerminator(self.current().tag)) break;
 
             const cur = self.current();
@@ -8354,6 +8369,9 @@ pub const Parser = struct {
         std.debug.assert(open_tok.tag == .lparen);
         self.advance(); // skip (
         self.skipWhitespaceAndComments();
+        const saved_single_equals = self.single_equals_operator;
+        self.single_equals_operator = false;
+        defer self.single_equals_operator = saved_single_equals;
 
         // Empty parens: `()`  ->  empty comma_list.
         if (!self.isAtEnd() and self.current().tag == .rparen) {
@@ -8420,6 +8438,7 @@ pub const Parser = struct {
         }
 
         // Otherwise: single expression wrapped in `expr_paren`.
+        if (!self.isAtEnd() and self.current().tag == .equal) return self.failExpecting("expected \"=\".");
         if (self.isAtEnd() or self.current().tag != .rparen) {
             return self.failExpecting("expected \")\".");
         }
@@ -8510,6 +8529,9 @@ pub const Parser = struct {
         std.debug.assert(open_tok.tag == .lbracket);
         self.advance(); // skip [
         self.skipWhitespaceAndComments();
+        const saved_single_equals = self.single_equals_operator;
+        self.single_equals_operator = false;
+        defer self.single_equals_operator = saved_single_equals;
 
         var items: std.ArrayListUnmanaged(NodeIndex) = .empty;
         defer items.deinit(self.allocator);
@@ -8544,6 +8566,7 @@ pub const Parser = struct {
         }
 
         if (self.isAtEnd() or self.current().tag != .rbracket) {
+            if (!self.isAtEnd() and self.current().tag == .equal) return self.failExpecting("expected \"=\".");
             return self.failExpecting("expected \"]\".");
         }
         const close_end = self.current().span.end;
@@ -9457,6 +9480,7 @@ pub const Parser = struct {
         rparen_end_out: *u32,
         treat_var_call: bool,
         allow_plain_equals_named_args: bool,
+        allow_single_equals: bool,
     ) ParseError!void {
         std.debug.assert(self.pos < self.tokens.len);
         std.debug.assert(self.tokens[self.pos].tag == .lparen);
@@ -9469,6 +9493,9 @@ pub const Parser = struct {
         // would be a malformed Sass namespace reference).
         self.call_arg_depth += 1;
         defer self.call_arg_depth -= 1;
+        const saved_single_equals = self.single_equals_operator;
+        self.single_equals_operator = allow_single_equals;
+        defer self.single_equals_operator = saved_single_equals;
 
         var var_custom_first_positional = false;
 
@@ -9505,41 +9532,13 @@ pub const Parser = struct {
                 self.advance();
                 self.skipWhitespaceAndComments();
                 if (!self.isAtEnd() and self.current().tag == .equal) {
-                    const eq_tok = self.current();
                     self.advance(); // skip =
                     self.skipWhitespaceAndComments();
                     if (self.isAtEnd() or self.current().tag == .comma or self.current().tag == .rparen) {
                         return self.failExpecting("Expected expression.");
                     }
 
-                    if (self.in_declaration_value_context) {
-                        // CSS declaration value call-args: treat `name=expr`
-                        // as a single positional value (`name=<evaluated expr>`),
-                        // not as a Sass keyword argument.
-                        const rhs_node = try self.parseSpaceListOrSingle(ast);
-                        var prefix_buf: [256]u8 = undefined;
-                        const prefix_id = blk: {
-                            if (key_text.len + 1 <= prefix_buf.len) {
-                                @memcpy(prefix_buf[0..key_text.len], key_text);
-                                prefix_buf[key_text.len] = '=';
-                                break :blk try self.intern_pool.intern(prefix_buf[0 .. key_text.len + 1]);
-                            }
-                            const prefix = try self.allocator.alloc(u8, key_text.len + 1);
-                            defer self.allocator.free(prefix);
-                            @memcpy(prefix[0..key_text.len], key_text);
-                            prefix[key_text.len] = '=';
-                            break :blk try self.intern_pool.intern(prefix);
-                        };
-                        const prefix_node = try ast.addNode(.{
-                            .tag = .expr_unquoted_ident,
-                            .flags = 0,
-                            .payload = @backingInt(prefix_id),
-                            .span_start = key_tok.span.start,
-                            .span_end = eq_tok.span.end,
-                        });
-                        value_node = try emitBinaryOp(ast, .add, prefix_node, rhs_node);
-                        parsed_value_node = true;
-                    } else if (allow_plain_equals_named_args) {
+                    if (allow_plain_equals_named_args and !self.in_declaration_value_context) {
                         // Sass-script context legacy compatibility (namespaced
                         // color.alpha()/opacity()) keeps plain `=` as named arg.
                         kw_name = try self.intern_pool.intern(key_text);
@@ -9729,6 +9728,7 @@ pub const Parser = struct {
             &rparen_end,
             is_var_call,
             allow_plain_equals_named_args,
+            true,
         ) catch |err| switch (err) {
             error.SyntaxError, error.HardSyntaxError => {
                 self.pos = saved_pos_before_args;

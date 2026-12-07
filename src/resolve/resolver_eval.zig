@@ -301,6 +301,8 @@ fn evalBinary(env: anytype, prog: anytype, payload: u32, expr_idx: anytype) Erro
             };
         },
         .and_op, .or_op => rhs,
+        // Written by the VM, which knows how CSS writes each value.
+        .single_eq => error.NonStaticExpr,
     };
 }
 

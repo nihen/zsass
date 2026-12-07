@@ -126,6 +126,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   text for the string functions, for a quoted string it is interpolated
   into, and for `@debug`, `@warn` and `@error`:
   `string.length(#{calc(1px + 1%)})` is 14.
+- A single `=` between two values in a function call's arguments is an
+  operator that binds last of all and writes both values with `=`
+  between them: `foo($x=3+1)`, `foo(a=b=c)`, `foo(a b=c)`, and
+  `f(a=b)` for a function of one's own were syntax errors or lost the
+  left value's evaluation. It is no operation a calculation takes
+  (`calc(a=b)` is an error, `min(a=b)` is the Sass function's
+  `a=b is not a number.`), and outside a function's own arguments (in
+  parentheses, brackets, or the arguments of `@include`) it is the
+  `expected "=".` error.
+- A rest argument of a plain CSS function is one value, written as it
+  is: `foo($a...)` for `$a: 1px 2px` is `foo(1px 2px)`, not
+  `foo(1px, 2px)`. Only a list with commas is an argument for each
+  element. An empty list or a map is no CSS value there, and a second
+  rest argument is the keyword-argument error.
+- `MIN()`, `Max()`, `ROUND()` and `ABS()` whose arguments are no
+  calculation are plain CSS functions: the Sass functions are named in
+  lower case only. `MIN(5 % 2, 1)` is `MIN(1, 1)`.
+- The Sass `min()`, `max()` and `round()` (those of `sass:math`, and the
+  global ones whose arguments are no calculation) refuse text that
+  reads as a number: `math.min(1, string.unquote("2"))` is
+  `2 is not a number.`
 - A sum in parentheses that a calculation keeps is not added up again
   with what is beside it: `calc(1px + (2px + 1%))` is
   `calc(1px + 2px + 1%)`.

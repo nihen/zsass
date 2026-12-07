@@ -55,6 +55,8 @@ pub const Opcode = enum(u8) {
     ge,
     and_op,
     or_op,
+    /// `a=b` in a call's arguments: the text of both with `=` between.
+    single_eq,
 
     //-- control flow --------------------------------
     // JMP* is word1 = i32 relative offset (signed, word index, not instruction number)

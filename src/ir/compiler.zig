@@ -2274,6 +2274,7 @@ fn mapBinOpcode(op: BinOp) Opcode {
         .ge => .ge,
         .and_op => .and_op,
         .or_op => .or_op,
+        .single_eq => .single_eq,
     };
 }
 

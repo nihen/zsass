@@ -4663,6 +4663,93 @@ test "api: a calculation an interpolation gave is text in the calculation that t
     try expectCompileErrorMessage("@error \"x #{calc(1px + #{a})}\";\n", "/tmp/in.scss", "\"x calc(1px + a)\"");
 }
 
+test "api: a single equals sign in a function call is an operator that writes both values" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {b: foo(a=b)}\n", "a {\n  b: foo(a=b);\n}\n");
+    try expectCompilesTo("a {b: foo(a = b)}\n", "a {\n  b: foo(a=b);\n}\n");
+    try expectCompilesTo("$x: 1; a {b: foo($x=3+1)}\n", "a {\n  b: foo(1=4);\n}\n");
+    try expectCompilesTo("a {b: foo(a=b=c)}\n", "a {\n  b: foo(a=b=c);\n}\n");
+    try expectCompilesTo("a {b: foo(a=b c)}\n", "a {\n  b: foo(a=b c);\n}\n");
+    try expectCompilesTo("a {b: foo(a b=c)}\n", "a {\n  b: foo(a b=c);\n}\n");
+    try expectCompilesTo("a {b: foo(1+1=2)}\n", "a {\n  b: foo(2=2);\n}\n");
+    try expectCompilesTo("a {b: foo(a==b=c)}\n", "a {\n  b: foo(false=c);\n}\n");
+    try expectCompilesTo("a {b: foo(a=b==c)}\n", "a {\n  b: foo(a=false);\n}\n");
+    try expectCompilesTo("a {b: foo(a=b or c)}\n", "a {\n  b: foo(a=b);\n}\n");
+    try expectCompilesTo("a {b: foo(not a=b)}\n", "a {\n  b: foo(false=b);\n}\n");
+    try expectCompilesTo("a {b: foo(\"a\"=b)}\n", "a {\n  b: foo(\"a\"=b);\n}\n");
+    try expectCompilesTo("a {b: foo(a=\"b c\")}\n", "a {\n  b: foo(a=\"b c\");\n}\n");
+    try expectCompilesTo("a {b: foo(null=1)}\n", "a {\n  b: foo(=1);\n}\n");
+    try expectCompilesTo("a {b: foo(a=null)}\n", "a {\n  b: foo(a=);\n}\n");
+    try expectCompilesTo("a {b: foo((1, 2)=3)}\n", "a {\n  b: foo(1, 2=3);\n}\n");
+    try expectCompilesTo("a {b: foo(1/2=2/4)}\n", "a {\n  b: foo(0.5=0.5);\n}\n");
+    try expectCompilesTo("a {b: foo(a=[1,2])}\n", "a {\n  b: foo(a=[1, 2]);\n}\n");
+    try expectCompilesTo("a {b: foo(a=b, c=d)}\n", "a {\n  b: foo(a=b, c=d);\n}\n");
+    try expectCompilesTo("a {b: foo(a = b...)}\n", "a {\n  b: foo(a=b);\n}\n");
+    try expectCompileErrorMessage("a {b: foo(a=(b: c))}\n", "/tmp/in.scss", "(b: c) isn't a valid CSS value.");
+    try expectCompileErrorMessage("a {b: foo(a=())}\n", "/tmp/in.scss", "() isn't a valid CSS value.");
+    try expectCompileErrorMessage("a {b: foo(a=)}\n", "/tmp/in.scss", "Expected expression.");
+    try expectCompilesTo("a {b: alpha(opacity=50)}\n", "a {\n  b: alpha(opacity=50);\n}\n");
+    try expectCompilesTo("@use \"sass:string\"; a {b: string.length(foo(a = b)); c: string.quote(foo(a=1))}\n", "a {\n  b: 8;\n  c: \"foo(a=1)\";\n}\n");
+    try expectCompilesTo("@function f($x) {@return $x} a {b: f(a=b); c: f(1=2)}\n", "a {\n  b: a=b;\n  c: 1=2;\n}\n");
+    try expectCompilesTo("@mixin m($x) {a {b: $x}} @include m(foo(a=b));\n", "a {\n  b: foo(a=b);\n}\n");
+    try expectCompilesTo("$a: foo(a=b); a {b: $a}\n", "a {\n  b: foo(a=b);\n}\n");
+    try expectCompileErrorMessage("a {b: rgb(a=b)}\n", "/tmp/in.scss", "$channels: Expected red channel to be a number, was a=b.");
+    try expectCompileErrorMessage("a {b: calc(a=b)}\n", "/tmp/in.scss", "This operation can't be used in a calculation.");
+    try expectCompileErrorMessage("a {b: clamp(a=b, 1, 2)}\n", "/tmp/in.scss", "This operation can't be used in a calculation.");
+    try expectCompileErrorMessage("a {b: min(a=b)}\n", "/tmp/in.scss", "a=b is not a number.");
+    try expectCompileErrorMessage("a {b: min(1, 2=3)}\n", "/tmp/in.scss", "2=3 is not a number.");
+    try expectCompileErrorMessage("a {b: abs(1=2)}\n", "/tmp/in.scss", "$number: 1=2 is not a number.");
+    try expectCompileErrorMessage("a {b: round(1=2)}\n", "/tmp/in.scss", "$number: 1=2 is not a number.");
+    try expectCompilesTo("@use \"sass:string\"; a {b: min(1, string.unquote(\"2=3\"))}\n", "a {\n  b: min(1, 2=3);\n}\n");
+    try expectCompileErrorMessage("a {b: c=d}\n", "/tmp/in.scss", "expected \"=\".");
+    try expectCompileErrorMessage("a {b: foo((a=b))}\n", "/tmp/in.scss", "expected \"=\".");
+    try expectCompileErrorMessage("a {b: foo([a=b])}\n", "/tmp/in.scss", "expected \"=\".");
+    try expectCompileErrorMessage("@mixin m($x) {a {b: $x}} @include m(a=b);\n", "/tmp/in.scss", "expected \"=\".");
+    try expectCompileErrorMessage("@mixin m($x) {a {b: $x}} @include m($x: a=b);\n", "/tmp/in.scss", "expected \"=\".");
+}
+
+test "api: a rest argument of a plain CSS function is one value written as it is" {
+    // Verified with the official CLI.
+    try expectCompilesTo("$a: 1px 2px; a {b: foo($a...)}\n", "a {\n  b: foo(1px 2px);\n}\n");
+    try expectCompilesTo("$a: 1px, 2px; a {b: foo($a...)}\n", "a {\n  b: foo(1px, 2px);\n}\n");
+    try expectCompilesTo("$a: 1px 2px; a {b: foo(0, $a...)}\n", "a {\n  b: foo(0, 1px 2px);\n}\n");
+    try expectCompilesTo("$a: (1px 2px), 3px; a {b: foo($a...)}\n", "a {\n  b: foo(1px 2px, 3px);\n}\n");
+    try expectCompilesTo("$a: (1, 2), (3, 4); a {b: foo($a...)}\n", "a {\n  b: foo(1, 2, 3, 4);\n}\n");
+    try expectCompilesTo("$a: (1, 2) (3, 4); a {b: foo($a...)}\n", "a {\n  b: foo(1, 2 3, 4);\n}\n");
+    try expectCompilesTo("$a: [1px, 2px]; a {b: foo($a...)}\n", "a {\n  b: foo([1px, 2px]);\n}\n");
+    try expectCompilesTo("$a: 1px; a {b: foo($a...)}\n", "a {\n  b: foo(1px);\n}\n");
+    try expectCompilesTo("$a: null; a {b: foo($a...)}\n", "a {\n  b: foo();\n}\n");
+    try expectCompilesTo("$a: \"x\" \"y\"; a {b: foo($a...)}\n", "a {\n  b: foo(\"x\" \"y\");\n}\n");
+    try expectCompilesTo("$a: 1px/2px; a {b: foo($a...)}\n", "a {\n  b: foo(0.5);\n}\n");
+    try expectCompilesTo("$a: 1/2 3; a {b: foo($a...)}\n", "a {\n  b: foo(1/2 3);\n}\n");
+    try expectCompilesTo("$a: (1/2, 3); a {b: foo($a...)}\n", "a {\n  b: foo(0.5, 3);\n}\n");
+    try expectCompilesTo("@use \"sass:list\"; $a: list.slash(1px, 2px); a {b: foo($a...)}\n", "a {\n  b: foo(1px / 2px);\n}\n");
+    try expectCompilesTo("$a: (1,); a {b: foo($a...)}\n", "a {\n  b: foo(1);\n}\n");
+    try expectCompilesTo("$a: 1 2; a {b: var($a...)}\n", "a {\n  b: var(1 2);\n}\n");
+    try expectCompileErrorMessage("$a: (); a {b: foo($a...)}\n", "/tmp/in.scss", "() isn't a valid CSS value.");
+    try expectCompileErrorMessage("$a: (a: 1); a {b: foo($a...)}\n", "/tmp/in.scss", "(a: 1) isn't a valid CSS value.");
+    try expectCompileErrorMessage("$a: 1 2; $k: (); a {b: foo($a..., $k...)}\n", "/tmp/in.scss", "Plain CSS functions don't support keyword arguments.");
+    try expectCompilesTo("@function f($a...) {@return foo($a...)} a {b: f(1 2); c: f(1, 2); d: f(1 2, 3)}\n", "a {\n  b: foo(1 2);\n  c: foo(1, 2);\n  d: foo(1 2, 3);\n}\n");
+}
+
+test "api: min(), max(), round() and abs() not in lower case are plain CSS functions when no calculation" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {b: ABS(5 % 2)}\n", "a {\n  b: ABS(1);\n}\n");
+    try expectCompilesTo("a {b: MAX(1, 2 % 3)}\n", "a {\n  b: MAX(1, 2);\n}\n");
+    try expectCompilesTo("a {b: Min(5 % 2, 1)}\n", "a {\n  b: Min(1, 1);\n}\n");
+    try expectCompilesTo("a {b: ROUND(5 % 2)}\n", "a {\n  b: ROUND(1);\n}\n");
+    try expectCompilesTo("a {b: MIN(1, \"a\")}\n", "a {\n  b: MIN(1, \"a\");\n}\n");
+    try expectCompilesTo("a {b: MIN(1 == 1, 2)}\n", "a {\n  b: MIN(true, 2);\n}\n");
+    try expectCompilesTo("$a: 1px 2px; a {b: MIN($a...)}\n", "a {\n  b: MIN(1px 2px);\n}\n");
+    try expectCompileErrorMessage("a {b: MIN($x: 1)}\n", "/tmp/in.scss", "Plain CSS functions don't support keyword arguments.");
+    try expectCompilesTo("a {b: MIN(1px, 2px)}\n", "a {\n  b: 1px;\n}\n");
+    try expectCompileErrorMessage("a {b: MIN(1px 2px)}\n", "/tmp/in.scss", "Missing math operator.");
+    try expectCompileErrorMessage("a {b: MAX(1px, 1px+1px)}\n", "/tmp/in.scss", "\"+\" and \"-\" must be surrounded by whitespace in calculations.");
+    try expectCompilesTo("a {b: min(5 % 2, 1)}\n", "a {\n  b: 1;\n}\n");
+    try expectCompileErrorMessage("@use \"sass:math\"; @use \"sass:string\"; a {b: math.min(1, string.unquote(\"2\"))}\n", "/tmp/in.scss", "2 is not a number.");
+    try expectCompileErrorMessage("@use \"sass:string\"; a {b: min(5 % 2, string.unquote(\"2x\"))}\n", "/tmp/in.scss", "2x is not a number.");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

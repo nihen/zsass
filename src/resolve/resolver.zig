@@ -2709,6 +2709,7 @@ fn mapBinOp(op: AstBinOp) BinOp {
         .ge => .ge,
         .log_and => .and_op,
         .log_or => .or_op,
+        .single_eq => .single_eq,
     };
 }
 
@@ -4476,7 +4477,10 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         // arguments are no calculation; they warn as such.
         const sass_fallback = is_calculation_call and isCssCalculationFunctionName(name_slice) and
             !isStrictCalculationFunctionName(name_slice) and calculationArgsHaveIssue(ast, ctx, off, arg_count);
-        if (if (calc_passthrough) null else globalBuiltinForCall(name_slice, sass_fallback)) |bid| {
+        // The Sass functions are named in lower case: in any other case
+        // the call is a plain CSS function.
+        const not_the_sass_function = sass_fallback and !std.mem.eql(u8, unescaped_name, name_slice);
+        if (if (calc_passthrough or not_the_sass_function) null else globalBuiltinForCall(name_slice, sass_fallback)) |bid| {
             if (try tryFoldMetaBuiltinExists(ctx, bid, arg_buf.items, arg_name_buf.items, span)) |folded| {
                 return folded;
             }

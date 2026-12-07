@@ -672,6 +672,7 @@ fn shouldPreserveCssMathCall(ctx: *BuiltinContext, args: []const Value) bool {
     for (args) |arg| {
         if (valueLooksLikeCssMathArg(ctx, arg)) return true;
         if (valueHasPercentUnit(ctx, arg)) return true;
+        if (textHasSingleEquals(ctx, arg)) return true;
     }
     return false;
 }
@@ -1234,7 +1235,7 @@ fn coerceMathNumberStringValue(ctx: *BuiltinContext, value: Value) BuiltinError!
     const parsed = std.fmt.parseFloat(f64, number_text) catch return null;
     if (rest.len == 0) return Value.numberUnitless(parsed);
 
-    if (std.mem.findAny(u8, rest, " \t\n\r()*/+") != null) return null;
+    if (std.mem.findAny(u8, rest, " \t\n\r()*/+=") != null) return null;
     const unit_id = try internString(ctx, rest);
     return try Value.number(parsed, unit_id, ctx.number_pool, ctx.allocator);
 }
@@ -1991,17 +1992,28 @@ fn atLeastOneArgument() BuiltinError {
     return error.SassError;
 }
 
+/// Whether `v` is text with a `=` in it, as `a=b` in a call's arguments
+/// gives: no number, whatever it starts with.
+fn textHasSingleEquals(ctx: *BuiltinContext, v: Value) bool {
+    return v.isString() and std.mem.indexOfScalar(u8, ctx.intern_pool.get(v.stringIntern()), '=') != null;
+}
+
 fn minmaxVariadicMode(ctx: *BuiltinContext, args: []const Value, is_min: bool, css_name: []const u8, mode: MinMaxMode) BuiltinError!Value {
     if (args.len == 0) {
         if (mode == .module) return atLeastOneArgument();
         return badArity(1, args.len);
     }
-    const preserve_css = mode == .css and shouldPreserveCssMathCall(ctx, args);
+    // The Sass functions take numbers only: text that reads as one is text.
+    const sass_function = mode == .module or ctx.sass_function;
+    const preserve_css = !sass_function and shouldPreserveCssMathCall(ctx, args);
 
     const values = try ctx.allocator.alloc(Value, args.len);
     defer ctx.allocator.free(values);
     for (args, 0..) |arg, idx| {
-        values[idx] = (try coerceSimpleAddSubNumberExpression(ctx, arg)) orelse arg;
+        values[idx] = if (arg.isString() and (sass_function or textHasSingleEquals(ctx, arg)))
+            arg
+        else
+            (try coerceSimpleAddSubNumberExpression(ctx, arg)) orelse arg;
     }
 
     var first_unknown_unit: ?[]const u8 = null;
@@ -2232,6 +2244,10 @@ pub fn math_ceil(ctx: *BuiltinContext, args: []const Value, arg_names: []const I
 
 pub fn math_round(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
     if (args.len == 0 or args.len > 3) return error.SassError;
+    // The Sass function takes a number: text that reads as one is text.
+    if (ctx.sass_function and args.len == 1 and (arg_names.len == 0 or arg_names[0] == .none) and args[0].isString()) {
+        return sassErrorTypeMismatch(ctx, "number", args[0]);
+    }
 
     var first_named: ?usize = null;
     var has_named = false;

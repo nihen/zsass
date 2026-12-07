@@ -540,6 +540,10 @@ pub const VM = struct {
     /// The global name of the built-in being called, when called by one.
     current_builtin_call_name: []const u8 = "",
     current_builtin_global_call: bool = false,
+    current_builtin_sass_function: bool = false,
+    /// The arguments a call with a rest argument was written with, for a
+    /// plain CSS function, and the expanded arguments they belong to.
+    css_call_written_args: ?struct { expanded: [*]const Value, args: []const Value, arg_names: []const InternId } = null,
     /// The module the code at `current_source_span` belongs to.
     current_source_module: u32 = 0,
     /// The `@use`/`@forward` that is running each module running now,
@@ -2999,6 +3003,7 @@ pub const VM = struct {
 
             .and_op => try self.opAndOp(),
             .or_op => try self.opOrOp(),
+            .single_eq => try self.opSingleEq(),
 
             .jmp => self.opJmp(inst),
             .jmp_if_false => try self.opJmpIfFalse(inst),
@@ -3314,6 +3319,23 @@ pub const VM = struct {
         const b = try self.maybeResolveParentSelectorValue(try self.pop());
         const a = try self.maybeResolveParentSelectorValue(try self.pop());
         try self.push(if (a.isTruthy() and b.isTruthy()) Value.true_v else Value.false_v);
+    }
+
+    /// `a=b`: both values as CSS writes them, with `=` between.
+    fn opSingleEq(self: *VM) VMError!void {
+        const b = try self.coerceSlashFreeValue(try self.maybeResolveParentSelectorValue(try self.pop()));
+        const a = try self.coerceSlashFreeValue(try self.maybeResolveParentSelectorValue(try self.pop()));
+        var acc: std.ArrayListUnmanaged(u8) = .empty;
+        defer acc.deinit(self.allocator);
+        for ([_]Value{ a, b }, 0..) |v, i| {
+            if (i != 0) try acc.append(self.allocator, '=');
+            if (v.kind() == .nil) continue;
+            try self.ensureCssDeclarationValue(v, false);
+            const id = try valueToInternIdDecl(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, v, false);
+            try acc.appendSlice(self.allocator, self.intern_pool.get(id));
+        }
+        const id = self.intern_pool.intern(acc.items) catch return error.OutOfMemory;
+        try self.push(Value.string(id, false));
     }
 
     inline fn opOrOp(self: *VM) VMError!void {
@@ -4171,6 +4193,9 @@ pub const VM = struct {
                 } else {
                     const expanded = try self.expandCallArgsWithSplat(args, arg_names);
                     defer self.freeExpandedCallArgs(expanded);
+                    const saved_written = self.css_call_written_args;
+                    self.css_call_written_args = .{ .expanded = expanded.args.ptr, .args = args, .arg_names = arg_names };
+                    defer self.css_call_written_args = saved_written;
                     if (try self.invokeCallable(inst.arg_a != 0, target_v, expanded.args, expanded.arg_names, expanded.last_spread_separator)) |out| {
                         if (inst.arg_a == 0) try self.push(out);
                     }
@@ -4245,6 +4270,9 @@ pub const VM = struct {
         const saved_global_call = self.current_builtin_global_call;
         self.current_builtin_global_call = meta.global_call and !meta.sass_function;
         defer self.current_builtin_global_call = saved_global_call;
+        const saved_sass_function = self.current_builtin_sass_function;
+        self.current_builtin_sass_function = meta.sass_function;
+        defer self.current_builtin_sass_function = saved_sass_function;
         const prev_slot_hint = self.current_builtin_local_slot_hint;
         self.current_builtin_local_slot_hint = meta.local_slot_hint;
         defer self.current_builtin_local_slot_hint = prev_slot_hint;
@@ -9161,7 +9189,63 @@ pub const VM = struct {
         return Value.string(id_two, false);
     }
 
+    /// A plain CSS function is given a rest argument as one value, written
+    /// as it is; only a list with commas is one argument for each element.
+    fn buildCssCallableResultWithRest(self: *VM, name: []const u8, args: []const Value, arg_names: []const InternId) VMError!Value {
+        var acc: std.ArrayListUnmanaged(u8) = .empty;
+        defer acc.deinit(self.allocator);
+        try acc.appendSlice(self.allocator, name);
+        try acc.append(self.allocator, '(');
+        var saw_rest = false;
+        var written: usize = 0;
+        for (args, arg_names) |arg, arg_name| {
+            if (arg_name != call_arg_splat_sentinel) {
+                if (arg_name != .none) {
+                    error_format.setContextMessage("Plain CSS functions don't support keyword arguments.");
+                    return error.SassError;
+                }
+                try self.appendCssCallArgument(&acc, arg, &written);
+                continue;
+            }
+            if (saw_rest) {
+                error_format.setContextMessage("Plain CSS functions don't support keyword arguments.");
+                return error.SassError;
+            }
+            saw_rest = true;
+            if (arg.kind() == .nil) continue;
+            const meta = self.list_meta_pool.items;
+            if (arg.kind() == .list and !arg.listIsMap(meta) and !arg.listBracketed(meta) and arg.listSeparator(meta) == .comma) {
+                const items = try self.listItemsAt(arg.listHandle());
+                if (items.len != 0) {
+                    for (items) |item| try self.appendCssCallArgument(&acc, item, &written);
+                    continue;
+                }
+            }
+            // A division kept with its slash is its quotient here.
+            const kept_division = arg.kind() == .list and arg.listSlash(meta) and arg.listCoerceSlash(meta) and !arg.listFromBuiltinSlash();
+            const rest = if (arg.kind() != .list or kept_division) try self.coerceSlashFreeValue(arg) else arg;
+            try self.appendCssCallArgument(&acc, rest, &written);
+        }
+        try acc.append(self.allocator, ')');
+        const id = self.intern_pool.intern(acc.items) catch return error.OutOfMemory;
+        return Value.string(id, false).withPreserveLiteralText();
+    }
+
+    fn appendCssCallArgument(self: *VM, acc: *std.ArrayListUnmanaged(u8), arg: Value, written: *usize) VMError!void {
+        if (written.* != 0) try acc.appendSlice(self.allocator, ", ");
+        written.* += 1;
+        try self.ensureCssDeclarationValue(arg, false);
+        const arg_id = try valueToInternIdDecl(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, arg, false);
+        try acc.appendSlice(self.allocator, self.intern_pool.get(arg_id));
+    }
+
     pub fn buildCssCallableResult(self: *VM, name_id: InternId, args: []const Value, arg_names: []const InternId) VMError!Value {
+        if (self.css_call_written_args) |w| {
+            const css_name = self.intern_pool.get(name_id);
+            if (w.expanded == args.ptr and !identifierEq(css_name, "calc") and !identifierEq(css_name, "calc-size")) {
+                return self.buildCssCallableResultWithRest(css_name, w.args, w.arg_names);
+            }
+        }
         if (arg_names.len != 0) {
             for (arg_names) |arg_name| {
                 if (arg_name != .none) {
