@@ -5626,6 +5626,15 @@ test "a long unknown keyword name still fails the call" {
     try expectCompileErrorMessage("@use \"sass:selector\"; a {b: selector.nest(\"a\", $xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: \"b\")}\n", "/tmp/in.scss", "No parameter named $xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.");
 }
 
+test "a long calculation sum compiles without hitting the nesting limit" {
+    var want: std.ArrayList(u8) = .empty;
+    defer want.deinit(std.testing.allocator);
+    try want.appendSlice(std.testing.allocator, "a {\n  x: calc(1px");
+    for (0..3000) |_| try want.appendSlice(std.testing.allocator, " + 1%");
+    try want.appendSlice(std.testing.allocator, ");\n}\n");
+    try expectCompilesTo("$l: 1px; @for $i from 1 through 3000 { $l: calc($l + 1%); } a { x: $l; }\n", want.items);
+}
+
 test "an interpolated selector reads comments" {
     try expectCompilesTo("#{\"a/*;*/\"} {b: c}\n", "a {\n  b: c;\n}\n");
     try expectCompileErrorMessage("#{\"a/*\"} {b: c}\n", "/tmp/in.scss", "expected more input.");

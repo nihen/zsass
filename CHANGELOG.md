@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- A calculation built up to a sum of thousands of terms compiles instead
+  of failing with "Nesting limit exceeded."
 - `meta.type-of()` calls an unquoted string that only reads like a
   calculation a string; `meta.calc-args()` gives nested calculations as
   calculations; argument errors show written divisions as written; an
