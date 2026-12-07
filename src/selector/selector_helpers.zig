@@ -1235,6 +1235,9 @@ pub fn hasUnterminatedComment(selector: []const u8) bool {
             '/' => if (i + 1 < selector.len and selector[i + 1] == '*') {
                 const close = std.mem.indexOfPos(u8, selector, i + 2, "*/") orelse return true;
                 i = close + 1;
+            } else if (i + 1 < selector.len and selector[i + 1] == '/') {
+                // What a silent comment holds is no comment of its own.
+                i = std.mem.indexOfAnyPos(u8, selector, i, "\n\r\x0c") orelse return false;
             },
             else => {},
         }

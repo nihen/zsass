@@ -331,7 +331,11 @@ pub fn warnCwdLoad(self: anytype, url: []const u8) builtin_shared.BuiltinError!v
     const end = self.diagnosticLineCol(@intCast(fid), mod, span.end) orelse return;
     deprecation_mod.innermost_label = "load-css()";
     defer deprecation_mod.innermost_label = null;
-    deprecation_mod.emitDeprecationSpan(&self.deprecation_opts, .fs_importer_cwd, "Using the current working directory as an implicit load path is deprecated. Either add it as an explicit load path or importer, or load this stylesheet from a different URL.", mod.module_path, start.line, start.col, end.line, end.col) catch return error.SassError;
+    deprecation_mod.emitDeprecationSpan(&self.deprecation_opts, .fs_importer_cwd, "Using the current working directory as an implicit load path is deprecated. Either add it as an explicit load path or importer, or load this stylesheet from a different URL.", mod.module_path, start.line, start.col, end.line, end.col) catch {
+        // The error is reported inside the mixin, as Sass reports it.
+        self.callable_decl_error = .{ .module_id = 0, .start = 0, .end = 0, .name = "load-css", .callee_frame = true, .frame_only = true };
+        return error.SassError;
+    };
 }
 
 fn mapRunError(err: anyerror) builtin_shared.BuiltinError {

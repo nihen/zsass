@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- A fatal `fs-importer-cwd` deprecation is reported inside the load, and
+  a `/*` in a silent comment of an interpolated selector is no comment.
 - A silent comment ends at a carriage return or form feed in an
   `@-moz-document` prelude, an `@at-root` query and an interpolated
   selector; dividing a quoted string keeps its escapes, in the quotes Sass

@@ -14543,7 +14543,8 @@ fn resolveSingleAst(
     prog.module_path = try a2.dupe(u8, module_path);
     prog.line_starts = try buildLineStarts(a2, ast.source);
     prog.source_len = @intCast(ast.source.len);
-    prog.source = ast.source;
+    // The loader may free the text it parsed before the module compiles.
+    prog.source = try a2.dupe(u8, ast.source);
 
     var ctx: Ctx = .{
         .ast = ast,

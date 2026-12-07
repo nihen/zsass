@@ -93,12 +93,13 @@ pub fn warnCwdLoad(self: *ModuleResolver, from_path: []const u8, url: []const u8
     const start = lineColOf(top.source, top.span_start);
     const end = lineColOf(top.source, top.span_end);
     error_format.pushFrame(top.path, top.source, label);
-    defer error_format.popFrame();
     error_format.setTopFrameSpan(top.span_start, top.span_end);
-    deprecation_mod.emitDeprecationSpan(opts, .fs_importer_cwd, "Using the current working directory as an implicit load path is deprecated. Either add it as an explicit load path or importer, or load this stylesheet from a different URL.", top.path, start.line, start.col, end.line, end.col) catch |err| switch (err) {
-        error.FatalDeprecation => return error.SassError,
-        else => return error.SassError,
+    deprecation_mod.emitDeprecationSpan(opts, .fs_importer_cwd, "Using the current working directory as an implicit load path is deprecated. Either add it as an explicit load path or importer, or load this stylesheet from a different URL.", top.path, start.line, start.col, end.line, end.col) catch {
+        // The error is reported inside the load, as Sass reports it.
+        error_format.recordErrorSpan(top.span_start, top.span_end, 0);
+        return error.SassError;
     };
+    error_format.popFrame();
 }
 
 fn lineColOf(source: []const u8, offset: u32) struct { line: u32, col: u32 } {

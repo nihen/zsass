@@ -5662,6 +5662,8 @@ test "an interpolated selector reads silent comments" {
 test "an interpolated selector reads comments" {
     try expectCompilesTo("#{\"a/*;*/\"} {b: c}\n", "a {\n  b: c;\n}\n");
     try expectCompileErrorMessage("#{\"a/*\"} {b: c}\n", "/tmp/in.scss", "expected more input.");
+    // A silent comment holds what follows it on its line.
+    try expectCompilesTo("#{\"a// /*\"} {b: c}\n", "a {\n  b: c;\n}\n");
 }
 
 fn expectSourceMapMappings(source: []const u8, style: OutputStyle, want: []const u8) !void {

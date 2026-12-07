@@ -592,7 +592,7 @@ pub const ResolvedProgram = struct {
     line_starts: []u32 = &.{},
     /// Source byte length (for span clamping during source-map projection).
     source_len: u32 = 0,
-    /// The source text, which lives as long as the parse it came from.
+    /// The source text, copied into the arena.
     source: []const u8 = "",
 
     pub fn deinit(self: *ResolvedProgram) void {
