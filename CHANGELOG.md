@@ -83,6 +83,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A sum of units known not to go together is an error in every
   calculation instead of text: `clamp(1px + 1s, 2px, 3px)` and
   `min(1px + 1s, 2px)` are "1px and 1s are incompatible."
+- A calculation passed as an argument or in a module configuration
+  keeps the parentheses its operators need (`calc((var(--a) + 1px) * 2)`,
+  `calc(1px - (2px + 1%))`), and a sum of a unitless number and one with
+  a unit is an error there and in a parameter default.
+- A plain CSS function passed as an argument keeps the quotes of its
+  arguments: `@include m(foo("x"))`.
 - `math.clamp()` takes numbers only: `math.clamp(1px, var(--x), 3px)` is
   "$number: var(--x) is not a number." where it was written as CSS.
 - A written slash run keeps a calculation after it (`1/2/sqrt(4)` is

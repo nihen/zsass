@@ -3864,12 +3864,47 @@ test "api: a module is configured with a sum written in a calculation" {
         .{ "@use \"lib\" with ($v: calc(1px + 2px));\n", "a {\n  b: 3px;\n}\n" },
         .{ "@use \"lib\" with ($v: clamp(1px, 1px + 2px, 5px));\n", "a {\n  b: 3px;\n}\n" },
         .{ "@use \"lib\" with ($v: calc(1px + 1%));\n", "a {\n  b: calc(1px + 1%);\n}\n" },
+        .{ "@use \"lib\" with ($v: calc(min(1px, 2%) + 1px));\n", "a {\n  b: calc(min(1px, 2%) + 1px);\n}\n" },
+        .{ "@use \"lib\" with ($v: calc(1px - (2px + 1%)));\n", "a {\n  b: calc(1px - (2px + 1%));\n}\n" },
+        .{ "@use \"lib\" with ($v: calc(1px - min(1px, 2% + 1px)));\n", "a {\n  b: calc(1px - min(1px, 2% + 1px));\n}\n" },
+        .{ "@use \"lib\" with ($v: calc(var(--a) - (var(--b) - 1px)));\n", "a {\n  b: calc(var(--a) - (var(--b) - 1px));\n}\n" },
     }) |case| {
         const css = try compileSourceToCss(alloc, case[0], entry_path, &.{}, .{});
         defer alloc.free(css);
         try std.testing.expectEqualStrings(case[1], css);
     }
     try std.testing.expectError(error.SassError, compileSourceToCss(alloc, "@use \"lib\" with ($v: calc(1px + 2));\n", entry_path, &.{}, .{}));
+    try std.testing.expectEqualStrings("1px and 2 are incompatible.", error_format_mod.currentContextMessage() orelse "");
+}
+
+test "api: a calculation sum in an argument keeps its operator when an operand is no number" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@mixin m($v) {a {b: $v}}\n@include m(calc(min(1px, 2%) + 1px));\n", "a {\n  b: calc(min(1px, 2%) + 1px);\n}\n");
+    try expectCompilesTo("@mixin m($v) {a {b: $v}}\n@include m(calc(max(1px, 2%) - 1px));\n", "a {\n  b: calc(max(1px, 2%) - 1px);\n}\n");
+    try expectCompilesTo("@mixin m($v) {a {b: $v}}\n@include m(calc(1px + var(--x)));\n", "a {\n  b: calc(1px + var(--x));\n}\n");
+    try expectCompilesTo("@mixin m($v) {a {b: $v}}\n@include m(calc(1px - (2px + 1%)));\n", "a {\n  b: calc(1px - (2px + 1%));\n}\n");
+    try expectCompilesTo("@mixin m($v) {a {b: $v}}\n@include m(calc(1px - min(1px, 2% + 1px)));\n", "a {\n  b: calc(1px - min(1px, 2% + 1px));\n}\n");
+    try expectCompilesTo("@function f($x) {@return $x}\na {b: f(calc(min(1px, 2%) + 1px))}\n", "a {\n  b: calc(min(1px, 2%) + 1px);\n}\n");
+}
+
+test "api: a calculation in an argument keeps the parentheses its operators need" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@mixin m($v) {a {b: $v}}\n@include m(calc((foo(\"x\") + 1px) * 2));\n", "a {\n  b: calc((foo(\"x\") + 1px) * 2);\n}\n");
+    try expectCompilesTo("@mixin m($v) {a {b: $v}}\n@include m(foo(\"x\"));\n", "a {\n  b: foo(\"x\");\n}\n");
+    try expectCompilesTo("@mixin m($v) {a {b: $v}}\n@include m(calc(1px + foo(a, \"b c\", 1px + 2px)));\n", "a {\n  b: calc(1px + foo(a, \"b c\", 3px));\n}\n");
+    try expectCompilesTo("@use \"sass:string\";\n@mixin m($v) {a {b: $v}}\n@include m(calc(1px - string.unquote(\"a - b\")));\n", "a {\n  b: calc(1px - a - b);\n}\n");
+    try expectCompilesTo("@use \"sass:string\";\n@mixin m($v) {a {b: $v}}\n@include m(calc(1px - string.unquote(\"(a) - b\")));\n", "a {\n  b: calc(1px - (a) - b);\n}\n");
+    try expectCompilesTo("@mixin m($v) {a {b: $v}}\n@include m(calc(var(--a) - 6px / 3));\n", "a {\n  b: calc(var(--a) - 2px);\n}\n");
+    try expectCompilesTo("@mixin m($v) {a {b: $v}}\n@include m(calc(6px / 3 + var(--a)));\n", "a {\n  b: calc(2px + var(--a));\n}\n");
+    try expectCompilesTo("@mixin m($v) {a {b: $v}}\n@include m(calc((attr(data-width px) + 1px) * 2));\n", "a {\n  b: calc((attr(data-width px) + 1px) * 2);\n}\n");
+    try expectCompilesTo("@mixin m($v) {a {b: $v}}\n@include m(calc(2 * (attr(data-width px) - 1px)));\n", "a {\n  b: calc(2 * (attr(data-width px) - 1px));\n}\n");
+    try expectCompilesTo("@mixin m($v) {a {b: $v}}\n@include m(calc((var(--a) + 1px) / 2));\n", "a {\n  b: calc((var(--a) + 1px) / 2);\n}\n");
+    try expectCompilesTo("@mixin m($v) {a {b: $v}}\n@include m(calc(2px / (var(--a) * 2)));\n", "a {\n  b: calc(2px / (var(--a) * 2));\n}\n");
+    try expectCompilesTo("@mixin m($v) {a {b: $v}}\n@include m(calc(2px * (var(--a) / 2)));\n", "a {\n  b: calc(2px * var(--a) / 2);\n}\n");
+    try expectCompilesTo("@mixin m($v) {a {b: $v}}\n@include m(calc(1px - (var(--a) - (var(--b) + 1px))));\n", "a {\n  b: calc(1px - (var(--a) - (var(--b) + 1px)));\n}\n");
+    try expectCompilesTo("@mixin m($v) {a {b: $v}}\n@include m(calc((var(--a) + 1px) * (var(--b) - 1px)));\n", "a {\n  b: calc((var(--a) + 1px) * (var(--b) - 1px));\n}\n");
+    try expectCompilesTo("@mixin m($v) {a {b: $v}}\n@include m(calc((1px + 1%) * 2));\n", "a {\n  b: calc((1px + 1%) * 2);\n}\n");
+    try expectCompilesTo("@mixin m($v) {a {b: $v}}\n@include m(calc(1px - #{\"a + b\"}));\n", "a {\n  b: calc(1px - a + b);\n}\n");
 }
 
 test "api: a function condition whose `//` hides its parenthesis is an error" {
