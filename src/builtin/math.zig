@@ -2122,6 +2122,31 @@ pub fn math_clamp_module(ctx: *BuiltinContext, args: []const Value, arg_names: [
             const v = maybe orelse continue;
             if (v.kind() != .number) return reportArgumentTypeMismatch(ctx, param, v, "number");
         }
+        // The number, then the maximum, has to convert to the minimum.
+        const min_value = bound[0] orelse return math_clamp(ctx, args, arg_names);
+        const min_unit = min_value.unitId(ctx.number_pool);
+        for ([_]usize{ 1, 2 }) |index| {
+            const other = bound[index] orelse continue;
+            const other_unit = other.unitId(ctx.number_pool);
+            const one_unitless = (min_unit == .none) != (other_unit == .none);
+            if (!one_unitless) {
+                if (min_unit == .none) continue;
+                if (convertNumberToTargetUnit(ctx, other, min_unit)) |_| continue else |_| {}
+            }
+            const other_text = try numberTextForMessage(ctx, other);
+            defer ctx.allocator.free(other_text);
+            const min_text = try numberTextForMessage(ctx, min_value);
+            defer ctx.allocator.free(min_text);
+            var buf: [512]u8 = undefined;
+            const msg = std.fmt.bufPrint(&buf, "${s}: {s} and $min: {s} have incompatible units{s}.", .{
+                param_names[index],
+                other_text,
+                min_text,
+                if (one_unitless) " (one has units and the other doesn't)" else "",
+            }) catch return error.SassError;
+            error_format.setContextMessage(msg);
+            return error.SassError;
+        }
     }
     return math_clamp(ctx, args, arg_names);
 }

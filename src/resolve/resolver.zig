@@ -1506,14 +1506,18 @@ fn cssSpecialBaseName(raw_name: []const u8) ?[]const u8 {
             base = raw_name[dash_idx + 2 ..];
         }
     }
+    var has_colon = false;
     if (std.mem.findScalar(u8, base, ':')) |colon| {
         base = base[0..colon];
+        has_colon = true;
     }
 
+    // `progid` is special only before its colon: `progid(1 + 2)` is a
+    // plain function.
     if (cssIdentEquals(base, "calc") or
         cssIdentEquals(base, "element") or
         cssIdentEquals(base, "expression") or
-        cssIdentEquals(base, "progid") or
+        (has_colon and cssIdentEquals(base, "progid")) or
         cssIdentEquals(base, "url"))
     {
         return base;
@@ -3425,7 +3429,7 @@ fn tryFoldMetaBuiltinExists(
             }
             if (ctx.lookupStarFunction(query_name) != null or
                 lookupIdentifierIdInsensitive(&ctx.star_builtin_fns, query_name) != null or
-                builtin_mod.resolveLegacyGlobal(query_name) != null)
+                builtin_mod.resolveGlobalFunctionReference(query_name) != null)
             {
                 break :blk try appendBoolLiteralExpr(ctx, true, span);
             }
@@ -3740,9 +3744,9 @@ fn resolveExprSlashExpr(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex, n:
     const calc_operands = !ctx.in_calculation_args;
     // Another calculation beside calc() is an operand as well.
     const lhs_lit_number = isLiteralNumberNode(ast, lhs) or (calc_operands and
-        (lhs_calc_like or (rhs_calc_like and nodeIsStrictCalculationCall(ast, ctx, lhs))));
+        (lhs_calc_like or nodeIsStrictCalculationCall(ast, ctx, lhs)));
     const rhs_lit_number = isLiteralNumberNode(ast, rhs) or (calc_operands and
-        (rhs_calc_like or (lhs_calc_like and nodeIsStrictCalculationCall(ast, ctx, rhs))));
+        (rhs_calc_like or nodeIsStrictCalculationCall(ast, ctx, rhs)));
     if (lhs_lit_number and rhs_lit_number) {
         var elems = [_]ExprIndex{ li, ri };
         return try appendListExprFromElems(ctx, elems[0..], .slash, false, false, true, span);

@@ -6784,7 +6784,7 @@ pub const VM = struct {
     fn ensureCssDeclarationValue(self: *VM, value: Value, custom_property: bool) VMError!void {
         if (custom_property) return;
         if (!declarationValueNeedsCssError(&self.list_pool, value)) return;
-        const offending = firstMapInValue(&self.list_pool, value) orelse value;
+        const offending = firstNonCssInValue(&self.list_pool, value) orelse value;
         const message_numbers = value_format.MessageNumbers.begin();
         defer message_numbers.end();
         const text = self.inspectForMessage(offending) catch return error.SassError;
@@ -12323,12 +12323,38 @@ fn listValueContainsQuotedStringRecursive(list_pool: *const std.ArrayListUnmanag
 
 fn declarationValueNeedsCssError(list_pool: *const std.ArrayListUnmanaged([]Value), value: Value) bool {
     if (value.kind() == .module) return true;
+    if (firstCallableInValue(list_pool, value) != null) return true;
     if (listValueContainsMapRecursive(list_pool, value)) return true;
     if (value.kind() != .list) return false;
     if (value.listBracketed(value_mod.empty_list_meta_pool)) return false;
     const handle: usize = @intCast(value.listHandle());
     if (handle >= list_pool.items.len) return false;
     return list_pool.items[handle].len == 0;
+}
+
+/// The first map, function or mixin value in `value`, in the order written.
+fn firstNonCssInValue(list_pool: *const std.ArrayListUnmanaged([]Value), value: Value) ?Value {
+    if (value.kind() == .callable) return value;
+    if (value.kind() != .list) return null;
+    if (value.listIsMap(value_mod.empty_list_meta_pool)) return value;
+    const handle: usize = @intCast(value.listHandle());
+    if (handle >= list_pool.items.len) return null;
+    for (list_pool.items[handle]) |item| {
+        if (firstNonCssInValue(list_pool, item)) |found| return found;
+    }
+    return null;
+}
+
+/// The first function or mixin value in `value`, which is no CSS.
+fn firstCallableInValue(list_pool: *const std.ArrayListUnmanaged([]Value), value: Value) ?Value {
+    if (value.kind() == .callable) return value;
+    if (value.kind() != .list or value.listIsMap(value_mod.empty_list_meta_pool)) return null;
+    const handle: usize = @intCast(value.listHandle());
+    if (handle >= list_pool.items.len) return null;
+    for (list_pool.items[handle]) |item| {
+        if (firstCallableInValue(list_pool, item)) |found| return found;
+    }
+    return null;
 }
 
 fn firstMapInValue(list_pool: *const std.ArrayListUnmanaged([]Value), value: Value) ?Value {

@@ -861,7 +861,7 @@ fn valueToInspectCssString(ctx: *BuiltinContext, value: Value) BuiltinError![]co
         const name = ctx.intern_pool.get(value.callableNameIntern(ctx.callable_payload_pool));
         const display = if (value.callableIsMixin(ctx.callable_payload_pool)) "get-mixin" else "get-function";
         if (value.callableIsCss(ctx.callable_payload_pool)) {
-            return ctx.allocator.print("{s}(\"{s}\", $css: true)", .{ display, name }) catch error.OutOfMemory;
+            return ctx.allocator.print("{s}(\"{s}\")", .{ display, name }) catch error.OutOfMemory;
         }
         // A module member is stored as `namespace.name`; only the member
         // name is shown, written as a quoted string.
@@ -1181,7 +1181,7 @@ fn resolveCurrentFunctionCallable(ctx: *BuiltinContext, name: []const u8) Builti
     if (lookupIdentifierId(&mod.star_builtin_fns, name)) |entry| {
         return try makeBuiltinFunctionCallable(ctx, entry.value, entry.key, false);
     }
-    if (builtin_mod.resolveLegacyGlobal(name)) |builtin_id| {
+    if (builtin_mod.resolveGlobalFunctionReference(name)) |builtin_id| {
         // As a function value, the global min()/max() are the Sass
         // functions, not the CSS ones a plain call can stay as.
         const id = builtin_mod.sassFunctionForCssMathGlobal(builtin_id);

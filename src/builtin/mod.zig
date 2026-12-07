@@ -59,6 +59,10 @@ fn isMixinOnlyId(id: Id) bool {
 /// dispatch `Id`, or null if no such builtin exists. Mixin-only builtins are
 /// excluded; see `resolveMixin`.
 pub fn resolve(module: []const u8, name: []const u8) ?Id {
+    // A member of a module is named in the case it is declared in.
+    for (name) |c| {
+        if (std.ascii.isUpper(c)) return null;
+    }
     const table = buildResolveTable();
     for (table) |row| {
         if (shared.identifierEq(row.m, module) and shared.identifierEq(row.n, name) and !isMixinOnlyId(row.id)) {
@@ -148,6 +152,21 @@ fn resolveCssMathLegacyGlobal(name: []const u8) ?Id {
     return null;
 }
 
+/// The global function a name refers to as a value or for
+/// `function-exists()`: of the calculation functions only `abs()`,
+/// `min()` and `max()` are functions as well (`round()` is found as the
+/// function it is); `clamp()`, `sqrt()` and the others are not.
+pub fn resolveGlobalFunctionReference(name: []const u8) ?Id {
+    if (resolveCssMathLegacyGlobal(name)) |id| {
+        const functions = [_][]const u8{ "abs", "min", "max" };
+        for (functions) |function| {
+            if (std.mem.eql(u8, name, function)) return id;
+        }
+        return null;
+    }
+    return resolveLegacyGlobal(name);
+}
+
 /// Fallback for non-namespaced calls for compatibility purposes.
 /// The `sass:math` function behind a CSS math global that has a separate
 /// id for the CSS form: `min()`/`max()`.
@@ -175,6 +194,12 @@ pub fn resolveLegacyGlobal(name: []const u8) ?Id {
     // Not builtin. Only `scale-color()` is builtin resolved.
     if (shared.identifierEq(name, "scale")) return null;
     if (resolveCssMathLegacyGlobal(name)) |id| return id;
+    // The name of a Sass function is matched in the case it is written
+    // in: `Lighten(red, 10%)` is a plain CSS function. Only the
+    // calculation functions above are read in any case.
+    for (name) |c| {
+        if (std.ascii.isUpper(c)) return null;
+    }
 
     // Sass identifiers treat `_` and `-` equivalently and are ASCII case insensitive.
     // The legacy global alias below is a Sass-only name that does not conflict with CSS function names, so

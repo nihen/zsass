@@ -110,7 +110,7 @@ fn formatCallableValue(ctx: *const Context, value: Value) std.mem.Allocator.Erro
     const display = if (value.callableIsMixin(ctx.callable_payload_pool)) "get-mixin" else "get-function";
 
     if (value.callableIsCss(ctx.callable_payload_pool)) {
-        return ctx.allocator.print("{s}(\"{s}\", $css: true)", .{ display, name }) catch error.OutOfMemory;
+        return ctx.allocator.print("{s}(\"{s}\")", .{ display, name }) catch error.OutOfMemory;
     }
     // A module member is stored as `namespace.name`; only the member name is
     // shown, written as a quoted string.

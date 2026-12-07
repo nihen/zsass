@@ -4193,6 +4193,54 @@ test "api: arithmetic with a variable in clamp(), hypot(), min(), max() and roun
     try expectCompileErrorMessage("$a: 1px; a {b: min($a + 1, 2s)}\n", "/tmp/in.scss", "2px and 2s are incompatible.");
 }
 
+test "api: a Sass function is named in the case it is declared in" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {b: Lighten(red, 10%); c: LIGHTEN(red, 10%); d: Darken(red, 10%); e: Str-Length(\"ab\")}\n", "a {\n  b: Lighten(red, 10%);\n  c: LIGHTEN(red, 10%);\n  d: Darken(red, 10%);\n  e: Str-Length(\"ab\");\n}\n");
+    try expectCompilesTo("a {b: Opacity(red); c: Alpha(red); d: Grayscale(red); e: Saturate(red, 10%); f: Selector-Nest(a, b)}\n", "a {\n  b: Opacity(red);\n  c: Alpha(red);\n  d: Grayscale(red);\n  e: Saturate(red, 10%);\n  f: Selector-Nest(a, b);\n}\n");
+    try expectCompilesTo("a {b: ABS(-1); c: Min(1, 2); d: Round(1.5); e: Sqrt(4); f: Clamp(1, 2, 3); g: Calc(1 + 2)}\n", "a {\n  b: 1;\n  c: 1;\n  d: 2;\n  e: 2;\n  f: 2;\n  g: 3;\n}\n");
+    try expectCompilesTo("a {b: lighten(red, 10%); c: map_get((a: 1), a)}\n", "a {\n  b: #ff3333;\n  c: 1;\n}\n");
+    try expectCompilesTo("@use \"sass:meta\"; a {b: meta.function-exists(\"Lighten\") meta.function-exists(\"lighten\") meta.function-exists(\"Min\")}\n", "a {\n  b: false true false;\n}\n");
+    try expectCompilesTo("a {b: progid(1 + 2); c: Progid(a); d: PROGID(a); e: progid:x(a=1); f: PROGID:X(a)}\n", "a {\n  b: progid(3);\n  c: Progid(a);\n  d: PROGID(a);\n  e: progid:x(a=1);\n  f: progid:X(a);\n}\n");
+    try expectCompileErrorMessage("a {b: Map-Get((a: 1), a)}\n", "/tmp/in.scss", "(a: 1) isn't a valid CSS value.");
+    try expectCompileErrorMessage("@use \"sass:meta\"; a {b: meta.get-function(\"Abs\")}\n", "/tmp/in.scss", "Function not found: \"Abs\"");
+}
+
+test "api: math.clamp() names the arguments whose units do not go together" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@use \"sass:math\"; a {b: math.clamp(1px, 2in, 3cm); c: math.clamp(1, 2, 3); d: math.clamp(1px, 5px, 3px)}\n", "a {\n  b: 3cm;\n  c: 2;\n  d: 3px;\n}\n");
+    try expectCompileErrorMessage("@use \"sass:math\"; a {b: math.clamp(1px, 2%, 3px)}\n", "/tmp/in.scss", "$number: 2% and $min: 1px have incompatible units.");
+    try expectCompileErrorMessage("@use \"sass:math\"; a {b: math.clamp(1px, 2px, 3%)}\n", "/tmp/in.scss", "$max: 3% and $min: 1px have incompatible units.");
+    try expectCompileErrorMessage("@use \"sass:math\"; a {b: math.clamp(1, 2px, 3)}\n", "/tmp/in.scss", "$number: 2px and $min: 1 have incompatible units (one has units and the other doesn't).");
+    try expectCompileErrorMessage("@use \"sass:math\"; a {b: math.clamp(1px, 2px, 3)}\n", "/tmp/in.scss", "$max: 3 and $min: 1px have incompatible units (one has units and the other doesn't).");
+    try expectCompileErrorMessage("@use \"sass:math\"; a {b: math.clamp($min: 1px, $max: 3%, $number: 2px)}\n", "/tmp/in.scss", "$max: 3% and $min: 1px have incompatible units.");
+    try expectCompileErrorMessage("@use \"sass:math\"; a {b: math.clamp(1px*1px, 2px, 3px)}\n", "/tmp/in.scss", "$number: 2px and $min: calc(1px * 1px) have incompatible units.");
+    try expectCompileErrorMessage("@use \"sass:math\"; a {b: math.clamp(1px, 2px, \"c\")}\n", "/tmp/in.scss", "$max: \"c\" is not a number.");
+}
+
+test "api: of the calculation functions only abs(), min(), max() and round() are functions to refer to" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@use \"sass:meta\"; a {b: meta.function-exists(\"clamp\") meta.function-exists(\"min\") meta.function-exists(\"calc\") meta.function-exists(\"sqrt\") meta.function-exists(\"round\") meta.function-exists(\"abs\") meta.function-exists(\"hypot\")}\n", "a {\n  b: false true false false true true false;\n}\n");
+    try expectCompilesTo("@use \"sass:meta\"; a {b: meta.call(meta.get-function(\"round\"), 1.5) meta.call(meta.get-function(\"abs\"), -1) meta.call(meta.get-function(\"max\"), 1, 2)}\n", "a {\n  b: 2 1 2;\n}\n");
+    try expectCompilesTo("@use \"sass:meta\"; a {b: meta.inspect(meta.get-function(\"clamp\", $css: true)); c: meta.call(meta.get-function(\"clamp\", $css: true), 1, 2, 3)}\n", "a {\n  b: get-function(\"clamp\");\n  c: clamp(1, 2, 3);\n}\n");
+    try expectCompileErrorMessage("@use \"sass:meta\"; a {b: meta.get-function(\"clamp\")}\n", "/tmp/in.scss", "Function not found: \"clamp\"");
+    try expectCompileErrorMessage("@use \"sass:meta\"; a {b: meta.get-function(\"sqrt\")}\n", "/tmp/in.scss", "Function not found: \"sqrt\"");
+    try expectCompileErrorMessage("@use \"sass:meta\"; a {b: meta.get-function(\"clamp\", $css: true)}\n", "/tmp/in.scss", "get-function(\"clamp\") isn't a valid CSS value.");
+    try expectCompileErrorMessage("a {b: foo(get-function(abs))}\n", "/tmp/in.scss", "get-function(\"abs\") isn't a valid CSS value.");
+    try expectCompileErrorMessage("a {b: get-function(abs) c}\n", "/tmp/in.scss", "get-function(\"abs\") isn't a valid CSS value.");
+    try expectCompileErrorMessage("a {b: get-function(abs) (a: 1)}\n", "/tmp/in.scss", "get-function(\"abs\") isn't a valid CSS value.");
+}
+
+test "api: a call of a calculation function beside a slash is an operand as a written number is" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {b: 1/sqrt(4); c: 1/min(1,2); d: 4/sqrt(4)/2; e: sqrt(4)/2; f: (1/sqrt(4))}\n", "a {\n  b: 1/2;\n  c: 1;\n  d: 4/2/2;\n  e: 2/2;\n  f: 0.5;\n}\n");
+    try expectCompilesTo("a {b: 1/abs(-2); c: 1/round(1.5); d: 1/max(2); e: 1/calc(2); f: 1/clamp(1,2,3)}\n", "a {\n  b: 0.5;\n  c: 0.5;\n  d: 0.5;\n  e: 1/2;\n  f: 1/2;\n}\n");
+    try expectCompilesTo("a {b: sqrt(4)/sqrt(16); c: min(1,2)/2; d: 1/2/sqrt(4); e: 2/pow(2,2); f: 1/hypot(3,4)}\n", "a {\n  b: 2/4;\n  c: 0.5;\n  d: 1/2/2;\n  e: 2/4;\n  f: 1/5;\n}\n");
+    try expectCompilesTo("$x: 1/sqrt(4); a {b: $x; c: 1/sqrt(4) + 0; d: 1/mod(5,3)}\n", "a {\n  b: 0.5;\n  c: 0.5;\n  d: 1/2;\n}\n");
+    try expectCompilesTo("a {b: 1/clamp(1px, 2%, 3px); c: 1/sqrt(var(--x)); d: clamp(1px, 2%, 3px)/2; e: 1px/hypot(3px, 4px)}\n", "a {\n  b: 1/clamp(1px, 2%, 3px);\n  c: 1/sqrt(var(--x));\n  d: clamp(1px, 2%, 3px)/2;\n  e: 1px/5px;\n}\n");
+    try expectCompilesTo("@function sqrt($x) {@return 9} a {b: 1/sqrt(4)}\n", "a {\n  b: 0.1111111111;\n}\n");
+    try expectCompilesTo("a {b: 1/SQRT(4); c: a/sqrt(4); d: 1/sqrt(4) a; e: (1/sqrt(4), 2)}\n", "a {\n  b: 1/2;\n  c: a/2;\n  d: 1/2 a;\n  e: 0.5, 2;\n}\n");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

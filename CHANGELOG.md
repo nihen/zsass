@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- A Sass function is named in the case it is declared in:
+  `Lighten(red, 10%)` and `Str-Length("ab")` are plain CSS functions,
+  and `math.Div(1, 2)` is `Undefined function.` The calculation
+  functions are still read in any case (`ABS(-1)`).
+- `progid` is special only before its colon: `progid(1 + 2)` is
+  `progid(3)`, and `Progid(a)` keeps its case.
+- `math.clamp()` names the arguments whose units do not go together:
+  `math.clamp(1px, 2%, 3px)` is `$number: 2% and $min: 1px have
+  incompatible units.`
+- Of the calculation functions only `abs()`, `min()`, `max()` and
+  `round()` are functions to refer to: `meta.get-function("clamp")` is
+  `Function not found: "clamp"`, and `meta.function-exists("sqrt")` is
+  false. A reference to a CSS function is shown without its flag
+  (`get-function("clamp")`), and a function value in a declaration or
+  an argument of a plain function is an error
+  (`get-function("abs") isn't a valid CSS value.`).
+- A call of a calculation function beside a slash is an operand as a
+  written number is: `1/sqrt(4)` is `1/2`, and `sqrt(4)/sqrt(16)` is
+  `2/4`.
 - Arithmetic in the arguments of `clamp()`, `hypot()`, `min()`,
   `max()` and `round()` is the calculation's when it has a variable, as
   it is with written numbers: `$a: 1px; clamp($a, $a + 1px, 5px)` is
