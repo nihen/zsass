@@ -75,10 +75,12 @@ pub fn warnCwdLoad(self: *ModuleResolver, from_path: []const u8, url: []const u8
     if (!std.mem.eql(u8, from_path, "<stdin>")) return;
     const opts = self.deprecation_opts orelse return;
     const is_import = std.mem.eql(u8, label, "@import");
+    // Files the compilation may not read are not looked for.
+    const probe_opts: @import("module.zig").ResolveOptions = .{ .file_access = resource_budget.ResourceBudget.fileAccess(self.budget) };
     const in_cwd = (if (is_import)
-        path_resolution.resolveImportModulePathWithPolicy(self.alloc, from_path, url, &.{}, true, .{})
+        path_resolution.resolveImportModulePathWithPolicy(self.alloc, from_path, url, &.{}, true, probe_opts)
     else
-        resolveUserModulePath(self.alloc, from_path, url, &.{}, .{})) catch |err| switch (err) {
+        resolveUserModulePath(self.alloc, from_path, url, &.{}, probe_opts)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return,
     } orelse return;

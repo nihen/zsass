@@ -321,7 +321,10 @@ pub fn warnCwdLoad(self: anytype, url: []const u8) builtin_shared.BuiltinError!v
     if (self.current_module >= self.program.modules.len) return;
     const from_path = self.program.modules[self.current_module].module_path;
     if (!std.mem.eql(u8, from_path, "<stdin>")) return;
-    const in_cwd = (resolver_mod.resolveUserModulePath(self.allocator, from_path, url, &.{}, .{}) catch return) orelse return;
+    // Files the compilation may not read are not looked for.
+    const in_cwd = (resolver_mod.resolveUserModulePath(self.allocator, from_path, url, &.{}, .{
+        .file_access = resource_budget.ResourceBudget.fileAccess(self.budget),
+    }) catch return) orelse return;
     self.allocator.free(in_cwd);
     const fid: usize = self.diagnosticModuleIndex();
     if (fid >= self.program.modules.len) return;
