@@ -5489,7 +5489,8 @@ fn calculationIssue(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) ?CalcI
                         else => false,
                     };
                     if (!ctx.calc_issue_values_only) {
-                        if (signed and math_prev) return .{ .issue = .whitespace, .node = child };
+                        // The sign is where it is.
+                        if (signed and math_prev) return .{ .issue = .whitespace, .node = child, .at = .{ .start = c.span_start, .end = c.span_start + 1 } };
                         if (isCalcMathOperand(ast, ctx, prev) and isCalcMathOperand(ast, ctx, c)) return .{
                             .issue = .missing_operator,
                             .node = node,

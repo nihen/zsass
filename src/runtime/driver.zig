@@ -2938,6 +2938,10 @@ fn runEnd2EndWithBudget(
         var call_count = vm.callSites(&call_sites);
         var inner_ref = vm.innerMostChunkRef();
         var inner_name = vm.innerMostChunkName();
+        if (vm.error_outside_calls) {
+            call_count = 0;
+            inner_ref = .top;
+        }
         var at_call_site = false;
         const in_content_block = inner_ref == .content;
         if (vm.error_at_call_site and call_count > 0) {

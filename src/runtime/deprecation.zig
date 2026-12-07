@@ -252,7 +252,7 @@ pub fn slashDivMessage(allocator: std.mem.Allocator, source: []const u8, span_st
     }
     var calc_buf: [1024]u8 = undefined;
     var calc_w: std.Io.Writer = .fixed(&calc_buf);
-    writeSpacedSlashes(&calc_w, plain) catch return null;
+    writeOperand(&calc_w, plain, true) catch return null;
     return std.fmt.allocPrint(allocator, "Using / for division outside of calc() is deprecated and will be removed in Dart Sass 2.0.0.\n\nRecommendation: {s} or calc({s})\n\n{s}", .{ math_div, calc_w.buffered(), more_info }) catch null;
 }
 
@@ -263,13 +263,25 @@ fn writeMathDiv(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
     const lhs = std.mem.trim(u8, text[0..slash], " \t\r\n");
     const rhs = std.mem.trim(u8, text[slash + 1 ..], " \t\r\n");
     try w.writeAll("math.div(");
-    if (topLevelSlash(lhs) != null) try writeMathDiv(w, lhs) else try writeSpacedSlashes(w, stripOuterParens(lhs));
+    if (topLevelSlash(lhs) != null) try writeMathDiv(w, lhs) else try writeOperand(w, stripOuterParens(lhs), false);
     try w.writeAll(", ");
     try writeSpacedSlashes(w, stripOuterParens(rhs));
     try w.writeAll(")");
 }
 
-/// `text` with one space on each side of every `/` outside strings.
+/// An operand as Sass writes it: a unary minus is next to what it negates,
+/// and, in calc(), a product with -1.
+fn writeOperand(w: *std.Io.Writer, text: []const u8, calc_form: bool) std.Io.Writer.Error!void {
+    if (text.len > 1 and text[0] == '-' and (std.ascii.isWhitespace(text[1]) or text[1] == '$')) {
+        const rest = std.mem.trimStart(u8, text[1..], " \t\r\n");
+        try w.writeAll(if (calc_form) "-1 * " else "-");
+        return writeSpacedSlashes(w, rest);
+    }
+    return writeSpacedSlashes(w, text);
+}
+
+/// `text` with one space on each side of every `/` outside strings, and
+/// one after every comma.
 fn writeSpacedSlashes(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
     var quote: u8 = 0;
     var i: usize = 0;
@@ -284,8 +296,8 @@ fn writeSpacedSlashes(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!v
             } else if (c == quote) quote = 0;
             continue;
         }
-        if (c == '/') {
-            try w.writeAll(" / ");
+        if (c == '/' or c == ',') {
+            try w.writeAll(if (c == '/') " / " else ", ");
             pending_space = false;
             while (i + 1 < text.len and std.ascii.isWhitespace(text[i + 1])) i += 1;
             continue;

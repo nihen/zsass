@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- A value that is not CSS is pointed at by the declaration's value, with
+  no call in its trace, as Sass does; so is a sign written without
+  whitespace in a calculation.
+- The slash-div recommendation writes a unary minus and the arguments of
+  a call as Sass does.
 - A function or mixin declared where none may be is pointed at by its
   name and parameters; two values without an operator in a calculation
   by those two values; and an interpolated name before a `.` by that

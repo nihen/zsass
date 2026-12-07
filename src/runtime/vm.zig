@@ -574,6 +574,9 @@ pub const VM = struct {
     /// The declaration of a user-defined callable whose arguments or
     /// content block its call got wrong, shown beside the call.
     callable_decl_error: ?CallableDeclError = null,
+    /// The error is found once the CSS is written, so its trace has no
+    /// calls: only where it is.
+    error_outside_calls: bool = false,
     /// An @error message longer than the context buffer, whole, for the
     /// CLI to print.
     error_message_full: ?[]u8 = null,
@@ -7296,7 +7299,7 @@ pub const VM = struct {
         const fid: usize = self.diagnosticModuleIndex();
         if (fid >= self.program.modules.len) return;
         var span = self.current_source_span;
-        span.end = error_format.declarationEndOffset(self.program.modules[fid].source, span.end);
+        span.end = error_format.declarationEndOffset(self.spanSource(fid), span.end);
         if (span.end <= span.start) return;
         self.failure_span = span;
         error_format.recordErrorSpan(span.start, span.end, span.file_id);
@@ -7328,7 +7331,45 @@ pub const VM = struct {
         var buf: [512]u8 = undefined;
         const msg = std.fmt.bufPrint(&buf, "{s} isn't a valid CSS value.", .{text}) catch return error.SassError;
         error_format.setContextMessage(msg);
+        self.recordDeclarationValueSpan();
+        self.error_outside_calls = true;
         return error.SassError;
+    }
+
+    /// The text spans in module `fid` are offsets into.
+    fn spanSource(self: *VM, fid: usize) []const u8 {
+        const m = &self.program.modules[fid];
+        return self.diagnosticSource(@intCast(fid), m.module_path) orelse m.source;
+    }
+
+    /// The error is at the declaration's value, from after its `:` to its
+    /// end.
+    fn recordDeclarationValueSpan(self: *VM) void {
+        const fid: usize = self.diagnosticModuleIndex();
+        if (fid >= self.program.modules.len) return;
+        const source = self.spanSource(fid);
+        var span = self.current_source_span;
+        if (span.end > source.len or span.start >= span.end) return;
+        var depth: u32 = 0;
+        var i: usize = span.start;
+        while (i < span.end) : (i += 1) {
+            switch (source[i]) {
+                '{', '(' => depth += 1,
+                '}', ')' => depth -|= 1,
+                ':' => if (depth == 0) break,
+                else => {},
+            }
+        }
+        if (i >= span.end) return;
+        i += 1;
+        while (i < span.end and std.ascii.isWhitespace(source[i])) i += 1;
+        var end: usize = span.end;
+        while (end > i and (std.ascii.isWhitespace(source[end - 1]) or source[end - 1] == ';')) end -= 1;
+        if (end <= i) return;
+        span.start = @intCast(i);
+        span.end = @intCast(end);
+        self.failure_span = span;
+        error_format.recordErrorSpan(span.start, span.end, span.file_id);
     }
 
     fn valueToDiagnosticMessage(self: *VM, v: Value, comptime prefer_css_decl_render: bool) VMError![]const u8 {
