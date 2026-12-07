@@ -481,6 +481,19 @@ fn containsSpecialVariableString(args: []const u8) bool {
     return false;
 }
 
+/// Whether parentheses around `inner` are written: text that is no
+/// operation, no number, and no calculation keeps the parentheses it is
+/// written in (`1 + (x)`, `(foo(1)) * 2`).
+pub fn parenthesizedTermKeepsParens(inner: []const u8) bool {
+    const t = std.mem.trim(u8, inner, " \t\n\r");
+    if (t.len == 0) return false;
+    if (std.ascii.isDigit(t[0]) or t[0] == '.') return false;
+    if (isSignedNumberLikeToken(t)) return false;
+    if (calcExprHasAdditiveOp(t) or calcExprHasMultiplicativeOp(t)) return false;
+    if (isSingleCalcLikeFunctionCall(t)) return false;
+    return true;
+}
+
 /// Remove unnecessary parentheses in calc() expressions based on operator precedence.
 /// CSS calc() follows standard math precedence: * and / bind tighter than + and -.
 /// So `a + (b * c)` can be simplified to `a + b * c`, but `a * (b + c)` cannot.
@@ -606,6 +619,7 @@ fn removeUnnecessaryCalcParensImpl(
                     // official Sass CLI preserves explicit parens around signed numeric
                     // operands after additive operators: calc(100% + (-4px)).
                     if ((preceding_op == '+' or preceding_op == '-') and isSignedNumberLikeToken(trimmed_inner)) break :blk false;
+                    if (parenthesizedTermKeepsParens(trimmed_inner)) break :blk false;
                     break :blk true;
                 }
                 // Inner has + or -; check if surrounding context allows removal
@@ -751,6 +765,7 @@ fn removeNonAdditiveCalcParens(allocator: std.mem.Allocator, expr: []const u8) !
             if ((preceding_op == '+' or preceding_op == '-') and isSignedNumberLikeToken(trimmed_inner)) break :blk false;
             if (isSingleCalcLikeFunctionCall(trimmed_inner)) break :blk false;
             if (containsSpecialVariableString(trimmed_inner) and isSingleFunctionCall(trimmed_inner)) break :blk false;
+            if (parenthesizedTermKeepsParens(trimmed_inner)) break :blk false;
             break :blk true;
         };
         if (can_remove) {
@@ -817,6 +832,8 @@ fn negativeNumberIsWholeTerm(text: []const u8) bool {
             while (i < text.len and isDigit(text[i])) : (i += 1) saw_digit = true;
         }
         if (!saw_digit) return false;
+        // Negative zero keeps its sign: `a + -0px`.
+        if (std.mem.indexOfAny(u8, text[0..i], "123456789") == null) return false;
         while (i < text.len and (isIdentChar(text[i]) or text[i] == '%')) : (i += 1) {}
     }
     while (i < text.len and std.ascii.isWhitespace(text[i])) : (i += 1) {}

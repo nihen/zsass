@@ -1771,6 +1771,9 @@ const SlashSim = struct {
         previous_allows: bool = false,
         saw_operator: bool = false,
         slashes: u32 = 0,
+        /// The item began inside parentheses; a list nested in its first
+        /// part may have ended them since.
+        began_in_parens: bool = false,
 
         fn allowsReadingAgain(self: Item) bool {
             return !self.saw_operator and self.slashes < 2;
@@ -1845,7 +1848,7 @@ const SlashSim = struct {
             var previous_allows = false;
             var flow: Flow = .done;
             for (items, 0..) |child, index| {
-                var item: Item = .{ .first_part_pending = index != 0, .previous_allows = previous_allows };
+                var item: Item = .{ .first_part_pending = index != 0, .previous_allows = previous_allows, .began_in_parens = self.in_parens };
                 flow = try self.visit(@fromBackingInt(@intCast(child)), &item);
                 if (flow == .read_again) break;
                 previous_allows = item.allowsReadingAgain();
@@ -1867,7 +1870,7 @@ const SlashSim = struct {
     fn firstPartRead(self: *SlashSim, item: *Item) Flow {
         if (!item.first_part_pending) return .done;
         item.first_part_pending = false;
-        if (!self.in_parens) return .done;
+        if (!self.in_parens and !item.began_in_parens) return .done;
         self.in_parens = false;
         return if (item.previous_allows) .read_again else .done;
     }
@@ -3862,6 +3865,9 @@ fn resolveExprParen(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Span)
         const inner_span = Span{ .start = inner_node.span_start, .end = inner_node.span_end };
         return try appendExpr(ctx.prog, ctx.a, .{ .kind = .binary, .payload = bidx, .span = inner_span });
     }
+    if (ctx.in_calculation_args and !ctx.calc_arg_mode) {
+        return try appendUnaryResolvedExpr(ctx, try resolveExpr(ast, ctx, inner), .calc_paren, span);
+    }
     return resolveExpr(ast, ctx, inner);
 }
 
@@ -4107,7 +4113,7 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
     // Their arguments are a calculation's arithmetic; only one that is
     // several values with spaces between is kept as its text
     // (`min(a -b)`).
-    const whole_call_calc_arg_mode = is_vendor_calc_special or is_calc_size_call;
+    const whole_call_calc_arg_mode = unknown_var_is_text or is_calc_size_call;
     // The arguments of a CSS calculation function are a calculation's,
     // where `/` divides without a deprecation; those of any other call are
     // not, even inside one.
@@ -4116,7 +4122,7 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
     const calc_arg_allow_numberish_ident_literals = is_css_math_legacy_call and !calculationNameEq(name_slice, "abs");
     const preserve_unquote_calc_first_arg =
         ns_id == .none and (identifierEq(name_slice, "invert") or identifierEq(name_slice, "saturate"));
-    const allow_unknown_var_for_calc_if = ctx.calc_arg_mode and
+    const allow_unknown_var_for_calc_if = (ctx.calc_arg_mode or ctx.in_calculation_args) and
         ns_id == .none and
         identifierEq(name_slice, "if");
 

@@ -250,6 +250,16 @@ fn evalBinary(env: anytype, prog: anytype, payload: u32, expr_idx: anytype) Erro
             return Value.string(try env.pool().intern(merged), false);
         }
     }
+    // So is a product with text that is no number: `var(--a) * 4`.
+    if (b.in_calculation and (b.op == .mul or b.op == .div)) {
+        const l = try coerceCalcStringToNumberish(env, lhs);
+        const r = try coerceCalcStringToNumberish(env, rhs);
+        const l_text = l.kind() == .string and !l.stringQuoted(value_mod.empty_string_flags_pool);
+        const r_text = r.kind() == .string and !r.stringQuoted(value_mod.empty_string_flags_pool);
+        if ((l_text or r_text) and (l_text or l.kind() == .number) and (r_text or r.kind() == .number)) {
+            return try calcBinaryText(env, lhs, rhs, if (b.op == .mul) "*" else "/");
+        }
+    }
     return switch (b.op) {
         .add => try addValues(env, lhs, rhs),
         .sub => try subValues(env, lhs, rhs),
@@ -309,7 +319,21 @@ fn evalUnary(env: anytype, prog: anytype, payload: u32) Error!Value {
         .slash_prefix => try unaryPrefixValue(env, "/", operand, .allow_calc),
         .not_op => if (operand.isTruthy()) Value.false_v else Value.true_v,
         .css_text => error.NonStaticExpr,
+        .calc_paren => try calcParenValue(env, operand),
     };
+}
+
+/// The value of parentheses written in a calculation, as the VM gives it:
+/// text that is no operation and no calculation keeps them.
+fn calcParenValue(env: anytype, value: Value) Error!Value {
+    if (value.kind() != .string or value.stringQuoted(value_mod.empty_string_flags_pool)) return value;
+    const raw = env.pool().get(value.stringIntern());
+    if (raw.len == 0 or std.mem.startsWith(u8, raw, calc_arg_marker)) return value;
+    // A call is left to the VM, which knows the calculation functions.
+    if (std.mem.indexOfScalar(u8, raw, '(') != null) return error.NonStaticExpr;
+    const text = try env.allocator().print("({s})", .{raw});
+    defer env.allocator().free(text);
+    return Value.string(try env.pool().intern(text), false).withPreserveLiteralText();
 }
 
 fn evalInterp(env: anytype, prog: anytype, payload: u32) Error!Value {
@@ -603,7 +627,10 @@ fn hasTopLevelOperator(text: []const u8, operators: []const u8) bool {
 
 fn calcBinaryIfMarked(env: anytype, lhs: Value, rhs: Value, op: []const u8) Error!?Value {
     if (calcArgMarkedText(env, lhs) == null and calcArgMarkedText(env, rhs) == null) return null;
+    return try calcBinaryText(env, lhs, rhs, op);
+}
 
+fn calcBinaryText(env: anytype, lhs: Value, rhs: Value, op: []const u8) Error!Value {
     const lhs_text = try valueToCssCallArgText(env, lhs);
     defer env.allocator().free(lhs_text);
     const rhs_text = try valueToCssCallArgText(env, rhs);

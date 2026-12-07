@@ -2735,6 +2735,19 @@ pub const VM = struct {
         try checkCalculationSumOperands(self.intern_pool, &self.number_pool, self.allocator, lhs, rhs);
     }
 
+    /// The value of parentheses written in a calculation. Text that is no
+    /// operation and no calculation keeps them: `calc((x))`,
+    /// `min((var(--a)), 1)`.
+    fn calcParenValue(self: *VM, value: Value) VMError!Value {
+        if (value.kind() != .string or value.stringQuoted(value_mod.empty_string_flags_pool)) return value;
+        const raw = self.intern_pool.get(value.stringIntern());
+        if (raw.len == 0 or std.mem.startsWith(u8, raw, calc_arg_marker) or css_utils.containsCalcFunction(raw)) return value;
+        if (self.isSingleCssMathFunctionCallText(std.mem.trim(u8, raw, " \t\r\n"))) return value;
+        const text = try std.fmt.allocPrint(self.allocator, "({s})", .{raw});
+        defer self.allocator.free(text);
+        return Value.string(try internGeneratedString(self.intern_pool, text), false).withPreserveLiteralText();
+    }
+
     fn pendingCssMathCallPreserveContext(self: *VM, chunk: *const Chunk) bool {
         // Arithmetic says itself whether it is written as an argument of a
         // calculation: what is around it on the stack does not.
@@ -2930,6 +2943,7 @@ pub const VM = struct {
                 try self.push(result);
             },
             .not_op => try self.opNotOp(),
+            .calc_paren => try self.push(try self.calcParenValue(try self.pop())),
             .css_text => {
                 const a = try self.maybeResolveParentSelectorValue(try self.pop());
                 try self.ensureCssDeclarationValue(a, false);
@@ -7584,6 +7598,7 @@ pub const VM = struct {
                     .slash_prefix => try unaryPrefixValue(self, "/", value, .allow_calc),
                     .not_op => if (value.isTruthy()) Value.false_v else Value.true_v,
                     .css_text => return error.InternalError,
+                    .calc_paren => try self.calcParenValue(value),
                 };
             },
         };
@@ -9817,6 +9832,34 @@ fn isUnquotedCalcLikeString(pool: *InternPool, v: Value) bool {
     return css_utils.containsCalcFunction(raw);
 }
 
+fn numberIsNegative(number_pool: *NumberPool, v: Value) bool {
+    return v.kind() == .number and v.asF64(number_pool) < 0;
+}
+
+/// The text of a sum that is kept. A negative number on the right gives its
+/// sign to the operator: `a + -1px` is `a - 1px`, and `a - -1px` is
+/// `a + 1px`.
+fn printKeptSum(alloc: std.mem.Allocator, lhs: []const u8, op: u8, rhs: []const u8, rhs_negative: bool) ![]u8 {
+    if (rhs_negative and rhs.len > 1 and rhs[0] == '-') {
+        const folded: u8 = if (op == '+') '-' else '+';
+        return alloc.print("{s} {c} {s}", .{ lhs, folded, rhs[1..] });
+    }
+    return alloc.print("{s} {c} {s}", .{ lhs, op, rhs });
+}
+
+/// A degenerate number in a kept sum is written without the `calc()` it
+/// has on its own: `var(--a) + NaN`.
+fn degenerateNumberInCalculation(text: []const u8) []const u8 {
+    if (text.len > 6 and std.mem.startsWith(u8, text, "calc(") and text[text.len - 1] == ')') {
+        const inner = text[5 .. text.len - 1];
+        // One with a compound unit is no value of a calculation, and is
+        // refused as it is.
+        if (std.mem.count(u8, inner, " * ") + std.mem.count(u8, inner, " / ") > 1) return text;
+        return inner;
+    }
+    return text;
+}
+
 fn internCalcString(pool: *InternPool, alloc: std.mem.Allocator, text: []const u8, marked: bool) VMError!Value {
     if (marked) {
         const wrapped = try alloc.print("{s}{s}", .{ calc_arg_marker, text });
@@ -10199,7 +10242,7 @@ fn addValues(
                     defer alloc.free(sa);
                     const sb = try formatCalcArithmeticNumber(pool, number_pool, alloc, rhs);
                     defer alloc.free(sb);
-                    const merged = try alloc.print("{s} + {s}", .{ sa, sb });
+                    const merged = try printKeptSum(alloc, sa, '+', sb, numberIsNegative(number_pool, rhs));
                     defer alloc.free(merged);
                     return internCalcString(pool, alloc, merged, true);
                 }
@@ -10267,7 +10310,7 @@ fn addValues(
                 return Value.string(id, true);
             }
             if (rhs.stringQuoted(value_mod.empty_string_flags_pool)) return error.SassError;
-            const merged_calc = try alloc.print("{s} + {s}", .{ num_s, sb });
+            const merged_calc = try alloc.print("{s} + {s}", .{ degenerateNumberInCalculation(num_s), sb });
             defer alloc.free(merged_calc);
             return internCalcString(pool, alloc, merged_calc, true);
         }
@@ -10290,7 +10333,7 @@ fn addValues(
                 return Value.string(id, true);
             }
             if (lhs.stringQuoted(value_mod.empty_string_flags_pool)) return error.SassError;
-            const merged_calc = try alloc.print("{s} + {s}", .{ sa, sb });
+            const merged_calc = try printKeptSum(alloc, sa, '+', degenerateNumberInCalculation(sb), numberIsNegative(number_pool, rhs));
             defer alloc.free(merged_calc);
             return internCalcString(pool, alloc, merged_calc, true);
         }
@@ -10719,7 +10762,7 @@ fn subValues(
                     defer alloc.free(sa_num);
                     const sb_num = try formatCalcArithmeticNumber(pool, number_pool, alloc, rhs);
                     defer alloc.free(sb_num);
-                    const merged_num = try alloc.print("{s} - {s}", .{ sa_num, sb_num });
+                    const merged_num = try printKeptSum(alloc, sa_num, '-', sb_num, numberIsNegative(number_pool, rhs));
                     defer alloc.free(merged_num);
                     return internCalcString(pool, alloc, merged_num, true);
                 }
@@ -10748,7 +10791,7 @@ fn subValues(
         else
             try alloc.dupe(u8, sb_t);
         defer alloc.free(sb_fmt);
-        break :blk try alloc.print("{s} - {s}", .{ sa_t, sb_fmt });
+        break :blk try printKeptSum(alloc, sa_t, '-', sb_fmt, numberIsNegative(number_pool, rhs));
     } else try alloc.print("{s}-{s}", .{ sa, sb });
     defer alloc.free(merged);
     if (mark_result) return internCalcString(pool, alloc, merged, true);

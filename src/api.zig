@@ -4464,6 +4464,43 @@ test "api: a style rule stays in an at-rule written inside an outer @at-root" {
     try expectCompilesTo("@foo {a {@at-root (without: zzz) {@bar {c: d; @at-root (without: bar) {b {e: f}} g: h}}}}\n", "@foo {\n  @bar {\n    a {\n      c: d;\n      g: h;\n    }\n  }\n  a b {\n    e: f;\n  }\n}\n");
 }
 
+test "api: a negative number on the right of a kept sum gives its sign to the operator" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {b: min(var(--a) + -1px, 1px); c: min(var(--a) - -1px, 1px); d: calc(var(--a) - -1px); e: calc(var(--a) + -1px); f: calc(var(--a) - -infinity)}\n", "a {\n  b: min(var(--a) - 1px, 1px);\n  c: min(var(--a) + 1px, 1px);\n  d: calc(var(--a) + 1px);\n  e: calc(var(--a) - 1px);\n  f: calc(var(--a) + infinity);\n}\n");
+    try expectCompilesTo("a {b: calc(1px - -1%); c: calc(var(--a) + -1 * var(--b)); d: calc(var(--a) - -1px * 2); e: calc(var(--a) - (-1px)); f: calc(var(--a) + -0px)}\n", "a {\n  b: calc(1px + 1%);\n  c: calc(var(--a) + -1 * var(--b));\n  d: calc(var(--a) + 2px);\n  e: calc(var(--a) + 1px);\n  f: calc(var(--a) + -0px);\n}\n");
+    try expectCompilesTo("a {b: calc(var(--a) - -0); c: calc(var(--a) + -1px + -2px); d: calc(-1px + var(--a)); e: calc(var(--a) * -1); f: clamp(1px, var(--a) + -2px, 3px)}\n", "a {\n  b: calc(var(--a) - -0);\n  c: calc(var(--a) - 1px - 2px);\n  d: calc(-1px + var(--a));\n  e: calc(var(--a) * -1);\n  f: clamp(1px, var(--a) - 2px, 3px);\n}\n");
+    try expectCompilesTo("a {b: max(1%, 1px + -2%); c: calc(var(--a) + -.5e3px); d: max(1%, 1px - -2%); e: calc(1% - -2px - -3em); f: min(1px + -2% + -3em, 1px)}\n", "a {\n  b: max(1%, 1px - 2%);\n  c: calc(var(--a) - 500px);\n  d: max(1%, 1px + 2%);\n  e: calc(1% + 2px + 3em);\n  f: min(1px - 2% - 3em, 1px);\n}\n");
+    try expectCompilesTo("$n: -1px; $z: -0px; a {b: calc(var(--a) + $n); c: calc(var(--a) - $n); d: min(var(--a) - $n, 1px); e: calc(var(--a) + $z); f: calc(var(--a) - $z)}\n", "a {\n  b: calc(var(--a) - 1px);\n  c: calc(var(--a) + 1px);\n  d: min(var(--a) + 1px, 1px);\n  e: calc(var(--a) + -0px);\n  f: calc(var(--a) - -0px);\n}\n");
+    try expectCompilesTo("a {b: calc(var(--a) - (1px + -2%)); c: calc(var(--a) + (1px - -2%)); d: calc(var(--a) - -1px - -2px); e: calc(-1px - var(--a)); f: calc(var(--a) / -2 - -1)}\n", "a {\n  b: calc(var(--a) - (1px - 2%));\n  c: calc(var(--a) + 1px + 2%);\n  d: calc(var(--a) + 1px + 2px);\n  e: calc(-1px - var(--a));\n  f: calc(var(--a) / -2 + 1);\n}\n");
+    try expectCompilesTo("a {b: calc(1px + -2% * 3); c: calc(1px - -2% / 4); d: calc(1px + (-2%)); f: calc(1px + -1 * 2%)}\n", "a {\n  b: calc(1px - 6%);\n  c: calc(1px + 0.5%);\n  d: calc(1px - 2%);\n  f: calc(1px - 2%);\n}\n");
+}
+
+test "api: a degenerate number in a kept sum is written without calc()" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {b: min(var(--a) + NaN, 2px); c: max(var(--a) + infinity, 2px); d: min(var(--a) + NaN * 1px, 2px); e: round(var(--a) + -infinity); f: hypot(var(--a) + NaN)}\n", "a {\n  b: min(var(--a) + NaN, 2px);\n  c: max(var(--a) + infinity, 2px);\n  d: min(var(--a) + NaN * 1px, 2px);\n  e: round(var(--a) - infinity);\n  f: hypot(var(--a) + NaN);\n}\n");
+    try expectCompilesTo("a {b: min(NaN + var(--a), 2px); c: min(var(--a) - -infinity, 1); d: clamp(1px, var(--a) + infinity * 1px, 2px); e: min(-infinity + var(--a), 1); f: min(var(--a) + -infinity * 1px, 1px)}\n", "a {\n  b: min(NaN + var(--a), 2px);\n  c: min(var(--a) + infinity, 1);\n  d: clamp(1px, var(--a) + infinity * 1px, 2px);\n  e: min(-infinity + var(--a), 1);\n  f: min(var(--a) - infinity * 1px, 1px);\n}\n");
+}
+
+test "api: text in a calculation keeps the parentheses it is written in" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {b: calc((x)); c: calc((var(--a))); d: min((x), 1); e: min((var(--a)), 1); f: calc((#{a}))}\n", "a {\n  b: calc((x));\n  c: calc((var(--a)));\n  d: min((x), 1);\n  e: min((var(--a)), 1);\n  f: calc((a));\n}\n");
+    try expectCompilesTo("$x: pi; $y: 1px; $z: var(--q); a {b: calc(($x)); c: calc(($y)); d: calc(($z)); e: min(($x), 1); f: clamp(1px, ($z), 2px)}\n", "a {\n  b: calc((pi));\n  c: 1px;\n  d: calc((var(--q)));\n  e: min((pi), 1);\n  f: clamp(1px, (var(--q)), 2px);\n}\n");
+    try expectCompilesTo("a {b: calc(1 + (x)); c: calc((x) + 1); d: calc((1px + x)); e: calc(((x))); f: calc((x) * (y))}\n", "a {\n  b: calc(1 + (x));\n  c: calc((x) + 1);\n  d: calc(1px + x);\n  e: calc(((x)));\n  f: calc((x) * (y));\n}\n");
+    try expectCompilesTo("a {b: calc((env(a))); c: calc((foo(1))); d: calc((calc(x))); e: calc((1px)); f: calc((-x))}\n", "a {\n  b: calc((env(a)));\n  c: calc((foo(1)));\n  d: calc(x);\n  e: 1px;\n  f: calc((-x));\n}\n");
+    try expectCompilesTo("$x: x; a {b: calc(1 + ($x)); c: calc(($x) * 2); d: calc((($x))); e: max(($x)); f: calc((#{$x}) + 1)}\n", "a {\n  b: calc(1 + (x));\n  c: calc((x) * 2);\n  d: calc(((x)));\n  e: max((x));\n  f: calc((x) + 1);\n}\n");
+    try expectCompilesTo("a {b: sqrt((x)); c: round((x), 1); d: hypot((var(--a))); e: abs((x)); f: sin((var(--a)))}\n", "a {\n  b: sqrt((x));\n  c: round((x), 1);\n  d: hypot((var(--a)));\n  e: abs((x));\n  f: sin((var(--a)));\n}\n");
+    try expectCompilesTo("a {b: calc((foo(1))); c: calc(1 + (foo(1))); d: calc((foo(1)) * 2); e: min((foo(1)), 1); f: calc((foo(1px + 2px)))}\n", "a {\n  b: calc((foo(1)));\n  c: calc(1 + (foo(1)));\n  d: calc((foo(1)) * 2);\n  e: min((foo(1)), 1);\n  f: calc((foo(3px)));\n}\n");
+    try expectCompilesTo("a {b: calc(((foo(1)))); c: calc((min(var(--a), 1px))); d: calc(1 + (min(var(--a), 1px))); e: calc((sqrt(var(--a))) * 2); f: calc((abs(var(--a))) + 1)}\n", "a {\n  b: calc(((foo(1))));\n  c: min(var(--a), 1px);\n  d: calc(1 + min(var(--a), 1px));\n  e: calc(sqrt(var(--a)) * 2);\n  f: calc(abs(var(--a)) + 1);\n}\n");
+    try expectCompilesTo("a {b: calc((clamp(1px, var(--a), 2px)) + 1px); c: calc((calc(var(--a))) * 2); d: calc((calc(var(--a) + 1px)) * 2); e: min((sqrt(var(--a))), 1)}\n", "a {\n  b: calc(clamp(1px, var(--a), 2px) + 1px);\n  c: calc((var(--a)) * 2);\n  d: calc((var(--a) + 1px) * 2);\n  e: min(sqrt(var(--a)), 1);\n}\n");
+}
+
+test "api: a slash in parentheses stays a slash once a list nested in its item ends them" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {v: (3/4 [a b]); w: (3/4 f(a b)); x: (3/4 [a]); y: (3/4 (a b)); z: (3/4 [a, b])}\n", "a {\n  v: 3/4 [a b];\n  w: 3/4 f(a b);\n  x: 3/4 [a];\n  y: 3/4 a b;\n  z: 3/4 [a, b];\n}\n");
+    try expectCompilesTo("a {v: (3/4 [a b] 5/6); w: (1 + 3/4 [a b]); x: (3/4/5 [a b]); y: (3/4 a [b c]); z: (3/4, 1/2 [a b])}\n", "a {\n  v: 3/4 [a b] 5/6;\n  w: 1.75 [a b];\n  x: 0.15 [a b];\n  y: 3/4 a [b c];\n  z: 0.75, 1/2 [a b];\n}\n");
+    try expectCompilesTo("a {v: (3/4 \"#{a b}\"); w: (3/4 #{a b}); x: (3/4 -[a b]); y: (3/4 f([a b])); z: ((3/4 [a b]))}\n", "a {\n  v: 3/4 \"a b\";\n  w: 3/4 a b;\n  x: 0.75-[a b];\n  y: 3/4 f([a b]);\n  z: 3/4 [a b];\n}\n");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

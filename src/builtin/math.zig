@@ -778,6 +778,7 @@ fn unwrapOuterParensForCssMathArg(ctx: *BuiltinContext, text: []const u8) Builti
     while (hasOuterWrappingParens(t)) {
         const inner = std.mem.trim(u8, t[1 .. t.len - 1], " \t\r\n");
         if (isSingleVarOrEnvCall(inner)) break;
+        if (calc_utils.parenthesizedTermKeepsParens(inner)) break;
         t = inner;
         changed = true;
     }

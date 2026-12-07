@@ -55,6 +55,18 @@ pub const CalcValue = union(enum) {
     variable: []const u8,
 };
 
+fn isCalculationFunctionName(name: []const u8) bool {
+    const names = [_][]const u8{
+        "calc", "min", "max", "clamp",     "round", "abs",  "sign",  "sqrt",  "pow",
+        "sin",  "cos", "tan", "asin",      "acos",  "atan", "atan2", "hypot", "log",
+        "exp",  "mod", "rem", "calc-size",
+    };
+    for (names) |candidate| {
+        if (std.ascii.eqlIgnoreCase(name, candidate)) return true;
+    }
+    return false;
+}
+
 fn isWhitespace(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == '\x0C';
 }
@@ -330,7 +342,21 @@ const Parser = struct {
                     .rparen => _ = self.advance(),
                     else => return ParseError.UnterminatedGroup,
                 }
-                return expr;
+                // Text that is no operation and no number keeps the
+                // parentheses it is written in: `1 + (x)`. They are a
+                // call without a name.
+                const keeps_parens = switch (expr.*) {
+                    .variable => true,
+                    .function_call => |call| !isCalculationFunctionName(call.name),
+                    else => false,
+                };
+                if (!keeps_parens) return expr;
+                const args_slice = try self.allocator.alloc(CalcValue, 1);
+                args_slice[0] = expr.*;
+                self.allocator.destroy(expr);
+                const node = try self.allocator.create(CalcValue);
+                node.* = .{ .function_call = .{ .name = "", .args = args_slice } };
+                return node;
             },
             .ident => |name| {
                 _ = self.advance();

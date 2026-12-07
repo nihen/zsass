@@ -108,6 +108,9 @@ pub const UnaryOp = enum(u8) {
     /// The value written as CSS, a string with its quotes: an unquoted
     /// string holding that text.
     css_text,
+    /// Parentheses written in a calculation: text that is no operation
+    /// keeps them.
+    calc_paren,
 };
 
 pub const ExprKind = enum(u8) {

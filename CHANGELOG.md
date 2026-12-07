@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- A negative number on the right of a sum a calculation keeps gives its
+  sign to the operator: `min(var(--a) + -1px, 1px)` is
+  `min(var(--a) - 1px, 1px)`, and `calc(var(--a) - -1px)` is
+  `calc(var(--a) + 1px)`. Negative zero keeps its sign
+  (`calc(var(--a) + -0px)`), and `NaN` and `infinity` are written
+  without a `calc()` of their own: `min(var(--a) + NaN, 2px)`.
+- Text in a calculation keeps the parentheses it is written in:
+  `calc(1 + (x))`, `min((var(--a)), 1)`, `calc((foo(1)) * 2)`. Those
+  around a number, an operation, or a calculation are dropped as before.
+- The arguments of `calc()` are evaluated as those of the other
+  calculation functions are, so a variable in them is a value and no
+  text: `calc(var(--a) - $n)` with `$n: -1px` is `calc(var(--a) + 1px)`.
+- A slash in parentheses stays a slash once a list nested in its item
+  ended them: `(3/4 [a b])` is `3/4 [a b]`.
 - A Sass function is named in the case it is declared in:
   `Lighten(red, 10%)` and `Str-Length("ab")` are plain CSS functions,
   and `math.Div(1, 2)` is `Undefined function.` The calculation
