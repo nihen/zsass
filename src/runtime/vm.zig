@@ -2759,8 +2759,17 @@ pub const VM = struct {
     fn calcParenValue(self: *VM, value: Value) VMError!Value {
         if (value.kind() != .string or value.stringQuoted(value_mod.empty_string_flags_pool)) return value;
         const raw = self.intern_pool.get(value.stringIntern());
-        if (raw.len == 0 or std.mem.startsWith(u8, raw, calc_arg_marker) or css_utils.containsCalcFunction(raw)) return value;
-        if (self.isSingleCssMathFunctionCallText(std.mem.trim(u8, raw, " \t\r\n"))) return value;
+        // What one interpolation gave is text, whatever it reads as.
+        const unmarked = calc_utils.stripCalcArgMarker(raw);
+        if (calc_utils.interpolationTextEnd(unmarked, 0) == unmarked.len) {
+            const kept = try std.fmt.allocPrint(self.allocator, "({s})", .{unmarked});
+            defer self.allocator.free(kept);
+            return Value.string(try internGeneratedString(self.intern_pool, kept), false).withPreserveLiteralText();
+        }
+        {
+            if (raw.len == 0 or std.mem.startsWith(u8, raw, calc_arg_marker) or css_utils.containsCalcFunction(raw)) return value;
+            if (self.isSingleCssMathFunctionCallText(std.mem.trim(u8, raw, " \t\r\n"))) return value;
+        }
         const text = try std.fmt.allocPrint(self.allocator, "({s})", .{raw});
         defer self.allocator.free(text);
         return Value.string(try internGeneratedString(self.intern_pool, text), false).withPreserveLiteralText();
@@ -3771,6 +3780,11 @@ pub const VM = struct {
                 var i: usize = 0;
                 var preserved_parent_marker = false;
                 var calc_interp_marked = false;
+                // The text of an interpolation in a calculation comes
+                // with its marks around it.
+                const first_part = self.stack.items[base];
+                const calculation_text = n == 3 and first_part.kind() == .string and
+                    std.mem.eql(u8, self.intern_pool.get(first_part.stringIntern()), calc_interp_preserve_start);
                 // Where in `acc` the values of interpolations are.
                 var value_spans: [16][2]usize = undefined;
                 var value_span_count: usize = 0;
@@ -3850,11 +3864,21 @@ pub const VM = struct {
                     const part_text = self.intern_pool.get(id);
                     // An unquoted string spells a private-use character as an
                     // escape; inside a quoted string it is the character.
-                    const s = if (quoted_result and part.kind() == .string and
-                        !part.stringQuoted(self.string_flags_pool.items))
-                        try css_utils.decodePrivateUseEscapes(self.allocator, part_text)
-                    else
-                        part_text;
+                    // What an interpolation gives a calculation is one text:
+                    // the marks of a calculation it came from are gone.
+                    const s = blk: {
+                        const unmarked = if (calculation_text and (i == 0 or i == 2))
+                            part_text
+                        else
+                            try calc_utils.textWithoutCalculationMarks(self.allocator, part_text);
+                        if (!(quoted_result and part.kind() == .string and !part.stringQuoted(self.string_flags_pool.items))) break :blk unmarked;
+                        const decoded = css_utils.decodePrivateUseEscapes(self.allocator, unmarked) catch |err| {
+                            if (unmarked.ptr != part_text.ptr) self.allocator.free(unmarked);
+                            return err;
+                        };
+                        if (decoded.ptr != unmarked.ptr and unmarked.ptr != part_text.ptr) self.allocator.free(unmarked);
+                        break :blk decoded;
+                    };
                     defer if (s.ptr != part_text.ptr) self.allocator.free(s);
                     if (s.len == 0) {
                         if (!preserve_empty_seps and acc.items.len > 0) {
@@ -3876,9 +3900,11 @@ pub const VM = struct {
                         part.kind() == .list and
                         css_utils.containsCalcFunction(s);
                     if (protect_interpolated_calc_list) calc_interp_marked = true;
+                    // Text that already says what is kept in it is not marked again.
                     const protect_interpolated_calc =
-                        protect_interpolated_calc_list or
-                        self.shouldProtectInterpolatedCalcString(part, s, interpolation_context, source_has_interp, part_preserve_literal_calc);
+                        !calculation_text and !quoted_result and std.mem.indexOf(u8, s, calc_interp_preserve_start) == null and
+                        (protect_interpolated_calc_list or
+                            self.shouldProtectInterpolatedCalcString(part, s, interpolation_context, source_has_interp, part_preserve_literal_calc));
                     if (protect_interpolated_calc) try acc.appendSlice(self.allocator, calc_interp_preserve_start);
                     if (interpolation_context and (part.kind() != .string or part.stringQuoted(self.string_flags_pool.items) or
                         part.stringPreserveLiteralText(self.string_flags_pool.items)))
@@ -6038,15 +6064,21 @@ pub const VM = struct {
         var quote: u8 = 0;
         var depth: usize = 0;
         var text_depth: usize = 0;
+        var in_interpolation = false;
         while (at < text.len) : (at += 1) {
             while (span < value_spans.len and value_spans[span][1] <= at) span += 1;
-            const in_value = span < value_spans.len and value_spans[span][0] <= at;
             if (std.mem.startsWith(u8, text[at..], calc_interp_preserve_start)) {
                 at += calc_interp_preserve_start.len - 1;
+                in_interpolation = true;
                 continue;
             }
             const ch = text[at];
-            if (ch == calc_interp_preserve_end[0]) continue;
+            if (ch == calc_interp_preserve_end[0]) {
+                in_interpolation = false;
+                continue;
+            }
+            // What an interpolation gave is written as it is.
+            const in_value = in_interpolation or (span < value_spans.len and value_spans[span][0] <= at);
             if (quote != 0) {
                 if (ch == '\\' and at + 1 < text.len) {
                     short.appendAssumeCapacity(ch);
@@ -6182,7 +6214,9 @@ pub const VM = struct {
                     const short = self.calc_zero_forms.get(val.stringIntern());
                     if (short == .none) return;
                     // The declaration has the calculation on one line.
-                    const single_line = try singleLineCalcText(self.allocator, text);
+                    const plain = try calc_utils.textWithoutCalculationMarks(self.allocator, text);
+                    defer if (plain.ptr != text.ptr) self.allocator.free(plain);
+                    const single_line = try singleLineCalcText(self.allocator, plain);
                     defer self.allocator.free(single_line);
                     if (std.mem.indexOfAny(u8, single_line, &.{ 0x01, 0x02, 0x03 }) != null) return;
                     var replacement: std.ArrayListUnmanaged(u8) = .empty;
@@ -7015,7 +7049,11 @@ pub const VM = struct {
                 break :blk self.intern_pool.intern(fallback) catch return error.OutOfMemory;
             },
         };
-        return self.intern_pool.get(msg_id);
+        const text = self.intern_pool.get(msg_id);
+        const plain = try calc_utils.textWithoutCalculationMarks(self.allocator, text);
+        if (plain.ptr == text.ptr) return text;
+        defer self.allocator.free(plain);
+        return self.intern_pool.get(self.intern_pool.intern(plain) catch return error.OutOfMemory);
     }
 
     /// When Resolver's `!global` alias slot is not propagated on the VM side, set `nil` callable target.
@@ -8596,6 +8634,11 @@ pub const VM = struct {
             if (item.isString()) {
                 if (item.stringQuoted(self.string_flags_pool.items)) return false;
                 const raw = calc_utils.stripCalcArgMarker(self.intern_pool.get(item.stringIntern()));
+                // What an interpolation gave is text, also when it is empty.
+                if (std.mem.indexOf(u8, raw, calc_interp_preserve_start) != null) {
+                    saw_special_text = true;
+                    continue;
+                }
                 if (raw.len == 0) continue;
                 const t = std.mem.trim(u8, raw, " \t\r\n");
                 if (t.len == 0) continue;
@@ -8686,6 +8729,20 @@ pub const VM = struct {
     }
 
     fn buildCalcCallableResult(self: *VM, args: []const Value) VMError!Value {
+        const result = try self.buildCalcCallableText(args);
+        if (result.isString()) {
+            const text = self.intern_pool.get(result.stringIntern());
+            if (std.mem.indexOf(u8, text, calc_interp_preserve_start) != null) {
+                // Compressed output writes what an interpolation gave as
+                // it is; the flag says the record is this value's.
+                try self.noteCalcZeroForm(result.stringIntern(), calc_utils.stripCalcArgMarker(text), &.{});
+                return result.withPreserveLiteralText();
+            }
+        }
+        return result;
+    }
+
+    fn buildCalcCallableText(self: *VM, args: []const Value) VMError!Value {
         if (args.len != 1) return error.SassError;
 
         const source_arg = args[0];
@@ -8696,7 +8753,9 @@ pub const VM = struct {
         if (source_arg.kind() == .number) return source_arg;
 
         const source_marked = shouldMarkCalcString(self.intern_pool, source_arg);
-        const source_interp_marked = shouldMarkCalcInterpString(self.intern_pool, source_arg);
+        // Text an interpolation gave is written as it is.
+        const source_interp_marked = shouldMarkCalcInterpString(self.intern_pool, source_arg) or
+            (source_arg.kind() == .string and std.mem.indexOf(u8, self.intern_pool.get(source_arg.stringIntern()), calc_utils.calc_interp_preserve_start) != null);
         if (source_arg.kind() == .string) {
             if (source_arg.stringQuoted(self.string_flags_pool.items)) return error.SassError;
             // A color's name written as one is a color; text such as
@@ -8709,12 +8768,14 @@ pub const VM = struct {
             calc_utils.stripCalcArgMarker(self.intern_pool.get(source_arg.stringIntern()))
         else
             raw_owned.?;
-        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        const nested_interpolation = try calc_utils.interpolationCalcAsOperand(self.allocator, raw);
+        defer if (nested_interpolation) |owned| self.allocator.free(owned);
+        const trimmed = std.mem.trim(u8, nested_interpolation orelse raw, " \t\r\n");
         if (trimmed.len == 0) return error.SassError;
-        if (self.hasTopLevelCommaInCalcText(trimmed)) return error.SassError;
+        if (!source_interp_marked and self.hasTopLevelCommaInCalcText(trimmed)) return error.SassError;
         // Text the browser reads keeps its signs as written: calc(a -1).
         const opaque_list = self.calcSpaceListNeedsPassthrough(source_arg);
-        if (!opaque_list and calc_utils.calcHasBadWhitespace(trimmed)) return error.SassError;
+        if (!opaque_list and !source_interp_marked and calc_utils.calcHasBadWhitespace(trimmed)) return error.SassError;
         if (calcTextComplexNestedCalcAddend(trimmed)) |number| {
             var msg_buf: [256]u8 = undefined;
             if (std.fmt.bufPrint(&msg_buf, "Number {s} isn't compatible with CSS calculations.", .{number})) |msg| {
@@ -8753,7 +8814,9 @@ pub const VM = struct {
             var normalized_owned = !source_interp_marked or !calc_utils.sameSliceStorage(normalized, trimmed);
             defer if (normalized_owned) self.allocator.free(normalized);
 
-            if (source_interp_marked and hasOuterWrappingParensVm(normalized)) {
+            // Parentheses the source has around what the arithmetic took
+            // stay; those a calculation in it became do not.
+            if (shouldMarkCalcInterpString(self.intern_pool, source_arg) and nested_interpolation == null and hasOuterWrappingParensVm(normalized)) {
                 const close = findMatchingParenInDeclText(normalized, 0) orelse normalized.len;
                 if (close == normalized.len - 1) {
                     const inner = std.mem.trim(u8, normalized[1..close], " \t\r\n");
@@ -10283,8 +10346,8 @@ fn addValues(
     b: Value,
     preserve_css_math: bool,
 ) VMError!Value {
-    const lhs = try coerceCalcStringToNumberish(pool, number_pool, alloc, list_pool, a);
-    const rhs = try coerceCalcStringToNumberish(pool, number_pool, alloc, list_pool, b);
+    const lhs = try coerceCalculationOperand(pool, number_pool, alloc, list_pool, a, preserve_css_math);
+    const rhs = try coerceCalculationOperand(pool, number_pool, alloc, list_pool, b, preserve_css_math);
     const lhs_marked = shouldMarkCalcString(pool, a) or shouldMarkCalcString(pool, lhs);
     const rhs_marked = shouldMarkCalcString(pool, b) or shouldMarkCalcString(pool, rhs);
     const mark_result = lhs_marked or rhs_marked or preserve_css_math;
@@ -10787,6 +10850,26 @@ fn coerceCalcStringToNumberish(
     return v;
 }
 
+/// An operand of arithmetic written in a calculation: a `calc()` of one
+/// interpolation is the text it is written as there.
+fn coerceCalculationOperand(
+    pool: *InternPool,
+    number_pool: *NumberPool,
+    alloc: std.mem.Allocator,
+    list_pool: *const std.ArrayListUnmanaged([]Value),
+    v: Value,
+    in_calculation: bool,
+) VMError!Value {
+    if (in_calculation and v.kind() == .string and !v.stringQuoted(value_mod.empty_string_flags_pool)) {
+        const raw = calc_utils.stripCalcArgMarker(pool.get(v.stringIntern()));
+        if (try calc_utils.interpolationCalcAsOperand(alloc, raw)) |operand| {
+            defer alloc.free(operand);
+            return try internCalcString(pool, alloc, operand, true);
+        }
+    }
+    return coerceCalcStringToNumberish(pool, number_pool, alloc, list_pool, v);
+}
+
 fn simplifySlashOperandText(pool: *InternPool, number_pool: *NumberPool, alloc: std.mem.Allocator, raw: []const u8) VMError![]const u8 {
     if (try parseCalcNumberish(pool, number_pool, alloc, raw)) |parsed| {
         if (parsed.kind() == .number and parsed.unitId(number_pool) == .none and std.math.isFinite(parsed.asF64(number_pool))) {
@@ -10807,8 +10890,8 @@ fn subValues(
     b: Value,
     preserve_css_math: bool,
 ) VMError!Value {
-    const lhs = try coerceCalcStringToNumberish(pool, number_pool, alloc, list_pool, a);
-    const rhs = try coerceCalcStringToNumberish(pool, number_pool, alloc, list_pool, b);
+    const lhs = try coerceCalculationOperand(pool, number_pool, alloc, list_pool, a, preserve_css_math);
+    const rhs = try coerceCalculationOperand(pool, number_pool, alloc, list_pool, b, preserve_css_math);
     const lhs_marked = shouldMarkCalcString(pool, a) or shouldMarkCalcString(pool, lhs);
     const rhs_marked = shouldMarkCalcString(pool, b) or shouldMarkCalcString(pool, rhs);
     const mark_result = lhs_marked or rhs_marked or preserve_css_math;
@@ -10890,8 +10973,13 @@ fn hasOuterWrappingParensVm(text: []const u8) bool {
 
 fn hasTopLevelUnitOperatorVm(text: []const u8) bool {
     var depth: usize = 0;
-    for (text) |c| {
-        switch (c) {
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (calc_utils.interpolationTextEnd(text, i)) |end| {
+            i = end - 1;
+            continue;
+        }
+        switch (text[i]) {
             '(' => depth += 1,
             ')' => {
                 if (depth == 0) return false;
@@ -11193,8 +11281,8 @@ fn mulValues(
     b: Value,
     preserve_css_math: bool,
 ) VMError!Value {
-    const lhs = try coerceCalcStringToNumberish(pool, number_pool, alloc, list_pool, a);
-    const rhs = try coerceCalcStringToNumberish(pool, number_pool, alloc, list_pool, b);
+    const lhs = try coerceCalculationOperand(pool, number_pool, alloc, list_pool, a, preserve_css_math);
+    const rhs = try coerceCalculationOperand(pool, number_pool, alloc, list_pool, b, preserve_css_math);
     const lhs_marked = shouldMarkCalcString(pool, a) or shouldMarkCalcString(pool, lhs);
     const rhs_marked = shouldMarkCalcString(pool, b) or shouldMarkCalcString(pool, rhs);
     const mark_result = lhs_marked or rhs_marked or preserve_css_math;
@@ -11251,8 +11339,8 @@ fn divValues(
     slash_dep: ?deprecation_mod.SlashDivDeprecationSite,
     lhs_written_as_slash: bool,
 ) VMError!Value {
-    const lhs = try coerceCalcStringToNumberish(pool, number_pool, alloc, list_pool, a);
-    const rhs = try coerceCalcStringToNumberish(pool, number_pool, alloc, list_pool, b);
+    const lhs = try coerceCalculationOperand(pool, number_pool, alloc, list_pool, a, preserve_css_math);
+    const rhs = try coerceCalculationOperand(pool, number_pool, alloc, list_pool, b, preserve_css_math);
     const lhs_marked = shouldMarkCalcString(pool, a) or shouldMarkCalcString(pool, lhs);
     const rhs_marked = shouldMarkCalcString(pool, b) or shouldMarkCalcString(pool, rhs);
     const mark_result = lhs_marked or rhs_marked or preserve_css_math;
@@ -14532,7 +14620,10 @@ fn serializeUnquotedInterpolatedDeclString(alloc: std.mem.Allocator, raw: []cons
 }
 
 fn stringNeedsDeclEscape(raw: []const u8) bool {
-    if (raw.len > 1 and raw[0] < 0x80 and raw[1] < 0x80) {
+    // Text of a calculation that an interpolation is part of is no
+    // identifier, whatever it starts with.
+    const calculation_text = std.mem.indexOf(u8, raw, calc_interp_preserve_start) != null;
+    if (!calculation_text and raw.len > 1 and raw[0] < 0x80 and raw[1] < 0x80) {
         if (raw[0] == '-' and (std.ascii.isAlphabetic(raw[1]) or raw[1] == '_')) {
             // Function call pattern like -a-calc(...) doesn't need escaping
             var j: usize = 1;
@@ -21267,8 +21358,8 @@ test "vm: generic add(false) concatenates calc-like fragments" {
         \\}
     ,
         \\.field {
-        \\  a: 0.75rem + 2px;
-        \\  b: calc(1.5em + 0.75rem + 2px);
+        \\  a: 0.75rem + calc(1px * 2);
+        \\  b: calc(1.5em + 0.75rem + calc(1px * 2));
         \\}
         \\
     );

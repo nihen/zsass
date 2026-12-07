@@ -97,6 +97,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `At least one argument must be passed.` The numbers are checked
   first (`min("a", $b: 2)` is `"a" is not a number.`), and a name is
   shown with hyphens.
+- A calculation with an interpolation in it is a calculation like any
+  other: its numbers are added up (`calc(1px + 2px + #{3px})` is
+  `calc(3px + 3px)`), what the interpolation gave is text the arithmetic
+  takes as it is (`calc(1px + #{-1px})` keeps `+ -1px`,
+  `calc(#{"1px + 2px"} * 2)` gets no parentheses), and the value is a
+  calculation for `meta.type-of()` and `meta.calc-args()`. Compressed
+  output writes the interpolated text as it is.
+- A `calc()` of one interpolation is written in a calculation around it
+  by what its text holds: in parentheses when the text has whitespace,
+  `/` or `*` in it or starts with `var(`, and bare otherwise
+  (`calc(calc(#{"c + d"}) * 2)` is `calc((c + d) * 2)`,
+  `calc(calc(#{c}) * 2)` is `calc(c * 2)`).
+- Values an interpolation is among are left to the browser in every
+  calculation function: `calc(1 #{"+ 2"})`, `min(1px #{"+"} 2px, 3px)`,
+  `abs(#{-1px})`, `min(#{"1px, 2px"})`; `round(#{"up"}, 3px, 9px)` takes
+  the strategy the interpolation gave.
+- A function whose name is interpolated and `!important` are refused in
+  a calculation (`This expression can't be used in a calculation.`).
+- `min()`, `max()`, `round()` and `abs()` are the Sass functions only
+  when a value or operation in them is none a calculation takes. Values
+  that lack an operator between them or the whitespace around `+` or `-`
+  are the errors they are in `calc()`: `min(1px 2px, 3px)` is
+  `Missing math operator.`, also when a variable's number is one of them
+  (in `clamp()`, `sqrt()` and the others too), and `min(1px, 1px+1px)` is
+  the whitespace error.
+- Text a calculation was written with by an interpolation is the plain
+  text for the string functions, for a quoted string it is interpolated
+  into, and for `@debug`, `@warn` and `@error`:
+  `string.length(#{calc(1px + 1%)})` is 14.
 - A sum in parentheses that a calculation keeps is not added up again
   with what is beside it: `calc(1px + (2px + 1%))` is
   `calc(1px + 2px + 1%)`.

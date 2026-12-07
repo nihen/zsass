@@ -125,7 +125,10 @@ fn parseRoundStrategyValue(ctx: *BuiltinContext, value: Value) BuiltinError!?Rou
     if (value.isString()) {
         if (value.stringQuoted(ctx.string_flags_pool.items)) return null;
         const raw = ctx.intern_pool.get(value.stringIntern());
-        return parseRoundStrategyText(raw);
+        // An interpolation may give the strategy.
+        const plain = try calc_utils.textWithoutCalculationMarks(ctx.allocator, raw);
+        defer if (plain.ptr != raw.ptr) ctx.allocator.free(plain);
+        return parseRoundStrategyText(plain);
     }
     if (value.kind() == .calc_fragment or value.kind() == .interp_fragment) {
         const rendered = try valueToCssString(ctx, value);
@@ -533,6 +536,8 @@ fn valueLooksLikeCssMathArg(ctx: *BuiltinContext, value: Value) bool {
         if (value.stringQuoted(ctx.string_flags_pool.items)) return false;
         const raw = ctx.intern_pool.get(value.stringIntern());
         if (std.mem.startsWith(u8, raw, calc_arg_marker)) return true;
+        // Text an interpolation gave is the browser's to read.
+        if (std.mem.indexOf(u8, raw, calc_utils.calc_interp_preserve_start) != null) return true;
         return std.mem.findScalar(u8, raw, '(') != null or
             std.mem.findScalar(u8, raw, '%') != null;
     }
@@ -541,6 +546,10 @@ fn valueLooksLikeCssMathArg(ctx: *BuiltinContext, value: Value) bool {
         if (value.listComma(ctx.list_meta_pool.items) or value.listBracketed(ctx.list_meta_pool.items)) return false;
         for (ctx.list_pool.items[value.listHandle()]) |item| {
             if (valueLooksLikeCssMathArg(ctx, item)) return true;
+            // Values side by side with text among them are the browser's
+            // to read: `max(a 2px, 3px)`.
+            if (item.isString() and !item.stringQuoted(ctx.string_flags_pool.items) and
+                ctx.intern_pool.get(item.stringIntern()).len != 0) return true;
         }
     }
     return false;
@@ -926,6 +935,16 @@ fn normalizeCssMathArgText(ctx: *BuiltinContext, text: []const u8) BuiltinError!
 }
 
 fn renderCssMathArg(ctx: *BuiltinContext, arg: Value) BuiltinError![]u8 {
+    // Text an interpolation is part of is written as it is.
+    if (arg.kind() == .string and !arg.stringQuoted(ctx.string_flags_pool.items)) {
+        const raw = shared.stripCalcArgMarker(ctx.intern_pool.get(arg.stringIntern()));
+        if (std.mem.indexOf(u8, raw, calc_utils.calc_interp_preserve_start) != null) {
+            if (try calc_utils.interpolationCalcAsOperand(ctx.allocator, raw)) |operand| return @constCast(operand);
+            const unwrapped = try unwrapCalcWrapperForMathArg(ctx.allocator, raw);
+            if (unwrapped.ptr != raw.ptr) return @constCast(unwrapped);
+            return try ctx.allocator.dupe(u8, raw);
+        }
+    }
     if (coerceMathNumberValue(ctx, arg)) |coerced| {
         const coerced_text = try valueToCssString(ctx, coerced);
         defer ctx.allocator.free(coerced_text);
@@ -1030,7 +1049,9 @@ fn buildCssMathCall(ctx: *BuiltinContext, name: []const u8, args: []const Value)
     try text.append(ctx.allocator, ')');
 
     const id = try internString(ctx, text.items);
-    if (text_arg_count != 0) {
+    // Text an interpolation gave within an argument says itself where it is.
+    const has_interpolation = std.mem.indexOf(u8, text.items, calc_utils.calc_interp_preserve_start) != null;
+    if (text_arg_count != 0 or has_interpolation) {
         if (ctx.calc_text_args_hook) |hook| {
             hook(ctx.vm, id, text.items, text_args[0..text_arg_count]) catch return error.OutOfMemory;
             // The record goes by the text; the flag keeps it to this
@@ -3135,8 +3156,21 @@ fn reportForBound(comptime fmt: []const u8, args: anytype) BuiltinError {
 /// A value a calculation is given: a number, a calculation, or text; else
 /// the official CLI's error, which shows a list in parentheses.
 pub fn calcValueCheck(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
-    if (args.len != 1) return error.BuiltinArity;
+    if (args.len != 1 and args.len != 2) return error.BuiltinArity;
     const v = args[0];
+    if (args.len == 2) {
+        // Values written side by side: text among them is the browser's
+        // to read, numbers alone lack an operator.
+        if (v.kind() != .list or v.listComma(ctx.list_meta_pool.items) or v.listBracketed(ctx.list_meta_pool.items) or
+            v.listSlash(ctx.list_meta_pool.items)) return v;
+        const items = ctx.list_pool.items[v.listHandle()];
+        if (items.len < 2) return v;
+        for (items) |item| {
+            if (item.kind() != .number) return v;
+        }
+        error_format.setContextMessage("Missing math operator.");
+        return error.SassError;
+    }
     switch (v.kind()) {
         .number, .calc_fragment, .interp_fragment => return v,
         else => {},

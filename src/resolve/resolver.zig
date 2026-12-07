@@ -514,6 +514,9 @@ const Ctx = struct {
     calc_arg_mode: bool = false,
     /// Resolving the arguments of a CSS calculation function.
     in_calculation_args: bool = false,
+    /// `calculationIssue` reports only values and operations a calculation
+    /// does not take, not how its values are set side by side.
+    calc_issue_values_only: bool = false,
     /// Inside those of one whose arguments must be a calculation, where a
     /// value that is none fails when it is known.
     in_strict_calculation_args: bool = false,
@@ -3634,7 +3637,13 @@ fn resolveExprUnquotedIdent(ctx: *Ctx, n: AstNode, span: Span) ResolveError!Expr
         return expr_idx;
     }
     if (std.mem.indexOf(u8, text, "#{") != null) {
-        return resolveInterpolatedTextExpr(ctx, text, span, false);
+        const in_calculation = ctx.in_calculation_args and !ctx.calc_arg_mode;
+        const saved_in_calculation = ctx.in_calculation_args;
+        ctx.in_calculation_args = false;
+        defer ctx.in_calculation_args = saved_in_calculation;
+        const text_e = try resolveInterpolatedTextExpr(ctx, text, span, false);
+        if (in_calculation) return try calculationInterpolationText(ctx, text_e, span);
+        return text_e;
     }
     if (ctx.in_calculation_args) {
         // A constant written in a calculation is its number.
@@ -3688,7 +3697,9 @@ fn resolveExprTextTemplate(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex,
         return expr_idx;
     }
     if (astTextNodeHasInterpolation(ast, node) or std.mem.indexOf(u8, text, "#{") != null) {
-        return resolveInterpolatedTextExpr(ctx, text, span, false);
+        const text_e = try resolveInterpolatedTextExpr(ctx, text, span, false);
+        if (saved_in_calculation and !ctx.calc_arg_mode) return try calculationInterpolationText(ctx, text_e, span);
+        return text_e;
     }
     if (ctx.in_calculation_args) {
         // A constant written in a calculation is its number.
@@ -3871,6 +3882,15 @@ fn resolveExprParen(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Span)
     return resolveExpr(ast, ctx, inner);
 }
 
+/// `text`, which an interpolation in a calculation gave, as text the
+/// arithmetic takes as it is: no number, whatever it reads as.
+fn calculationInterpolationText(ctx: *Ctx, text: ExprIndex, span: Span) ResolveError!ExprIndex {
+    const open_e = try appendStringLiteralExpr(ctx.prog, ctx.a, try ctx.pool.intern(calc_interp_preserve_start), span);
+    const close_e = try appendStringLiteralExpr(ctx.prog, ctx.a, try ctx.pool.intern(calc_interp_preserve_end), span);
+    const parts = [_]ExprIndex{ open_e, text, close_e };
+    return try appendInterpExprResolved(ctx, &parts, span, false);
+}
+
 fn resolveExprStringInterp(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Span) ResolveError!ExprIndex {
     // Interpolated Sass is not part of a surrounding calculation.
     const saved_in_calculation = ctx.in_calculation_args;
@@ -3935,7 +3955,11 @@ fn resolveExprStringInterp(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span
             try resolved_parts.append(ctx.a, e);
         }
     }
-    return try appendInterpExprResolved(ctx, resolved_parts.items, span, quoted);
+    const text_e = try appendInterpExprResolved(ctx, resolved_parts.items, span, quoted);
+    if (!quoted and has_interpolated_part and saved_in_calculation and !ctx.calc_arg_mode) {
+        return try calculationInterpolationText(ctx, text_e, span);
+    }
+    return text_e;
 }
 
 fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Span) ResolveError!ExprIndex {
@@ -4008,7 +4032,14 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
             }
             break :blk null;
         } else null;
-        if (problem) |p| {
+        // One that would be the Sass function only for how its values
+        // are set side by side is a calculation written wrong.
+        const arrangement: ?CalcProblem = if (problem == null and isSassFallbackCalculationName(name_slice) and
+            !calculationArgsHaveIssue(ast, ctx, off, arg_count))
+            calculationArrangementProblem(ast, ctx, off, arg_count)
+        else
+            null;
+        if (problem orelse arrangement) |p| {
             const msg_id = try ctx.pool.intern(p.msg);
             return try appendExpr(ctx.prog, ctx.a, .{ .kind = .sass_error, .payload = @backingInt(msg_id), .span = p.span });
         }
@@ -4225,6 +4256,16 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
                     .span = arg_span,
                 });
             }
+        }
+        // Values written side by side are checked once they are known:
+        // numbers lack an operator between them.
+        if (args_in_calculation and calc_values_checked and !calculationNameEq(name_slice, "calc") and
+            raw_name == .none and nodeIsSpaceSeparated(ast, an))
+        {
+            const wrap_node = ast.getNode(an);
+            const arg_span = Span{ .start = wrap_node.span_start, .end = wrap_node.span_end };
+            const written = try appendExpr(ctx.prog, ctx.a, .{ .kind = .literal_bool, .payload = 1, .span = arg_span });
+            arg_expr = try wrapCalcValueCheckArgs(ctx, &.{ arg_expr, written }, arg_span);
         }
         try arg_buf.append(ctx.a, arg_expr);
         try arg_name_buf.append(ctx.a, raw_name);
@@ -4561,12 +4602,19 @@ fn wrapForBoundCheck(ctx: *Ctx, args: []const ExprIndex, span: Span) ResolveErro
 }
 
 fn wrapCalcValueCheck(ctx: *Ctx, inner: ExprIndex, span: Span) ResolveError!ExprIndex {
-    const astart = try appendCallArgsWithNames(ctx.prog, ctx.a, &.{inner}, &.{.none});
+    return wrapCalcValueCheckArgs(ctx, &.{inner}, span);
+}
+
+/// With a second argument the value is a list as it is written in the
+/// calculation, of which only numbers side by side are refused.
+fn wrapCalcValueCheckArgs(ctx: *Ctx, args: []const ExprIndex, span: Span) ResolveError!ExprIndex {
+    const arg_names = [_]InternId{ .none, .none };
+    const astart = try appendCallArgsWithNames(ctx.prog, ctx.a, args, arg_names[0..args.len]);
     const bidx: u32 = @intCast(ctx.prog.builtin_calls.items.len);
     try ctx.prog.builtin_calls.append(ctx.a, .{
         .builtin_id = builtin_mod.calc_value_check_id,
         .arg_start = astart,
-        .arg_count = 1,
+        .arg_count = @intCast(args.len),
         .span_start = span.start,
         .span_end = span.end,
     });
@@ -4768,6 +4816,7 @@ fn resolveExprRecorded(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex, n: 
             ctx.strict_calculation_sums = false;
             defer ctx.strict_calculation_sums = saved_strict_sums;
             const inner_e = try resolveExpr(ast, ctx, inner);
+            if (saved_in_calculation and !ctx.calc_arg_mode) return try calculationInterpolationText(ctx, inner_e, span);
             const part = [_]ExprIndex{inner_e};
             return try appendInterpExprResolved(ctx, &part, span, false);
         },
@@ -4984,6 +5033,11 @@ fn calculationArgsHaveIssue(ast: *const ast_flat.Ast, ctx: *Ctx, call_extra: Ext
         const arg_name: InternId = @fromBackingInt(@intCast(ast.getExtraU32(arg_names_start + @as(u32, @intCast(i)))));
         const node: NodeIndex = @fromBackingInt(@intCast(ast.getExtraU32(arg_nodes_start + @as(u32, @intCast(i)))));
         if (arg_name != .none or ast.getNode(node).tag == .expr_splat) return true;
+        // Values that lack an operator or the whitespace around one are
+        // a calculation written wrong, not a call of the function.
+        const saved_only = ctx.calc_issue_values_only;
+        ctx.calc_issue_values_only = true;
+        defer ctx.calc_issue_values_only = saved_only;
         if (calculationIssue(ast, ctx, node) != null) return true;
     }
     return false;
@@ -4992,6 +5046,23 @@ fn calculationArgsHaveIssue(ast: *const ast_flat.Ast, ctx: *Ctx, call_extra: Ext
 fn nodeSpan(ast: *const ast_flat.Ast, node: NodeIndex) Span {
     const n = ast.getNode(node);
     return .{ .start = n.span_start, .end = n.span_end };
+}
+
+/// Values of a calculation that lack an operator between them or the
+/// whitespace around one, if there are any.
+fn calculationArrangementProblem(ast: *const ast_flat.Ast, ctx: *Ctx, call_extra: ExtraIndex, arg_count: u32) ?CalcProblem {
+    const arg_nodes_start: ExtraIndex = call_extra + 3;
+    for (0..arg_count) |i| {
+        const node: NodeIndex = @fromBackingInt(@intCast(ast.getExtraU32(arg_nodes_start + @as(u32, @intCast(i)))));
+        const found = calculationIssue(ast, ctx, node) orelse continue;
+        const msg = switch (found.issue) {
+            .missing_operator => "Missing math operator.",
+            .whitespace => "\"+\" and \"-\" must be surrounded by whitespace in calculations.",
+            .operation, .expression => continue,
+        };
+        return .{ .msg = msg, .span = nodeSpan(ast, found.node) };
+    }
+    return null;
 }
 
 /// What makes a calculation's arguments no calculation, if anything.
@@ -5206,7 +5277,7 @@ fn calculationIssue(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) ?CalcI
                         (pos >= 2 and source[pos - 2] == '*' and source[pos - 1] == '/'));
                     const rest = source[pos + 1 ..];
                     const after = std.ascii.isWhitespace(rest[0]) or std.mem.startsWith(u8, rest, "/*") or std.mem.startsWith(u8, rest, "//");
-                    if (!before or !after) return .{ .issue = .whitespace, .node = node };
+                    if ((!before or !after) and !ctx.calc_issue_values_only) return .{ .issue = .whitespace, .node = node };
                 }
             }
             return calculationIssue(ast, ctx, rhs);
@@ -5256,8 +5327,10 @@ fn calculationIssue(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) ?CalcI
                         .expr_number_literal, .expr_number_immediate, .expr_variable, .expr_namespaced_var, .expr_paren => true,
                         else => false,
                     };
-                    if (signed and math_prev) return .{ .issue = .whitespace, .node = child };
-                    if (isCalcMathOperand(ast, ctx, prev) and isCalcMathOperand(ast, ctx, c)) return .{ .issue = .missing_operator, .node = node };
+                    if (!ctx.calc_issue_values_only) {
+                        if (signed and math_prev) return .{ .issue = .whitespace, .node = child };
+                        if (isCalcMathOperand(ast, ctx, prev) and isCalcMathOperand(ast, ctx, c)) return .{ .issue = .missing_operator, .node = node };
+                    }
                 }
                 if (calculationIssue(ast, ctx, child)) |found| return found;
             }
@@ -5271,9 +5344,16 @@ fn calculationIssue(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) ?CalcI
             return null;
         },
         .expr_unquoted_ident => {
-            if (color_mod.lookupNamedColor(ctx.pool.get(@fromBackingInt(@intCast(n.payload)))) != null) {
+            const text = ctx.pool.get(@fromBackingInt(@intCast(n.payload)));
+            if (color_mod.lookupNamedColor(text) != null or std.mem.startsWith(u8, text, "!")) {
                 return .{ .issue = .expression, .node = node };
             }
+            return null;
+        },
+        .expr_func_call => {
+            // A function whose name is interpolated is none a calculation takes.
+            const name_id: InternId = @fromBackingInt(@intCast(ast.getExtraU32(n.payload)));
+            if (std.mem.indexOf(u8, ctx.pool.get(name_id), "#{") != null) return .{ .issue = .expression, .node = node };
             return null;
         },
         else => return null,
@@ -8667,7 +8747,7 @@ fn resolveCssSpecialCallExprFromSourceText(ctx: *Ctx, raw_text: []const u8, span
         return null;
     }
     // `CALC()` is the calculation `calc()` is, however it is written.
-    if (std.ascii.eqlIgnoreCase(raw_name, "calc") and !has_interpolation) return null;
+    if (std.ascii.eqlIgnoreCase(raw_name, "calc")) return null;
 
     if (url_eval_mode == .structured) {
         const inner_expr = parseSubExpr(ctx, normalized_inner, span) catch |err| blk: {
@@ -12711,6 +12791,7 @@ const preamble_ctx_default_only = [_][]const u8{
     "allow_unknown_var_literal",
     "calc_arg_mode",
     "in_calculation_args",
+    "calc_issue_values_only",
     "in_strict_calculation_args",
     "strict_calculation_sums",
     "sub_source_delta",

@@ -6,6 +6,7 @@ const shared = @import("../builtin/shared.zig");
 const meta_helpers = @import("../builtin/meta_helpers.zig");
 const value_mod = @import("value.zig");
 const css_utils = @import("css_utils.zig");
+const calc_utils = @import("calc_utils.zig");
 const vm_mod = @import("vm.zig");
 const resolver = @import("../resolve/resolver.zig");
 const color_mod = @import("../color/color.zig");
@@ -493,7 +494,7 @@ fn pushCommaList(ctx: *BuiltinContext, items: []const Value) BuiltinError!Value 
 fn calcTypeTagForString(ctx: *BuiltinContext, v: Value) BuiltinError!?[]const u8 {
     if (v.stringQuoted(ctx.string_flags_pool.items) or v.stringFromInspect(ctx.string_flags_pool.items)) return null;
 
-    const raw = ctx.intern_pool.get(v.stringIntern());
+    const raw = shared.stripCalcArgMarker(ctx.intern_pool.get(v.stringIntern()));
     if (color_mod.lookupNamedColor(raw) != null) return "color";
 
     const calc = parseCalculationCall(raw) orelse return null;
@@ -974,7 +975,9 @@ fn meta_inspect(ctx: *BuiltinContext, args: []const Value, _: []const InternId) 
     try expectArity(args, 1);
     const s = try valueToInspectCssString(ctx, args[0]);
     defer ctx.allocator.free(s);
-    const id = try internString(ctx, s);
+    const plain = try calc_utils.textWithoutCalculationMarks(ctx.allocator, s);
+    defer if (plain.ptr != s.ptr) ctx.allocator.free(plain);
+    const id = try internString(ctx, plain);
     return Value.stringWithFlags(id, false, true).withPreserveLiteralText();
 }
 
@@ -1047,7 +1050,10 @@ const CalcText = struct {
 fn calcValueText(ctx: *BuiltinContext, value: Value) BuiltinError!CalcText {
     if (value.isString()) {
         if (value.stringQuoted(ctx.string_flags_pool.items)) return error.BuiltinType;
-        return .{ .text = shared.stripCalcArgMarker(ctx.intern_pool.get(value.stringIntern())) };
+        const marked = ctx.intern_pool.get(value.stringIntern());
+        const plain = try calc_utils.textWithoutCalculationMarks(ctx.allocator, marked);
+        if (plain.ptr == marked.ptr) return .{ .text = marked };
+        return .{ .text = plain, .owned = @constCast(plain) };
     }
     if (value.kind() == .calc_fragment or value.kind() == .interp_fragment) {
         const rendered = try shared.valueToCssString(ctx, value);

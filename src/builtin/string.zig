@@ -23,7 +23,12 @@ var unique_counter: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
 /// so string functions work on these bytes directly.
 fn stringArgText(ctx: *BuiltinContext, param_name: []const u8, value: Value) BuiltinError![]const u8 {
     if (!value.isString()) return reportArgumentTypeMismatch(ctx, param_name, value, "string");
-    return ctx.intern_pool.get(value.stringIntern());
+    const text = ctx.intern_pool.get(value.stringIntern());
+    // The marks a calculation's text is carried with are no part of it.
+    const plain = try calc_utils.textWithoutCalculationMarks(ctx.allocator, text);
+    if (plain.ptr == text.ptr) return text;
+    defer ctx.allocator.free(plain);
+    return ctx.intern_pool.get(try ctx.intern_pool.intern(plain));
 }
 
 fn pushListWithMeta(

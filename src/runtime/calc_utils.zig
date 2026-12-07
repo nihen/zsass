@@ -487,6 +487,8 @@ fn containsSpecialVariableString(args: []const u8) bool {
 pub fn parenthesizedTermKeepsParens(inner: []const u8) bool {
     const t = std.mem.trim(u8, inner, " \t\n\r");
     if (t.len == 0) return false;
+    // What one interpolation gave is text, whatever it reads as.
+    if (interpolationTextEnd(t, 0) == t.len) return true;
     if (std.ascii.isDigit(t[0]) or t[0] == '.') return false;
     if (isSignedNumberLikeToken(t)) return false;
     if (calcExprHasAdditiveOp(t) or calcExprHasMultiplicativeOp(t)) return false;
@@ -1223,6 +1225,39 @@ fn normalizeCalcOperatorSpacing(allocator: std.mem.Allocator, expr: []const u8) 
     return out.toOwnedSlice(allocator);
 }
 
+/// `text` as it is written for a reader: without the marks a
+/// calculation's text carries. The result is `text` itself when it
+/// carries none, and the caller's to free otherwise.
+pub fn textWithoutCalculationMarks(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, text, calc_arg_marker[0]) == null) return text;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, text.len);
+    var i: usize = 0;
+    while (i < text.len) {
+        const rest = text[i..];
+        if (std.mem.startsWith(u8, rest, calc_arg_marker)) {
+            i += calc_arg_marker.len;
+        } else if (std.mem.startsWith(u8, rest, calc_interp_marker)) {
+            i += calc_interp_marker.len;
+        } else if (std.mem.startsWith(u8, rest, calc_interp_preserve_start)) {
+            const body_start = i + calc_interp_preserve_start.len;
+            const end_rel = std.mem.indexOf(u8, text[body_start..], calc_interp_preserve_end) orelse {
+                i = body_start;
+                continue;
+            };
+            for (text[body_start .. body_start + end_rel]) |c| {
+                try out.append(allocator, if (c == calc_interp_preserve_slash) '/' else c);
+            }
+            i = body_start + end_rel + calc_interp_preserve_end.len;
+        } else {
+            try out.append(allocator, text[i]);
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 pub fn stripCalcInterpolationPreserveMarkers(allocator: std.mem.Allocator, expr: []const u8) ![]const u8 {
     if (std.mem.indexOf(u8, expr, calc_interp_preserve_start) == null) return expr;
     var out: std.ArrayList(u8) = .empty;
@@ -1625,11 +1660,46 @@ fn flattenNestedCalcForInterpolated(allocator: std.mem.Allocator, expr: []const 
     return result.toOwnedSlice(allocator);
 }
 
+/// Where the text an interpolation gave, which starts at `start`, ends:
+/// what is in it is no part of the calculation around it.
+pub fn interpolationTextEnd(text: []const u8, start: usize) ?usize {
+    if (!std.mem.startsWith(u8, text[start..], calc_interp_preserve_start)) return null;
+    const body = start + calc_interp_preserve_start.len;
+    const end = std.mem.indexOfPos(u8, text, body, calc_interp_preserve_end) orelse return text.len;
+    return end + calc_interp_preserve_end.len;
+}
+
+/// A `calc()` that holds one interpolation and nothing else, as it is
+/// written in a calculation around it: the text alone when it is one
+/// word, and in parentheses otherwise. Null for any other text.
+pub fn interpolationCalcAsOperand(alloc: std.mem.Allocator, text: []const u8) !?[]const u8 {
+    const t = std.mem.trim(u8, text, " \t\r\n");
+    if (t.len < 6 or !std.ascii.startsWithIgnoreCase(t, "calc(") or t[t.len - 1] != ')') return null;
+    const inner = t[5 .. t.len - 1];
+    // Parentheses an earlier calculation gave it are part of the text.
+    var core = inner;
+    while (core.len >= 2 and core[0] == '(' and core[core.len - 1] == ')') core = core[1 .. core.len - 1];
+    const end = interpolationTextEnd(core, 0) orelse return null;
+    if (end != core.len) return null;
+    const body = core[calc_interp_preserve_start.len .. core.len - calc_interp_preserve_end.len];
+    // Text that could read as more than one term is kept together.
+    const needs_parens = std.mem.indexOfAny(u8, body, " \t\r\n/*") != null or
+        (core.len == inner.len and std.ascii.startsWithIgnoreCase(body, "var("));
+    if (!needs_parens) return try alloc.dupe(u8, inner);
+    return try alloc.print("({s})", .{inner});
+}
+
 pub fn calcExprHasAdditiveOp(expr: []const u8) bool {
     var depth: u32 = 0;
     var in_str: u8 = 0;
     var i: usize = 0;
     while (i < expr.len) : (i += 1) {
+        if (in_str == 0) {
+            if (interpolationTextEnd(expr, i)) |end| {
+                i = end - 1;
+                continue;
+            }
+        }
         const c = expr[i];
         if (in_str != 0) {
             if (c == '\\' and i + 1 < expr.len) {
