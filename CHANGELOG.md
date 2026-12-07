@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- A selector an interpolation writes that is none is shown in the text it
+  wrote, beside the interpolation, as Sass does, and one with a brace or a
+  semicolon is an error.
 - A value with no CSS form in an `@at-root` query or a `@supports`
   condition is pointed at where it is written, as Sass does.
 - A value of a plain CSS function's argument that is not CSS is shown at

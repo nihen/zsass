@@ -1151,6 +1151,108 @@ pub fn keyframeKeyword(part: []const u8) ?[]const u8 {
     return null;
 }
 
+/// The `{` that opens the block of what is written from `start`, past
+/// strings and interpolations.
+pub fn selectorBlockStart(source: []const u8, start: usize, end: usize) ?usize {
+    var i = start;
+    while (i < end) : (i += 1) {
+        const c = source[i];
+        switch (c) {
+            '\\' => i += 1,
+            '"', '\'' => {
+                i += 1;
+                while (i < end and source[i] != c) : (i += 1) {
+                    if (source[i] == '\\') i += 1;
+                }
+            },
+            '#' => if (i + 1 < end and source[i + 1] == '{') {
+                i = css_utils.interpolationEnd(source, i + 2, 1) orelse return null;
+            },
+            '{' => return i,
+            else => {},
+        }
+    }
+    return null;
+}
+
+/// The expression, as `[start, end)` in `written`, of the interpolation
+/// that wrote the text at `offset` of `text`, what `written` evaluates to.
+/// Null when the text there is not an interpolation's.
+pub fn interpolationWriting(written: []const u8, text: []const u8, offset: usize) ?[2]usize {
+    var wi: usize = 0;
+    var ti: usize = 0;
+    while (wi < written.len) {
+        if (written[wi] == '#' and wi + 1 < written.len and written[wi + 1] == '{') {
+            const close = css_utils.interpolationEnd(written, wi + 2, 1) orelse return null;
+            const next_start = close + 1;
+            const next_end = std.mem.indexOfPos(u8, written, next_start, "#{") orelse written.len;
+            const literal = written[next_start..next_end];
+            // What the interpolation wrote runs up to the text after it.
+            const out_end = if (literal.len == 0)
+                text.len
+            else if (next_end == written.len)
+                (if (std.mem.endsWith(u8, text, literal) and text.len - literal.len >= ti) text.len - literal.len else return null)
+            else
+                std.mem.indexOfPos(u8, text, ti, literal) orelse return null;
+            if (offset >= ti and offset < out_end) {
+                var s = wi + 2;
+                var e = close;
+                while (s < e and std.ascii.isWhitespace(written[s])) s += 1;
+                while (e > s and std.ascii.isWhitespace(written[e - 1])) e -= 1;
+                return .{ s, e };
+            }
+            ti = out_end;
+            wi = next_start;
+            continue;
+        }
+        if (ti >= text.len or written[wi] != text[ti]) return null;
+        if (ti == offset) return null;
+        wi += 1;
+        ti += 1;
+    }
+    return null;
+}
+
+/// Where a selector stops being one: a parenthesis that is no pseudo
+/// selector's, or a brace or semicolon. Null when there is none.
+pub fn selectorErrorOffset(selector: []const u8) ?usize {
+    var i: usize = 0;
+    var bracket_depth: usize = 0;
+    while (i < selector.len) : (i += 1) {
+        const c = selector[i];
+        switch (c) {
+            '"', '\'' => {
+                i += 1;
+                while (i < selector.len and selector[i] != c) : (i += 1) {
+                    if (selector[i] == '\\') i += 1;
+                }
+            },
+            '\\' => i += 1,
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth -|= 1,
+            '{', '}', ';' => return i,
+            ')' => if (bracket_depth == 0) return i,
+            '(' => {
+                if (bracket_depth > 0) continue;
+                // A pseudo selector's arguments: `:name(...)`.
+                var j = i;
+                while (j > 0 and (std.ascii.isAlphanumeric(selector[j - 1]) or selector[j - 1] == '-' or selector[j - 1] == '_')) j -= 1;
+                if (j == i or j == 0 or selector[j - 1] != ':') return i;
+                var depth: usize = 1;
+                i += 1;
+                while (i < selector.len and depth > 0) : (i += 1) {
+                    if (selector[i] == '(') depth += 1;
+                    if (selector[i] == ')') depth -= 1;
+                }
+                if (depth > 0) return null;
+                i -= 1;
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
 /// The official CLI's message for a selector of a keyframe block, which is a
 /// list of `from`, `to`, and percentages; null when it is one.
 pub fn keyframeSelectorMessage(selector: []const u8) ?[]const u8 {

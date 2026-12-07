@@ -392,9 +392,13 @@ fn noteCallableDecl(program_ptr: *compiler_mod.Program, entry_source: []const u8
     const state = &error_format.error_state;
     if (decl.builtin_text.len != 0) {
         const prefix = "@function ";
-        const close = std.mem.lastIndexOf(u8, decl.builtin_text, " {") orelse return;
         var frame: error_format.ErrorTraceFrame = .{};
-        error_format.fillTraceFrame(&frame, decl.builtin_url, "", 1, prefix.len + 1, 1, @intCast(close + 1), decl.builtin_text);
+        if (decl.text_width != 0) {
+            error_format.fillTraceFrame(&frame, decl.builtin_url, "", 1, decl.text_col, 1, decl.text_col + decl.text_width, decl.builtin_text);
+        } else {
+            const close = std.mem.lastIndexOf(u8, decl.builtin_text, " {") orelse return;
+            error_format.fillTraceFrame(&frame, decl.builtin_url, "", 1, prefix.len + 1, 1, @intCast(close + 1), decl.builtin_text);
+        }
         state.secondary = frame;
         state.has_secondary = true;
         state.callee_label_len = 0;

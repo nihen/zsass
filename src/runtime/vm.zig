@@ -574,6 +574,8 @@ pub const VM = struct {
     /// The declaration of a user-defined callable whose arguments or
     /// content block its call got wrong, shown beside the call.
     callable_decl_error: ?CallableDeclError = null,
+    /// Text an interpolation wrote that an error is shown in.
+    interpolated_error_text: ?[]u8 = null,
     /// The error is found once the CSS is written, so its trace has no
     /// calls: only where it is.
     error_outside_calls: bool = false,
@@ -919,6 +921,7 @@ pub const VM = struct {
 
     pub fn deinit(self: *VM) void {
         if (self.error_message_full) |m| self.allocator.free(m);
+        if (self.interpolated_error_text) |t| self.allocator.free(t);
         self.module_run_sites.deinit(self.allocator);
         {
             var it = self.diag_sources.iterator();
@@ -5824,7 +5827,10 @@ pub const VM = struct {
                 }
                 break :blk try self.intern_pool.intern(stripped);
             }
-            break :blk try self.internDynamicSelectorValueWithMode(v, mode);
+            break :blk self.internDynamicSelectorValueWithMode(v, mode) catch |err| {
+                if (err == error.SassError) self.noteInterpolatedSelectorError(v);
+                return err;
+            };
         } else try self.resolveSelectorInternForStackWithMode(inst.arg_b, mode);
         if (emit_rule) {
             // nest_depth on Rule IR is "selector_stack depth just before pushing itself" = "number of parent scopes".
@@ -7362,6 +7368,52 @@ pub const VM = struct {
         return error.SassError;
     }
 
+    /// A selector an interpolation wrote that is none: the error is shown in
+    /// that text, beside the interpolation it is in.
+    fn noteInterpolatedSelectorError(self: *VM, v: Value) void {
+        const msg = error_format.currentContextMessage() orelse return;
+        if (!std.mem.eql(u8, msg, "expected selector.")) return;
+        if (!v.isString()) return;
+        const out = self.intern_pool.get(v.stringIntern());
+        const fid: usize = self.diagnosticModuleIndex();
+        if (fid >= self.program.modules.len) return;
+        const source = self.spanSource(fid);
+        const span = self.current_source_span;
+        if (span.end > source.len or span.start >= span.end) return;
+        // The selector as written runs up to its block.
+        var src_start: usize = span.start;
+        if (source[src_start] == '@') {
+            src_start += 1;
+            while (src_start < span.end and (std.ascii.isAlphanumeric(source[src_start]) or source[src_start] == '-')) src_start += 1;
+            while (src_start < span.end and std.ascii.isWhitespace(source[src_start])) src_start += 1;
+        }
+        const brace = selector_helpers_mod.selectorBlockStart(source, src_start, span.end) orelse return;
+        const written = source[src_start..brace];
+        const trailing = written.len - std.mem.trimEnd(u8, written, " \t\r\n").len;
+        var text_buf: [512]u8 = undefined;
+        if (out.len + trailing > text_buf.len or std.mem.indexOfScalar(u8, out, '\n') != null) return;
+        @memcpy(text_buf[0..out.len], out);
+        @memcpy(text_buf[out.len..][0..trailing], written[written.len - trailing ..]);
+        const text = self.allocator.dupe(u8, text_buf[0 .. out.len + trailing]) catch return;
+        const offset = selector_helpers_mod.selectorErrorOffset(text) orelse {
+            self.allocator.free(text);
+            return;
+        };
+        // The interpolation that wrote what is there.
+        const inner = selector_helpers_mod.interpolationWriting(written, text, offset) orelse {
+            self.allocator.free(text);
+            return;
+        };
+        const start: u32 = @intCast(src_start + inner[0]);
+        const end: u32 = @intCast(src_start + inner[1]);
+        self.failure_span = .{ .start = start, .end = end, .file_id = span.file_id };
+        error_format.recordErrorSpan(start, end, span.file_id);
+        if (self.interpolated_error_text) |old| self.allocator.free(old);
+        self.interpolated_error_text = text;
+        self.callable_decl_error = .{ .module_id = 0, .start = 0, .end = 0, .name = "", .callee_frame = false, .builtin_text = text, .text_col = @intCast(offset + 1), .text_width = 1 };
+        error_format.setSpanLabels("", "error in interpolated output");
+    }
+
     /// What is expected is missing where the part of a keyframe selector
     /// that is not one starts.
     fn recordKeyframePart(self: *VM, part: []const u8, offset: usize) void {
@@ -8500,6 +8552,10 @@ pub const VM = struct {
         /// it, and the URL its excerpt is headed by.
         builtin_url: []const u8 = "",
         builtin_text: []const u8 = "",
+        /// Where in `builtin_text` to point, when it is text an
+        /// interpolation wrote: its column, from 1, and width.
+        text_col: u32 = 0,
+        text_width: u32 = 0,
     };
 
     fn noteCallableDeclError(self: *VM, module_id: u32, callee: *const Chunk, callee_frame: bool) void {
@@ -13297,11 +13353,18 @@ fn validateLiteralSelectorForScope(selector: []const u8, has_parent_context: boo
     try validateAmpersandPositionLegacy(selector);
 }
 
+/// A brace or semicolon outside a string, which no selector has.
+fn selectorHasBlockDelimiter(selector: []const u8) bool {
+    const offset = selector_helpers_mod.selectorErrorOffset(selector) orelse return false;
+    return std.mem.indexOfScalar(u8, "{};", selector[offset]) != null;
+}
+
 fn validateDynamicSelectorForScope(selector: []const u8, has_parent_context: bool) VMError!void {
     if (!has_parent_context and selectorHasAmpersandWithSuffixLegacy(selector)) {
         return error.SassError;
     }
     if (selectorHasAtSignLegacy(selector) or
+        std.mem.indexOfAny(u8, selector, "{};") != null and selectorHasBlockDelimiter(selector) or
         std.meta.isError(selector_helpers_mod.validateSelectorDelimiters(selector)) or
         std.meta.isError(selector_helpers_mod.validateSelectorParentheses(selector)))
     {

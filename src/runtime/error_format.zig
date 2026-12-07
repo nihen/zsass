@@ -349,6 +349,8 @@ pub fn recordErrorTag(err: anyerror) void {
 /// a missing expression after `#{` takes that in.
 pub fn collapseExpectedErrorSpan(message: []const u8) void {
     if (!std.ascii.startsWithIgnoreCase(message, "expected ") or std.mem.eql(u8, message, "Expected expression.")) return;
+    // One shown in text an interpolation wrote is at the interpolation.
+    if (error_state.custom_labels) return;
     error_state.last_error_ctx.span_end = error_state.last_error_ctx.span_start;
     const slen = error_state.error_stack_snapshot_len;
     if (slen == 0) return;
@@ -461,6 +463,7 @@ pub const ErrorState = struct {
     primary_label_len: usize = 0,
     secondary_label_buf: [128]u8 = @splat(0),
     secondary_label_len: usize = 0,
+    custom_labels: bool = false,
 };
 
 /// The values a calculation error is about, and how its message writes
@@ -490,6 +493,7 @@ pub fn setSpanLabels(primary: []const u8, secondary: []const u8) void {
     @memcpy(st.primary_label_buf[0..st.primary_label_len], primary[0..st.primary_label_len]);
     st.secondary_label_len = @min(secondary.len, st.secondary_label_buf.len);
     @memcpy(st.secondary_label_buf[0..st.secondary_label_len], secondary[0..st.secondary_label_len]);
+    st.custom_labels = true;
 }
 
 pub threadlocal var error_state: ErrorState = std.mem.zeroes(ErrorState);
@@ -901,6 +905,7 @@ pub fn writeTraceFrames(allocator: std.mem.Allocator, frames: []const ErrorTrace
         error_state.callee_label_len = 0;
         error_state.primary_label_len = 0;
         error_state.secondary_label_len = 0;
+        error_state.custom_labels = false;
     };
     if (with_snippet) {
         const from_end = if (error_state.snippet_frame_from_end < slen) error_state.snippet_frame_from_end else 0;
@@ -962,7 +967,7 @@ fn writeLabeledCaret(w: *std.Io.Writer, style: SnippetStyle, span: LabeledSpan) 
     if (style.ansi) try w.writeAll(ansi_reset);
     const st = &error_state;
     const custom = if (span.primary) st.primary_label_buf[0..st.primary_label_len] else st.secondary_label_buf[0..st.secondary_label_len];
-    if (st.primary_label_len != 0) {
+    if (st.custom_labels) {
         if (style.ansi) try w.writeAll(color);
         try w.writeByte(' ');
         try w.writeAll(custom);
@@ -1014,7 +1019,7 @@ fn writeLabeledSnippets(w: *std.Io.Writer, style: SnippetStyle, primary: *const 
     const p_none = std.mem.eql(u8, p_url, "-") or p_url.len == 0;
     const s_none = std.mem.eql(u8, s_url, "-") or s_url.len == 0;
     // Spans labeled by their values are a box each.
-    const separate = error_state.primary_label_len != 0;
+    const separate = error_state.custom_labels;
     if (separate or p_none or s_none or !std.mem.eql(u8, p_url, s_url)) {
         for ([_]LabeledSpan{ p, s }) |span| {
             const width = decimalWidth(span.line());
