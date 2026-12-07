@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- `@use` with a query or fragment in its URL takes the namespace of the
+  path, for the members it exposes and for a namespace already taken.
 - A fatal `fs-importer-cwd` deprecation is reported inside the load, and
   a `/*` in a silent comment of an interpolated selector is no comment.
 - A silent comment ends at a carriage return or form feed in an

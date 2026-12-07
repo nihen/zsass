@@ -15484,6 +15484,9 @@ test "defaultNamespaceForUse strips dotted suffix and leading underscore" {
     try std.testing.expectEqualStrings("other", defaultNamespaceForUse("other.scss"));
     try std.testing.expectEqualStrings("other", defaultNamespaceForUse("other.foo.bar.scss"));
     try std.testing.expectEqualStrings("other", defaultNamespaceForUse("_other.foo.sass"));
+    try std.testing.expectEqualStrings("theme", defaultNamespaceForUse("theme?rev=1"));
+    try std.testing.expectEqualStrings("theme", defaultNamespaceForUse("dir/theme#x"));
+    try std.testing.expectEqualStrings("theme", defaultNamespaceForUse("pkg:theme"));
 }
 
 test "@use with arithmetic expression lowers to config seed" {

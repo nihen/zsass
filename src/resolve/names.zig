@@ -6,7 +6,14 @@ const ResolvedProgram = data.ResolvedProgram;
 
 pub const identifierEqSass = name_lookup.identifierEq;
 
-pub fn defaultNamespaceForUse(url: []const u8) []const u8 {
+pub fn defaultNamespaceForUse(full_url: []const u8) []const u8 {
+    // A URL's scheme, query and fragment are not part of its namespace
+    // (`pkg:a` and `a?v=1` are both `a`).
+    const no_query = full_url[0 .. std.mem.indexOfAny(u8, full_url, "?#") orelse full_url.len];
+    const url = if (std.mem.indexOfScalar(u8, no_query, ':')) |colon|
+        (if (std.mem.indexOfScalar(u8, no_query[0..colon], '/') == null) no_query[colon + 1 ..] else no_query)
+    else
+        no_query;
     // `dir/` ends with an empty component; basename() would take `dir`.
     if (std.mem.endsWith(u8, url, "/")) return "";
     const base0 = std.fs.path.basename(url);

@@ -89,14 +89,7 @@ pub fn resolveUseStmt(ctx: anytype, n: AstNode, span: Span, is_top_level_stmt: b
     }
 
     if (!as_star and namespace_id == .none) {
-        // A URL's scheme is not part of its namespace (`pkg:a` is `a`).
-        // Nor are its query and fragment.
-        const url_path = url[0 .. std.mem.indexOfAny(u8, url, "?#") orelse url.len];
-        const path_part = if (std.mem.indexOfScalar(u8, url_path, ':')) |colon|
-            (if (std.mem.indexOfScalar(u8, url_path[0..colon], '/') == null) url_path[colon + 1 ..] else url_path)
-        else
-            url_path;
-        const default_ns = defaultNamespaceForUse(path_part);
+        const default_ns = defaultNamespaceForUse(url);
         if (!isSassIdentifier(default_ns)) {
             var buf: [512]u8 = undefined;
             const msg = std.fmt.bufPrint(&buf, "The default namespace \"{s}\" is not a valid Sass identifier.", .{default_ns}) catch return error.SassError;
