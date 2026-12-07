@@ -973,6 +973,10 @@ pub const RuleIR = struct {
     /// The at-rules `@at-root` queries have named besides `@media`,
     /// `@supports`, and `@layer`: the place of a name is its bit.
     at_root_named_types: std.ArrayListUnmanaged(InternId) = .empty,
+    /// Which `@at-root` wrote a node that leaves at-rules, by where the
+    /// node keeps its flags: what one `@at-root` wrote stays together.
+    at_root_groups: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    at_root_group_count: u32 = 0,
     /// Borrowed from VM during `runTop()` for cross-module @extend scope checks.
     module_visibility_matrix: []const bool = &.{},
     module_visibility_n: u32 = 0,
@@ -1043,6 +1047,7 @@ pub const RuleIR = struct {
         self.extend_edges.deinit(allocator);
         self.extend_relation_media.deinit(allocator);
         self.at_root_named_types.deinit(allocator);
+        self.at_root_groups.deinit(allocator);
         self.strings.deinit(allocator);
         self.extra.deinit(allocator);
         self.node_source_files.deinit(allocator);
@@ -1639,6 +1644,11 @@ pub const RuleIR = struct {
         self.setNodeFlagsForNode(node, flags);
     }
 
+    fn addBubbleMaskForNode(self: *RuleIR, node: Node, mask: u32) void {
+        if (mask == 0) return;
+        self.setNodeFlagsForNode(node, self.getNodeFlagsForNode(node) | bubbleMaskToNodeFlags(mask));
+    }
+
     fn nodeHasBubbleMaskForNode(self: *const RuleIR, node: Node, mask: u32) bool {
         return (nodeFlagsToBubbleMask(self.getNodeFlagsForNode(node)) & mask) != 0;
     }
@@ -1663,9 +1673,11 @@ pub const RuleIR = struct {
         self.setNodeFlagsForNode(node, flags);
     }
 
-    pub fn markTopLevelRangeBubbleFlags(self: *RuleIR, start_idx: usize, end_idx: usize, mask: u32) void {
+    pub fn markTopLevelRangeBubbleFlags(self: *RuleIR, allocator: std.mem.Allocator, start_idx: usize, end_idx: usize, mask: u32) error{OutOfMemory}!void {
         if (mask == 0 or start_idx >= end_idx or end_idx > self.nodes.items.len) return;
         const bubble_flags = bubbleMaskToNodeFlags(mask);
+        self.at_root_group_count += 1;
+        const group = self.at_root_group_count;
         var i = start_idx;
         while (i < end_idx) {
             const item_end = self.topLevelItemEnd(i) catch return;
@@ -1675,6 +1687,11 @@ pub const RuleIR = struct {
                     var flags = self.getNodeFlagsAt(i);
                     flags |= bubble_flags;
                     self.setNodeFlagsAt(i, flags);
+                    // What an inner `@at-root` wrote keeps its own group.
+                    if (nodeFlagsOffset(self.nodes.items[i])) |off| {
+                        const gop = try self.at_root_groups.getOrPut(allocator, @intCast(off));
+                        if (!gop.found_existing) gop.value_ptr.* = group;
+                    }
                 },
                 else => {},
             }
@@ -2328,40 +2345,109 @@ pub const RuleIR = struct {
         return null;
     }
 
+    /// The at-rule whose children are being placed.
+    const BubbleParent = struct {
+        begin: Node,
+        begin_file: u32,
+        end: Node,
+        end_file: u32,
+        /// The bit of its kind.
+        bit: u32,
+    };
+
+    fn atRootGroupForNode(self: *const RuleIR, node: Node) u32 {
+        const off = nodeFlagsOffset(node) orelse return 0;
+        return self.at_root_groups.get(@intCast(off)) orelse 0;
+    }
+
+    /// A copy of the header of an at-rule, to hold what leaves an at-rule
+    /// around the original while staying in this one.
+    fn copyAtRuleBeginForBubble(self: *RuleIR, allocator: std.mem.Allocator, begin: Node, mask: u32, group: u32) error{OutOfMemory}!Node {
+        const extra_off: u32 = @intCast(self.extra.items.len);
+        try self.extra.ensureUnusedCapacity(allocator, 5);
+        self.extra.appendSliceAssumeCapacity(self.extra.items[begin.payload .. begin.payload + 4]);
+        self.extra.appendAssumeCapacity(bubbleMaskToNodeFlags(mask));
+        var copy = begin;
+        copy.payload = extra_off;
+        if (group != 0) try self.at_root_groups.put(allocator, extra_off + 4, group);
+        return copy;
+    }
+
+    /// Place the children of an at-rule, or of the root. A child that
+    /// leaves the at-rule goes after it. One that stays in it but leaves
+    /// an at-rule around it goes after it too, in a copy of the at-rule
+    /// that goes on from there; the original stays where it is, as the
+    /// official CLI leaves it.
     fn normalizeAtRootBubbleDirectRange(
         self: *RuleIR,
         allocator: std.mem.Allocator,
         pool: *const InternPool,
         start_idx: usize,
         end_idx: usize,
-        parent_bubble_mask: ?u32,
+        parent: ?BubbleParent,
+        ancestor_mask: u32,
     ) error{ OutOfMemory, SassError }!NormalizedBubbleRange {
         var out: NormalizedBubbleRange = .{};
         errdefer out.deinit(allocator);
+
+        // The at-rules around the parent that it stays in: what it leaves
+        // itself, its children leave with it.
+        const outer_mask = if (parent) |p| ancestor_mask & ~nodeFlagsToBubbleMask(self.getNodeFlagsForNode(p.begin)) else 0;
+        const child_ancestor_mask = outer_mask | (if (parent) |p| p.bit else 0);
+        // The copy the last child went into, while nothing follows it.
+        var open_copy_group: u32 = 0;
+        var open_copy_mask: u32 = 0;
+        var open_copy_end: usize = 0;
 
         var i = start_idx;
         while (i < end_idx) {
             const item_end = try self.topLevelItemEnd(i);
             if (item_end > end_idx) return error.SassError;
 
-            var expanded = try self.expandAtRootBubbleItem(allocator, pool, i, item_end);
+            var expanded = try self.expandAtRootBubbleItem(allocator, pool, i, item_end, child_ancestor_mask);
             defer expanded.deinit(allocator);
 
             var j: usize = 0;
             while (j < expanded.nodes.items.len) {
                 const expanded_end = try topLevelItemEndInNodes(expanded.nodes.items, j);
-                if (parent_bubble_mask) |mask| {
-                    const start_node = expanded.nodes.items[j];
-                    if (self.nodeHasBubbleMaskForNode(start_node, mask)) {
-                        self.clearBubbleMaskForNode(start_node, mask);
-                        try out.after.appendSlice(allocator, expanded.nodes.items[j..expanded_end], expanded.files.items[j..expanded_end]);
+                const item_nodes = expanded.nodes.items[j..expanded_end];
+                const item_files = expanded.files.items[j..expanded_end];
+                j = expanded_end;
+                const p = parent orelse {
+                    try out.kept.appendSlice(allocator, item_nodes, item_files);
+                    continue;
+                };
+                const start_node = item_nodes[0];
+                const own = nodeFlagsToBubbleMask(self.getNodeFlagsForNode(start_node));
+                // What leaves an at-rule goes where the at-rule goes.
+                const parent_own = nodeFlagsToBubbleMask(self.getNodeFlagsForNode(p.begin));
+                if ((own & p.bit) != 0) {
+                    // The bit stays: an at-rule of the same kind around
+                    // this one is left as well.
+                    self.addBubbleMaskForNode(start_node, parent_own);
+                    try out.after.appendSlice(allocator, item_nodes, item_files);
+                } else if ((own & outer_mask) != 0) {
+                    const group = self.atRootGroupForNode(start_node);
+                    const copy_mask = own | parent_own;
+                    self.clearBubbleMaskForNode(start_node, at_root_bubble_all_mask);
+                    if (group != 0 and group == open_copy_group and copy_mask == open_copy_mask and
+                        open_copy_end + 1 == out.after.nodes.items.len)
+                    {
+                        try out.after.nodes.insertSlice(allocator, open_copy_end, item_nodes);
+                        try out.after.files.insertSlice(allocator, open_copy_end, item_files);
+                        open_copy_end += item_nodes.len;
                     } else {
-                        try out.kept.appendSlice(allocator, expanded.nodes.items[j..expanded_end], expanded.files.items[j..expanded_end]);
+                        const copy = try self.copyAtRuleBeginForBubble(allocator, p.begin, copy_mask, group);
+                        try out.after.appendSlice(allocator, &.{copy}, &.{p.begin_file});
+                        try out.after.appendSlice(allocator, item_nodes, item_files);
+                        open_copy_end = out.after.nodes.items.len;
+                        try out.after.appendSlice(allocator, &.{p.end}, &.{p.end_file});
+                        open_copy_group = group;
+                        open_copy_mask = copy_mask;
                     }
                 } else {
-                    try out.kept.appendSlice(allocator, expanded.nodes.items[j..expanded_end], expanded.files.items[j..expanded_end]);
+                    try out.kept.appendSlice(allocator, item_nodes, item_files);
                 }
-                j = expanded_end;
             }
 
             i = item_end;
@@ -2376,6 +2462,7 @@ pub const RuleIR = struct {
         pool: *const InternPool,
         start_idx: usize,
         end_idx: usize,
+        ancestor_mask: u32,
     ) error{ OutOfMemory, SassError }!RebuiltBuffers {
         var out: RebuiltBuffers = .{};
         errdefer out.deinit(allocator);
@@ -2395,7 +2482,14 @@ pub const RuleIR = struct {
             pool,
             start_idx + 1,
             block_end,
-            if (bubble_mask == 0) null else bubble_mask,
+            if (bubble_mask == 0) null else .{
+                .begin = start_node,
+                .begin_file = self.node_source_files.items[start_idx],
+                .end = self.nodes.items[block_end],
+                .end_file = self.node_source_files.items[block_end],
+                .bit = bubble_mask,
+            },
+            ancestor_mask,
         );
         defer normalized.deinit(allocator);
 
@@ -2420,7 +2514,7 @@ pub const RuleIR = struct {
     ) error{ OutOfMemory, SassError }!void {
         if (self.nodes.items.len == 0) return;
 
-        var normalized = try self.normalizeAtRootBubbleDirectRange(allocator, pool, 0, self.nodes.items.len, null);
+        var normalized = try self.normalizeAtRootBubbleDirectRange(allocator, pool, 0, self.nodes.items.len, null, 0);
         errdefer normalized.deinit(allocator);
 
         if (normalized.after.nodes.items.len > 0) {
@@ -2446,7 +2540,7 @@ pub const RuleIR = struct {
     ) error{ OutOfMemory, SassError }!void {
         if (start_idx >= self.nodes.items.len) return;
 
-        var normalized = try self.normalizeAtRootBubbleDirectRange(allocator, pool, start_idx, self.nodes.items.len, null);
+        var normalized = try self.normalizeAtRootBubbleDirectRange(allocator, pool, start_idx, self.nodes.items.len, null, 0);
         defer normalized.deinit(allocator);
 
         const tail_len = normalized.kept.nodes.items.len + normalized.after.nodes.items.len;

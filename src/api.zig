@@ -4325,6 +4325,40 @@ test "api: a parse error in an expression of text has its own message" {
     try expectCompileErrorMessage("a#{1 +} {b: c}\n", "/tmp/in.scss", "Expected expression.");
 }
 
+test "api: what @at-root keeps in an inner at-rule goes in a copy of it" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@foo {@bar {@baz {a {@at-root (without: baz) {b {c: d}}}}}}\n", "@foo {\n  @bar {\n    @baz {}\n    a b {\n      c: d;\n    }\n  }\n}\n");
+    try expectCompilesTo("@foo {@bar {@baz {a {@at-root (without: bar) {b {c: d}}}}}}\n", "@foo {\n  @bar {\n    @baz {}\n  }\n  @baz {\n    a b {\n      c: d;\n    }\n  }\n}\n");
+    try expectCompilesTo("@foo {@bar {@baz {a {@at-root (without: foo) {b {c: d}}}}}}\n", "@foo {\n  @bar {\n    @baz {}\n  }\n}\n@bar {\n  @baz {\n    a b {\n      c: d;\n    }\n  }\n}\n");
+    try expectCompilesTo("@foo {@bar {@baz {a {@at-root (without: foo baz) {b {c: d}}}}}}\n", "@foo {\n  @bar {\n    @baz {}\n  }\n}\n@bar {\n  a b {\n    c: d;\n  }\n}\n");
+    try expectCompilesTo("@foo {@bar {@baz {a {@at-root (with: bar) {b {c: d}}}}}}\n", "@foo {\n  @bar {\n    @baz {}\n  }\n}\n@bar {\n  b {\n    c: d;\n  }\n}\n");
+    try expectCompilesTo("@foo {@bar {a {x: y; @at-root (without: foo) {b {c: d}} z: w}}}\n", "@foo {\n  @bar {\n    a {\n      x: y;\n      z: w;\n    }\n  }\n}\n@bar {\n  a b {\n    c: d;\n  }\n}\n");
+    try expectCompilesTo("@foo {@bar {p {q: r} a {@at-root (without: foo) {b {c: d}}} s {t: u}}}\n", "@foo {\n  @bar {\n    p {\n      q: r;\n    }\n    s {\n      t: u;\n    }\n  }\n}\n@bar {\n  a b {\n    c: d;\n  }\n}\n");
+    try expectCompilesTo("@supports (a: b) {@media x {a {p: q; @at-root (with: media) {b {c: d}}}}}\n", "@supports (a: b) {\n  @media x {\n    a {\n      p: q;\n    }\n  }\n}\n@media x {\n  b {\n    c: d;\n  }\n}\n");
+    try expectCompilesTo("@media x {@supports (a: b) {a {p: q; @at-root (with: supports) {b {c: d}}}}}\n", "@media x {\n  @supports (a: b) {\n    a {\n      p: q;\n    }\n  }\n}\n@supports (a: b) {\n  b {\n    c: d;\n  }\n}\n");
+    try expectCompilesTo("@layer l {@media x {a {p: q; @at-root (without: layer) {b {c: d}}}}}\n", "@layer l {\n  @media x {\n    a {\n      p: q;\n    }\n  }\n}\n@media x {\n  a b {\n    c: d;\n  }\n}\n");
+    try expectCompilesTo("@foo {@at-root (without: foo) {@bar {a {@at-root (without: bar) {b {c: d}}}}}}\n", "@foo {}\n@bar {}\na b {\n  c: d;\n}\n");
+    try expectCompilesTo("@foo {@at-root (without: foo) {@bar {a {@at-root (with: bar) {b {c: d}}}}}}\n", "@foo {}\n@bar {\n  b {\n    c: d;\n  }\n}\n");
+    try expectCompilesTo("@foo {@bar {a {@at-root (without: foo) {b {c: d}} @at-root (without: foo) {e {f: g}}}}}\n", "@foo {\n  @bar {}\n}\n@bar {\n  a b {\n    c: d;\n  }\n}\n@bar {\n  a e {\n    f: g;\n  }\n}\n");
+    try expectCompilesTo("@foo {@bar {a {@at-root (without: foo) {b {c: d} e {f: g}}}}}\n", "@foo {\n  @bar {}\n}\n@bar {\n  a b {\n    c: d;\n  }\n  a e {\n    f: g;\n  }\n}\n");
+    try expectCompilesTo("@foo {@bar {a {@at-root (without: foo) {c: d; e {f: g} h: i}}}}\n", "@foo {\n  @bar {}\n}\n@bar {\n  a {\n    c: d;\n  }\n  a e {\n    f: g;\n  }\n  a {\n    h: i;\n  }\n}\n");
+    try expectCompilesTo("@media x {@foo {a {@at-root (without: media) {b {c: d}}}}}\n", "@media x {\n  @foo {}\n}\n@foo {\n  a b {\n    c: d;\n  }\n}\n");
+    try expectCompilesTo("@foo {@foo {a {@at-root (without: foo) {b {c: d}}}}}\n", "@foo {\n  @foo {}\n}\na b {\n  c: d;\n}\n");
+    try expectCompilesTo("@foo {@bar {b {@at-root (with: bar) {x {y: z}}}}}\n@at-root (without: foo) {}\n", "@foo {\n  @bar {}\n}\n@bar {\n  x {\n    y: z;\n  }\n}\n");
+    try expectCompilesTo("@media a {@foo {keep {color: red} b {@at-root (without: media) {x {y: z}}}}}\n", "@media a {\n  @foo {\n    keep {\n      color: red;\n    }\n  }\n}\n@foo {\n  b x {\n    y: z;\n  }\n}\n");
+    try expectCompilesTo("@foo {a {@at-root (without: a b c d e f g h i j k l m n o p q r s t) {b {c: d}}}}\n", "@foo {\n  a b {\n    c: d;\n  }\n}\n");
+    try expectCompilesTo("@foo {a {@at-root (with: a b c d e f g h i j k l m n o p q r s t) {b {c: d}}}}\n", "@foo {}\nb {\n  c: d;\n}\n");
+    try expectCompilesTo("@media a {b {@at-root (with: // )\nmedia) {x {y: z}}}}\n", "@media a {\n  x {\n    y: z;\n  }\n}\n");
+    try expectCompilesTo("@media a {b {@at-root (\"#{\"with:\"}\" + \"media\") {x {y: z}}}}\n", "@media a {\n  x {\n    y: z;\n  }\n}\n");
+    try expectCompileErrorMessage("@media a {b {@at-root (with: #{\"media /*\"}) {x {y: z}}}}\n", "/tmp/in.scss", "expected more input.");
+    try expectCompileErrorMessage("a {b: #{#{}}}\n", "/tmp/in.scss", "Expected expression.");
+    try expectCompileErrorMessage("a {b: f#{#{}}}\n", "/tmp/in.scss", "Expected expression.");
+    try expectCompileErrorMessage("a {b: \"#{#{}}\"}\n", "/tmp/in.scss", "Expected expression.");
+    try expectCompileErrorMessage("a {b: #{ }}\n", "/tmp/in.scss", "Expected expression.");
+    try expectCompileErrorMessage("a {@at-root ; b: c}\n", "/tmp/in.scss", "expected end of rule.");
+    try expectCompileErrorMessage("a {@at-root b; c: d}\n", "/tmp/in.scss", "expected \"{\".");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

@@ -2478,14 +2478,16 @@ pub const AtRootQueryResult = union(enum) {
     failure: struct { message: []const u8, offset: usize },
 };
 
-fn atRootQuerySkipSpace(text: []const u8, start: usize) usize {
+/// Past the whitespace and comments at `start`; null for a comment that
+/// does not end.
+fn atRootQuerySkipSpace(text: []const u8, start: usize) ?usize {
     var p = start;
     while (p < text.len) {
         const c = text[p];
         if (c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == '\x0c') {
             p += 1;
         } else if (c == '/' and p + 1 < text.len and text[p + 1] == '*') {
-            const end = std.mem.indexOfPos(u8, text, p + 2, "*/") orelse return text.len;
+            const end = std.mem.indexOfPos(u8, text, p + 2, "*/") orelse return null;
             p = end + 2;
         } else if (c == '/' and p + 1 < text.len and text[p + 1] == '/') {
             p = std.mem.indexOfScalarPos(u8, text, p, '\n') orelse text.len;
@@ -2540,7 +2542,7 @@ pub fn parseAtRootQueryText(
     };
     var p: usize = 0;
     if (p >= text.len or text[p] != '(') return Failure.at("expected \"(\".", p);
-    p = atRootQuerySkipSpace(text, p + 1);
+    p = atRootQuerySkipSpace(text, p + 1) orelse return Failure.at("expected more input.", text.len);
     const keyword_end = switch (atRootQueryIdentEnd(text, p)) {
         .end => |e| e,
         .bad => return Failure.at("Expected \"with\" or \"without\".", p),
@@ -2557,9 +2559,9 @@ pub fn parseAtRootQueryText(
     } else {
         return Failure.at("Expected \"with\" or \"without\".", keyword_start);
     }
-    p = atRootQuerySkipSpace(text, keyword_end);
+    p = atRootQuerySkipSpace(text, keyword_end) orelse return Failure.at("expected more input.", text.len);
     if (p >= text.len or text[p] != ':') return Failure.at("expected \":\".", p);
-    p = atRootQuerySkipSpace(text, p + 1);
+    p = atRootQuerySkipSpace(text, p + 1) orelse return Failure.at("expected more input.", text.len);
     while (true) {
         const end = switch (atRootQueryIdentEnd(text, p)) {
             .end => |e| e,
@@ -2578,7 +2580,7 @@ pub fn parseAtRootQueryText(
             errdefer allocator.free(owned);
             try names.append(allocator, owned);
         }
-        p = atRootQuerySkipSpace(text, end);
+        p = atRootQuerySkipSpace(text, end) orelse return Failure.at("expected more input.", text.len);
         if (p >= text.len or !(atRootQueryNameStart(text[p]) or text[p] == '-')) break;
     }
     if (p >= text.len or text[p] != ')') return Failure.at("expected \")\".", p);

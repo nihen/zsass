@@ -5990,13 +5990,23 @@ fn scanToCloserOrByte(text: []const u8, start: usize, stop: ?u8) ?usize {
         }
         if (c == '"' or c == '\'') {
             p += 1;
-            while (p < text.len and text[p] != c) p += if (text[p] == '\\') 2 else 1;
+            while (p < text.len and text[p] != c) {
+                if (text[p] == '#' and p + 1 < text.len and text[p + 1] == '{') {
+                    p = (findInterpExprEnd(text, p + 2) orelse return null) + 1;
+                } else {
+                    p += if (text[p] == '\\') 2 else 1;
+                }
+            }
             p += 1;
             continue;
         }
         if (c == '/' and p + 1 < text.len and text[p + 1] == '*') {
             const end = std.mem.indexOfPos(u8, text, p + 2, "*/") orelse return null;
             p = end + 2;
+            continue;
+        }
+        if (c == '/' and p + 1 < text.len and text[p + 1] == '/') {
+            p = std.mem.indexOfScalarPos(u8, text, p + 2, '\n') orelse return null;
             continue;
         }
         if (c == '#' and p + 1 < text.len and text[p + 1] == '{') {
@@ -6129,7 +6139,8 @@ fn parseSubExprAt(ctx: *Ctx, inner: []const u8, outer_span: Span, base: ?u32) Re
                 const fail_len: u32 = if (hint) |h| @max(h.end -| h.start, 1) else 1;
                 // Only what follows the opener at once is reported there.
                 const at_opener = sub_expr_opener_len != 0 and std.mem.eql(u8, message, "Expected expression.") and
-                    first_start == 0 and (if (hint != null) fail_start == 0 else parser.pos <= first);
+                    first_start == 0 and (if (hint != null) fail_start == 0 else parser.pos <= first) and
+                    !std.mem.startsWith(u8, inner, "#{");
                 const at: i64 = if (at_opener) delta - @as(i64, sub_expr_opener_len) else delta + @as(i64, @max(fail_start, first_start));
                 const len: i64 = if (at_opener) sub_expr_opener_len else fail_len;
                 if (at >= 0) error_format.recordErrorSpan(@intCast(at), @intCast(at + len), 0);

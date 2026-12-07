@@ -5087,7 +5087,7 @@ pub const VM = struct {
             .push_at_root_scope => try self.pushAtRootScope(inst.arg_a == 0),
             .pop_at_root_scope => try self.popAtRootScope(),
             .push_at_root_bubble => try self.pushAtRootBubble(inst.arg_b),
-            .pop_at_root_bubble => self.popAtRootBubble(),
+            .pop_at_root_bubble => try self.popAtRootBubble(),
             .push_at_root_query => try self.pushAtRootQuery(),
             .pop_at_root_query => try self.popAtRootQuery(),
             .emit_decl_dynamic => {
@@ -5612,8 +5612,18 @@ pub const VM = struct {
         };
         var named: u32 = 0;
         for (names.items) |name| {
-            named |= (try self.rule_ir.atRootBubbleMaskForQueryName(self.allocator, self.intern_pool, name)) orelse
-                rule_ir_mod.at_root_bubble_other_mask;
+            const known = self.rule_ir.atRootBubbleMaskForName(self.intern_pool, name);
+            if (known != rule_ir_mod.at_root_bubble_other_mask) {
+                named |= known;
+                continue;
+            }
+            // A name needs a bit of its own only for an at-rule the block
+            // is in: no other one is left or kept by this query.
+            if (!self.openAtRuleIsNamed(name)) continue;
+            named |= (try self.rule_ir.atRootBubbleMaskForQueryName(self.allocator, self.intern_pool, name)) orelse {
+                error_format.setContextMessage("Too many kinds of at-rules are named by @at-root queries.");
+                return error.SassError;
+            };
         }
         const all = rule_ir_mod.at_root_bubble_all_mask;
         const mask: u32 = if (query.all)
@@ -5626,9 +5636,18 @@ pub const VM = struct {
         try self.at_root_query_stack.append(self.allocator, .{ .scoped = !keeps_rule, .bubbled = mask != 0 });
     }
 
+    fn openAtRuleIsNamed(self: *const VM, name: []const u8) bool {
+        for (self.open_at_rule_bubble_stack.items) |entry| {
+            const full_name = self.intern_pool.get(entry.name_id);
+            const raw_name = if (full_name.len > 0 and full_name[0] == '@') full_name[1..] else full_name;
+            if (std.ascii.eqlIgnoreCase(raw_name, name)) return true;
+        }
+        return false;
+    }
+
     fn popAtRootQuery(self: *VM) VMError!void {
         const frame = self.at_root_query_stack.pop() orelse return;
-        if (frame.bubbled) self.popAtRootBubble();
+        if (frame.bubbled) try self.popAtRootBubble();
         if (frame.scoped) try self.popAtRootScope();
     }
 
@@ -5640,31 +5659,12 @@ pub const VM = struct {
         });
     }
 
-    fn popAtRootBubble(self: *VM) void {
+    fn popAtRootBubble(self: *VM) VMError!void {
         if (self.at_root_bubble_stack.items.len == 0) return;
         const frame = self.at_root_bubble_stack.pop().?;
         const end_idx = self.rule_ir.nodes.items.len;
         if (frame.start_idx >= end_idx) return;
-        self.rule_ir.markTopLevelRangeBubbleFlags(frame.start_idx, end_idx, frame.mask);
-
-        var outer_bubble_mask: u32 = 0;
-        var wrapper_node_idx: ?usize = null;
-        for (self.open_at_rule_bubble_stack.items) |entry| {
-            const full_name = self.intern_pool.get(entry.name_id);
-            const raw_name = if (full_name.len > 0 and full_name[0] == '@') full_name[1..] else full_name;
-            const matched = self.rule_ir.atRootBubbleMaskForName(self.intern_pool, raw_name) & frame.mask;
-            if (matched != 0) {
-                outer_bubble_mask |= matched;
-                continue;
-            }
-            if (outer_bubble_mask != 0) {
-                wrapper_node_idx = entry.node_idx;
-                break;
-            }
-        }
-        if (wrapper_node_idx) |node_idx| {
-            self.rule_ir.addBubbleMaskAt(node_idx, outer_bubble_mask);
-        }
+        try self.rule_ir.markTopLevelRangeBubbleFlags(self.allocator, frame.start_idx, end_idx, frame.mask);
     }
 
     fn applyPropertyNamespace(self: *VM, prop_id: InternId) VMError!InternId {

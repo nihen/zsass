@@ -7866,7 +7866,8 @@ pub const Parser = struct {
         self.advance(); // skip #{
         // An expression missing right after `#{` is reported there.
         const at_opener = !self.isAtEnd() and switch (self.current().tag) {
-            .whitespace, .newline, .comment => false,
+            // An interpolation right there reports its own.
+            .whitespace, .newline, .comment, .hash_lbrace => false,
             else => true,
         };
         self.skipWhitespaceAndComments();
@@ -8313,7 +8314,7 @@ pub const Parser = struct {
             // An expression missing right after `#{` is reported there.
             if (syntax_hint) |h| {
                 if (h.start == syntax_hint_offset and syntax_hint_offset >= 2 and
-                    std.mem.eql(u8, h.message, "Expected expression."))
+                    std.mem.eql(u8, h.message, "Expected expression.") and !std.mem.startsWith(u8, expr_source, "#{"))
                 {
                     syntax_hint = .{ .message = h.message, .start = h.start - 2, .end = h.start };
                 }

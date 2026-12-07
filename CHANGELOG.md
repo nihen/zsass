@@ -93,6 +93,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `@at-root` can leave, or stay in, an at-rule of any name:
   `@foo {b {@at-root (without: foo) {x {y: z}}}}` writes `x` outside
   `@foo`. `with` leaves every at-rule it does not name.
+- What `@at-root` keeps in an inner at-rule while it leaves an outer one
+  goes in a copy of the inner at-rule, and the original stays where it
+  is with the rest of its contents:
+  `@supports (a: b) {@media x {a {p: q; @at-root (with: media) {b {c: d}}}}}`
+  keeps `a {p: q}` in `@supports`. The whole inner at-rule was moved
+  before.
 - An at-rule left empty is written, as `@layer l {}` or
   `@container c {}`; only `@media` and `@supports` go when nothing is
   left in them.
