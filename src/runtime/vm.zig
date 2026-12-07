@@ -5245,8 +5245,11 @@ pub const VM = struct {
             .emit_error => {
                 const val = try self.pop();
                 // An error the compiler knew of, reported as any other is.
-                if (inst.arg_a == 1 and val.isString()) {
+                if (inst.arg_a != 0 and val.isString()) {
                     error_format.setContextMessage(self.intern_pool.get(val.stringIntern()));
+                    if (inst.arg_a == 2) {
+                        self.callable_decl_error = .{ .module_id = 0, .start = 0, .end = 0, .name = "", .callee_frame = false, .builtin_url = "", .builtin_text = resolver_mod.legacy_if_declaration };
+                    }
                     return error.SassError;
                 }
                 // A value that is no string is written as an argument in a

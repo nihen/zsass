@@ -2566,7 +2566,10 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
                 // The error a calculation's arguments make when it runs.
                 const msg_idx = try ctx.cb.addConst(Value.string(@fromBackingInt(ex.payload), false));
                 try ctx.cb.emit(.load_const, 0, msg_idx);
-                try ctx.cb.emit(.emit_error, 1, 0);
+                // One about the arguments of the Sass if() shows its
+                // declaration.
+                const legacy_if = resolver.isLegacyIfMissingMessage(ctx.pool.get(@fromBackingInt(ex.payload)));
+                try ctx.cb.emit(.emit_error, if (legacy_if) 2 else 1, 0);
             } else {
                 try emitForcedSassError(ctx);
             }

@@ -459,6 +459,9 @@ const Ctx = struct {
     /// rather than a materialized .list/.literal expression that the
     /// compiler's compileParamDefault cannot encode.
     resolving_callable_default: bool = false,
+    /// Whether the legacy if() calls of the module's text were warned
+    /// about when it was parsed.
+    legacy_if_warned_on_parse: bool = false,
     flow_control_depth: u32 = 0,
     while_body_depth: u32 = 0,
     callable_decl_context: CallableDeclContext = .none,
@@ -4255,8 +4258,9 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         ns_id == .none and (identifierEq(name_slice, "invert") or identifierEq(name_slice, "saturate"));
     // The legacy if() is warned about as it is read, before what its
     // arguments fail with.
+    // Calls in the module's own text were warned about as it was parsed.
     const is_legacy_if = ns_id == .none and identifierEq(name_slice, "if");
-    var legacy_if_warned = false;
+    var legacy_if_warned = ctx.legacy_if_warned_on_parse and ast == ctx.ast and ctx.sub_source_delta == 0;
     errdefer if (is_legacy_if and !legacy_if_warned) warnLegacyIfFunction(ast, ctx, off, arg_count, span) catch {};
     // A name with interpolation in it is a plain CSS function's.
     const interpolated_name = span.start <= span.end and span.end <= ast.source.len and blk: {
@@ -4542,9 +4546,19 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         }
     }
     if (is_legacy_if) {
-        legacy_if_warned = true;
-        try warnLegacyIfFunction(ast, ctx, off, arg_count, span);
-        return resolveLegacyIfBuiltinExpr(ctx, arg_buf.items, arg_name_buf.items, span);
+        if (!legacy_if_warned) {
+            legacy_if_warned = true;
+            try warnLegacyIfFunction(ast, ctx, off, arg_count, span);
+        }
+        return resolveLegacyIfBuiltinExpr(ctx, arg_buf.items, arg_name_buf.items, span) catch |err| {
+            // In a callable, arguments that do not fit fail when it runs.
+            const msg = error_format.currentContextMessage() orelse return err;
+            if (err != error.SassError or !ctx.in_callable or !isLegacyIfMissingMessage(msg)) return err;
+            const msg_id = try ctx.pool.intern(msg);
+            error_format.clearContextMessage();
+            error_format.error_state.has_secondary = false;
+            return try appendExpr(ctx.prog, ctx.a, .{ .kind = .sass_error, .payload = @backingInt(msg_id), .span = span });
+        };
     }
     const local_fid = lookupIdentifierIdInsensitive(&ctx.prog.function_names, lookup_name);
     const astart = try appendCallArgsWithNames(ctx.prog, ctx.a, arg_buf.items, arg_name_buf.items);
@@ -9544,12 +9558,37 @@ fn resolveCssIfValueExpr(ctx: *Ctx, text: []const u8, span: Span) ResolveError!E
 /// when it is `null`).
 const legacy_if_missing_condition = "Missing argument $condition.";
 const legacy_if_missing_if_true = "Missing argument $if-true.";
+const legacy_if_missing_if_false = "Missing argument $if-false.";
+
+pub fn isLegacyIfMissingMessage(msg: []const u8) bool {
+    return std.mem.eql(u8, msg, legacy_if_missing_condition) or std.mem.eql(u8, msg, legacy_if_missing_if_true) or
+        std.mem.eql(u8, msg, legacy_if_missing_if_false);
+}
+
+/// The text of the Sass if()'s declaration.
+pub const legacy_if_declaration = "@function if($condition, $if-true, $if-false) {";
+
+/// An error in the arguments of the Sass if() shows its declaration.
+fn noteLegacyIfDeclaration() void {
+    const text = legacy_if_declaration;
+    const prefix = "@function ";
+    var frame: error_format.ErrorTraceFrame = .{};
+    error_format.fillTraceFrame(&frame, "", "", 1, prefix.len + 1, 1, text.len - 1, text);
+    error_format.error_state.secondary = frame;
+    error_format.error_state.has_secondary = true;
+    error_format.error_state.callee_label_len = 0;
+}
 
 /// An `if()` default argument whose arguments are missing fails when it is
 /// used; a fatal deprecation it raised stays.
 fn clearLegacyIfArgumentMessage() void {
     const msg = error_format.currentContextMessage() orelse return;
-    if (std.mem.eql(u8, msg, legacy_if_missing_condition) or std.mem.eql(u8, msg, legacy_if_missing_if_true)) error_format.clearContextMessage();
+    if (std.mem.eql(u8, msg, legacy_if_missing_condition) or std.mem.eql(u8, msg, legacy_if_missing_if_true) or
+        std.mem.eql(u8, msg, legacy_if_missing_if_false))
+    {
+        error_format.clearContextMessage();
+        error_format.error_state.has_secondary = false;
+    }
 }
 
 /// What Sass reports as it parses a file, before anything in it is
@@ -9584,12 +9623,28 @@ fn warnOnParse(ctx: *Ctx) ResolveError!void {
             const n = ctx.ast.getNode(node);
             try warnings.append(ctx.a, .{ .start = n.span_start, .end = n.span_end, .kind = .strict_unary, .node = node });
         }
+        // The legacy if() is warned about as it is read.
+        if (deprecation_mod.mayReport(opts, .if_function)) {
+            for (ctx.ast.nodes.items(.tag), 0..) |tag, idx| {
+                if (tag != .expr_func_call) continue;
+                const node: NodeIndex = @fromBackingInt(@intCast(idx));
+                if (!isLegacyIfCall(ctx.ast, ctx, ctx.ast.getNode(node))) continue;
+                const n = ctx.ast.getNode(node);
+                try warnings.append(ctx.a, .{ .start = n.span_start, .end = n.span_end, .kind = .if_function, .node = node });
+            }
+        }
     }
     if (warnings.items.len == 0) return;
-    // An operation is warned about before one it is the left side of.
+    // In source order, except that what an expression holds is warned
+    // about before it, as it is read first: an operation before one it is
+    // the left side of, a call's arguments before the call.
     std.mem.sort(Warning, warnings.items, {}, struct {
         fn lessThan(_: void, a: Warning, b: Warning) bool {
-            return a.start < b.start or (a.start == b.start and a.end < b.end);
+            const a_in_b = b.start <= a.start and a.end <= b.end and (a.start != b.start or a.end != b.end);
+            const b_in_a = a.start <= b.start and b.end <= a.end and (a.start != b.start or a.end != b.end);
+            if (a_in_b) return true;
+            if (b_in_a) return false;
+            return a.start < b.start;
         }
     }.lessThan);
     const file_source = if (ctx.file_source.len > 0) ctx.file_source else ctx.ast.source;
@@ -9597,7 +9652,13 @@ fn warnOnParse(ctx: *Ctx) ResolveError!void {
         ctx.warning_line_starts = try buildLineStarts(ctx.a, file_source);
         ctx.warning_source = file_source;
     }
+    ctx.legacy_if_warned_on_parse = true;
     for (warnings.items) |w| {
+        if (w.kind == .if_function) {
+            const n = ctx.ast.getNode(w.node);
+            try warnLegacyIfFunction(ctx.ast, ctx, n.payload, ctx.ast.getExtraU32(n.payload + 2), .{ .start = n.span_start, .end = n.span_end });
+            continue;
+        }
         const pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, w.start);
         const end_pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, w.end);
         var unary_buf: std.Io.Writer.Allocating = .init(ctx.a);
@@ -9804,6 +9865,19 @@ fn writeExprAsSass(ast: *const ast_flat.Ast, pool: anytype, node: NodeIndex, w: 
     }
 }
 
+fn isLegacyIfCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode) bool {
+    const ns_id: InternId = @fromBackingInt(@intCast(ast.getExtraU32(n.payload + 1)));
+    const name_id: InternId = @fromBackingInt(@intCast(ast.getExtraU32(n.payload)));
+    if (ns_id != .none or !identifierEq(ctx.pool.get(name_id), "if")) return false;
+    // The CSS if() syntax is no Sass if().
+    if (ast.getExtraU32(n.payload + 2) == 0) return false;
+    if (n.span_start >= n.span_end or n.span_end > ast.source.len) return false;
+    const call_text = std.mem.trim(u8, ast.source[n.span_start..n.span_end], " \t\r\n");
+    const open_idx = std.mem.indexOfScalar(u8, call_text, '(') orelse return false;
+    const close_idx = findMatchingParenSimple(call_text, open_idx) orelse return true;
+    return !isCssIfSyntax(call_text[open_idx + 1 .. close_idx]);
+}
+
 fn warnLegacyIfFunction(ast: *const ast_flat.Ast, ctx: *Ctx, call_extra: ExtraIndex, arg_count: u32, span: Span) ResolveError!void {
     const loader = ctx.loader orelse return;
     const opts = loader.deprecation_opts orelse return;
@@ -9983,19 +10057,21 @@ fn resolveLegacyIfBuiltinExpr(
         return error.SassError;
     }
 
-    if (condition_expr == null) {
-        error_format.setContextMessage(legacy_if_missing_condition);
-        return error.SassError;
-    }
-    if (if_true_expr == null) {
-        error_format.setContextMessage(legacy_if_missing_if_true);
+    const missing: ?[]const u8 = if (condition_expr == null)
+        legacy_if_missing_condition
+    else if (if_true_expr == null)
+        legacy_if_missing_if_true
+    else if (if_false_expr == null)
+        legacy_if_missing_if_false
+    else
+        null;
+    if (missing) |msg| {
+        error_format.setContextMessage(msg);
+        noteLegacyIfDeclaration();
         return error.SassError;
     }
 
-    const else_expr = if (if_false_expr) |v|
-        v
-    else
-        try appendNullLiteralExpr(ctx, span);
+    const else_expr = if_false_expr.?;
 
     return appendIfBuiltinExpr(ctx, condition_expr.?, if_true_expr.?, else_expr, span);
 }
@@ -13360,6 +13436,7 @@ const preamble_ctx_default_only = [_][]const u8{
     "deferred_callable_default_use_bindings",
     "in_callable",
     "resolving_callable_default",
+    "legacy_if_warned_on_parse",
     "flow_control_depth",
     "while_body_depth",
     "callable_decl_context",

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- The Sass `if()` is warned about as the file is parsed, before any error
+  in what is evaluated, with an `if()` in its arguments warned about first.
+  It requires `$if-false`, and an error in its arguments shows its
+  declaration and, in a callable, is raised when the callable runs.
 - Keyword arguments of built-in functions are bound before the function
   runs, as Sass does: one the function has no parameter for, or a required
   one left out, is reported then, and `abs()` and `round()` with keywords
