@@ -2696,77 +2696,26 @@ pub const VM = struct {
     /// `chunk` must be the currently executing chunk (the one `self.pc`
     /// indexes); stepInner handlers pass their cached pointer to avoid a
     /// per-arithmetic-op getChunk lookup.
-    fn pendingCssMathCallPreserveContext(self: *VM, chunk: *const Chunk) bool {
-        if (self.pc >= chunk.code.len) return self.stackContainsCssMathCallable();
-
-        const next = chunk.code[self.pc];
-        if (next.opcode() == .call_builtin) {
-            return switch (next.arg_a) {
-                0, // math.abs / global abs()
-                4, // math.min / global min()
-                5, // math.max / global max()
-                11, // sqrt()
-                12, // pow()
-                13, // log()
-                14, // sin()
-                15, // cos()
-                16, // tan()
-                17, // asin()
-                18, // acos()
-                19, // atan()
-                20, // atan2()
-                21, // hypot()
-                105, // exp()
-                106, // sign()
-                107, // mod()
-                108, // rem()
-                110, // clamp()
-                113, // math.round / global round()
-                => true,
-                else => false,
-            };
-        }
-
-        if (next.opcode() != .call_indirect or next.arg_a != 0) return self.stackContainsCssMathCallable();
-
-        const meta_idx: usize = @intCast(next.arg_b);
-        if (meta_idx >= chunk.builtin_call_meta.len) return self.stackContainsCssMathCallable();
-        const argc: usize = @intCast(chunk.builtin_call_meta[meta_idx].argc);
-        if (argc == 0 or self.stack.items.len < argc) return self.stackContainsCssMathCallable();
-
-        const callable = self.stack.items[self.stack.items.len - argc];
-        if (callable.kind() != .callable or !callable.callableIsCss(&self.callable_payload_pool)) return self.stackContainsCssMathCallable();
-        if (callable.callableNameIntern(&self.callable_payload_pool) == .none) return self.stackContainsCssMathCallable();
-
-        const name = self.intern_pool.get(callable.callableNameIntern(&self.callable_payload_pool));
-        return identifierEq(name, "calc") or
-            identifierEq(name, "calc-size") or
-            identifierEq(name, "min") or
-            identifierEq(name, "max") or
-            identifierEq(name, "clamp") or
-            identifierEq(name, "round") or
-            identifierEq(name, "hypot") or
-            self.stackContainsCssMathCallable();
+    /// A sum in a calculation that takes no unitless number beside one
+    /// with a unit (`calc()`, `clamp()`, not `min()` or `max()`).
+    fn checkStrictCalculationSum(self: *VM, chunk: *const Chunk, a: Value, b: Value) VMError!void {
+        if (self.pc == 0 or self.pc > chunk.code.len) return;
+        if ((chunk.code[self.pc - 1].flags & opcode_mod.instruction_flag_strict_calculation_sum) == 0) return;
+        try self.checkStrictSumValues(a, b);
     }
 
-    fn stackContainsCssMathCallable(self: *VM) bool {
-        for (self.stack.items) |value| {
-            if (value.kind() != .callable or !value.callableIsCss(&self.callable_payload_pool)) continue;
-            const name_id = value.callableNameIntern(&self.callable_payload_pool);
-            if (name_id == .none) continue;
-            const name = self.intern_pool.get(name_id);
-            if (identifierEq(name, "calc") or
-                identifierEq(name, "calc-size") or
-                identifierEq(name, "min") or
-                identifierEq(name, "max") or
-                identifierEq(name, "clamp") or
-                identifierEq(name, "round") or
-                identifierEq(name, "hypot"))
-            {
-                return true;
-            }
-        }
-        return false;
+    fn checkStrictSumValues(self: *VM, a: Value, b: Value) VMError!void {
+        // Numbers written with a slash between them are their quotient here.
+        const lhs = if (a.kind() == .list) try coerceCalcStringToNumberish(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, a) else a;
+        const rhs = if (b.kind() == .list) try coerceCalcStringToNumberish(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, b) else b;
+        try checkCalculationSumOperands(self.intern_pool, &self.number_pool, self.allocator, lhs, rhs);
+    }
+
+    fn pendingCssMathCallPreserveContext(self: *VM, chunk: *const Chunk) bool {
+        // Arithmetic says itself whether it is written as an argument of a
+        // calculation: what is around it on the stack does not.
+        if (self.pc == 0 or self.pc > chunk.code.len) return false;
+        return (chunk.code[self.pc - 1].flags & opcode_mod.instruction_flag_in_calculation) != 0;
     }
 
     fn stepUnpack(self: *VM, expect: u32) VMError!void {
@@ -3229,6 +3178,7 @@ pub const VM = struct {
     inline fn opAdd(self: *VM, chunk: *const Chunk) VMError!void {
         const b = try self.maybeResolveParentSelectorValue(try self.pop());
         const a = try self.maybeResolveParentSelectorValue(try self.pop());
+        try self.checkStrictCalculationSum(chunk, a, b);
         try self.push(try addValues(
             self.intern_pool,
             &self.number_pool,
@@ -3245,6 +3195,7 @@ pub const VM = struct {
     inline fn opSub(self: *VM, chunk: *const Chunk) VMError!void {
         const b = try self.maybeResolveParentSelectorValue(try self.pop());
         const a = try self.maybeResolveParentSelectorValue(try self.pop());
+        try self.checkStrictCalculationSum(chunk, a, b);
         try self.push(try subValues(
             self.intern_pool,
             &self.number_pool,
@@ -3511,6 +3462,7 @@ pub const VM = struct {
             const b_res = try self.maybeResolveParentSelectorValue(raw_b);
             const a_res = try self.maybeResolveParentSelectorValue(raw_a);
             const preserve = self.pendingCssMathCallPreserveContext(chunk);
+            if (meta.op == .add or meta.op == .sub) try self.checkStrictCalculationSum(chunk, a_res, b_res);
             break :blk switch (meta.op) {
                 .add => try addValues(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.callable_payload_pool, a_res, b_res, preserve),
                 .sub => try subValues(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, a_res, b_res, preserve),
@@ -3557,6 +3509,7 @@ pub const VM = struct {
         const fr = self.frame_stack.items[self.frame_stack.items.len - 1];
         const l = try self.maybeResolveParentSelectorValue(try self.readFrameLocalChecked(&fr, slot));
         const c = chunk.const_pool[idx];
+        try self.checkStrictCalculationSum(chunk, l, c);
         try self.push(try addValues(
             self.intern_pool,
             &self.number_pool,
@@ -3627,6 +3580,7 @@ pub const VM = struct {
         const fr = self.frame_stack.items[self.frame_stack.items.len - 1];
         const c = chunk.const_pool[idx];
         const l = try self.maybeResolveParentSelectorValue(try self.readFrameLocalChecked(&fr, slot));
+        try self.checkStrictCalculationSum(chunk, c, l);
         try self.push(try addValues(
             self.intern_pool,
             &self.number_pool,
@@ -7429,6 +7383,7 @@ pub const VM = struct {
             .binary => |binary| blk: {
                 const raw_lhs = try self.resolveParamDefaultOperand(binary.lhs, locals);
                 const raw_rhs = try self.resolveParamDefaultOperand(binary.rhs, locals);
+                if (binary.strict_sum) try self.checkStrictSumValues(raw_lhs, raw_rhs);
                 break :blk switch (binary.op) {
                     .add => try addValues(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.callable_payload_pool, raw_lhs, raw_rhs, false),
                     .sub => try subValues(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, raw_lhs, raw_rhs, false),
@@ -9966,6 +9921,36 @@ fn recordIncompatibleUnitsMessage(
     error_format.setContextMessage(msg);
 }
 
+/// In a calculation a number with a unit and one without do not add.
+fn checkCalculationSumOperands(
+    pool: *InternPool,
+    number_pool: *NumberPool,
+    alloc: std.mem.Allocator,
+    lhs: Value,
+    rhs: Value,
+) VMError!void {
+    if (lhs.kind() != .number or rhs.kind() != .number) return;
+    if ((lhs.unitId(number_pool) == .none) == (rhs.unitId(number_pool) == .none)) return;
+    recordCalculationIncompatibleMessage(pool, number_pool, alloc, lhs, rhs);
+    return error.SassError;
+}
+
+fn recordCalculationIncompatibleMessage(
+    pool: *InternPool,
+    number_pool: *NumberPool,
+    alloc: std.mem.Allocator,
+    lhs: Value,
+    rhs: Value,
+) void {
+    const sa = formatNumberValue(pool, number_pool, alloc, lhs) catch return;
+    defer alloc.free(sa);
+    const sb = formatNumberValue(pool, number_pool, alloc, rhs) catch return;
+    defer alloc.free(sb);
+    const msg = alloc.print("{s} and {s} are incompatible.", .{ sa, sb }) catch return;
+    defer alloc.free(msg);
+    error_format.setContextMessage(msg);
+}
+
 fn addValues(
     pool: *InternPool,
     number_pool: *NumberPool,
@@ -10009,7 +9994,11 @@ fn addValues(
                 // CLI-FIX-E Step 2c+ Phase 2: dart compatible context-aware message.
                 // Save "{lhs_text} and {rhs_text} have incompatible units." in thread-local,
                 // Display instead of `Compilation failed.` in driver's error output.
-                recordIncompatibleUnitsMessage(pool, number_pool, alloc, lhs, rhs);
+                if (preserve_css_math) {
+                    recordCalculationIncompatibleMessage(pool, number_pool, alloc, lhs, rhs);
+                } else {
+                    recordIncompatibleUnitsMessage(pool, number_pool, alloc, lhs, rhs);
+                }
                 return error.SassError;
             },
             else => return err,
@@ -10528,7 +10517,11 @@ fn subValues(
                     defer alloc.free(merged_num);
                     return internCalcString(pool, alloc, merged_num, true);
                 }
-                recordIncompatibleUnitsMessage(pool, number_pool, alloc, lhs, rhs);
+                if (preserve_css_math) {
+                    recordCalculationIncompatibleMessage(pool, number_pool, alloc, lhs, rhs);
+                } else {
+                    recordIncompatibleUnitsMessage(pool, number_pool, alloc, lhs, rhs);
+                }
                 return error.SassError;
             },
             else => return err,
@@ -10948,7 +10941,9 @@ fn divValues(
     const lhs_marked = shouldMarkCalcString(pool, a) or shouldMarkCalcString(pool, lhs);
     const rhs_marked = shouldMarkCalcString(pool, b) or shouldMarkCalcString(pool, rhs);
     const mark_result = lhs_marked or rhs_marked or preserve_css_math;
-    if (colorArithmeticShouldError(pool, lhs, rhs)) {
+    // A number over a colour is the two with a slash between them.
+    const number_over_color = lhs.kind() == .number and isColorLikeValue(pool, rhs);
+    if (!number_over_color and colorArithmeticShouldError(pool, lhs, rhs)) {
         return error.SassError;
     }
 
@@ -11028,15 +11023,30 @@ fn divValues(
     // Numbers written with a slash between them (`1/2`) are still that
     // text when what follows is not a number: `1/2/x`.
     const rhs_text_like = switch (rhs.kind()) {
-        .string, .boolean, .nil => true,
+        .string, .boolean, .nil, .color, .list => true,
         else => false,
     };
     const lhs_written_slash = lhs_written_as_slash and a.kind() == .list and lhs.kind() == .number and rhs_text_like and !mark_result;
-    const sa_raw = try valueToArithmeticOperandText(pool, number_pool, alloc, list_pool, color_pool, slash_list_preserve, if (lhs_written_slash) a else lhs);
+    // A written run that is no number (`calc(var(--x))/2`) is written as
+    // it is in a declaration, with nothing around its slashes.
+    const lhs_written_text = lhs_written_as_slash and !mark_result and rhs_text_like and lhs.kind() == .list and
+        lhs.listSlash(value_mod.empty_list_meta_pool) and !lhs.listBracketed(value_mod.empty_list_meta_pool);
+    const sa_raw = if (lhs_written_text or lhs_written_slash) blk: {
+        var joined: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer joined.deinit(alloc);
+        const written = if (lhs_written_slash) a else lhs;
+        for (list_pool.items[written.listHandle()], 0..) |item, i| {
+            if (i != 0) try joined.append(alloc, '/');
+            const text = try valueToArithmeticOperandText(pool, number_pool, alloc, list_pool, color_pool, slash_list_preserve, item);
+            defer alloc.free(text);
+            try joined.appendSlice(alloc, text);
+        }
+        break :blk try joined.toOwnedSlice(alloc);
+    } else try valueToArithmeticOperandText(pool, number_pool, alloc, list_pool, color_pool, slash_list_preserve, lhs);
     defer alloc.free(sa_raw);
     const sb_raw = try valueToArithmeticOperandText(pool, number_pool, alloc, list_pool, color_pool, slash_list_preserve, rhs);
     defer alloc.free(sb_raw);
-    const sa = if (lhs_written_slash) try alloc.dupe(u8, sa_raw) else try simplifySlashOperandText(pool, number_pool, alloc, sa_raw);
+    const sa = if (lhs_written_slash or lhs_written_text) try alloc.dupe(u8, sa_raw) else try simplifySlashOperandText(pool, number_pool, alloc, sa_raw);
     defer alloc.free(sa);
     const sb = try simplifySlashOperandText(pool, number_pool, alloc, sb_raw);
     defer alloc.free(sb);

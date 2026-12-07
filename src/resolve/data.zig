@@ -324,6 +324,10 @@ pub const ResolvedProgram = struct {
         /// In the arguments of a CSS calculation function (`calc()`,
         /// `min()`, ...), where `/` divides without a deprecation.
         in_calculation: bool = false,
+        /// For `add` and `sub` in a calculation other than `min()`,
+        /// `max()`, `round()`, and `abs()`: a unitless number does not
+        /// combine with one that has a unit.
+        strict_sum: bool = false,
     }) = .empty,
     unary_exprs: std.ArrayListUnmanaged(struct { operand: ExprIndex, op: UnaryOp }) = .empty,
     call_exprs: std.ArrayListUnmanaged(struct {

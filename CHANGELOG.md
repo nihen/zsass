@@ -40,6 +40,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A quote that the value of a media feature writes stays
   (`(a: '"b"')` is `(a: "b")`), and a comment of the source is taken out
   of a query whose values are evaluated.
+- What an expression leaves unread is an error where it was accepted or
+  reported with another message: in an interpolation (`#{a ? b}`,
+  `expected "}".`), in the header of `@if`, `@while`, `@for`, and `@each`
+  (`expected "{".`), after the value of `@debug`, `@warn`, `@error`, and
+  `@return` (`expected ";".`), and in a media feature (`expected ")".`).
+  This holds for `@else if` and for an interpolation in text (`foo#{a ? b}`)
+  too, and an error in such an interpolation is reported where the source
+  has it, also when it lies inside another interpolation.
+- The arguments of a function that is no calculation are ordinary
+  expressions inside a calculation too, and so is the body of a function
+  called there: `calc(foo(a + b))` is `calc(foo(ab))`, `calc(foo(a=b))`
+  keeps its argument, and `1px + 1%` in such a place is an error instead of
+  text. Arithmetic written as an argument of a calculation is the
+  calculation's whatever its operands are: `min(f() + g(), 2px)` with
+  functions that return `1px` and `1%` is `min(1px + 1%, 2px)`, where it
+  was an error. `min()`, `max()`, `round()`, and `abs()` whose arguments
+  are no calculation are the Sass functions, with ordinary arguments:
+  `min(1px + 1%, $list...)` is an error instead of text.
+- A variable in `calc()` is to exist: `calc($undefined)` was written as
+  text. `CALC()` is evaluated as `calc()` is.
+- A calculation function is one in any case of its name, and is checked
+  as one: `CALC(5 % 2)` is an error, and `MAX(1px, var(--x) + 1px)` keeps
+  its arithmetic. A function of the stylesheet with such a name is that
+  function, also inside a calculation: with `@function min` returning
+  `42px`, `max(min(1px) + 1px, 3px)` is `43px`, and a value of it that is
+  no number is an error there.
+- Arithmetic on a calculation inside a calculation resolves its
+  arguments: `calc(min($a, 2px) + 1px)` with a `$a` of `1px` is `2px`,
+  and an undefined variable there is an error. A sum in `calc()`,
+  `clamp()`, and the other calculations that are no Sass function takes
+  no unitless number beside one with a unit: `calc(min(2px, 3px) + 2)` is
+  "2px and 2 are incompatible."
+- `calc()` beside a slash is an operand as a written number is, in any
+  case of its name: `CALC(1)/2` stays `1/2`, divides once it is used as
+  a number, and divides inside a calculation
+  (`min(calc(2px) / 2, 3px)` is `1px`). A written slash before a call
+  divides when the call gives a number (`1/2/f()`), and a number over a
+  colour is the two with a slash between them (`1/red`).
+- `clamp()` with a product left to the browser is kept instead of failing:
+  `clamp(1rem, 2vw * var(--s), 3rem)`. Its numbers are still checked.
+- A sum of units known not to go together is an error in every
+  calculation instead of text: `clamp(1px + 1s, 2px, 3px)` and
+  `min(1px + 1s, 2px)` are "1px and 1s are incompatible."
+- A calculation passed as an argument or in a module configuration
+  keeps the parentheses its operators need (`calc((var(--a) + 1px) * 2)`,
+  `calc(1px - (2px + 1%))`), and a sum of a unitless number and one with
+  a unit is an error there and in a parameter default.
+- A plain CSS function passed as an argument keeps the quotes of its
+  arguments: `@include m(foo("x"))`.
+- `math.clamp()` takes numbers only: `math.clamp(1px, var(--x), 3px)` is
+  "$number: var(--x) is not a number." where it was written as CSS.
+- A written slash run keeps a calculation after it (`1/2/sqrt(4)` is
+  `1/2/2`) and stays as written before what is no number, a list
+  included; a run that is no number is written without spaces around
+  its slashes (`calc(var(--x))/2/foo()`).
+- An error in a media feature is reported where the source has it.
+- The flag of `@extend` follows its `!` at once and is read in any case;
+  another flag is an error (`Expected "optional".`), and so is anything
+  after it.
 - A media query that an unmatched `)` ends is an error
   (`expected no more input.`). Reading it never ended before.
 - An error for what a value lacks is reported where the line before ends

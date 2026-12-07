@@ -132,7 +132,17 @@ pub fn eval(env: anytype, prog: anytype, expr_idx: anytype) Error!Value {
         .if_builtin => try evalIfBuiltin(env, prog, ex.payload),
         .builtin_call => try evalBuiltinCall(env, prog, ex.payload),
         .call => try evalCssCall(env, prog, ex.payload),
-        else => error.NonStaticExpr,
+        .sass_error => blk: {
+            // Only an evaluation that is the value's own reports why.
+            if (@hasField(@TypeOf(env.*), "keep_failure_message") and env.keep_failure_message) {
+                const message = env.pool().get(@fromBackingInt(@intCast(ex.payload)));
+                if (message.len != 0) {
+                    error_format.setContextMessage(message);
+                    break :blk error.SassError;
+                }
+            }
+            break :blk error.NonStaticExpr;
+        },
     };
 }
 
@@ -189,6 +199,55 @@ fn evalBinary(env: anytype, prog: anytype, payload: u32, expr_idx: anytype) Erro
     if (b.op == .or_op and lhs.isTruthy()) return lhs;
     if (b.op == .and_op and !lhs.isTruthy()) return lhs;
     const rhs = try eval(env, prog, b.rhs);
+    if (b.strict_sum) {
+        // A unitless number beside one with a unit is refused when the
+        // sum runs, where the error is reported.
+        const l = try coerceCalcStringToNumberish(env, lhs);
+        const r = try coerceCalcStringToNumberish(env, rhs);
+        if (l.kind() == .number and r.kind() == .number and
+            (l.unitId(env.numberPool()) == .none) != (r.unitId(env.numberPool()) == .none))
+        {
+            // Only an evaluation that is the value's own reports why.
+            if (@hasField(@TypeOf(env.*), "keep_failure_message") and env.keep_failure_message) {
+                const sa = try formatNumberValue(env.pool(), env.numberPool(), env.allocator(), l);
+                defer env.allocator().free(sa);
+                const sb = try formatNumberValue(env.pool(), env.numberPool(), env.allocator(), r);
+                defer env.allocator().free(sb);
+                const message = try env.allocator().print("{s} and {s} are incompatible.", .{ sa, sb });
+                defer env.allocator().free(message);
+                error_format.setContextMessage(message);
+                return error.SassError;
+            }
+            return error.NonStaticExpr;
+        }
+    }
+    // A sum in a calculation with an operand that is no number is kept
+    // as the calculation's text.
+    if (b.in_calculation and (b.op == .add or b.op == .sub)) {
+        const l = try coerceCalcStringToNumberish(env, lhs);
+        const r = try coerceCalcStringToNumberish(env, rhs);
+        if (l.kind() != .number or r.kind() != .number) {
+            // A number is written as its value, a division done.
+            const lhs_text = try valueToCssCallArgText(env, if (l.kind() == .number) l else lhs);
+            defer env.allocator().free(lhs_text);
+            const rhs_text = try valueToCssCallArgText(env, if (r.kind() == .number) r else rhs);
+            defer env.allocator().free(rhs_text);
+            // A sum of this calculation that is subtracted keeps its
+            // parentheses; the text of a string is written as it is.
+            const rhs_is_sum = b.op == .sub and calcArgMarkedText(env, rhs) != null and
+                hasTopLevelOperator(builtin_shared.stripCalcArgMarker(rhs_text), "+-");
+            const merged = try env.allocator().print("{s}{s} {s} {s}{s}{s}", .{
+                calc_arg_marker,
+                lhs_text,
+                if (b.op == .add) "+" else "-",
+                if (rhs_is_sum) "(" else "",
+                builtin_shared.stripCalcArgMarker(rhs_text),
+                if (rhs_is_sum) ")" else "",
+            });
+            defer env.allocator().free(merged);
+            return Value.string(try env.pool().intern(merged), false);
+        }
+    }
     return switch (b.op) {
         .add => try addValues(env, lhs, rhs),
         .sub => try subValues(env, lhs, rhs),
@@ -318,6 +377,11 @@ fn evalCssCall(env: anytype, prog: anytype, payload: u32) Error!Value {
         if (i >= arg_names.len or arg_names[i] != .none) return error.NonStaticExpr;
         if (i != 0) try out.appendSlice(env.allocator(), ", ");
         const arg = try eval(env, prog, arg_expr);
+        // A quoted string keeps its quotes and a list its separator as
+        // written, which the call does when it runs.
+        // An evaluation that is the value's own has no later run.
+        const final = @hasField(@TypeOf(env.*), "keep_failure_message") and env.keep_failure_message;
+        if (!final and ((arg.kind() == .string and arg.stringQuoted(&.{})) or arg.kind() == .list)) return error.NonStaticExpr;
         const text = try valueToCssCallArgText(env, arg);
         defer env.allocator().free(text);
         try out.appendSlice(env.allocator(), text);
@@ -512,6 +576,22 @@ fn valueToCssCallArgText(env: anytype, v: Value) Error![]const u8 {
     return valueToOpString(env, v);
 }
 
+/// Whether `text` has one of `operators` between spaces outside every
+/// parenthesis.
+fn hasTopLevelOperator(text: []const u8, operators: []const u8) bool {
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        switch (text[i]) {
+            '(' => depth += 1,
+            ')' => depth -|= 1,
+            else => |c| if (depth == 0 and i > 0 and i + 1 < text.len and text[i - 1] == ' ' and text[i + 1] == ' ' and
+                std.mem.indexOfScalar(u8, operators, c) != null) return true,
+        }
+    }
+    return false;
+}
+
 fn calcBinaryIfMarked(env: anytype, lhs: Value, rhs: Value, op: []const u8) Error!?Value {
     if (calcArgMarkedText(env, lhs) == null and calcArgMarkedText(env, rhs) == null) return null;
 
@@ -519,7 +599,27 @@ fn calcBinaryIfMarked(env: anytype, lhs: Value, rhs: Value, op: []const u8) Erro
     defer env.allocator().free(lhs_text);
     const rhs_text = try valueToCssCallArgText(env, rhs);
     defer env.allocator().free(rhs_text);
-    const merged = try env.allocator().print("{s}{s} {s} {s}", .{ calc_arg_marker, lhs_text, op, rhs_text });
+    // An operand of this calculation that binds less tightly than the
+    // operator keeps its parentheses.
+    const product = op[0] == '*' or op[0] == '/';
+    const lhs_paren = product and calcArgMarkedText(env, lhs) != null and
+        hasTopLevelOperator(builtin_shared.stripCalcArgMarker(lhs_text), "+-");
+    const rhs_paren = calcArgMarkedText(env, rhs) != null and switch (op[0]) {
+        '*' => hasTopLevelOperator(builtin_shared.stripCalcArgMarker(rhs_text), "+-"),
+        '/' => hasTopLevelOperator(builtin_shared.stripCalcArgMarker(rhs_text), "+-*/"),
+        '-' => hasTopLevelOperator(builtin_shared.stripCalcArgMarker(rhs_text), "+-"),
+        else => false,
+    };
+    const merged = try env.allocator().print("{s}{s}{s}{s} {s} {s}{s}{s}", .{
+        calc_arg_marker,
+        if (lhs_paren) "(" else "",
+        builtin_shared.stripCalcArgMarker(lhs_text),
+        if (lhs_paren) ")" else "",
+        op,
+        if (rhs_paren) "(" else "",
+        builtin_shared.stripCalcArgMarker(rhs_text),
+        if (rhs_paren) ")" else "",
+    });
     defer env.allocator().free(merged);
     const id = try env.pool().intern(merged);
     return Value.string(id, false);
@@ -730,6 +830,9 @@ fn divValues(env: anytype, a: Value, b: Value, lhs_written_as_slash: bool) Error
         else => false,
     };
     const lhs_written_slash = lhs_written_as_slash and a.kind() == .list and lhs.kind() == .number and rhs_plain;
+    // A written run that is no number is not put together here: it is
+    // written without spaces around its slashes at run time.
+    if (lhs_written_as_slash and lhs.kind() == .list) return error.NonStaticExpr;
     const sa_raw = try valueToArithmeticOperandText(env, if (lhs_written_slash) a else lhs);
     defer env.allocator().free(sa_raw);
     const sb_raw = try valueToArithmeticOperandText(env, rhs);

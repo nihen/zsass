@@ -153,7 +153,12 @@ pub fn resolveAtRuleStmt(ctx: anytype, n: AstNode, span: Span, comptime deps: an
             // text of the query as what an interpolation writes is, and is
             // not read again as source.
             if (mediaPreludeHoldsComputedText(media_source)) media_flags |= media_prelude_has_interp_flag;
-            prelude_expr = try deps.resolveMediaPreludeExpr(ctx, media_source, span);
+            // Where the query is in the source, when the text read is as
+            // long as what the source holds there.
+            const source = ctx.ast.source;
+            const base: ?u32 = if (pn.span_start <= source.len and source.len - pn.span_start >= raw_prelude.len and
+                std.mem.eql(u8, source[pn.span_start..][0..raw_prelude.len], raw_prelude)) pn.span_start else null;
+            prelude_expr = try deps.resolveMediaPreludeExprAt(ctx, media_source, span, base);
         } else if (is_supports_at_rule) {
             const spaced = try supports_prelude.canonicalizeKeywords(ctx.a, raw_prelude);
             defer if (spaced.ptr != raw_prelude.ptr) ctx.a.free(spaced);

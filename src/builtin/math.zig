@@ -2093,6 +2093,20 @@ pub fn math_abs(ctx: *BuiltinContext, args: []const Value, arg_names: []const In
 }
 
 /// `math.abs()`: takes a percentage without a warning.
+/// `math.clamp()` takes numbers; only the bare `clamp()` is the CSS
+/// calculation that keeps what the browser works out.
+pub fn math_clamp_module(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
+    if (args.len == 3) {
+        const param_names = [_][]const u8{ "min", "number", "max" };
+        const bound = bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &param_names, 3) catch return error.SassError;
+        for (bound, param_names) |maybe, param| {
+            const v = maybe orelse continue;
+            if (v.kind() != .number) return reportArgumentTypeMismatch(ctx, param, v, "number");
+        }
+    }
+    return math_clamp(ctx, args, arg_names);
+}
+
 pub fn math_abs_module(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
     return mathAbs(ctx, args, arg_names, false);
 }
@@ -2788,7 +2802,19 @@ pub fn math_clamp(ctx: *BuiltinContext, args: []const Value, arg_names: []const 
         try valueHasComplexCalculationText(ctx, number_raw) or
         try valueHasComplexCalculationText(ctx, max_raw))
     {
-        return error.SassError;
+        // A product the browser is to work out is left to it, once the
+        // numbers beside it are known to go together.
+        var numbers: [3]Value = undefined;
+        var number_count: usize = 0;
+        for ([_]Value{ min_raw, number_raw, max_raw }) |v| {
+            if (v.kind() != .number) continue;
+            const unit = unitSlice(ctx, v.unitId(ctx.number_pool));
+            if (unit != null and isGeneratedUnitDescription(unit.?)) return reportNotCalcCompatible(ctx, v);
+            numbers[number_count] = v;
+            number_count += 1;
+        }
+        try checkCalcArgsKnownCompatible(ctx, numbers[0..number_count]);
+        return buildCssMathCall(ctx, "clamp", args);
     }
     const preserve_css = shouldPreserveCssMathCall(ctx, args);
 
@@ -3568,7 +3594,7 @@ test "math.hypot zero args returns SassError" {
     try testing.expectError(error.SassError, math_hypot(&ctx, &.{}, &.{}));
 }
 
-test "math.clamp rejects complex calculation text arguments" {
+test "math.clamp rejects a number that does not go with the others beside a product" {
     var harness = try MathTestHarness.init(testing.allocator);
     defer harness.deinit();
 
@@ -3577,7 +3603,7 @@ test "math.clamp rejects complex calculation text arguments" {
     const args = [_]Value{
         Value.string(complex_id, false),
         Value.numberUnitless(2),
-        Value.numberUnitless(3),
+        try Value.number(3, try internString(&ctx, "px"), ctx.number_pool, testing.allocator),
     };
     const names = [_]InternId{ .none, .none, .none };
     try testing.expectError(error.SassError, math_clamp(&ctx, &args, &names));
