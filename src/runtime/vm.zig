@@ -6785,6 +6785,8 @@ pub const VM = struct {
         if (custom_property) return;
         if (!declarationValueNeedsCssError(&self.list_pool, value)) return;
         const offending = firstMapInValue(&self.list_pool, value) orelse value;
+        const message_numbers = value_format.MessageNumbers.begin();
+        defer message_numbers.end();
         const text = self.inspectForMessage(offending) catch return error.SassError;
         var buf: [512]u8 = undefined;
         const msg = std.fmt.bufPrint(&buf, "{s} isn't a valid CSS value.", .{text}) catch return error.SassError;
@@ -9743,10 +9745,13 @@ const UnaryCalcPolicy = enum {
 };
 
 fn unaryPrefixValue(self: *VM, prefix: []const u8, v: Value, calc_policy: UnaryCalcPolicy) VMError!Value {
+    // What the operator is written before has to be CSS.
+    try self.ensureCssDeclarationValue(v, false);
     const raw = if (v.kind() == .string and v.stringQuoted(self.string_flags_pool.items))
         try serializeQuotedDeclString(self.allocator, calc_utils.stripCalcArgMarker(self.intern_pool.get(v.stringIntern())))
-    else if (v.kind() == .list and v.listSeparator(self.list_meta_pool.items) == .slash) blk: {
-        // A slash-separated list is written as a declaration writes it.
+    else if (v.kind() == .list) blk: {
+        // A list is written as a declaration writes it, which keeps the
+        // spaces of a slash-separated list made by `list.slash()`.
         const id = try valueToInternIdDecl(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, v, false);
         break :blk try self.allocator.dupe(u8, self.intern_pool.get(id));
     } else try valueToOpString(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.callable_payload_pool, v);
@@ -9756,7 +9761,7 @@ fn unaryPrefixValue(self: *VM, prefix: []const u8, v: Value, calc_policy: UnaryC
     // that holds one, are written after the operator.
     if (calc_policy == .require_non_calc and v.kind() == .string and
         !v.stringPreserveLiteralText(self.string_flags_pool.items) and
-        css_utils.containsCalcFunction(raw))
+        textIsOneCalculationCall(raw))
     {
         return error.SassError;
     }
@@ -9769,6 +9774,27 @@ fn unaryPrefixValue(self: *VM, prefix: []const u8, v: Value, calc_policy: UnaryC
     defer self.allocator.free(merged);
     const id = try self.intern_pool.intern(merged);
     return operatorJoinedString(id, merged);
+}
+
+/// Whether `text` is one call of a calculation function from its first
+/// byte to its last, as a calculation value is written: `calc(1px + 2%)`,
+/// not `calc(1px + 2%)/2` nor `-calc(1px + 2%) a`.
+fn textIsOneCalculationCall(text: []const u8) bool {
+    const open = std.mem.indexOfScalar(u8, text, '(') orelse return false;
+    if (open == 0 or text[text.len - 1] != ')') return false;
+    if (!css_utils.containsCalcFunction(text[0 .. open + 1])) return false;
+    var depth: usize = 0;
+    for (text[open..], open..) |c, index| {
+        switch (c) {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if (depth == 0) return index == text.len - 1;
+            },
+            else => {},
+        }
+    }
+    return false;
 }
 
 /// The text an operator wrote is kept as it is: `-!important` gets no space
@@ -10417,7 +10443,7 @@ fn parseCalcNumberish(pool: *InternPool, number_pool: *NumberPool, alloc: std.me
                     const scalar_opt: ?f64 = blk: {
                         if (std.ascii.eqlIgnoreCase(lhs, "infinity")) break :blk std.math.inf(f64);
                         if (std.ascii.eqlIgnoreCase(lhs, "-infinity")) break :blk -std.math.inf(f64);
-                        if (std.ascii.eqlIgnoreCase(lhs, "nan") or std.ascii.eqlIgnoreCase(lhs, "-nan")) break :blk std.math.nan(f64);
+                        if (std.ascii.eqlIgnoreCase(lhs, "nan")) break :blk std.math.nan(f64);
                         break :blk null;
                     };
                     if (scalar_opt) |scalar| {
@@ -12323,17 +12349,6 @@ fn shouldRenderImplicitMapList(v: Value, items: []const Value, mode: ListSeriali
     return items.len % 2 == 0;
 }
 
-fn shouldPreserveTrailingEmptyCommaSlot(v: Value, items: []const Value) bool {
-    if (v.listSeparator(value_mod.empty_list_meta_pool) != .comma or v.listBracketed(value_mod.empty_list_meta_pool) or v.listIsMap(value_mod.empty_list_meta_pool)) return false;
-    if (items.len < 2) return false;
-    if (items[items.len - 1].kind() != .nil) return false;
-    var i: usize = 0;
-    while (i + 1 < items.len) : (i += 1) {
-        if (items[i].kind() == .nil) return false;
-    }
-    return true;
-}
-
 fn listSeparatorCssForEmission(
     v: Value,
     items: []const Value,
@@ -12420,13 +12435,12 @@ fn valueToInternIdRawWithMode(
         }
 
         const sep = listSeparatorCssForEmission(v, items, slash_list_preserve);
-        const preserve_trailing_empty_slot = shouldPreserveTrailingEmptyCommaSlot(v, items);
         // A bracketed list is written with its brackets.
         const bracketed = v.listBracketed(value_mod.empty_list_meta_pool);
         if (bracketed) try acc.append(alloc, '[');
         var wrote_any = false;
-        for (items, 0..) |item, item_index| {
-            if (item.kind() == .nil and !(preserve_trailing_empty_slot and item_index + 1 == items.len)) continue;
+        for (items) |item| {
+            if (item.kind() == .nil) continue;
             if (wrote_any) try acc.appendSlice(alloc, sep);
             if (item.kind() != .nil) {
                 const id = try valueToInternIdRawWithMode(pool, number_pool, alloc, list_pool, color_pool, slash_list_preserve, item, .normal);
@@ -13102,10 +13116,9 @@ fn valueToInternIdDeclWithMode(
             } else {
                 if (v.listBracketed(value_mod.empty_list_meta_pool)) try acc.append(alloc, '[');
                 const sep = listSeparatorCssForEmission(v, items, slash_list_preserve);
-                const preserve_trailing_empty_slot = shouldPreserveTrailingEmptyCommaSlot(v, items);
                 var wrote_any = false;
-                for (items, 0..) |item, item_index| {
-                    if (item.kind() == .nil and !(preserve_trailing_empty_slot and item_index + 1 == items.len)) continue;
+                for (items) |item| {
+                    if (item.kind() == .nil) continue;
                     const part = if (item.kind() != .nil) blk: {
                         const id = try valueToInternIdDeclWithMode(pool, number_pool, alloc, list_pool, color_pool, slash_list_preserve, item, custom_property, .normal);
                         const rendered = pool.get(id);
@@ -13120,8 +13133,7 @@ fn valueToInternIdDeclWithMode(
                         }
                         break :blk rendered;
                     } else "";
-                    const preserve_empty_part = item.kind() == .nil and preserve_trailing_empty_slot and item_index + 1 == items.len;
-                    if (part.len == 0 and !preserve_empty_part) continue;
+                    if (part.len == 0) continue;
                     if (wrote_any) try acc.appendSlice(alloc, sep);
                     try acc.appendSlice(alloc, part);
                     wrote_any = true;
@@ -15056,7 +15068,7 @@ test "vm: rest arglist with leading string pair stays positional list (not map)"
     , css);
 }
 
-test "vm: declaration serialization preserves empty comma slot for nil list item" {
+test "vm: declaration serialization passes over a nil list item at the end" {
     var pool = try InternPool.init(std.testing.allocator);
     defer pool.deinit(std.testing.allocator);
     var color_pool: ColorPool = .empty;
@@ -15083,7 +15095,7 @@ test "vm: declaration serialization preserves empty comma slot for nil list item
         Value.listWithComma(0, false),
         false,
     );
-    try std.testing.expectEqualStrings("--c, ", pool.get(out_id));
+    try std.testing.expectEqualStrings("--c", pool.get(out_id));
 }
 
 test "vm: quoted interpolation re-escapes identifier control escapes" {

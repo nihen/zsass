@@ -10,8 +10,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A division that is an element of a comma-separated list written in
   parentheses, or a value of a map, is its quotient: `(1/2, 3/4)` is
   `0.5, 0.75`, also as a declaration's value, an argument, or the list
-  of `@each`. A space-separated or bracketed list keeps its slashes
-  (`(1/2, (3/4 1/5))` is `0.5, 3/4 1/5`).
+  of `@each`. A space-separated list keeps its slashes
+  (`(1/2, (3/4 1/5))` is `0.5, 3/4 1/5`), and the second item of one
+  ends the divisions for the rest of the parentheses: `(a b, 1/2)` is
+  `a b, 1/2`, and `(a: 1 2, b: 1/2)` keeps the slash of `b`. A comma in
+  brackets ends them for what the brackets hold (`(x, [1/2, 3], 3/4)`
+  is `x, [1/2, 3], 0.75`).
+- A written division that is compared in a condition is its quotient:
+  `@if 1/2 == 0.5` is true.
+- A null at the end of a comma-separated list is passed over as any
+  other null is: `(a, null)` is `a`, not `a, `.
 - A unary `/` starts an expression wherever a sign does: `@return /2px`,
   `@debug /2px`, `@if /2px == /2px`, `@else if /1`, `not /1`,
   `1 + /2`, and `[/2]`.
@@ -20,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `string.unquote("calc(2)")`); only a calculation itself is
   `Undefined operation`, written without parentheses for `min()` and
   the other calculation functions.
+  A map or an empty list after the operator is an error
+  (`(a: 1) isn't a valid CSS value.`).
 - A written division that is no quotient is its operands around the
   slash, with no spaces: `$a: calc(1px + 2%)/2` is `calc(1px + 2%)/2`,
   and `font: 12px/calc(1px + 2%) a` keeps its slash. A list made by
@@ -29,7 +39,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `min(pi * 1px, 2px)` is `2px`, in any case (`min(PI, 2)`). The text
   `pi` from a variable, a function or an interpolation is not the
   number (`$x: pi; min($x, 2)` is `min(pi, 2)`), and `math.min(pi, 2)`
-  is an error (`pi is not a number.`).
+  is an error (`pi is not a number.`). A constant in parentheses is the
+  number (`calc((pi))`), one in the arguments of another function is
+  not (`max(1, str-length(e))` is `1`), and `-NaN` is a name
+  (`calc(-NaN)`).
+- `min()` and `max()` pass over a NaN after their first argument:
+  `min(1, NaN)` is `1`.
 - A degenerate number with a unit stays in a calculation that is kept:
   `calc(var(--c) + infinity * 1%)`. A negative factor of a product keeps
   its sign: `calc(var(--c) + -1 * var(--d))`.
@@ -37,7 +52,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `0.3333333333333333px and 1s have incompatible units.`
 - `min()` and `max()` given named arguments report them:
   `min(1, $b: 2)` is `No parameter named $b.`, and `min($a: 1)` is
-  `At least one argument must be passed.`
+  `At least one argument must be passed.` The numbers are checked
+  first (`min("a", $b: 2)` is `"a" is not a number.`), and a name is
+  shown with hyphens.
 - A `%` with no value before it or after it is a value of its own, not
   part of a name: `%b` is `% b`, `a%` is `a %`, and `foo(%b)` is
   `foo(% b)`. A later value of a comma-separated list that starts with

@@ -269,8 +269,15 @@ fn evalBinary(env: anytype, prog: anytype, payload: u32, expr_idx: anytype) Erro
             break :blk try divValues(env, lhs, rhs, b.lhs_written_slash);
         },
         .mod => try modValues(env, lhs, rhs),
-        .eq => if (valueEq(env, lhs, rhs)) Value.true_v else Value.false_v,
-        .neq => if (!valueEq(env, lhs, rhs)) Value.true_v else Value.false_v,
+        .eq, .neq => blk: {
+            // A written division that is compared is its quotient, which
+            // run time works out with the warning.
+            for ([_]Value{ lhs, rhs }) |operand| {
+                if (operand.kind() == .list and operand.listSeparator(env.listMetaPool().items) == .slash) return error.NonStaticExpr;
+            }
+            const equal = valueEq(env, lhs, rhs);
+            break :blk if (equal == (b.op == .eq)) Value.true_v else Value.false_v;
+        },
         .lt, .gt, .le, .ge => blk: {
             if (lhs.kind() != .number or rhs.kind() != .number) return error.SassError;
             const pair = try comparableNumbers(env.pool(), env.numberPool(), env.allocator(), lhs, rhs);
@@ -331,12 +338,6 @@ fn evalList(env: anytype, prog: anytype, payload: u32) Error!Value {
     defer items.deinit(env.allocator());
     try items.ensureTotalCapacity(env.allocator(), exprs.len);
     for (exprs) |item_expr| {
-        // A division that is an element of a map or of a comma-separated
-        // list in parentheses is its quotient, which run time works out.
-        if (!list.bracketed and (list.is_map or list.divide_items)) {
-            const item = prog.exprs.items[item_expr];
-            if (item.kind == .list and prog.list_exprs.items[item.payload].separator == .slash) return error.NonStaticExpr;
-        }
         try items.append(env.allocator(), try eval(env, prog, item_expr));
     }
     return try env.pushStaticList(items.items, list.separator, list.bracketed, list.is_map, list.slash_coercible);
@@ -1213,7 +1214,7 @@ fn parseCalcNumberish(pool: *InternPool, number_pool: *value_mod.NumberPool, all
     const scalar: f64 = blk: {
         if (std.ascii.eqlIgnoreCase(lhs, "infinity")) break :blk std.math.inf(f64);
         if (std.ascii.eqlIgnoreCase(lhs, "-infinity")) break :blk -std.math.inf(f64);
-        if (std.ascii.eqlIgnoreCase(lhs, "nan") or std.ascii.eqlIgnoreCase(lhs, "-nan")) break :blk std.math.nan(f64);
+        if (std.ascii.eqlIgnoreCase(lhs, "nan")) break :blk std.math.nan(f64);
         return null;
     };
     const unit_id = try pool.intern(unit_text);

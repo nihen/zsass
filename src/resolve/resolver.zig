@@ -1638,7 +1638,10 @@ fn shouldPreserveCalcParensNode(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeI
     const n = ast.getNode(node);
     return switch (n.tag) {
         .expr_paren => shouldPreserveCalcParensNode(ast, ctx, @fromBackingInt(@intCast(n.payload))),
-        .expr_unquoted_ident, .expr_interp, .expr_string_interp => true,
+        // A constant of calculations is a number, in parentheses as well.
+        .expr_unquoted_ident => !(n.span_start <= n.span_end and n.span_end <= ast.source.len and
+            calculationConstantValue(std.mem.trim(u8, ast.source[n.span_start..n.span_end], " \t\r\n")) != null),
+        .expr_interp, .expr_string_interp => true,
         .expr_func_call => blk: {
             const off: ExtraIndex = n.payload;
             const name_id: InternId = @fromBackingInt(@intCast(ast.getExtraU32(off)));
@@ -1881,6 +1884,11 @@ const SlashSim = struct {
                     try self.marked.append(self.allocator, @backingInt(lhs));
                 }
                 item.slashes += 1;
+                // A slash read inside parentheses is a division itself.
+                if (self.in_parens) {
+                    try self.divide.put(self.allocator, @backingInt(node), {});
+                    try self.marked.append(self.allocator, @backingInt(node));
+                }
                 return try self.visit(rhs, item);
             },
             .expr_binary_op => {
@@ -1935,13 +1943,37 @@ const SlashSim = struct {
                 }
             },
             .expr_bracketed_list => {
-                for (readChildList(self.ast, n.payload)) |child| {
-                    const child_node = self.ast.getNode(@fromBackingInt(@intCast(child)));
-                    if (child_node.tag == .expr_comma_list) {
-                        try self.readCommaSeparated(readChildList(self.ast, child_node.payload));
+                const children = readChildList(self.ast, n.payload);
+                const comma_child: ?AstNode = if (children.len == 1) blk: {
+                    const only = self.ast.getNode(@fromBackingInt(@intCast(children[0])));
+                    break :blk if (only.tag == .expr_comma_list and !self.commaListIsParenthesized(only)) only else null;
+                } else null;
+                const trailing_comma = (n.flags & ast_flat.LIST_FLAG_TRAILING_COMMA) != 0;
+                const items: []const u32 = if (comma_child) |list| readChildList(self.ast, list.payload) else children;
+                if (self.in_parens and items.len != 0 and (comma_child != null or trailing_comma or items.len > 1)) {
+                    // A comma in brackets ends the parentheses for what
+                    // the brackets hold, as the second item of a
+                    // space-separated list does, and only until they close.
+                    const first: NodeIndex = @fromBackingInt(@intCast(items[0]));
+                    const marked_before = self.marked.items.len;
+                    var first_item: Item = .{};
+                    const first_is_list = self.ast.getNode(first).tag == .expr_space_list;
+                    if (first_is_list) {
+                        try self.readElement(first);
                     } else {
-                        try self.readElement(@fromBackingInt(@intCast(child)));
+                        _ = try self.visit(first, &first_item);
                     }
+                    if (!first_is_list and first_item.allowsReadingAgain()) {
+                        for (self.marked.items[marked_before..]) |taken_back| _ = self.divide.remove(taken_back);
+                        self.marked.items.len = marked_before;
+                        self.in_parens = false;
+                        try self.readElement(first);
+                    }
+                    self.in_parens = false;
+                    for (items[1..]) |child| try self.readElement(@fromBackingInt(@intCast(child)));
+                    self.in_parens = true;
+                } else {
+                    for (items) |child| try self.readElement(@fromBackingInt(@intCast(child)));
                 }
             },
             .expr_func_call => {
@@ -3598,7 +3630,7 @@ fn resolveExprUnquotedIdent(ctx: *Ctx, n: AstNode, span: Span) ResolveError!Expr
     if (std.mem.indexOf(u8, text, "#{") != null) {
         return resolveInterpolatedTextExpr(ctx, text, span, false);
     }
-    if (ctx.calc_arg_allow_numberish_ident_literals or ctx.in_calculation_args) {
+    if (ctx.in_calculation_args) {
         // A constant written in a calculation is its number.
         if (calculationConstantValue(text)) |value| {
             return try appendNumberLiteral(ctx.prog, ctx.a, value, .none, span);
@@ -3652,7 +3684,7 @@ fn resolveExprTextTemplate(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex,
     if (astTextNodeHasInterpolation(ast, node) or std.mem.indexOf(u8, text, "#{") != null) {
         return resolveInterpolatedTextExpr(ctx, text, span, false);
     }
-    if (ctx.calc_arg_allow_numberish_ident_literals or ctx.in_calculation_args) {
+    if (ctx.in_calculation_args) {
         // A constant written in a calculation is its number.
         if (calculationConstantValue(text)) |value| {
             return try appendNumberLiteral(ctx.prog, ctx.a, value, .none, span);
@@ -3676,7 +3708,7 @@ fn resolveExprTextTemplate(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex,
     });
 }
 
-fn resolveExprSlashExpr(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Span) ResolveError!ExprIndex {
+fn resolveExprSlashExpr(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex, n: AstNode, span: Span) ResolveError!ExprIndex {
     const off: ExtraIndex = n.payload;
     const lhs: NodeIndex = @fromBackingInt(@intCast(ast.getExtraU32(off)));
     const rhs: NodeIndex = @fromBackingInt(@intCast(ast.getExtraU32(off + 1)));
@@ -3689,6 +3721,17 @@ fn resolveExprSlashExpr(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: S
     const outside_parens = if (ctx.slash_sim) |sim| !sim.divides(lhs) else ctx.slash_paren_depth == 0;
     const li = try resolveExpr(ast, ctx, lhs);
     const ri = try resolveExpr(ast, ctx, rhs);
+    // A slash the official CLI reads inside parentheses is a division:
+    // an element of `(1/2, 3/4)`, a value of a map.
+    if (!ctx.calc_arg_mode and !ctx.in_calculation_args) {
+        if (ctx.slash_sim) |sim| {
+            if (sim.divides(node)) {
+                const bidx: u32 = @intCast(ctx.prog.binary_exprs.items.len);
+                try ctx.prog.binary_exprs.append(ctx.a, .{ .lhs = li, .rhs = ri, .op = .div, .in_calculation = false });
+                return try appendExpr(ctx.prog, ctx.a, .{ .kind = .binary, .payload = bidx, .span = span });
+            }
+        }
+    }
     const lhs_calc_like = nodeIsCalcFunctionCall(ast, ctx, lhs);
     const rhs_calc_like = nodeIsCalcFunctionCall(ast, ctx, rhs);
 
@@ -4620,7 +4663,7 @@ fn resolveExprRecorded(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex, n: 
             try ctx.prog.unary_exprs.append(ctx.a, .{ .operand = oi, .op = uop });
             return try appendExpr(ctx.prog, ctx.a, .{ .kind = .unary, .payload = uidx, .span = span });
         },
-        .expr_slash_expr => return try resolveExprSlashExpr(ast, ctx, n, span),
+        .expr_slash_expr => return try resolveExprSlashExpr(ast, ctx, node, n, span),
         .expr_paren => return try resolveExprParen(ast, ctx, n, span),
         .expr_comma_list, .expr_space_list => {
             const off: ExtraIndex = n.payload;
@@ -4639,13 +4682,7 @@ fn resolveExprRecorded(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex, n: 
             defer if (parenthesized) {
                 ctx.slash_paren_depth = saved_slash_paren_depth;
             };
-            const list_expr = try resolveList(ast, ctx, children.items, separator, false, span);
-            if (parenthesized) {
-                // An element that is a division is its quotient.
-                const resolved_list = ctx.prog.exprs.items[list_expr];
-                if (resolved_list.kind == .list) ctx.prog.list_exprs.items[resolved_list.payload].divide_items = true;
-            }
-            return list_expr;
+            return try resolveList(ast, ctx, children.items, separator, false, span);
         },
         .expr_bracketed_list => {
             const off: ExtraIndex = n.payload;
@@ -4716,9 +4753,6 @@ fn resolveExprRecorded(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex, n: 
             const saved_strict_sums = ctx.strict_calculation_sums;
             ctx.strict_calculation_sums = false;
             defer ctx.strict_calculation_sums = saved_strict_sums;
-            const saved_numberish = ctx.calc_arg_allow_numberish_ident_literals;
-            ctx.calc_arg_allow_numberish_ident_literals = false;
-            defer ctx.calc_arg_allow_numberish_ident_literals = saved_numberish;
             const inner_e = try resolveExpr(ast, ctx, inner);
             const part = [_]ExprIndex{inner_e};
             return try appendInterpExprResolved(ctx, &part, span, false);

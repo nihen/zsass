@@ -221,7 +221,6 @@ fn parseCalcConstantIdent(name: []const u8) ?f64 {
     if (std.ascii.eqlIgnoreCase(name, "-infinity")) return -std.math.inf(f64);
     if (std.ascii.eqlIgnoreCase(name, "nan")) return std.math.nan(f64);
     if (std.ascii.eqlIgnoreCase(name, "+nan")) return std.math.nan(f64);
-    if (std.ascii.eqlIgnoreCase(name, "-nan")) return std.math.nan(f64);
     return null;
 }
 

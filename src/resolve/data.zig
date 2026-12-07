@@ -378,9 +378,6 @@ pub const ResolvedProgram = struct {
         bracketed: bool,
         is_map: bool = false,
         slash_coercible: bool = false,
-        /// A comma-separated list written in parentheses: an element
-        /// that is a division is its quotient, `(1/2, 3/4)`.
-        divide_items: bool = false,
     }) = .empty,
     interp_exprs: std.ArrayListUnmanaged(struct {
         part_start: u32,

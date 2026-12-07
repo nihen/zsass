@@ -7425,12 +7425,6 @@ pub const Parser = struct {
         };
     }
 
-    /// True when a leading `/` should parse as unary `slash_prefix` (not as
-    /// the start of an infix slash expression).  Restricted to the same
-    /// unary-operator contexts as `+`/`-`, but only when the previous
-    /// non-trivia token is `(`, `,`, `:` (start of a variable, keyword
-    /// argument, or map value), or another `/` produced by an enclosing
-    /// slash expression.
     /// Whether the identifier at `index` is the `if` of an `@else if`.
     fn identIsElseIf(self: *const Parser, index: usize) bool {
         if (!std.mem.eql(u8, self.tokens[index].slice(self.source), "if") or index == 0) return false;
@@ -7442,6 +7436,10 @@ pub const Parser = struct {
         return self.tokens[prev].tag == .at_else;
     }
 
+    /// True when a leading `/` should parse as unary `slash_prefix` (not as
+    /// the start of an infix slash expression): where a sign may start an
+    /// expression, after the token that opens one, such as `(`, `,`, `:`,
+    /// an operator, another `/`, or the keyword of an at-rule.
     fn isSlashUnaryPrefixContext(self: *const Parser) bool {
         if (!self.isUnaryContext()) return false;
         // A fragment is a whole value, which `/` may start.

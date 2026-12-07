@@ -4099,6 +4099,64 @@ test "api: a division that is an element of a parenthesized comma list or a map 
     try expectCompileErrorMessage("a {b: (a: 1/2)}\n", "/tmp/in.scss", "(a: 0.5) isn't a valid CSS value.");
 }
 
+test "api: a slash is a division where the parentheses still hold when it is read" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {b: (1/2, [a b], 3/4); c: (1/2, f(a b), 3/4); d: (1/2, (a b), 3/4)}\n", "a {\n  b: 0.5, [a b], 3/4;\n  c: 0.5, f(a b), 3/4;\n  d: 0.5, a b, 0.75;\n}\n");
+    try expectCompilesTo("a {b: (1/2, #{a b}, 3/4); c: (1/2, a -b, 3/4); d: (1/2, 1 + 2 3, 3/4)}\n", "a {\n  b: 0.5, a b, 3/4;\n  c: 0.5, a -b, 3/4;\n  d: 0.5, 3 3, 3/4;\n}\n");
+    try expectCompilesTo("a {b: (a b, 1/2); c: (1/2 3/4, 5/6); d: (3/4, a b, 5/6)}\n", "a {\n  b: a b, 1/2;\n  c: 1/2 3/4, 5/6;\n  d: 0.75, a b, 5/6;\n}\n");
+    try expectCompilesTo("a {b: (1/2, [a b], (3/4, 5/6), 7/8); c: (1/2, (3/4 1/5), 6/7)}\n", "a {\n  b: 0.5, [a b], 0.75, 0.8333333333, 7/8;\n  c: 0.5, 3/4 1/5, 0.8571428571;\n}\n");
+    try expectCompilesTo("@use 'sass:map'; a {b: map.values((a b: 3/4)); c: map.values((a: 1 2, b: 1/2)); d: map.values((k: 1/2, l: 4/5))}\n", "a {\n  b: 3/4;\n  c: 1 2, 1/2;\n  d: 0.5, 0.8;\n}\n");
+    try expectCompilesTo("@use 'sass:map'; a {b: map.values(([a b]: 1/2, l: 4/5)); c: map.values((k: [1 2], l: 4/5))}\n", "a {\n  b: 1/2, 4/5;\n  c: [1 2], 4/5;\n}\n");
+    try expectCompilesTo("@function f($a...) {@return $a} a {b: f((a b, 1/2)); c: f(1/2, (3/4, 5/6))}\n", "a {\n  b: a b, 1/2;\n  c: 0.5, 0.75, 0.8333333333;\n}\n");
+    try expectCompilesTo("$l: (1/2 3/4, 5/6); a {b: $l}\n", "a {\n  b: 1/2 3/4, 5/6;\n}\n");
+    try expectCompilesTo("a {b: (x, [1/2, 3], 3/4); c: (x, [1/2], 3/4); d: (x, f(1/2, 3), 3/4)}\n", "a {\n  b: x, [1/2, 3], 0.75;\n  c: x, [0.5], 0.75;\n  d: x, f(0.5, 3), 0.75;\n}\n");
+    try expectCompilesTo("a {b: (x, [1/2/3, 4/5], 6/7); c: (x, [1 + 1/2, 3/4], 6/7); d: (x, [3, 1/2], 5/6)}\n", "a {\n  b: x, [0.1666666667, 4/5], 0.8571428571;\n  c: x, [1.5, 3/4], 0.8571428571;\n  d: x, [3, 1/2], 0.8333333333;\n}\n");
+    try expectCompilesTo("a {b: (x, [(1/2), 3/4]); c: (x, [1/2, (3/4)], 5/6); d: (x, [1/2,], 5/6)}\n", "a {\n  b: x, [0.5, 3/4];\n  c: x, [1/2, 0.75], 0.8333333333;\n  d: x, [1/2], 0.8333333333;\n}\n");
+    try expectCompilesTo("a {b: (x, f([1/2]), 5/6); c: (x, [[1/2], 3/4]); d: ([1/2, 3], 4/5)}\n", "a {\n  b: x, f([0.5]), 0.8333333333;\n  c: x, [[1/2], 3/4];\n  d: [1/2, 3], 0.8;\n}\n");
+    try expectCompilesTo("a {b: (x, [a, 1/2 3/4], 5/6); c: (x, [1/2, 3 4], 5/6); d: (1/2, 3/4, [5/6, 7])}\n", "a {\n  b: x, [a, 1/2 3/4], 0.8333333333;\n  c: x, [1/2, 3 4], 0.8333333333;\n  d: 0.5, 0.75, [5/6, 7];\n}\n");
+    try expectCompilesTo("@if 1/2 == 0.5 {a {b: c}}\n", "a {\n  b: c;\n}\n");
+    try expectCompilesTo("@if 1/2 != 0.5 {a {b: c}} @else {d {e: f}}\n", "d {\n  e: f;\n}\n");
+}
+
+test "api: a calculation constant is a number in parentheses and no number in another function" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {x: calc((pi)); y: calc(1 / (e)); z: calc(((pi)))}\n", "a {\n  x: 3.1415926536;\n  y: 0.3678794412;\n  z: 3.1415926536;\n}\n");
+    try expectCompilesTo("a {b: calc(min(pi, 2) * (e + 1)); c: max(calc(pi), (pi)); d: clamp((e), pi, (5))}\n", "a {\n  b: 7.4365636569;\n  c: 3.1415926536;\n  d: 3.1415926536;\n}\n");
+    try expectCompilesTo("@use \"sass:meta\"; a {x: min(meta.type-of(pi), 2)}\n", "a {\n  x: min(string, 2);\n}\n");
+    try expectCompilesTo("a {b: max(1, str-length(e))}\n", "a {\n  b: 1;\n}\n");
+    try expectCompilesTo("@function f($a) {@return $a} a {b: min(f(pi), 2); c: round(f(pi)); d: min(if(true, pi, 1), 7)}\n", "a {\n  b: min(pi, 2);\n  c: round(pi);\n  d: min(pi, 7);\n}\n");
+    try expectCompilesTo("a {b: calc(-NaN); c: calc(-nan * 1px); d: calc(1 + -NaN); e: calc(NaN * -1)}\n", "a {\n  b: calc(-NaN);\n  c: calc(-nan * 1px);\n  d: calc(1 + -NaN);\n  e: calc(NaN);\n}\n");
+}
+
+test "api: min() and max() pass over a later NaN and check their numbers before a name" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {b: min(1, NaN); c: max(1, NaN); d: min(1px, NaN * 1px, 0px); e: min(NaN, 1)}\n", "a {\n  b: 1;\n  c: 1;\n  d: 0px;\n  e: calc(NaN);\n}\n");
+    try expectCompilesTo("@use \"sass:math\"; a {b: math.min(1, math.div(0, 0)); c: math.max(math.div(0, 0), 1)}\n", "a {\n  b: 1;\n  c: calc(NaN);\n}\n");
+    try expectCompileErrorMessage("a {b: min(\"a\", $b: 2)}\n", "/tmp/in.scss", "\"a\" is not a number.");
+    try expectCompileErrorMessage("a {b: min(1px, 1s, $b: 2)}\n", "/tmp/in.scss", "1px and 1s have incompatible units.");
+    try expectCompileErrorMessage("a {b: min(1, $foo_bar: 2)}\n", "/tmp/in.scss", "No parameter named $foo-bar.");
+    try expectCompileErrorMessage("a {b: min(1, $a: 1, $b: 1, $c: 1, $d: 1, $e: 1, $f: 1, $g: 1, $h: 1, $i: 1, $j: 1)}\n", "/tmp/in.scss", "No parameters named $a, $b, $c, $d, $e, $f, $g, $h, $i or $j.");
+    try expectCompileErrorMessage("a {b: min(var(--x), $b: 2)}\n", "/tmp/in.scss", "var(--x) is not a number.");
+}
+
+test "api: a sign is written before text that only holds a calculation and refuses what is no CSS value" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {x: -(calc(1px + 2%)/2)}\n", "a {\n  x: -calc(1px + 2%)/2;\n}\n");
+    try expectCompilesTo("a {x: -#{calc(1px + 2%)}/2}\n", "a {\n  x: -calc(1px + 2%)/2;\n}\n");
+    try expectCompilesTo("$v: calc(1px + 2%) a; a {x: -(-$v); y: +(-$v)}\n", "a {\n  x: --calc(1px + 2%) a;\n  y: +-calc(1px + 2%) a;\n}\n");
+    try expectCompilesTo("@use \"sass:list\"; $a: list.slash(calc(1px + 2%), 2) 3; a {b: -$a}\n", "a {\n  b: -calc(1px + 2%) / 2 3;\n}\n");
+    try expectCompilesTo("@use \"sass:list\"; $a: (list.slash(1, 2), 3); a {b: -$a; c: +$a}\n", "a {\n  b: -1 / 2, 3;\n  c: +1 / 2, 3;\n}\n");
+    try expectCompilesTo("a {b: -(a, null); c: -[]; d: -(() ())}\n", "a {\n  b: -a;\n  c: -[];\n  d: -;\n}\n");
+    try expectCompileErrorMessage("a {x: -(a: 1/3)}\n", "/tmp/in.scss", "(a: 0.3333333333333333) isn't a valid CSS value.");
+    try expectCompileErrorMessage("a {x: -()}\n", "/tmp/in.scss", "() isn't a valid CSS value.");
+    try expectCompileErrorMessage("a {x: +((a: 1) b)}\n", "/tmp/in.scss", "(a: 1) isn't a valid CSS value.");
+    try expectCompileErrorMessage("a {x: -(calc(1px + 2%))}\n", "/tmp/in.scss", "Undefined operation \"-calc(1px + 2%)\".");
+}
+
+test "api: a null at the end of a comma-separated list is passed over" {
+    try expectCompilesTo("a {b: (a, null); c: (a, b, null); d: (a, null) c; e: (a, null), c; f: f((a, null)); g: \"#{(a, null)}\"}\n", "a {\n  b: a;\n  c: a, b;\n  d: a c;\n  e: a, c;\n  f: f(a);\n  g: \"a\";\n}\n");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

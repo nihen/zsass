@@ -2728,7 +2728,7 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
             while (i < l.elem_count) : (i += 1) {
                 const ei = resolved.list_elems.items[l.elem_start + i];
                 try compileExpr(ctx, ei);
-                if (!l.bracketed and (l.is_map or l.divide_items or (ctx.divide_comma_list_items and l.separator == .comma))) {
+                if (ctx.divide_comma_list_items and !l.bracketed and (l.is_map or l.separator == .comma)) {
                     try ctx.cb.emit(.coerce_slash_free, 0, 0);
                 }
             }
@@ -2831,7 +2831,7 @@ fn compileDeclValueExpr(ctx: CompileCtx, expr_idx: ExprIndex) CompileError!void 
     while (i < l.elem_count) : (i += 1) {
         const ei = ctx.resolved.list_elems.items[l.elem_start + i];
         try compileExpr(ctx, ei);
-        if (l.divide_items or l.is_map or !resolver.isDirectSlashListValueExpr(ctx.resolved, ei)) {
+        if (!resolver.isDirectSlashListValueExpr(ctx.resolved, ei)) {
             try ctx.cb.emit(.coerce_slash_free, 0, 0);
         }
     }

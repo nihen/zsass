@@ -479,17 +479,33 @@ fn randomUnitless(state: *u64) f64 {
     return mantissa / denominator;
 }
 
-/// min() and max() take numbers only by position: a name is none of
-/// their parameters, and names alone pass no number.
-fn ensureNoNamedArgs(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!void {
+/// min(), max() and hypot() take numbers only by position. Names alone
+/// pass no number; with numbers, the numbers are checked first and the
+/// names are reported after them, as none of the parameters.
+fn positionalOnly(
+    ctx: *BuiltinContext,
+    args: []const Value,
+    arg_names: []const InternId,
+    comptime inner: fn (*BuiltinContext, []const Value, []const InternId) BuiltinError!Value,
+    /// What checks the numbers when a name is passed: a call with a name
+    /// is no calculation, so the global min() and max() are then the
+    /// functions of the module.
+    comptime named_inner: fn (*BuiltinContext, []const Value, []const InternId) BuiltinError!Value,
+) BuiltinError!Value {
     const named_len = @min(args.len, arg_names.len);
-    var positional = args.len - named_len;
+    var positional: usize = 0;
     var named = false;
     for (arg_names[0..named_len]) |name_id| {
-        if (name_id != .none) named = true else positional += 1;
+        if (name_id != .none) {
+            named = true;
+            break;
+        }
+        positional += 1;
     }
-    if (!named) return;
+    if (!named) return inner(ctx, args, arg_names);
     if (positional == 0) return atLeastOneArgument();
+    _ = try named_inner(ctx, args[0..positional], arg_names[0..positional]);
+    error_format.clearContextMessage();
     shared.reportUnknownArgumentNames(ctx, arg_names[0..named_len], &.{}) catch {};
     return error.SassError;
 }
@@ -2059,7 +2075,6 @@ fn minmaxVariadicMode(ctx: *BuiltinContext, args: []const Value, is_min: bool, c
                 return reportNotCalcCompatible(ctx, if (best_compound) best else arg);
             };
             const converted = arg.asF64(ctx.number_pool) * factor;
-            if (std.math.isNan(converted)) return numberLike(ctx, std.math.nan(f64), arg.unitId(ctx.number_pool));
             if ((is_min and converted < best_converted) or (!is_min and converted > best_converted)) {
                 best = arg;
                 best_converted = best.asF64(ctx.number_pool);
@@ -2079,10 +2094,8 @@ fn minmaxVariadicMode(ctx: *BuiltinContext, args: []const Value, is_min: bool, c
             },
             else => return e,
         };
-        if (std.math.isNan(converted)) {
-            return numberLike(ctx, std.math.nan(f64), arg.unitId(ctx.number_pool));
-        }
-
+        // A NaN after the first argument compares as neither less nor
+        // greater, and is passed over.
         if ((is_min and converted < best_converted) or (!is_min and converted > best_converted)) {
             best = arg;
             best_converted = best.asF64(ctx.number_pool);
@@ -2390,7 +2403,11 @@ pub fn math_round_namespaced(ctx: *BuiltinContext, args: []const Value, arg_name
 }
 
 pub fn math_min(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
-    try ensureNoNamedArgs(ctx, args, arg_names);
+    return positionalOnly(ctx, args, arg_names, mathMinPositional, mathMinModulePositional);
+}
+
+fn mathMinPositional(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
+    _ = arg_names;
     if (anyCssMathPassthrough(ctx, args)) {
         // The numbers among them must still be compatible.
         try checkCalcArgsKnownCompatible(ctx, args);
@@ -2404,7 +2421,11 @@ pub fn math_min(ctx: *BuiltinContext, args: []const Value, arg_names: []const In
 }
 
 pub fn math_max(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
-    try ensureNoNamedArgs(ctx, args, arg_names);
+    return positionalOnly(ctx, args, arg_names, mathMaxPositional, mathMaxModulePositional);
+}
+
+fn mathMaxPositional(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
+    _ = arg_names;
     if (anyCssMathPassthrough(ctx, args)) {
         // The numbers among them must still be compatible.
         try checkCalcArgsKnownCompatible(ctx, args);
@@ -2418,7 +2439,11 @@ pub fn math_max(ctx: *BuiltinContext, args: []const Value, arg_names: []const In
 }
 
 pub fn math_min_module(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
-    try ensureNoNamedArgs(ctx, args, arg_names);
+    return positionalOnly(ctx, args, arg_names, mathMinModulePositional, mathMinModulePositional);
+}
+
+fn mathMinModulePositional(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
+    _ = arg_names;
     return minmaxVariadicMode(ctx, args, true, "min", .module) catch |err| switch (err) {
         error.BuiltinArity => error.SassError,
         else => err,
@@ -2426,7 +2451,11 @@ pub fn math_min_module(ctx: *BuiltinContext, args: []const Value, arg_names: []c
 }
 
 pub fn math_max_module(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
-    try ensureNoNamedArgs(ctx, args, arg_names);
+    return positionalOnly(ctx, args, arg_names, mathMaxModulePositional, mathMaxModulePositional);
+}
+
+fn mathMaxModulePositional(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
+    _ = arg_names;
     return minmaxVariadicMode(ctx, args, false, "max", .module) catch |err| switch (err) {
         error.BuiltinArity => error.SassError,
         else => err,
@@ -3304,7 +3333,11 @@ pub fn math_atan2(ctx: *BuiltinContext, args: []const Value, arg_names: []const 
 }
 
 pub fn math_hypot(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
-    try ensureNoNamedArgs(ctx, args, arg_names);
+    return positionalOnly(ctx, args, arg_names, mathHypotPositional, mathHypotPositional);
+}
+
+fn mathHypotPositional(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
+    _ = arg_names;
     if (args.len == 0) return atLeastOneArgument();
 
     var preserve_css = shouldPreserveCssMathCall(ctx, args);
