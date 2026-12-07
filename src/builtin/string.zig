@@ -22,7 +22,7 @@ var unique_counter: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
 /// text (a quoted string) or its canonical identifier text (an unquoted one),
 /// so string functions work on these bytes directly.
 fn stringArgText(ctx: *BuiltinContext, param_name: []const u8, value: Value) BuiltinError![]const u8 {
-    if (!value.isString()) return reportArgumentTypeMismatch(ctx, param_name, value, "string");
+    if (!value.isString() or value.stringIsCalculation()) return reportArgumentTypeMismatch(ctx, param_name, value, "string");
     const text = ctx.intern_pool.get(value.stringIntern());
     // The marks a calculation's text is carried with are no part of it.
     const plain = try calc_utils.textWithoutCalculationMarks(ctx.allocator, text);
@@ -339,7 +339,7 @@ pub fn string_to_upper(ctx: *BuiltinContext, args: []const Value) BuiltinError!V
 
 pub fn string_quote(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
     try expectArity(args, 1);
-    if (!args[0].isString()) return reportArgumentTypeMismatch(ctx, "string", args[0], "string");
+    if (!args[0].isString() or args[0].stringIsCalculation()) return reportArgumentTypeMismatch(ctx, "string", args[0], "string");
     if (args[0].stringQuoted(ctx.string_flags_pool.items)) return Value.string(args[0].stringIntern(), true);
     // An unquoted string spells a private-use character as an escape; the
     // quoted string holds the character itself.
@@ -366,7 +366,7 @@ fn markUnquotedStringPreserve(raw: []const u8, value: Value) Value {
 
 pub fn string_unquote(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
     try expectArity(args, 1);
-    if (!args[0].isString()) return reportArgumentTypeMismatch(ctx, "string", args[0], "string");
+    if (!args[0].isString() or args[0].stringIsCalculation()) return reportArgumentTypeMismatch(ctx, "string", args[0], "string");
     // unquote() is a SassScript-computed string -> declaration serialize
     // plain CSS normalization (space after comma / space before !important / ' / ' in color function)
     // Add a marker to skip.

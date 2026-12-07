@@ -93,6 +93,9 @@ pub const Chunk = struct {
         global_call: bool = false,
         /// min(), max(), round(), or abs() as the Sass function.
         sass_function: bool = false,
+        /// A CSS calculation function called by its global name, whose
+        /// CSS call it gives is a calculation.
+        calculation_call: bool = false,
     };
 
     /// Slot bundle for one fused `@for` loop (for_test / for_step operand).
@@ -2474,10 +2477,15 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
                     return;
                 }
             }
-            const val = if (s.raw_text and !s.quoted)
+            const plain_val = if (s.raw_text and !s.quoted)
                 Value.stringPreservingAmpersand(normalized_id, false).withPreserveDeclText()
             else
                 Value.stringWithFlagsEx(normalized_id, s.quoted, false, s.named_color_literal);
+            // A calculation the resolver wrote out as its text is one still.
+            const val = if (!s.quoted and css_utils.isCalculationCallText(calc_utils.stripCalcArgMarker(ctx.pool.get(normalized_id))))
+                plain_val.withCalculation()
+            else
+                plain_val;
             const idx = try ctx.cb.addConst(val);
             try ctx.cb.emit(.load_const, 0, idx);
         },
@@ -2653,6 +2661,8 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
                 if (!c.calculation) ctx.cb.builtin_call_meta.items[meta_idx].global_replacement = builtin_mod.globalBuiltinRow(ctx.pool.get(c.global_name));
                 ctx.cb.builtin_call_meta.items[meta_idx].global_call = true;
                 ctx.cb.builtin_call_meta.items[meta_idx].sass_function = c.sass_function;
+                ctx.cb.builtin_call_meta.items[meta_idx].calculation_call = !c.sass_function and
+                    css_utils.isCalculationFunctionName(ctx.pool.get(c.global_name));
             }
             try ctx.cb.emit(.call_builtin, try checkedU16(c.builtin_id, "builtin id"), meta_idx);
         },

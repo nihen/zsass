@@ -3534,8 +3534,15 @@ pub const VM = struct {
             const a_res = try self.maybeResolveParentSelectorValue(raw_a);
             const b_co = try self.coerceSlashFreeValue(b_res);
             const a_co = try self.coerceSlashFreeValue(a_res);
-            if (a_co.kind() != .number or b_co.kind() != .number) return error.SassError;
-            const pair = try comparableNumbers(self.intern_pool, &self.number_pool, self.allocator, a_co, b_co);
+            const op_text: []const u8 = switch (meta.op) {
+                .lt => "<",
+                .gt => ">",
+                .le => "<=",
+                .ge => ">=",
+            };
+            if (a_co.kind() != .number or b_co.kind() != .number) return self.undefinedOperation(error.SassError, .{ a_res, b_res }, op_text);
+            const pair = comparableNumbers(self.intern_pool, &self.number_pool, self.allocator, a_co, b_co) catch |e|
+                return self.undefinedOperation(e, .{ a_res, b_res }, op_text);
             const ord = fuzzyNumberOrder(pair.a, pair.b);
             break :blk switch (meta.op) {
                 .lt => ord == .lt,
@@ -3579,9 +3586,9 @@ pub const VM = struct {
             const preserve = self.pendingCssMathCallPreserveContext(chunk);
             if (meta.op == .add or meta.op == .sub) try self.checkStrictCalculationSum(chunk, a_res, b_res);
             break :blk switch (meta.op) {
-                .add => try addValues(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.callable_payload_pool, a_res, b_res, preserve),
-                .sub => try subValues(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, a_res, b_res, preserve),
-                .mul => try mulValues(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, a_res, b_res, preserve),
+                .add => addValues(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.callable_payload_pool, a_res, b_res, preserve) catch |e| return self.undefinedOperation(e, .{ a_res, b_res }, "+"),
+                .sub => subValues(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, a_res, b_res, preserve) catch |e| return self.undefinedOperation(e, .{ a_res, b_res }, "-"),
+                .mul => mulValues(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, a_res, b_res, preserve) catch |e| return self.undefinedOperation(e, .{ a_res, b_res }, "*"),
             };
         };
         const slot: usize = @intCast(meta.dst_slot);
@@ -3609,7 +3616,8 @@ pub const VM = struct {
                 break :blk Value.numberUnitless(raw_a.asF64(&self.number_pool) + c.asF64(&self.number_pool));
             }
             const a_res = try self.maybeResolveParentSelectorValue(raw_a);
-            break :blk try addValues(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.callable_payload_pool, a_res, c, self.pendingCssMathCallPreserveContext(chunk));
+            break :blk addValues(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.callable_payload_pool, a_res, c, self.pendingCssMathCallPreserveContext(chunk)) catch |e|
+                return self.undefinedOperation(e, .{ a_res, c }, "+");
         };
         try self.snapshotFlowScopeSlot(slot, fr);
         fr.locals[slot] = result;
@@ -3625,7 +3633,7 @@ pub const VM = struct {
         const l = try self.maybeResolveParentSelectorValue(try self.readFrameLocalChecked(&fr, slot));
         const c = chunk.const_pool[idx];
         try self.checkStrictCalculationSum(chunk, l, c);
-        try self.push(try addValues(
+        try self.push(addValues(
             self.intern_pool,
             &self.number_pool,
             self.allocator,
@@ -3635,7 +3643,7 @@ pub const VM = struct {
             l,
             c,
             self.pendingCssMathCallPreserveContext(chunk),
-        ));
+        ) catch |e| return self.undefinedOperation(e, .{ l, c }, "+"));
     }
 
     fn opLoadLocalMulConst(self: *VM, inst: Instruction, chunk: *const Chunk) VMError!void {
@@ -3664,12 +3672,7 @@ pub const VM = struct {
             l,
             c,
             preserve_css_math,
-        ) catch |err| {
-            if (err == error.SassError) {
-                self.printLoadLocalMulConstDiagnostic(slot, idx, l, c, preserve_css_math);
-            }
-            return err;
-        };
+        ) catch |err| return self.undefinedOperation(err, .{ l, c }, "*");
         try self.push(out);
     }
 
@@ -3682,7 +3685,7 @@ pub const VM = struct {
         const raw_const = chunk.const_pool[idx];
         const local_val = try self.coerceSlashFreeValue(raw_local);
         const const_val = try self.coerceSlashFreeValue(raw_const);
-        if (local_val.kind() != .number or const_val.kind() != .number) return error.SassError;
+        if (local_val.kind() != .number or const_val.kind() != .number) return self.undefinedOperation(error.SassError, .{ raw_local, raw_const }, ">=");
         const pair = try comparableNumbers(self.intern_pool, &self.number_pool, self.allocator, local_val, const_val);
         const ord = fuzzyNumberOrder(pair.a, pair.b);
         try self.push(if (ord == .gt or ord == .eq) Value.true_v else Value.false_v);
@@ -3696,7 +3699,7 @@ pub const VM = struct {
         const c = chunk.const_pool[idx];
         const l = try self.maybeResolveParentSelectorValue(try self.readFrameLocalChecked(&fr, slot));
         try self.checkStrictCalculationSum(chunk, c, l);
-        try self.push(try addValues(
+        try self.push(addValues(
             self.intern_pool,
             &self.number_pool,
             self.allocator,
@@ -3706,7 +3709,7 @@ pub const VM = struct {
             c,
             l,
             self.pendingCssMathCallPreserveContext(chunk),
-        ));
+        ) catch |e| return self.undefinedOperation(e, .{ c, l }, "+"));
     }
 
     inline fn opLoadModGlobal(self: *VM, inst: Instruction) VMError!void {
@@ -4291,7 +4294,7 @@ pub const VM = struct {
         defer self.current_builtin_local_slot_hint = prev_slot_hint;
         if (!names_seen.splat) {
             const out = try self.dispatchBuiltinArgs(builtin_id, args, arg_names);
-            try self.push(out);
+            try self.push(if (meta.calculation_call) self.markCalculationCall(out) else out);
         } else {
             const expanded = try self.expandCallArgsWithSplat(args, arg_names);
             defer self.freeExpandedCallArgs(expanded);
@@ -6038,32 +6041,6 @@ pub const VM = struct {
         );
     }
 
-    fn printLoadLocalMulConstDiagnostic(
-        self: *VM,
-        slot: usize,
-        const_idx: usize,
-        lhs: Value,
-        rhs: Value,
-        preserve_css_math: bool,
-    ) void {
-        const lhs_text = self.allocValueDiagnosticText(lhs) catch return;
-        defer self.allocator.free(lhs_text);
-        const rhs_text = self.allocValueDiagnosticText(rhs) catch return;
-        defer self.allocator.free(rhs_text);
-        vmStderrPrint(
-            "zsass mul-local-const slot={d} const_idx={d} lhs_kind={s} rhs_kind={s} preserve_css_math={any} lhs={s} rhs={s}\n",
-            .{
-                slot,
-                const_idx,
-                @tagName(lhs.kind()),
-                @tagName(rhs.kind()),
-                preserve_css_math,
-                lhs_text,
-                rhs_text,
-            },
-        );
-    }
-
     fn allocValueDiagnosticText(self: *VM, v: Value) VMError![]const u8 {
         return valueToOpString(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.callable_payload_pool, v) catch
             self.allocator.print("<{s}>", .{@tagName(v.kind())}) catch error.OutOfMemory;
@@ -7264,13 +7241,23 @@ pub const VM = struct {
         return self.slash_list_preserve.contains(value.listHandle());
     }
 
+    /// What a calculation function gives as its CSS call is a calculation.
+    fn markCalculationCall(self: *VM, v: Value) Value {
+        if (v.kind() != .string or v.stringQuoted(self.string_flags_pool.items)) return v;
+        const text = calc_utils.stripCalcArgMarker(self.intern_pool.get(v.stringIntern()));
+        return if (css_utils.isCalculationCallText(text)) v.withCalculation() else v;
+    }
+
     fn coerceSlashFreeValue(self: *VM, value: Value) VMError!Value {
         // Only unquoted strings and slash lists can be coerced; every other
         // kind passes through both checks below unchanged.
         const k = value.kind();
         if (k != .string and k != .list) return value;
         if (self.isSlashListPreserved(value)) return value;
-        return coerceCalcStringToNumberish(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, value);
+        const coerced = try coerceCalcStringToNumberish(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, value);
+        // A calculation stays one whatever text it is written as.
+        if (k == .string and value.stringIsCalculation() and coerced.kind() == .string) return coerced.withCalculation();
+        return coerced;
     }
 
     fn coerceSlashFreeValueForUserCallArg(self: *VM, value: Value) VMError!Value {
@@ -8777,8 +8764,9 @@ pub const VM = struct {
                 // Compressed output writes what an interpolation gave as
                 // it is; the flag says the record is this value's.
                 try self.noteCalcZeroForm(result.stringIntern(), calc_utils.stripCalcArgMarker(text), &.{});
-                return result.withPreserveLiteralText();
+                return result.withPreserveLiteralText().withCalculation();
             }
+            return result.withCalculation();
         }
         return result;
     }
@@ -9249,7 +9237,7 @@ pub const VM = struct {
         }
         try acc.append(self.allocator, ')');
         const id = self.intern_pool.intern(acc.items) catch return error.OutOfMemory;
-        return Value.string(id, false).withPreserveLiteralText();
+        return self.markCalculationCall(Value.string(id, false).withPreserveLiteralText());
     }
 
     fn appendCssCallArgument(self: *VM, acc: *std.ArrayListUnmanaged(u8), arg: Value, written: *usize) VMError!void {
@@ -9277,7 +9265,10 @@ pub const VM = struct {
         }
         const name = self.intern_pool.get(name_id);
         if (identifierEq(name, "calc")) return self.buildCalcCallableResult(args);
-        if (identifierEq(name, "calc-size")) return self.buildCalcSizeCallableResult(args);
+        if (identifierEq(name, "calc-size")) {
+            const result = try self.buildCalcSizeCallableResult(args);
+            return if (result.isString()) result.withCalculation() else result;
+        }
 
         var acc: std.ArrayListUnmanaged(u8) = .empty;
         defer acc.deinit(self.allocator);
@@ -9306,7 +9297,7 @@ pub const VM = struct {
         }
         try acc.append(self.allocator, ')');
         const id = self.intern_pool.intern(acc.items) catch return error.OutOfMemory;
-        return Value.string(id, false).withPreserveLiteralText();
+        return self.markCalculationCall(Value.string(id, false).withPreserveLiteralText());
     }
 
     pub fn invokeCallableFromBuiltinSync(
@@ -10308,6 +10299,13 @@ inline fn builtinSkipsSlashFreeCoercion(builtin_id: u32) bool {
     };
 }
 
+/// A string in a calculation that is neither a calculation nor a sum the
+/// calculation keeps: its text is written as it is.
+fn calcOperandIsText(pool: *InternPool, source: Value, coerced: Value) bool {
+    return coerced.kind() == .string and !coerced.stringIsCalculation() and
+        !shouldMarkCalcString(pool, source) and !shouldMarkCalcString(pool, coerced);
+}
+
 fn calcOperandNeedsParensForMultiplicative(raw: []const u8) bool {
     const t = std.mem.trim(u8, raw, " \t\r\n");
     if (t.len < 3) return false;
@@ -11044,7 +11042,10 @@ fn subValues(
     const merged = if (mark_result) blk: {
         const sa_t = std.mem.trim(u8, sa, " \t\r\n");
         const sb_t = std.mem.trim(u8, sb, " \t\r\n");
-        const sb_fmt = if (calc_utils.calcExprHasAdditiveOp(sb_t))
+        // Text a string gives is written as it is; a sum the calculation
+        // keeps is one operand.
+        const rhs_is_text = calcOperandIsText(pool, b, rhs);
+        const sb_fmt = if (!rhs_is_text and calc_utils.calcExprHasAdditiveOp(sb_t))
             try alloc.print("({s})", .{sb_t})
         else
             try alloc.dupe(u8, sb_t);
@@ -11418,12 +11419,12 @@ fn mulValues(
         defer alloc.free(sb_raw);
         const sa_t = std.mem.trim(u8, sa_raw, " \t\r\n");
         const sb_t = std.mem.trim(u8, sb_raw, " \t\r\n");
-        const sa = if (calcOperandNeedsParensForMultiplicative(sa_t))
+        const sa = if (!calcOperandIsText(pool, a, lhs) and calcOperandNeedsParensForMultiplicative(sa_t))
             try alloc.print("({s})", .{sa_t})
         else
             try alloc.dupe(u8, sa_t);
         defer alloc.free(sa);
-        const sb = if (calcOperandNeedsParensForMultiplicative(sb_t))
+        const sb = if (!calcOperandIsText(pool, b, rhs) and calcOperandNeedsParensForMultiplicative(sb_t))
             try alloc.print("({s})", .{sb_t})
         else
             try alloc.dupe(u8, sb_t);
@@ -11565,12 +11566,13 @@ fn divValues(
     if (mark_result) {
         const sa_t = std.mem.trim(u8, sa, " \t\r\n");
         const sb_t = std.mem.trim(u8, sb, " \t\r\n");
-        const sa_fmt = if (calcOperandNeedsParensForMultiplicative(sa_t))
+        const sa_fmt = if (!calcOperandIsText(pool, a, lhs) and calcOperandNeedsParensForMultiplicative(sa_t))
             try alloc.print("({s})", .{sa_t})
         else
             try alloc.dupe(u8, sa_t);
         defer alloc.free(sa_fmt);
-        const sb_needs_parens = calcOperandNeedsParensForMultiplicative(sb_t) or hasTopLevelUnitOperatorVm(sb_t);
+        const sb_needs_parens = !calcOperandIsText(pool, b, rhs) and
+            (calcOperandNeedsParensForMultiplicative(sb_t) or hasTopLevelUnitOperatorVm(sb_t));
         const sb_fmt = if (sb_needs_parens)
             try alloc.print("({s})", .{sb_t})
         else

@@ -9,6 +9,7 @@ const deprecation_mod = @import("../runtime/deprecation.zig");
 const value_eq = @import("../runtime/value_eq.zig");
 const value_format = @import("../runtime/value_format.zig");
 const value_inspect = @import("../runtime/value_inspect.zig");
+const calc_utils = @import("../runtime/calc_utils.zig");
 const color_format = @import("../color/color_format.zig");
 const error_format = @import("../runtime/error_format.zig");
 const calc_arg_marker = "\x01zsass-calc-arg:";
@@ -295,7 +296,12 @@ pub fn valueToInspectionString(ctx: *BuiltinContext, v: Value) BuiltinError![]co
         .color_pool = ctx.color_pool,
         .callable_payload_pool = ctx.callable_payload_pool,
     };
-    return value_inspect.formatValueForArgMismatch(&inspect_ctx, v) catch error.OutOfMemory;
+    const text = value_inspect.formatValueForArgMismatch(&inspect_ctx, v) catch return error.OutOfMemory;
+    // The marks a calculation's text is carried with are no part of it.
+    const plain = calc_utils.textWithoutCalculationMarks(ctx.allocator, text) catch return error.OutOfMemory;
+    if (plain.ptr == text.ptr) return text;
+    ctx.allocator.free(text);
+    return @constCast(plain);
 }
 
 pub fn expectNumber(ctx: *BuiltinContext, v: Value) BuiltinError!f64 {

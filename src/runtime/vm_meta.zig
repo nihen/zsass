@@ -333,13 +333,16 @@ fn isCalcName(name: []const u8) bool {
         shared.identifierEq(name, "max");
 }
 
-fn parseCalculationCall(raw: []const u8) ?CalcCall {
+/// `wide`: any calculation function's name, for a value known to be a
+/// calculation; otherwise those whose call text alone says so.
+fn parseCalculationCall(raw: []const u8, wide: bool) ?CalcCall {
     const text = std.mem.trim(u8, raw, " \t\r\n");
     const lparen = std.mem.findScalar(u8, text, '(') orelse return null;
     if (text.len < lparen + 2 or text[text.len - 1] != ')') return null;
 
     const name = std.mem.trim(u8, text[0..lparen], " \t\r\n");
-    if (name.len == 0 or !isCalcName(name)) return null;
+    if (name.len == 0) return null;
+    if (!isCalcName(name) and !(wide and (css_utils.isCalculationFunctionName(name) or shared.identifierEq(name, "calc-size")))) return null;
 
     var depth: u32 = 0;
     var in_quote: u8 = 0;
@@ -497,7 +500,7 @@ fn calcTypeTagForString(ctx: *BuiltinContext, v: Value) BuiltinError!?[]const u8
     const raw = shared.stripCalcArgMarker(ctx.intern_pool.get(v.stringIntern()));
     if (color_mod.lookupNamedColor(raw) != null) return "color";
 
-    const calc = parseCalculationCall(raw) orelse return null;
+    const calc = parseCalculationCall(raw, v.stringIsCalculation()) orelse return null;
     if (shared.identifierEq(calc.name, "calc")) {
         var args: std.ArrayListUnmanaged([]const u8) = .empty;
         defer args.deinit(ctx.allocator);
@@ -1049,7 +1052,8 @@ const CalcText = struct {
 
 fn calcValueText(ctx: *BuiltinContext, value: Value) BuiltinError!CalcText {
     if (value.isString()) {
-        if (value.stringQuoted(ctx.string_flags_pool.items)) return error.BuiltinType;
+        // A string that reads like a calculation is still a string.
+        if (value.stringQuoted(ctx.string_flags_pool.items) or !value.stringIsCalculation()) return error.BuiltinType;
         const marked = ctx.intern_pool.get(value.stringIntern());
         const plain = try calc_utils.textWithoutCalculationMarks(ctx.allocator, marked);
         if (plain.ptr == marked.ptr) return .{ .text = marked };
@@ -1071,7 +1075,7 @@ fn meta_calc_name(ctx: *BuiltinContext, args: []const Value, arg_names: []const 
         else => return err,
     };
     defer raw.deinit(ctx.allocator);
-    const parsed = parseCalculationCall(raw.text) orelse return reportArgumentTypeMismatch(ctx, "calc", calc_v, "calculation");
+    const parsed = parseCalculationCall(raw.text, true) orelse return reportArgumentTypeMismatch(ctx, "calc", calc_v, "calculation");
     const name_id = try internString(ctx, parsed.name);
     return Value.string(name_id, true);
 }
@@ -1085,7 +1089,7 @@ fn meta_calc_args(ctx: *BuiltinContext, args: []const Value, arg_names: []const 
         else => return err,
     };
     defer raw.deinit(ctx.allocator);
-    const parsed = parseCalculationCall(raw.text) orelse return reportArgumentTypeMismatch(ctx, "calc", calc_v, "calculation");
+    const parsed = parseCalculationCall(raw.text, true) orelse return reportArgumentTypeMismatch(ctx, "calc", calc_v, "calculation");
 
     var arg_texts: std.ArrayListUnmanaged([]const u8) = .empty;
     defer arg_texts.deinit(ctx.allocator);

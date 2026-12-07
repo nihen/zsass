@@ -101,7 +101,7 @@ pub fn eval(env: anytype, prog: anytype, expr_idx: anytype) Error!Value {
             const v: f64 = @bitCast(bits);
             break :blk try Value.number(v, n.unit_id, env.numberPool(), env.poolAlloc());
         },
-        .literal_string => blk: {
+        .literal_string => markCalculationCall(env, blk: {
             const lit = unpackLiteralStringPayload(ex.payload);
             const raw = env.pool().get(lit.id);
             if (std.mem.findScalar(u8, raw, '\\') != null) {
@@ -116,7 +116,7 @@ pub fn eval(env: anytype, prog: anytype, expr_idx: anytype) Error!Value {
                 break :blk Value.stringWithFlagsEx(id, lit.quoted, false, lit.named_color_literal);
             }
             break :blk Value.stringWithFlagsEx(lit.id, lit.quoted, false, lit.named_color_literal);
-        },
+        }),
         .literal_color => try evalLiteralColor(env, prog, ex.payload),
         .literal_bool => if (ex.payload != 0) Value.true_v else Value.false_v,
         .literal_null => Value.nil_v,
@@ -130,8 +130,8 @@ pub fn eval(env: anytype, prog: anytype, expr_idx: anytype) Error!Value {
         .interp => try evalInterp(env, prog, ex.payload),
         .list => try evalList(env, prog, ex.payload),
         .if_builtin => try evalIfBuiltin(env, prog, ex.payload),
-        .builtin_call => try evalBuiltinCall(env, prog, ex.payload),
-        .call => try evalCssCall(env, prog, ex.payload),
+        .builtin_call => markCalculationCall(env, try evalBuiltinCall(env, prog, ex.payload)),
+        .call => markCalculationCall(env, try evalCssCall(env, prog, ex.payload)),
         .sass_error => blk: {
             // Only an evaluation that is the value's own reports why.
             if (@hasField(@TypeOf(env.*), "keep_failure_message") and env.keep_failure_message) {
@@ -432,6 +432,13 @@ fn evalCssCall(env: anytype, prog: anytype, payload: u32) Error!Value {
     try out.append(env.allocator(), ')');
     const id = try env.pool().intern(out.items);
     return Value.string(id, false).withPreserveLiteralText();
+}
+
+/// What a calculation function gives as its CSS call is a calculation.
+fn markCalculationCall(env: anytype, v: Value) Value {
+    if (v.kind() != .string or v.stringQuoted(value_mod.empty_string_flags_pool)) return v;
+    const text = builtin_shared.stripCalcArgMarker(env.pool().get(v.stringIntern()));
+    return if (css_utils.isCalculationCallText(text)) v.withCalculation() else v;
 }
 
 fn evalBuiltinCall(env: anytype, prog: anytype, payload: u32) Error!Value {

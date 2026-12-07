@@ -165,6 +165,7 @@ const string_named_color_literal_bit: u8 = 1 << 2;
 const string_preserve_ampersand_bit: u8 = 1 << 3;
 const string_preserve_literal_text_bit: u8 = 1 << 4;
 const string_preserve_decl_text_bit: u8 = 1 << 5;
+const string_calculation_bit: u8 = 1 << 6;
 
 const list_separator_mask: u8 = 0b11;
 const list_bracketed_bit: u8 = 0b100;
@@ -402,6 +403,18 @@ pub const Value = extern struct {
         _ = pool;
         std.debug.assert(self.kind() == .string);
         return (self.auxByte() & string_preserve_decl_text_bit) != 0;
+    }
+
+    /// The text is a calculation a CSS calculation function gave, not a
+    /// string that reads like one.
+    pub inline fn stringIsCalculation(self: Value) bool {
+        std.debug.assert(self.kind() == .string);
+        return (self.auxByte() & string_calculation_bit) != 0;
+    }
+
+    pub inline fn withCalculation(self: Value) Value {
+        std.debug.assert(self.kind() == .string);
+        return .{ .bits = self.bits | (@as(u64, string_calculation_bit) << aux_shift) };
     }
 
     pub inline fn withPreserveLiteralText(self: Value) Value {

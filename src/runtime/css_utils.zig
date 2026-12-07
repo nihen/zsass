@@ -2136,6 +2136,25 @@ fn isCssCalculationFunctionName(name: []const u8) bool {
 /// Functions whose arguments are a calculation. Compressed output
 /// shortens these; the arguments of any other function are kept as they
 /// are written in expanded output.
+/// Whether `text` is one call of a calculation function: what such a
+/// function gives when it is left to the browser.
+pub fn isCalculationCallText(text: []const u8) bool {
+    const open = std.mem.indexOfScalar(u8, text, '(') orelse return false;
+    if (text.len == 0 or text[text.len - 1] != ')') return false;
+    const name = text[0..open];
+    if (!isCalculationFunctionName(name) and !std.ascii.eqlIgnoreCase(name, "calc-size")) return false;
+    var depth: usize = 0;
+    for (text[open..], open..) |c, i| {
+        if (c == '(') depth += 1;
+        if (c == ')') {
+            if (depth == 0) return false;
+            depth -= 1;
+            if (depth == 0 and i != text.len - 1) return false;
+        }
+    }
+    return depth == 0;
+}
+
 pub fn isCalculationFunctionName(name: []const u8) bool {
     const names = [_][]const u8{
         "calc",  "clamp", "min",  "max",  "round", "mod",   "rem", "sin",

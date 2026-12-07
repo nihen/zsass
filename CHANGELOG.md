@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- A calculation is no string, whatever its text reads: the
+  `sass:string` functions refuse one (`$string: calc(1px + 1%) is not a
+  string.`), a calculation never equals a string with the same text, and
+  `meta.calc-name()` and `meta.calc-args()` refuse a string that reads
+  like a calculation. A calculation passed to a mixin, and one that
+  `sin()`, `mod()`, `pow()` or another calculation function gives, is a
+  calculation for `meta.calc-args()`.
+- A string in a calculation is written as it is:
+  `calc(1px - $s)` with `$s: string.unquote("a - b")` is
+  `calc(1px - a - b)` and `calc($s * 2)` is `calc(a - b * 2)`, where
+  the text was put in parentheses.
+- An operation on a variable that its operands do not support names
+  them, `Undefined operation "1px + red".`, where some operations with a
+  variable and a constant, and comparisons in `@if` and `@while`, gave
+  only `Compilation failed.`
 - A negative number on the right of a sum a calculation keeps gives its
   sign to the operator: `min(var(--a) + -1px, 1px)` is
   `min(var(--a) - 1px, 1px)`, and `calc(var(--a) - -1px)` is
