@@ -355,6 +355,7 @@ const SavedAtRootSelectorFrame = struct {
 const AtRootBubbleFrame = struct {
     start_idx: usize,
     mask: u32,
+    rule: rule_ir_mod.AtRootRulePlace,
 };
 
 const AtRootQueryFrame = struct {
@@ -5513,10 +5514,12 @@ pub const VM = struct {
             try self.noteScopeExtendCount(out_id);
             try self.selector_owner_stack.append(self.allocator, owner_module);
             try self.scope_push_ir_lens.append(self.allocator, self.rule_ir.nodes.items.len);
+            try self.noteRuleEntered();
             var span = self.current_source_span;
             span.file_id = owner_module;
             try self.rule_ir.appendRuleBegin(self.allocator, @backingInt(out_id), nest_depth, span);
             const new_idx = self.rule_ir.nodes.items.len - 1;
+            try self.noteRuleBeginEntry(new_idx);
             self.applyPendingSuppressNextRuleBeginBlank(new_idx);
             // Rule_begin emitted within @at-root scope is treated as hoisted.
             if (self.at_root_saved_selector_frames.items.len > 0) {
@@ -5531,7 +5534,32 @@ pub const VM = struct {
             try self.noteScopeExtendCount(out_id);
             try self.selector_owner_stack.append(self.allocator, self.currentSelectorPushOwnerModuleTag());
             try self.scope_push_ir_lens.append(self.allocator, self.rule_ir.nodes.items.len);
+            try self.noteRuleEntered();
         }
+    }
+
+    /// Whether the rules written here are in the at-rules around them:
+    /// not inside an `@at-root` that leaves some.
+    fn rulesStayInOpenAtRules(self: *const VM) bool {
+        if (self.open_at_rule_bubble_stack.items.len == 0) return false;
+        for (self.at_root_query_stack.items) |frame| {
+            if (frame.bubbled) return false;
+        }
+        return true;
+    }
+
+    /// A style rule is entered inside an at-rule: it is in that at-rule
+    /// as it is now, whatever is put after the at-rule later.
+    fn noteRuleEntered(self: *VM) VMError!void {
+        if (!self.rulesStayInOpenAtRules()) return;
+        try self.rule_ir.rule_entries.append(self.allocator, @intCast(self.rule_ir.nodes.items.len));
+    }
+
+    pub fn noteRuleBeginEntry(self: *VM, node_idx: usize) VMError!void {
+        if (!self.rulesStayInOpenAtRules()) return;
+        if (self.scope_push_ir_lens.items.len != self.selector_stack.items.len) return;
+        const entry = self.scope_push_ir_lens.getLastOrNull() orelse return;
+        try self.rule_ir.rule_entry_of.put(self.allocator, self.rule_ir.nodes.items[node_idx].payload, @intCast(entry));
     }
 
     fn pushAtRootScope(self: *VM, keep_prefix: bool) VMError!void {
@@ -5674,9 +5702,19 @@ pub const VM = struct {
 
     fn pushAtRootBubble(self: *VM, mask: u32) VMError!void {
         if (mask == 0) return;
+        // A query that leaves the style rule has put its selectors away.
+        const rule: rule_ir_mod.AtRootRulePlace = if (self.selector_stack.items.len == 0 or
+            self.open_at_rule_bubble_stack.items.len == 0 or
+            self.scope_push_ir_lens.items.len != self.selector_stack.items.len)
+            .none
+        else if (self.scope_push_ir_lens.getLast() > self.open_at_rule_bubble_stack.items[0].node_idx)
+            .inside
+        else
+            .outside;
         try self.at_root_bubble_stack.append(self.allocator, .{
             .start_idx = self.rule_ir.nodes.items.len,
             .mask = mask,
+            .rule = rule,
         });
     }
 
@@ -5685,7 +5723,7 @@ pub const VM = struct {
         const frame = self.at_root_bubble_stack.pop().?;
         const end_idx = self.rule_ir.nodes.items.len;
         if (frame.start_idx >= end_idx) return;
-        try self.rule_ir.markTopLevelRangeBubbleFlags(self.allocator, frame.start_idx, end_idx, frame.mask);
+        try self.rule_ir.markTopLevelRangeBubbleFlags(self.allocator, frame.start_idx, end_idx, frame.mask, frame.rule);
     }
 
     fn applyPropertyNamespace(self: *VM, prop_id: InternId) VMError!InternId {

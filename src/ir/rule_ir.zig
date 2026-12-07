@@ -450,6 +450,21 @@ pub const at_root_bubble_other_mask: u32 = 1 << 3;
 pub const AtRootGroup = struct {
     mask: u32,
     parent: u32 = 0,
+    rule: AtRootRulePlace = .none,
+};
+
+/// Where the style rule an `@at-root` is written in was entered, which
+/// says what ends with that rule: after the last thing a rule that is not
+/// in another wrote where it is, a blank line follows.
+pub const AtRootRulePlace = enum {
+    /// In no style rule, or the query leaves it: what it wrote is such a
+    /// rule itself.
+    none,
+    /// Inside the at-rules left: the rule ends there, and no blank line
+    /// follows what left.
+    inside,
+    /// Around the at-rules left: the rule ends where what left went.
+    outside,
 };
 
 pub const at_root_bubble_named_base: u5 = 4;
@@ -986,6 +1001,12 @@ pub const RuleIR = struct {
     /// The `@at-root` blocks that left at-rules; a group is one more than
     /// its index here.
     at_root_group_infos: std.ArrayListUnmanaged(AtRootGroup) = .empty,
+    /// How many nodes there were each time a style rule was entered inside
+    /// an at-rule, in order; and for the blocks of such rules, by payload,
+    /// that count for the rule they belong to. A rule is where it was
+    /// entered, whatever was written since.
+    rule_entries: std.ArrayListUnmanaged(u32) = .empty,
+    rule_entry_of: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     /// What declarations and comments written directly in an `@at-root`
     /// leave, by payload: they have no flags to say so.
     at_root_loose_masks: std.AutoHashMapUnmanaged(u32, u32) = .empty,
@@ -1019,6 +1040,9 @@ pub const RuleIR = struct {
     const NodeFlags = struct {
         const suppress_leading_blank: u32 = 1 << 0;
         const suppress_following_stmt_gap_blank: u32 = 1 << 1;
+        // No blank line follows the block: it left an at-rule from inside
+        // a style rule that ends in that at-rule.
+        const no_blank_after: u32 = 1 << 2;
         // Bits 9 and up hold the kinds of at-rule the node is lifted out
         // of (`at_root_bubble_flags_shift`).
         // Flag set at at_rule_begin / at_rule_end of hoisted @media block.
@@ -1062,6 +1086,8 @@ pub const RuleIR = struct {
         self.at_root_groups.deinit(allocator);
         self.at_root_group_infos.deinit(allocator);
         self.at_root_loose_masks.deinit(allocator);
+        self.rule_entries.deinit(allocator);
+        self.rule_entry_of.deinit(allocator);
         self.strings.deinit(allocator);
         self.extra.deinit(allocator);
         self.node_source_files.deinit(allocator);
@@ -1667,6 +1693,13 @@ pub const RuleIR = struct {
         return (nodeFlagsToBubbleMask(self.getNodeFlagsForNode(node)) & mask) != 0;
     }
 
+    fn setNoBlankAfterForNode(self: *RuleIR, node: Node) void {
+        switch (node.kind) {
+            .rule_begin, .at_rule_begin => self.setNodeFlagsForNode(node, self.getNodeFlagsForNode(node) | NodeFlags.no_blank_after),
+            else => {},
+        }
+    }
+
     fn setSuppressLeadingBlankForNode(self: *RuleIR, node: Node, enabled: bool) void {
         var flags = self.getNodeFlagsForNode(node);
         if (enabled) {
@@ -1687,10 +1720,10 @@ pub const RuleIR = struct {
         self.setNodeFlagsForNode(node, flags);
     }
 
-    pub fn markTopLevelRangeBubbleFlags(self: *RuleIR, allocator: std.mem.Allocator, start_idx: usize, end_idx: usize, mask: u32) error{OutOfMemory}!void {
+    pub fn markTopLevelRangeBubbleFlags(self: *RuleIR, allocator: std.mem.Allocator, start_idx: usize, end_idx: usize, mask: u32, rule: AtRootRulePlace) error{OutOfMemory}!void {
         if (mask == 0 or start_idx >= end_idx or end_idx > self.nodes.items.len) return;
         const bubble_flags = bubbleMaskToNodeFlags(mask);
-        try self.at_root_group_infos.append(allocator, .{ .mask = mask });
+        try self.at_root_group_infos.append(allocator, .{ .mask = mask, .rule = rule });
         const group: u32 = @intCast(self.at_root_group_infos.items.len);
         var i = start_idx;
         while (i < end_idx) {
@@ -2463,11 +2496,31 @@ pub const RuleIR = struct {
         var open_copy_group: u32 = 0;
         var open_copy_leaving: u32 = 0;
         var open_copy_end: usize = 0;
+        // Where the at-rule goes on once something was put after it: a
+        // child is added to an at-rule only while that is the last one
+        // where it is, and to a copy of it otherwise. Segment 0 is the
+        // original; the others end at these places in `out.after`.
+        var segment_ends: std.ArrayListUnmanaged(usize) = .empty;
+        defer segment_ends.deinit(allocator);
+        var current_segment: usize = 0;
+        var followed = false;
+        // The segment each style rule was entered in, by the node count
+        // of its entry: its later declarations are still in that rule.
+        var entry_segments: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+        defer entry_segments.deinit(allocator);
+        // What left last, from a rule that is around this at-rule: the
+        // rule ends after what is written here next, if anything is.
+        var last_outside: ?Node = null;
+        var next_entry: usize = std.sort.lowerBound(u32, self.rule_entries.items, @as(u32, @intCast(start_idx)), orderU32);
 
         var i = start_idx;
         while (i < end_idx) {
             const item_end = try self.topLevelItemEnd(i);
             if (item_end > end_idx) return error.SassError;
+
+            if (parent) |p| {
+                try self.enterBubbleRulesUpTo(allocator, p, i, &next_entry, &out, &segment_ends, &current_segment, &followed, &entry_segments, &last_outside);
+            }
 
             var expanded = try self.expandAtRootBubbleItem(allocator, pool, i, item_end, child_ancestor_mask);
             defer expanded.deinit(allocator);
@@ -2491,7 +2544,18 @@ pub const RuleIR = struct {
                     // The bit stays: an at-rule of the same kind around
                     // this one is left as well.
                     self.addBubbleMaskOfNode(start_node, parent_own);
+                    last_outside = null;
+                    if (self.at_root_groups.get(start_node.payload)) |group| {
+                        switch (self.at_root_group_infos.items[group - 1].rule) {
+                            .none => {},
+                            .inside => self.setNoBlankAfterForNode(start_node),
+                            .outside => last_outside = start_node,
+                        }
+                    }
                     try out.after.appendSlice(allocator, item_nodes, item_files);
+                    // What leaves an at-rule further out as well is put
+                    // elsewhere, and this at-rule is still the last one.
+                    if (leaving == 0) followed = true;
                 } else if (leaving != 0) {
                     const group = self.atRootGroupLeaving(start_node, leaving);
                     self.clearBubbleMaskOfNode(start_node);
@@ -2511,14 +2575,112 @@ pub const RuleIR = struct {
                         open_copy_leaving = leaving;
                     }
                 } else {
-                    try out.kept.appendSlice(allocator, item_nodes, item_files);
+                    // A rule entered before this at-rule was is in it
+                    // from its start.
+                    const entered: ?usize = if (start_node.kind != .rule_begin)
+                        null
+                    else if (self.rule_entry_of.get(start_node.payload)) |entry|
+                        (if (entry < start_idx) 0 else entry_segments.get(entry))
+                    else
+                        null;
+                    const segment = entered orelse blk: {
+                        if (followed and bubbleItemIsVisible(item_nodes)) {
+                            try self.openBubbleSegment(allocator, p, &out, &segment_ends, &current_segment, &last_outside);
+                            followed = false;
+                        }
+                        break :blk current_segment;
+                    };
+                    if (segment == 0) {
+                        try out.kept.appendSlice(allocator, item_nodes, item_files);
+                    } else {
+                        const at = segment_ends.items[segment - 1];
+                        try out.after.nodes.insertSlice(allocator, at, item_nodes);
+                        try out.after.files.insertSlice(allocator, at, item_files);
+                        for (segment_ends.items) |*end| {
+                            if (end.* >= at) end.* += item_nodes.len;
+                        }
+                        if (open_copy_end > at) open_copy_end += item_nodes.len;
+                    }
                 }
             }
 
             i = item_end;
         }
+        if (parent) |p| {
+            try self.enterBubbleRulesUpTo(allocator, p, end_idx, &next_entry, &out, &segment_ends, &current_segment, &followed, &entry_segments, &last_outside);
+        }
 
         return out;
+    }
+
+    fn orderU32(context: u32, item: u32) std.math.Order {
+        return std.math.order(context, item);
+    }
+
+    /// A copy of the at-rule after what was put after it, for what is
+    /// written in it from here on.
+    fn openBubbleSegment(
+        self: *RuleIR,
+        allocator: std.mem.Allocator,
+        p: BubbleParent,
+        out: *NormalizedBubbleRange,
+        segment_ends: *std.ArrayListUnmanaged(usize),
+        current_segment: *usize,
+        last_outside: *?Node,
+    ) error{OutOfMemory}!void {
+        const parent_own = nodeFlagsToBubbleMask(self.getNodeFlagsForNode(p.begin));
+        const group = self.at_root_groups.get(p.begin.payload) orelse 0;
+        const copy = try self.copyAtRuleBeginForBubble(allocator, p.begin, parent_own, group);
+        if (last_outside.*) |left| {
+            // The rule around ends after this copy, not after what left.
+            self.setNoBlankAfterForNode(left);
+            self.setNodeFlagsForNode(copy, self.getNodeFlagsForNode(copy) | NodeFlags.preserve_at_rule_block_following_blank);
+            last_outside.* = null;
+        }
+        try out.after.appendSlice(allocator, &.{copy}, &.{p.begin_file});
+        try segment_ends.append(allocator, out.after.nodes.items.len);
+        try out.after.appendSlice(allocator, &.{p.end}, &.{p.end_file});
+        current_segment.* = segment_ends.items.len;
+    }
+
+    /// The style rules entered directly in the at-rule before the node
+    /// `idx`: each is in the at-rule as it is then, a copy of it once
+    /// something was put after it, even a rule nothing is written in.
+    fn enterBubbleRulesUpTo(
+        self: *RuleIR,
+        allocator: std.mem.Allocator,
+        p: BubbleParent,
+        idx: usize,
+        next_entry: *usize,
+        out: *NormalizedBubbleRange,
+        segment_ends: *std.ArrayListUnmanaged(usize),
+        current_segment: *usize,
+        followed: *bool,
+        entry_segments: *std.AutoHashMapUnmanaged(u32, usize),
+        last_outside: *?Node,
+    ) error{OutOfMemory}!void {
+        while (next_entry.* < self.rule_entries.items.len and self.rule_entries.items[next_entry.*] <= idx) : (next_entry.* += 1) {
+            const entry = self.rule_entries.items[next_entry.*];
+            // One inside an item was entered in an at-rule within.
+            if (entry != idx) continue;
+            if (followed.*) {
+                try self.openBubbleSegment(allocator, p, out, segment_ends, current_segment, last_outside);
+                followed.* = false;
+            }
+            try entry_segments.put(allocator, entry, current_segment.*);
+        }
+    }
+
+    /// Whether an item writes anything: a marker or a rule with nothing
+    /// in it opens no copy of an at-rule.
+    fn bubbleItemIsVisible(item_nodes: []const Node) bool {
+        for (item_nodes) |node| {
+            switch (node.kind) {
+                .decl, .decl_raw, .comment, .at_rule_begin, .at_rule_simple, .stream_chunk => return true,
+                else => {},
+            }
+        }
+        return false;
     }
 
     fn expandAtRootBubbleItem(
@@ -10595,6 +10757,8 @@ pub const RuleIR = struct {
             // To force blank regardless of nest_depth or suppress_leading_blank,
             // Add to the need_blank judgment on the rule_begin / at_rule_begin side.
             prev_visible_is_at_root_hoist: bool = false,
+            // The block just closed takes no blank line after it.
+            prev_visible_no_blank_after: bool = false,
         };
 
         const EmitLoopHelpers = struct {
@@ -10616,9 +10780,10 @@ pub const RuleIR = struct {
                     (state.pending_blank and !suppress)
                 else
                     (state.pending_leading_blank and state.indent_level == 0 and !suppress);
-                if (need_blank) {
+                if (need_blank and !state.prev_visible_no_blank_after) {
                     try emit_ctx.writeAll("\n");
                 }
+                state.prev_visible_no_blank_after = false;
                 state.pending_blank = false;
                 state.pending_leading_blank = false;
                 state.pending_trailing_sourcemap_blank = false;
@@ -11185,6 +11350,8 @@ pub const RuleIR = struct {
         // LIFO order, so one stack is sufficient.
         var block_hoist_stack: std.ArrayListUnmanaged(bool) = .empty;
         defer block_hoist_stack.deinit(temp);
+        var block_tight_stack: std.ArrayListUnmanaged(bool) = .empty;
+        defer block_tight_stack.deinit(temp);
         if (saw_charset and output_style != .compressed and opts.emit_charset) {
             try emit.writeAll("@charset \"UTF-8\";\n");
             emit_state.has_output = true;
@@ -11229,9 +11396,10 @@ pub const RuleIR = struct {
                         (emit_state.pending_blank and !suppress_pending)
                     else
                         (emit_state.pending_leading_blank and !suppress_pending);
-                    if (need_blank) {
+                    if (need_blank and !emit_state.prev_visible_no_blank_after) {
                         try emit.writeAll("\n");
                     }
+                    emit_state.prev_visible_no_blank_after = false;
                     emit_state.pending_blank = false;
                     emit_state.pending_leading_blank = false;
                     emit_state.pending_trailing_sourcemap_blank = false;
@@ -11415,9 +11583,10 @@ pub const RuleIR = struct {
                             at_root_reopen_after_hoist_force_blank)
                     else
                         (emit_state.pending_leading_blank and emit_state.indent_level == 0 and !suppress_fallback);
-                    if (need_blank) {
+                    if (need_blank and !emit_state.prev_visible_no_blank_after) {
                         try emit.writeAll("\n");
                     }
+                    emit_state.prev_visible_no_blank_after = false;
                     emit_state.pending_blank = false;
                     emit_state.pending_leading_blank = false;
                     emit_state.pending_trailing_sourcemap_blank = false;
@@ -11493,6 +11662,7 @@ pub const RuleIR = struct {
                     // the rule_end side. This forces a blank before a following
                     // non-hoisted rule/at-rule while preserving stack balance.
                     try block_hoist_stack.append(temp, is_at_root_hoist);
+                    try block_tight_stack.append(temp, (self.getNodeFlagsAt(i) & NodeFlags.no_blank_after) != 0);
                     if (only_child_is_same_line_content_comment) {
                         try emit.writeAll(" {\n");
                         emit_state.indent_level += 1;
@@ -11554,6 +11724,7 @@ pub const RuleIR = struct {
                         break :blk block_hoist_stack.pop() orelse false;
                     };
                     emit_state.prev_visible_is_at_root_hoist = was_hoist and !emit_state.prev_visible_is_comment;
+                    emit_state.prev_visible_no_blank_after = block_tight_stack.pop() orelse false;
                 },
                 .decl => {
                     perf.note(.codegen_decl);
@@ -11604,9 +11775,10 @@ pub const RuleIR = struct {
                         (emit_state.pending_blank and !suppress_simple_leading_blank)
                     else
                         (emit_state.pending_leading_blank and emit_state.indent_level == 0 and !suppress_simple_leading_blank);
-                    if (need_blank) {
+                    if (need_blank and !emit_state.prev_visible_no_blank_after) {
                         try emit.writeAll("\n");
                     }
+                    emit_state.prev_visible_no_blank_after = false;
                     emit_state.pending_blank = false;
                     emit_state.pending_leading_blank = false;
                     emit_state.pending_trailing_sourcemap_blank = false;
@@ -11687,9 +11859,10 @@ pub const RuleIR = struct {
                             hoist_exit_force_blank)
                     else
                         (emit_state.pending_leading_blank and emit_state.indent_level == 0 and !suppress_fallback);
-                    if (need_blank) {
+                    if (need_blank and !emit_state.prev_visible_no_blank_after) {
                         try emit.writeAll("\n");
                     }
+                    emit_state.prev_visible_no_blank_after = false;
                     emit_state.pending_blank = false;
                     emit_state.pending_leading_blank = false;
                     emit_state.pending_trailing_sourcemap_blank = false;
@@ -11777,6 +11950,7 @@ pub const RuleIR = struct {
                     // Also put the @at-root hoisted flag on the stack,
                     // symmetrical with rule_begin.
                     try block_hoist_stack.append(temp, is_at_root_hoist);
+                    try block_tight_stack.append(temp, (self.getNodeFlagsAt(i) & NodeFlags.no_blank_after) != 0);
                 },
                 .at_rule_end => {
                     try EmitLoopHelpers.emitBlockEndNode(
@@ -11889,6 +12063,7 @@ pub const RuleIR = struct {
                     // Force a blank immediately after an @at-root-hoisted
                     // at-rule close, then reset on non-hoist close.
                     emit_state.prev_visible_is_at_root_hoist = was_hoist and !emit_state.prev_visible_is_comment;
+                    emit_state.prev_visible_no_blank_after = block_tight_stack.pop() orelse false;
                 },
                 .comment => {
                     try EmitLoopHelpers.emitCommentNode(

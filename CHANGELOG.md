@@ -98,7 +98,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is with the rest of its contents:
   `@supports (a: b) {@media x {a {p: q; @at-root (with: media) {b {c: d}}}}}`
   keeps `a {p: q}` in `@supports`. The whole inner at-rule was moved
-  before.
+  before. Declarations and comments written directly in the `@at-root`
+  block go with it.
+- An at-rule that `@at-root` put something after goes on in a copy of
+  itself: `@foo {p {q: r} a {@at-root (without: foo) {b {c: d}}} f {g: h}}`
+  writes `@foo {p}`, `a b`, and then `@foo {f}`. A style rule stays where
+  it was entered, so its later declarations join its earlier ones. The
+  rest of the at-rule was written before what left it.
+- No blank line follows a rule that left an at-rule from inside a style
+  rule of that at-rule.
+- A declaration directly in an `@at-root` block whose query leaves its
+  style rule, or with no style rule the at-rule it is written in, is an
+  error (`Declarations may only be used within style rules.`).
 - An at-rule left empty is written, as `@layer l {}` or
   `@container c {}`; only `@media` and `@supports` go when nothing is
   left in them.

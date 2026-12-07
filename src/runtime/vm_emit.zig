@@ -39,6 +39,7 @@ pub fn appendCurrentRuleBegin(self: anytype, suppress_top_level_blank: bool) !vo
         self.currentSelectorOwnerSpan(),
     );
     const new_idx = self.rule_ir.nodes.items.len - 1;
+    try self.noteRuleBeginEntry(new_idx);
     applyPendingSuppressNextRuleBeginBlank(self, new_idx);
     // Z10-SAMESEL: This rule_begin is "reopen" (parent rule is split with nested inner rule)
     // resume after retrieval, @include bounds, @at-root reversion, etc.) or push_selector_scope
