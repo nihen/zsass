@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- A function or mixin declared where none may be is pointed at by its
+  name and parameters; two values without an operator in a calculation
+  by those two values; and an interpolated name before a `.` by that
+  name, as in Sass.
 - An error in the arguments of a call to a built-in function shows the
   function's declaration beside the call, as Sass does.
 - A built-in function whose rest parameter takes no keywords, such as

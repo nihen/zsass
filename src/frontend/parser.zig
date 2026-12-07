@@ -253,6 +253,13 @@ pub const Parser = struct {
         if (self.isAtEnd() or self.current().tag != .lbrace) return self.failExpecting("expected \"{\".");
     }
 
+    /// An interpolated name before a `.`: the error is at the name, up to
+    /// the dot.
+    fn failInterpolatedNamespace(start: u32, dot: u32) ParseError {
+        syntax_hint = .{ .message = "Interpolation isn't allowed in namespaces.", .start = start + syntax_hint_offset, .end = dot + syntax_hint_offset };
+        return error.HardSyntaxError;
+    }
+
     /// `failExpecting` for a failure no alternative may recover from.
     fn failExpectingHard(self: *const Parser, comptime message: []const u8) ParseError {
         self.failExpecting(message) catch {};
@@ -7230,7 +7237,7 @@ pub const Parser = struct {
         if (cur.span.start != n.span_end or cur.span.start >= self.source.len or self.source[cur.span.start] != '.') return;
         if (cur.tag == .dot and self.pos + 1 < self.tokens.len and self.tokens[self.pos + 1].tag == .dot) return;
         if (cur.tag != .dot and cur.tag != .number) return;
-        return self.failExpectingHard("Interpolation isn't allowed in namespaces.");
+        return failInterpolatedNamespace(n.span_start, cur.span.start);
     }
 
     fn parseBinaryExprRest(self: *Parser, ast: *Ast, initial_left: NodeIndex, min_bp: u8) ParseError!NodeIndex {
@@ -8039,7 +8046,7 @@ pub const Parser = struct {
                     const ntxt = next.slice(self.source);
                     // A dot in what follows the name would make it a namespace.
                     if (ntxt.len > 0 and ntxt[0] != '+' and std.mem.indexOfScalar(u8, ntxt, '.') != null) {
-                        return self.failExpectingHard("Interpolation isn't allowed in namespaces.");
+                        return failInterpolatedNamespace(open_tok.span.start, next.span.start + @as(u32, @intCast(std.mem.indexOfScalar(u8, ntxt, '.').?)));
                     }
                     if (ntxt.len > 0 and (ntxt[0] == '+' or ntxt[0] == '-')) break;
                 }
@@ -8054,7 +8061,7 @@ pub const Parser = struct {
         if (self.pos + 1 < self.tokens.len and self.tokens[self.pos].tag == .dot and
             self.tokens[self.pos].span.start == span_end_total and self.tokens[self.pos + 1].tag != .dot)
         {
-            return self.failExpectingHard("Interpolation isn't allowed in namespaces.");
+            return failInterpolatedNamespace(open_tok.span.start, span_end_total);
         }
 
         // Interpolated function call: `#{...}(args)` or
@@ -9226,7 +9233,7 @@ pub const Parser = struct {
                     if (number_text.len > 0 and number_text[0] != '+' and std.mem.indexOfScalar(u8, number_text, '.') != null and
                         std.mem.indexOf(u8, self.source[tok.span.start..span_end], "#{") != null)
                     {
-                        return self.failExpectingHard("Interpolation isn't allowed in namespaces.");
+                        return failInterpolatedNamespace(tok.span.start, next.span.start + @as(u32, @intCast(std.mem.indexOfScalar(u8, number_text, '.').?)));
                     }
                     if (number_text.len > 0 and (number_text[0] == '+' or number_text[0] == '-')) break;
                 }
@@ -9241,7 +9248,7 @@ pub const Parser = struct {
             self.tokens[self.pos].span.start == span_end and self.tokens[self.pos + 1].tag != .dot and
             std.mem.indexOf(u8, self.source[tok.span.start..span_end], "#{") != null)
         {
-            return self.failExpectingHard("Interpolation isn't allowed in namespaces.");
+            return failInterpolatedNamespace(tok.span.start, span_end);
         }
 
         // Interpolated function call: `un#{quo}te(args)` -- when the

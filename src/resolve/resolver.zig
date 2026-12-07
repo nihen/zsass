@@ -5179,6 +5179,7 @@ fn calculationArgsHaveIssue(ast: *const ast_flat.Ast, ctx: *Ctx, call_extra: Ext
 /// Where a calculation issue is: an operator that cannot be used, or that
 /// lacks whitespace, is the operator alone.
 fn calcIssueSpan(ast: *const ast_flat.Ast, found: CalcIssueAt) Span {
+    if (found.at) |at| return at;
     const whole = nodeSpan(ast, found.node);
     if (found.issue != .operation and found.issue != .whitespace) return whole;
     const n = ast.getNode(found.node);
@@ -5257,7 +5258,12 @@ fn calculationArgsProblem(ast: *const ast_flat.Ast, ctx: *Ctx, name: []const u8,
     return null;
 }
 
-const CalcIssueAt = struct { issue: CalcIssue, node: NodeIndex };
+const CalcIssueAt = struct {
+    issue: CalcIssue,
+    node: NodeIndex,
+    /// Where the issue is, when it is less than the node.
+    at: ?Span = null,
+};
 
 /// A number, parenthesized calculation, or calculation call: what two of
 /// side by side lack an operator between.
@@ -5484,7 +5490,12 @@ fn calculationIssue(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) ?CalcI
                     };
                     if (!ctx.calc_issue_values_only) {
                         if (signed and math_prev) return .{ .issue = .whitespace, .node = child };
-                        if (isCalcMathOperand(ast, ctx, prev) and isCalcMathOperand(ast, ctx, c)) return .{ .issue = .missing_operator, .node = node };
+                        if (isCalcMathOperand(ast, ctx, prev) and isCalcMathOperand(ast, ctx, c)) return .{
+                            .issue = .missing_operator,
+                            .node = node,
+                            // The two values side by side.
+                            .at = .{ .start = prev.span_start, .end = c.span_end },
+                        };
                     }
                 }
                 if (calculationIssue(ast, ctx, child)) |found| return found;
@@ -12734,12 +12745,21 @@ const not_allowed_here_message = "This at-rule is not allowed here.";
 
 /// The official CLI's error for a mixin or function declared where it may
 /// not be: in a function, in a mixin, or in a control directive.
-fn misplacedCallableDecl(ctx: *const Ctx, comptime plural: []const u8, comptime kind: []const u8) ResolveError {
+fn misplacedCallableDecl(ctx: *const Ctx, span: Span, comptime plural: []const u8, comptime kind: []const u8) ResolveError {
     const msg = switch (ctx.callable_decl_context) {
         .function => not_allowed_here_message,
         .mixin => "Mixins may not contain " ++ kind ++ " declarations.",
         else => if (ctx.in_callable) not_allowed_here_message else plural ++ " may not be declared in control directives.",
     };
+    // The error is at the rule's name and parameters, with the whitespace
+    // after a name that has none; a rule not allowed at all, with the
+    // whitespace after its parameters too.
+    const source = ctx.ast.source;
+    var end: usize = callableDeclSpan(source, span).end;
+    if (end > 0 and end <= source.len and (source[end - 1] != ')' or msg.ptr == not_allowed_here_message.ptr)) {
+        while (end < source.len and std.ascii.isWhitespace(source[end])) end += 1;
+    }
+    if (end > span.start and end <= span.end) error_format.recordErrorSpan(span.start, @intCast(end), 0);
     error_format.setContextMessage(msg);
     return error.Unsupported;
 }
@@ -12784,7 +12804,7 @@ fn callableDeclSpan(source: []const u8, span: Span) Span {
 }
 
 fn resolveMixinDecl(ctx: *Ctx, n: AstNode, span: Span) !void {
-    if (ctx.flow_control_depth > 0 or ctx.in_callable) return misplacedCallableDecl(ctx, "Mixins", "mixin");
+    if (ctx.flow_control_depth > 0 or ctx.in_callable) return misplacedCallableDecl(ctx, span, "Mixins", "mixin");
     const off: ExtraIndex = n.payload;
     const name_id: InternId = @fromBackingInt(@intCast(ctx.ast.getExtraU32(off)));
     const params_ex = ctx.ast.getExtraU32(off + 1);
@@ -12906,7 +12926,7 @@ fn resolveMixinDecl(ctx: *Ctx, n: AstNode, span: Span) !void {
 }
 
 fn resolveFunctionDecl(ctx: *Ctx, n: AstNode, span: Span) !void {
-    if (ctx.flow_control_depth > 0 or ctx.in_callable) return misplacedCallableDecl(ctx, "Functions", "function");
+    if (ctx.flow_control_depth > 0 or ctx.in_callable) return misplacedCallableDecl(ctx, span, "Functions", "function");
     const off: ExtraIndex = n.payload;
     const name_id: InternId = @fromBackingInt(@intCast(ctx.ast.getExtraU32(off)));
     const params_ex = ctx.ast.getExtraU32(off + 1);
