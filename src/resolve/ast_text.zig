@@ -165,17 +165,23 @@ pub fn sourceLineStartAtByte(source: []const u8, byte_pos: u32) u32 {
     return @intCast(i);
 }
 
+/// Whether a line ends at `i`: a line feed, or a carriage return not
+/// before one, as Sass counts lines.
+fn endsLineAt(source: []const u8, i: usize) bool {
+    return source[i] == '\n' or (source[i] == '\r' and (i + 1 >= source.len or source[i + 1] != '\n'));
+}
+
 pub fn buildLineStarts(allocator: std.mem.Allocator, source: []const u8) ![]u32 {
     var nl_count: usize = 1;
-    for (source) |c| {
-        if (c == '\n') nl_count += 1;
+    for (0..source.len) |i| {
+        if (endsLineAt(source, i)) nl_count += 1;
     }
     var out: std.ArrayListUnmanaged(u32) = .empty;
     errdefer out.deinit(allocator);
     try out.ensureTotalCapacity(allocator, nl_count);
     out.appendAssumeCapacity(0);
-    for (source, 0..) |c, i| {
-        if (c != '\n') continue;
+    for (0..source.len) |i| {
+        if (!endsLineAt(source, i)) continue;
         const next: usize = i + 1;
         if (next > std.math.maxInt(u32)) return error.OutOfMemory;
         out.appendAssumeCapacity(@intCast(next));

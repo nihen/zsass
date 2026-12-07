@@ -189,8 +189,8 @@ pub fn resolveImportedFile(ctx: anytype, url_text: []const u8, span: Span, url_s
     const loader_import_origin_idx = try appendImportOrigin(loader, resolved_path, parent_import_origin, url_span.start);
     var warning_lines: std.ArrayList(u32) = .empty;
     try warning_lines.append(loader.records_alloc, 0);
-    for (child_loaded.source, 0..) |c, i| {
-        if (c == '\n') try warning_lines.append(loader.records_alloc, @intCast(i + 1));
+    for (0..child_loaded.source.len) |i| {
+        if (error_format.endsLineAt(child_loaded.source, i)) try warning_lines.append(loader.records_alloc, @intCast(i + 1));
     }
     loader.import_origins_ptr.items[@backingInt(loader_import_origin_idx)].line_starts = try warning_lines.toOwnedSlice(loader.records_alloc);
     try ctx.origin_stack.append(ctx.a, loader_import_origin_idx);
@@ -295,8 +295,8 @@ pub fn resolveImportedFile(ctx: anytype, url_text: []const u8, span: Span, url_s
 
 fn sourceLineCol(source: []const u8, offset: u32) struct { line: u32, col: u32 } {
     const end = @min(@as(usize, offset), source.len);
-    const line_start = if (std.mem.lastIndexOfScalar(u8, source[0..end], '\n')) |nl| nl + 1 else 0;
-    return .{ .line = @intCast(std.mem.count(u8, source[0..line_start], "\n") + 1), .col = @intCast(end - line_start + 1) };
+    const line_start = error_format.lineStartBefore(source, end);
+    return .{ .line = @intCast(error_format.lineNumberAt(source, line_start)), .col = @intCast(end - line_start + 1) };
 }
 
 /// A path as traces show it: relative to the working directory without a

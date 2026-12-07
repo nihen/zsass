@@ -640,13 +640,19 @@ fn buildVmErrorSnapshotV3(
 
 const InlineLineCol = struct { line: u32, col: u32 };
 
+/// Whether a line ends at `i`: a line feed, or a carriage return not
+/// before one, as Sass counts lines.
+fn endsLineAt(source: []const u8, i: usize) bool {
+    return source[i] == '\n' or (source[i] == '\r' and (i + 1 >= source.len or source[i + 1] != '\n'));
+}
+
 fn computeLineColInline(source: []const u8, offset: u32) InlineLineCol {
     var line: u32 = 0;
     var col_base: u32 = 0;
     var i: u32 = 0;
     const limit = if (offset > source.len) @as(u32, @intCast(source.len)) else offset;
     while (i < limit) : (i += 1) {
-        if (source[i] == '\n') {
+        if (endsLineAt(source, i)) {
             line += 1;
             col_base = i + 1;
         }
@@ -659,13 +665,15 @@ fn extractLineInline(source: []const u8, line: u32) []const u8 {
     var line_start: usize = 0;
     var i: usize = 0;
     while (i < source.len and current_line < line) : (i += 1) {
-        if (source[i] == '\n') {
+        if (endsLineAt(source, i)) {
             current_line += 1;
             line_start = i + 1;
         }
     }
+    // A line is shown with the carriage return that ends it.
     var line_end: usize = line_start;
-    while (line_end < source.len and source[line_end] != '\n') : (line_end += 1) {}
+    while (line_end < source.len and !endsLineAt(source, line_end)) : (line_end += 1) {}
+    if (line_end < source.len and source[line_end] == '\r') line_end += 1;
     return source[line_start..line_end];
 }
 

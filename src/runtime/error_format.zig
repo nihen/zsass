@@ -621,20 +621,56 @@ fn snapshotErrorStack() void {
 }
 
 /// Helper to extract the corresponding line (excluding newline) from source bytes using line index (0-base).
+/// Where the line holding `offset` starts, a carriage return not before a
+/// line feed ending a line as Sass counts them.
+pub fn lineStartBefore(source: []const u8, offset: usize) usize {
+    var i = @min(offset, source.len);
+    while (i > 0) : (i -= 1) {
+        if (endsLineAt(source, i - 1)) return i;
+    }
+    return 0;
+}
+
+/// The number, from 1, of the line that starts at `line_start`.
+pub fn lineNumberAt(source: []const u8, line_start: usize) u32 {
+    var n: u32 = 1;
+    for (0..@min(line_start, source.len)) |i| {
+        if (endsLineAt(source, i)) n += 1;
+    }
+    return n;
+}
+
+/// Where the text Sass shows of the line holding `offset` ends: with the
+/// carriage return that ends it, before a line feed.
+pub fn lineTextEnd(source: []const u8, offset: usize) usize {
+    var i = @min(offset, source.len);
+    while (i < source.len and !endsLineAt(source, i)) i += 1;
+    if (i < source.len and source[i] == '\r') i += 1;
+    return i;
+}
+
+/// Whether a line ends at `i`: a line feed, or a carriage return not
+/// before one, as Sass counts lines.
+pub fn endsLineAt(source: []const u8, i: usize) bool {
+    return source[i] == '\n' or (source[i] == '\r' and (i + 1 >= source.len or source[i + 1] != '\n'));
+}
+
 fn extractLineFromSource(source: []const u8, line: u32) []const u8 {
     var current_line: u32 = 0;
     var line_start: usize = 0;
     var i: usize = 0;
     while (i < source.len) : (i += 1) {
         if (current_line == line) break;
-        if (source[i] == '\n') {
+        if (endsLineAt(source, i)) {
             current_line += 1;
             line_start = i + 1;
         }
     }
     if (current_line < line) return "";
+    // A line is shown with the carriage return that ends it.
     var line_end: usize = line_start;
-    while (line_end < source.len and source[line_end] != '\n') : (line_end += 1) {}
+    while (line_end < source.len and !endsLineAt(source, line_end)) : (line_end += 1) {}
+    if (line_end < source.len and source[line_end] == '\r') line_end += 1;
     return source[line_start..line_end];
 }
 
@@ -872,22 +908,55 @@ fn writeFrameSnippet(w: *std.Io.Writer, style: SnippetStyle, frame: *const Error
             break :blk owned;
         };
         if (source) |src| {
+            // Lines are counted at a carriage return too, but shown up to
+            // a line feed: a span over lines a carriage return parts is
+            // drawn over the lines a line feed does.
+            var start: usize = 0;
+            var end: usize = src.len;
+            var current: u32 = 1;
+            for (0..src.len) |i| {
+                if (!endsLineAt(src, i)) continue;
+                current += 1;
+                if (current == frame.line_no) start = i + 1;
+                if (current == frame.end_line_no + 1) {
+                    end = i;
+                    break;
+                }
+            }
+            if (std.mem.lastIndexOfScalar(u8, src[0..start], '\n')) |nl| start = nl + 1 else start = 0;
+            if (std.mem.indexOfScalarPos(u8, src, end, '\n')) |nl| end = nl else end = src.len;
             var lines: [max_snippet_lines][]const u8 = undefined;
             var count: usize = 0;
-            var it = std.mem.splitScalar(u8, src, '\n');
-            var current: u32 = 1;
-            while (it.next()) |text| : (current += 1) {
-                if (current < frame.line_no) continue;
-                if (current > frame.end_line_no) break;
+            var it = std.mem.splitScalar(u8, src[start..end], '\n');
+            while (it.next()) |text| {
+                if (count == lines.len) break;
                 lines[count] = text;
                 count += 1;
             }
             if (count == frame.end_line_no - frame.line_no + 1) {
                 return writeSnippet(w, style, frame.line_no, start_col, frame.end_line_no, end_col, lines[0..count]);
             }
+            if (count < frame.end_line_no - frame.line_no + 1 and std.mem.trim(u8, lines[0][0..@min(start_col, lines[0].len)], " \t").len == 0) {
+                return writeSpanLinesOnly(w, style, frame.line_no, frame.end_line_no, lines[0..count]);
+            }
         }
     }
     try writeSnippet(w, style, frame.line_no, start_col, frame.end_line_no, end_col, &.{first_line});
+}
+
+/// A span from the start of its line over lines a carriage return parts,
+/// as Sass draws it: the lines a line feed parts, marked, with no end.
+fn writeSpanLinesOnly(w: *std.Io.Writer, style: SnippetStyle, line_no: u32, end_line_no: u32, lines: []const []const u8) !void {
+    const width = decimalWidth(end_line_no);
+    try writeSnippetBar(w, style, width, if (style.unicode) "\u{2577}" else ",");
+    for (lines, 0..) |text, k| {
+        try writeSnippetGutter(w, style, width, line_no + @as(u32, @intCast(k)));
+        try writeColored(w, style.ansi, ansi_red, if (k == 0) (if (style.unicode) "\u{250C}" else ",") else (if (style.unicode) "\u{2502}" else "|"));
+        try w.writeByte(' ');
+        try writeColored(w, style.ansi, ansi_red, text);
+        try w.writeByte('\n');
+    }
+    try writeSnippetBar(w, style, width, if (style.unicode) "\u{2575}" else "'");
 }
 
 /// Draw a multi-level stack trace from error_stack_snapshot. If snapshot is empty, do nothing,
@@ -1185,7 +1254,7 @@ fn offsetToLineColFromSource(source: []const u8, offset: u32) LineCol {
     var i: u32 = 0;
     const limit = if (offset > source.len) @as(u32, @intCast(source.len)) else offset;
     while (i < limit) : (i += 1) {
-        if (source[i] == '\n') {
+        if (endsLineAt(source, i)) {
             line += 1;
             col_base = i + 1;
         }
@@ -1218,12 +1287,10 @@ fn extractLine(source: []const u8, line_starts: []const u32, line: u32) []const 
     const idx: usize = @intCast(line);
     if (idx >= line_starts.len) return "";
     const start: usize = line_starts[idx];
-    const end: usize = if (idx + 1 < line_starts.len) line_starts[idx + 1] else source.len;
-    var line_end = end;
-    if (line_end > 0 and line_end <= source.len and line_end > start) {
-        if (source[line_end - 1] == '\n') line_end -= 1;
-    }
     if (start > source.len) return "";
+    // Shown with the carriage return that ends it.
+    var line_end: usize = if (idx + 1 < line_starts.len) line_starts[idx + 1] else source.len;
+    if (line_end > start and line_end <= source.len and source[line_end - 1] == '\n') line_end -= 1;
     if (line_end > source.len) line_end = source.len;
     if (line_end < start) line_end = start;
     return source[start..line_end];
@@ -1391,15 +1458,15 @@ fn writeErrorCssFromDiagnostic(writer: *std.Io.Writer, diagnostic: []const u8) !
 
 pub fn computeLineStarts(allocator: std.mem.Allocator, source: []const u8) ![]u32 {
     var nl_count: usize = 1;
-    for (source) |c| {
-        if (c == '\n') nl_count += 1;
+    for (0..source.len) |i| {
+        if (endsLineAt(source, i)) nl_count += 1;
     }
     var list: std.ArrayListUnmanaged(u32) = .empty;
     defer list.deinit(allocator);
     try list.ensureTotalCapacity(allocator, nl_count);
     list.appendAssumeCapacity(0);
-    for (source, 0..) |c, i| {
-        if (c == '\n') {
+    for (0..source.len) |i| {
+        if (endsLineAt(source, i)) {
             list.appendAssumeCapacity(@intCast(i + 1));
         }
     }
@@ -1474,4 +1541,14 @@ test "snippet: the gutter is as wide as the line number, and color marks the spa
             "\x1b[34m   \u{2575}\x1b[0m\n",
         aw.written(),
     );
+}
+
+test "a carriage return not before a line feed ends a line" {
+    // Verified with the official CLI.
+    const src = "a {\rb: $u}\r\nc\n";
+    try std.testing.expectEqual(@as(usize, 4), lineStartBefore(src, 7));
+    try std.testing.expectEqual(@as(u32, 2), lineNumberAt(src, 4));
+    try std.testing.expectEqualStrings("b: $u}\r", src[4..lineTextEnd(src, 4)]);
+    try std.testing.expectEqualStrings("a {\r", src[0..lineTextEnd(src, 0)]);
+    try std.testing.expectEqual(@as(u32, 3), lineNumberAt(src, 12));
 }

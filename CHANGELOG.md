@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- A carriage return not followed by a line feed ends a line in the
+  positions and excerpts of errors, warnings and `@debug`, as in Sass.
 - A span over several lines that starts or ends its lines' text is drawn
   with its corner on those lines, as in Sass, and an excerpt of a file with
   CRLF line endings keeps the carriage return Sass shows.

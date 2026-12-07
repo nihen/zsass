@@ -10242,9 +10242,9 @@ pub const VM = struct {
             diagnosticCallLabel(inner_ref, self.innerMostChunkName(), &label_buf);
         if (self.evaluated_text_diag) |diag| {
             const at = @min(diag.offset, diag.text.len);
-            const line_start = if (std.mem.lastIndexOfScalar(u8, diag.text[0..at], '\n')) |nl| nl + 1 else 0;
-            const line_end = std.mem.indexOfScalarPos(u8, diag.text, at, '\n') orelse diag.text.len;
-            const line_no: u32 = @intCast(std.mem.count(u8, diag.text[0..line_start], "\n") + 1);
+            const line_start = error_format.lineStartBefore(diag.text, at);
+            const line_end = error_format.lineTextEnd(diag.text, at);
+            const line_no: u32 = @intCast(error_format.lineNumberAt(diag.text, line_start));
             const col_no: u32 = @intCast(at - line_start + 1);
             error_format.fillTraceFrame(&out[n], "-", inner_label, line_no, col_no, line_no, col_no + 1, diag.text[line_start..line_end]);
             return n + 1;
@@ -10260,9 +10260,9 @@ pub const VM = struct {
         };
         const span_start: usize = @min(@as(usize, self.current_source_span.start), source.len);
         const span_end: usize = @min(@max(@as(usize, self.current_source_span.end), span_start), source.len);
-        const line_start = if (std.mem.lastIndexOfScalar(u8, source[0..span_start], '\n')) |nl| nl + 1 else 0;
-        const line_end = std.mem.indexOfScalarPos(u8, source, span_start, '\n') orelse source.len;
-        const line_no: u32 = @intCast(std.mem.count(u8, source[0..line_start], "\n") + 1);
+        const line_start = error_format.lineStartBefore(source, span_start);
+        const line_end = error_format.lineTextEnd(source, span_start);
+        const line_no: u32 = @intCast(error_format.lineNumberAt(source, line_start));
         const col_no: u32 = @intCast(span_start - line_start + 1);
         const end_pos = sourceLineCol(source, @intCast(span_end));
         const line_text = source[line_start..line_end];
@@ -10390,8 +10390,8 @@ pub const VM = struct {
 
     fn sourceLineCol(source: []const u8, offset: u32) struct { line: u32, col: u32 } {
         const end = @min(@as(usize, offset), source.len);
-        const line_start = if (std.mem.lastIndexOfScalar(u8, source[0..end], '\n')) |nl| nl + 1 else 0;
-        return .{ .line = @intCast(std.mem.count(u8, source[0..line_start], "\n") + 1), .col = @intCast(end - line_start + 1) };
+        const line_start = error_format.lineStartBefore(source, end);
+        return .{ .line = @intCast(error_format.lineNumberAt(source, line_start)), .col = @intCast(end - line_start + 1) };
     }
 
     /// The frames of the @import rules that brought in the code of
@@ -10419,8 +10419,8 @@ pub const VM = struct {
             const file_source = (if (is_outermost) self.diagnosticSource(module_id, file_path) else self.diagnosticSource(null, file_path)) orelse return start;
             if (origin.import_offset == std.math.maxInt(u32)) return start;
             const end = @min(@as(usize, origin.import_offset), file_source.len);
-            const line_start = if (std.mem.lastIndexOfScalar(u8, file_source[0..end], '\n')) |nl| nl + 1 else 0;
-            const line_no: u32 = @intCast(std.mem.count(u8, file_source[0..line_start], "\n") + 1);
+            const line_start = error_format.lineStartBefore(file_source, end);
+            const line_no: u32 = @intCast(error_format.lineNumberAt(file_source, line_start));
             const col_no: u32 = @intCast(end - line_start + 1);
             const label = if (is_outermost) module_label else "@import";
             error_format.fillTraceFrame(&out[n], file_path, label, line_no, col_no, line_no, col_no, "");
@@ -10442,8 +10442,8 @@ pub const VM = struct {
         }
         const source = self.diagnosticSource(module_id, m.module_path) orelse return null;
         const end = @min(@as(usize, offset), source.len);
-        const line_start = if (std.mem.lastIndexOfScalar(u8, source[0..end], '\n')) |nl| nl + 1 else 0;
-        return .{ .line = @intCast(std.mem.count(u8, source[0..line_start], "\n") + 1), .col = @intCast(end - line_start + 1) };
+        const line_start = error_format.lineStartBefore(source, end);
+        return .{ .line = @intCast(error_format.lineNumberAt(source, line_start)), .col = @intCast(end - line_start + 1) };
     }
 
     fn diagnosticCallLabel(ref: ChunkRef, name: []const u8, buf: []u8) []const u8 {

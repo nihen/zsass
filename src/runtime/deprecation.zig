@@ -624,14 +624,16 @@ fn writeWarningLocation(path: []const u8, line: u32, col: u32, end_line_in: u32,
     const source: ?[]const u8 = entry_source orelse owned_source;
     var line_text: []const u8 = "";
     if (source) |src| {
-        var it = std.mem.splitScalar(u8, src, '\n');
         var current: u32 = 1;
-        while (it.next()) |text| : (current += 1) {
-            if (current == line) {
-                line_text = text;
-                break;
+        var start: usize = 0;
+        var i: usize = 0;
+        while (current < line and i < src.len) : (i += 1) {
+            if (error_format.endsLineAt(src, i)) {
+                current += 1;
+                start = i + 1;
             }
         }
+        if (current == line) line_text = src[start..error_format.lineTextEnd(src, start)];
     }
     const end_line = if (end_line_in > line) end_line_in else line;
     const end = if (end_line > line) end_col else if (end_col > col) end_col else col + 1;
@@ -667,8 +669,16 @@ fn writeWarningLocation(path: []const u8, line: u32, col: u32, end_line_in: u32,
 
 fn offsetLineCol(source: []const u8, offset: u32) struct { line: u32, col: u32 } {
     const end = @min(@as(usize, offset), source.len);
-    const line_start = if (std.mem.lastIndexOfScalar(u8, source[0..end], '\n')) |nl| nl + 1 else 0;
-    return .{ .line = @intCast(std.mem.count(u8, source[0..line_start], "\n") + 1), .col = @intCast(end - line_start + 1) };
+    // A carriage return not before a line feed ends a line too.
+    var line: u32 = 1;
+    var line_start: usize = 0;
+    for (0..end) |i| {
+        if (source[i] == '\n' or (source[i] == '\r' and (i + 1 >= source.len or source[i + 1] != '\n'))) {
+            line += 1;
+            line_start = i + 1;
+        }
+    }
+    return .{ .line = line, .col = @intCast(end - line_start + 1) };
 }
 
 fn emitDeprecationAt(

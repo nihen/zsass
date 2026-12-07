@@ -5464,7 +5464,7 @@ fn calculationIssue(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) ?CalcI
                         const close = std.mem.indexOfPos(u8, source, pos + 2, "*/") orelse break;
                         pos = close + 2;
                     } else if (std.mem.startsWith(u8, source[pos..], "//")) {
-                        pos = std.mem.indexOfScalarPos(u8, source, pos, '\n') orelse source.len;
+                        pos = error_format.lineTextEnd(source, pos);
                     } else break;
                 }
                 if (pos + 1 < source.len and source[pos] == op_char) {
@@ -9757,7 +9757,7 @@ fn warnOnParse(ctx: *Ctx) ResolveError!void {
             const rest_pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, w.rest[0]);
             const rest_end = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, w.rest[1]);
             const line_start = ctx.warning_line_starts[rest_pos.line - 1];
-            const line_end = std.mem.indexOfScalarPos(u8, file_source, line_start, '\n') orelse file_source.len;
+            const line_end = error_format.lineTextEnd(file_source, line_start);
             error_format.fillTraceFrame(&error_format.error_state.secondary, ctx.module_path, "", rest_pos.line, rest_pos.col, rest_end.line, rest_end.col, file_source[line_start..line_end]);
             error_format.error_state.has_secondary = true;
             error_format.setSpanLabelsSharedBox("named argument", "rest argument");
@@ -11082,7 +11082,7 @@ fn resolveCommentStmt(ctx: *Ctx, span: Span) ResolveError!StmtIndex {
 
 fn sourceColumn(source: []const u8, offset_u32: u32) u32 {
     const offset: usize = @min(source.len, @as(usize, offset_u32));
-    const line_start: usize = if (std.mem.lastIndexOfScalar(u8, source[0..offset], '\n')) |nl| nl + 1 else 0;
+    const line_start: usize = error_format.lineStartBefore(source, offset);
     return @intCast(offset - line_start);
 }
 
@@ -16141,8 +16141,8 @@ test "resolver: nested !global member stays exported" {
 
 fn sourceLineCol(source: []const u8, offset: u32) struct { line: u32, col: u32 } {
     const end = @min(@as(usize, offset), source.len);
-    const line_start = if (std.mem.lastIndexOfScalar(u8, source[0..end], '\n')) |nl| nl + 1 else 0;
-    return .{ .line = @intCast(std.mem.count(u8, source[0..line_start], "\n") + 1), .col = @intCast(end - line_start + 1) };
+    const line_start = error_format.lineStartBefore(source, end);
+    return .{ .line = @intCast(error_format.lineNumberAt(source, line_start)), .col = @intCast(end - line_start + 1) };
 }
 
 test "if warning source positions use the module line index" {
