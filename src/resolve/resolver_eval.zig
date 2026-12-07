@@ -261,7 +261,7 @@ fn evalBinary(env: anytype, prog: anytype, payload: u32, expr_idx: anytype) Erro
         }
     }
     return switch (b.op) {
-        .add => try addValues(env, lhs, rhs),
+        .add => try addValues(env, lhs, rhs, b.in_calculation),
         .sub => try subValues(env, lhs, rhs),
         .mul => try mulValues(env, lhs, rhs),
         .div => blk: {
@@ -671,7 +671,7 @@ fn calcBinaryText(env: anytype, lhs: Value, rhs: Value, op: []const u8) Error!Va
     return Value.string(id, false);
 }
 
-fn addValues(env: anytype, a: Value, b: Value) Error!Value {
+fn addValues(env: anytype, a: Value, b: Value, in_calculation: bool) Error!Value {
     const lhs = try coerceCalcStringToNumberish(env, a);
     const rhs = try coerceCalcStringToNumberish(env, b);
     if (colorArithmeticShouldError(env.pool(), lhs, rhs)) {
@@ -685,7 +685,8 @@ fn addValues(env: anytype, a: Value, b: Value) Error!Value {
             error.NonStaticExpr => {
                 const ua = lhs.unitId(env.numberPool());
                 const ub = rhs.unitId(env.numberPool());
-                if (shouldPreserveCssMathAdd(env.pool(), ua, ub)) {
+                // Only a calculation keeps a sum it cannot add up.
+                if (in_calculation and shouldPreserveCssMathAdd(env.pool(), ua, ub)) {
                     const sa = try formatNumberValue(env.pool(), env.numberPool(), env.allocator(), lhs);
                     defer env.allocator().free(sa);
                     const sb = try formatNumberValue(env.pool(), env.numberPool(), env.allocator(), rhs);

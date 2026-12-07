@@ -147,6 +147,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   global ones whose arguments are no calculation) refuse text that
   reads as a number: `math.min(1, string.unquote("2"))` is
   `2 is not a number.`
+- A dot right after a name starts the name of a module's member:
+  `spacing.4` and `theme(spacing.4)` are `Expected identifier.`, and a
+  name with an interpolation in it before a dot (`#{$a}.5`,
+  `a#{$b}.c()`) is `Interpolation isn't allowed in namespaces.` Both
+  were written out as text.
+- An identifier with a hyphen before a digit is one text in a
+  calculation: `calc(pi-1)`, `calc(x-1 + 2px)` and `calc(1 - x-1)` were
+  errors.
+- A `calc()` of one text is written in another calculation without
+  parentheses unless the text has whitespace, `/` or `*` in it or
+  starts with `var(`: `calc(calc(x) * 2)` is `calc(x * 2)` and
+  `calc(calc(env(x)) * 2)` is `calc(env(x) * 2)`.
+- The arguments of a function a calculation does not know are that
+  function's own: `calc(foo(4/2))` keeps `foo(4/2)` (it was `foo(2)`),
+  and `calc(1 + foo(4/2))` gets no spaces around the slash.
+- A sum that cannot be added up is kept only in a calculation:
+  `@include m(1px + 1%)` and `@include m(foo(1px + 1%))` are the
+  incompatible-units error, where the sum was passed on as text.
 - A sum in parentheses that a calculation keeps is not added up again
   with what is beside it: `calc(1px + (2px + 1%))` is
   `calc(1px + 2px + 1%)`.

@@ -4750,6 +4750,149 @@ test "api: min(), max(), round() and abs() not in lower case are plain CSS funct
     try expectCompileErrorMessage("@use \"sass:string\"; a {b: min(5 % 2, string.unquote(\"2x\"))}\n", "/tmp/in.scss", "2x is not a number.");
 }
 
+test "api: a dot right after a name starts a member, which a digit or an interpolated name cannot have" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("a {b: a#{b}.4}\n", "/tmp/in.scss", "Interpolation isn't allowed in namespaces.");
+    try expectCompileErrorMessage("a {b: #{a}.4}\n", "/tmp/in.scss", "Interpolation isn't allowed in namespaces.");
+    try expectCompileErrorMessage("a {b: a-.4}\n", "/tmp/in.scss", "Expected identifier.");
+    try expectCompilesTo("a {b: a\\.4}\n", "a {\n  b: a\\.4;\n}\n");
+    try expectCompilesTo("a {b: \"a\".4}\n", "a {\n  b: \"a\" 0.4;\n}\n");
+    try expectCompilesTo("a {b: 1.4}\n", "a {\n  b: 1.4;\n}\n");
+    try expectCompilesTo("a {b: a(.4)}\n", "a {\n  b: a(0.4);\n}\n");
+    try expectCompileErrorMessage("a {b: -a.4}\n", "/tmp/in.scss", "Expected identifier.");
+    try expectCompileErrorMessage("a {b: progid.4}\n", "/tmp/in.scss", "Expected identifier.");
+    try expectCompileErrorMessage("@media (a.4) {a {b: c}}\n", "/tmp/in.scss", "Expected identifier.");
+    try expectCompilesTo("a {filter: progid:DXImageTransform.Microsoft.gradient(a.4)}\n", "a {\n  filter: progid:DXImageTransform.Microsoft.gradient(a.4);\n}\n");
+    try expectCompilesTo("a {--x: a.4}\n", "a {\n  --x: a.4;\n}\n");
+    try expectCompileErrorMessage("a {b: #{a.4}}\n", "/tmp/in.scss", "Expected identifier.");
+    try expectCompileErrorMessage("a {b: #{a}.b}\n", "/tmp/in.scss", "Interpolation isn't allowed in namespaces.");
+    try expectCompileErrorMessage("a {b: a#{b}.c()}\n", "/tmp/in.scss", "Interpolation isn't allowed in namespaces.");
+    try expectCompileErrorMessage("a {b: #{a}.$b}\n", "/tmp/in.scss", "Interpolation isn't allowed in namespaces.");
+    try expectCompileErrorMessage("a {b: #{a}.5}\n", "/tmp/in.scss", "Interpolation isn't allowed in namespaces.");
+    try expectCompilesTo("a {b: #{a} .5}\n", "a {\n  b: a 0.5;\n}\n");
+    try expectCompileErrorMessage("a {b: calc(#{a}.5)}\n", "/tmp/in.scss", "Interpolation isn't allowed in namespaces.");
+    try expectCompileErrorMessage("a {b: #{a}...}\n", "/tmp/in.scss", "expected \";\".");
+    try expectCompileErrorMessage("a {b: foo(#{a}.5)}\n", "/tmp/in.scss", "Interpolation isn't allowed in namespaces.");
+    try expectCompileErrorMessage("a {b: #{1}.5px}\n", "/tmp/in.scss", "Interpolation isn't allowed in namespaces.");
+    try expectCompileErrorMessage("a {b: #{a}1.5}\n", "/tmp/in.scss", "Interpolation isn't allowed in namespaces.");
+    try expectCompileErrorMessage("a {b: a#{b}c.4}\n", "/tmp/in.scss", "Interpolation isn't allowed in namespaces.");
+    try expectCompileErrorMessage("a {b: #{a}b.c}\n", "/tmp/in.scss", "Interpolation isn't allowed in namespaces.");
+    try expectCompileErrorMessage("a {width: #{1}.5em}\n", "/tmp/in.scss", "Interpolation isn't allowed in namespaces.");
+    try expectCompilesTo(".a#{b}.c {d: e}\n", ".ab.c {\n  d: e;\n}\n");
+    try expectCompilesTo("a {b: url(#{a}.png)}\n", "a {\n  b: url(a.png);\n}\n");
+    try expectCompilesTo("a {b: \"#{a}.5\"}\n", "a {\n  b: \"a.5\";\n}\n");
+    try expectCompileErrorMessage("a {b: #{a}-.5}\n", "/tmp/in.scss", "Interpolation isn't allowed in namespaces.");
+    try expectCompileErrorMessage("@media (min-width: #{1}.5px) {a {b: c}}\n", "/tmp/in.scss", "Interpolation isn't allowed in namespaces.");
+    try expectCompileErrorMessage("a {b: #{a}b.5}\n", "/tmp/in.scss", "Interpolation isn't allowed in namespaces.");
+    try expectCompilesTo("a {b: #{a}-1}\n", "a {\n  b: a-1;\n}\n");
+    try expectCompilesTo("a {b: #{a}+.5}\n", "a {\n  b: a0.5;\n}\n");
+    try expectCompilesTo("a {b: #{a}1}\n", "a {\n  b: a1;\n}\n");
+    try expectCompileErrorMessage("a {b: a#{b}-1.5}\n", "/tmp/in.scss", "Interpolation isn't allowed in namespaces.");
+    try expectCompileErrorMessage("a {b: #{a}e.5}\n", "/tmp/in.scss", "Interpolation isn't allowed in namespaces.");
+    try expectCompileErrorMessage("a {b: spacing.4}\n", "/tmp/in.scss", "Expected identifier.");
+    try expectCompileErrorMessage("a {b: theme(a.4)}\n", "/tmp/in.scss", "Expected identifier.");
+    try expectCompileErrorMessage("a {b: calc(1px + theme(spacing.4))}\n", "/tmp/in.scss", "Expected identifier.");
+    try expectCompilesTo("a {b: url(a.4)}\n", "a {\n  b: url(a.4);\n}\n");
+}
+
+test "api: an identifier with a hyphen before a digit is one text in a calculation" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {d: calc(x-1)}\n", "a {\n  d: calc(x-1);\n}\n");
+    try expectCompilesTo("a {d: calc(pi-1)}\n", "a {\n  d: calc(pi-1);\n}\n");
+    try expectCompilesTo("a {d: calc(pix-1)}\n", "a {\n  d: calc(pix-1);\n}\n");
+    try expectCompilesTo("a {d: calc(e-1x)}\n", "a {\n  d: calc(e-1x);\n}\n");
+    try expectCompilesTo("a {d: min(e-1, 1)}\n", "a {\n  d: min(e-1, 1);\n}\n");
+    try expectCompilesTo("a {d: calc(1 + e-1)}\n", "a {\n  d: calc(1 + e-1);\n}\n");
+    try expectCompilesTo("a {d: calc(x-1 + 2px)}\n", "a {\n  d: calc(x-1 + 2px);\n}\n");
+    try expectCompilesTo("a {d: calc(2 * x-1)}\n", "a {\n  d: calc(2 * x-1);\n}\n");
+    try expectCompilesTo("a {d: calc((x-1))}\n", "a {\n  d: calc((x-1));\n}\n");
+    try expectCompilesTo("@use \"sass:meta\"; a {d: meta.type-of(calc(x-1))}\n", "a {\n  d: calculation;\n}\n");
+    try expectCompilesTo("$a: calc(x-1); a {d: calc($a + 1)}\n", "a {\n  d: calc(x-1 + 1);\n}\n");
+    try expectCompilesTo("a {d: calc(1px + x-1 + 2px)}\n", "a {\n  d: calc(1px + x-1 + 2px);\n}\n");
+    try expectCompilesTo("a {d: calc(-x-1)}\n", "a {\n  d: calc(-x-1);\n}\n");
+    try expectCompilesTo("a {d: calc(--x-1)}\n", "a {\n  d: calc(--x-1);\n}\n");
+    try expectCompilesTo("a {d: calc(x-1-2)}\n", "a {\n  d: calc(x-1-2);\n}\n");
+    try expectCompilesTo("a {d: calc(1 - x-1)}\n", "a {\n  d: calc(1 - x-1);\n}\n");
+    try expectCompilesTo("a {b: calc(pi-1); c: calc(e-1)}\n", "a {\n  b: calc(pi-1);\n  c: calc(e-1);\n}\n");
+    try expectCompilesTo("a {d: calc(NaN-1)}\n", "a {\n  d: calc(NaN-1);\n}\n");
+    try expectCompilesTo("a {d: calc(infinity-1)}\n", "a {\n  d: calc(infinity-1);\n}\n");
+    try expectCompilesTo("a {d: calc(pi - 1)}\n", "a {\n  d: 2.1415926536;\n}\n");
+    try expectCompilesTo("a {d: calc(-infinity-1)}\n", "a {\n  d: calc(-infinity-1);\n}\n");
+}
+
+test "api: a calculation of one text is written in another by what the text holds" {
+    // Verified with the official CLI.
+    try expectCompilesTo("$a: calc(x); a {d: calc($a + 1); e: calc($a * 2)}\n", "a {\n  d: calc(x + 1);\n  e: calc(x * 2);\n}\n");
+    try expectCompilesTo("$a: calc(var(--x)); a {d: calc($a + 1); e: calc($a * 2)}\n", "a {\n  d: calc((var(--x)) + 1);\n  e: calc((var(--x)) * 2);\n}\n");
+    try expectCompilesTo("$a: calc(x_1); a {d: calc($a * 2)}\n", "a {\n  d: calc(x_1 * 2);\n}\n");
+    try expectCompilesTo("$a: calc(foo(1)); a {d: calc($a * 2)}\n", "a {\n  d: calc(foo(1) * 2);\n}\n");
+    try expectCompilesTo("$a: calc(env(x)); a {d: calc($a * 2)}\n", "a {\n  d: calc(env(x) * 2);\n}\n");
+    try expectCompilesTo("$a: calc(1px + 1%); a {d: calc($a * 2)}\n", "a {\n  d: calc((1px + 1%) * 2);\n}\n");
+    try expectCompilesTo("$a: calc(x-1); a {d: calc(calc($a) * 2)}\n", "a {\n  d: calc(x-1 * 2);\n}\n");
+    try expectCompilesTo("a {d: calc(calc(x-1) * 2); e: calc(calc(x) * 2); f: calc(calc(var(--x)) * 2)}\n", "a {\n  d: calc(x-1 * 2);\n  e: calc(x * 2);\n  f: calc((var(--x)) * 2);\n}\n");
+    try expectCompilesTo("$a: calc(foo(1, 2)); a {d: calc($a * 2)}\n", "a {\n  d: calc((foo(1, 2)) * 2);\n}\n");
+    try expectCompilesTo("$a: calc(foo(1 2)); a {d: calc($a * 2)}\n", "a {\n  d: calc((foo(1 2)) * 2);\n}\n");
+    try expectCompilesTo("$a: calc(foo(1/2)); a {d: calc($a * 2)}\n", "a {\n  d: calc((foo(1/2)) * 2);\n}\n");
+    try expectCompilesTo("$a: calc(a b); a {d: calc($a * 2)}\n", "a {\n  d: calc((a b) * 2);\n}\n");
+    try expectCompilesTo("$a: calc((x)); a {d: calc($a * 2)}\n", "a {\n  d: calc((x) * 2);\n}\n");
+    try expectCompilesTo("$a: calc(env(x) + 1px); a {d: calc($a * 2); e: calc(1px + $a)}\n", "a {\n  d: calc((env(x) + 1px) * 2);\n  e: calc(1px + env(x) + 1px);\n}\n");
+    try expectCompilesTo("$a: calc(env(x) * 2); a {d: calc($a * 2); e: calc(1px + $a)}\n", "a {\n  d: calc(env(x) * 2 * 2);\n  e: calc(1px + env(x) * 2);\n}\n");
+    try expectCompilesTo("$a: calc(x / 2); a {e: calc(1px + $a); f: calc(1px - $a)}\n", "a {\n  e: calc(1px + x / 2);\n  f: calc(1px - x / 2);\n}\n");
+    try expectCompilesTo("$a: calc(-x); a {e: calc(1px + $a)}\n", "a {\n  e: calc(1px + -x);\n}\n");
+    try expectCompilesTo("$a: calc(var(--x) * 2); a {e: calc(1px + $a)}\n", "a {\n  e: calc(1px + var(--x) * 2);\n}\n");
+    try expectCompilesTo("$a: calc(100%); a {e: calc(1px + $a)}\n", "a {\n  e: calc(1px + 100%);\n}\n");
+    try expectCompilesTo("$a: calc(#{x}); a {e: calc(1px + $a)}\n", "a {\n  e: calc(1px + x);\n}\n");
+}
+
+test "api: the arguments of a function a calculation does not know are its own" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {b: calc(foo(1/2))}\n", "a {\n  b: calc(foo(1/2));\n}\n");
+    try expectCompilesTo("a {b: calc(foo(4/2))}\n", "a {\n  b: calc(foo(4/2));\n}\n");
+    try expectCompilesTo("a {b: calc(1 + foo(4/2))}\n", "a {\n  b: calc(1 + foo(4/2));\n}\n");
+    try expectCompilesTo("a {b: calc(foo(1 2/3))}\n", "a {\n  b: calc(foo(1 2/3));\n}\n");
+    try expectCompilesTo("a {b: calc(foo(4/2) + 1)}\n", "a {\n  b: calc(foo(4/2) + 1);\n}\n");
+    try expectCompilesTo("a {b: foo(4/2)}\n", "a {\n  b: foo(4/2);\n}\n");
+    try expectCompilesTo("a {b: calc(foo(1px/2px))}\n", "a {\n  b: calc(foo(1px/2px));\n}\n");
+    try expectCompilesTo("a {b: calc(foo(1 + 2/3))}\n", "a {\n  b: calc(foo(1.6666666667));\n}\n");
+    try expectCompilesTo("a {b: calc(foo((4/2)))}\n", "a {\n  b: calc(foo(2));\n}\n");
+    try expectCompilesTo("$x: 4; a {b: calc(foo($x/2))}\n", "a {\n  b: calc(foo(2));\n}\n");
+    try expectCompilesTo("a {b: calc(foo(bar(4/2)))}\n", "a {\n  b: calc(foo(bar(4/2)));\n}\n");
+    try expectCompilesTo("a {b: calc(foo(4/2, 6/3))}\n", "a {\n  b: calc(foo(4/2, 6/3));\n}\n");
+    try expectCompilesTo("a {b: calc(foo(4/2/1))}\n", "a {\n  b: calc(foo(4/2/1));\n}\n");
+    try expectCompilesTo("a {b: calc(foo(1, 2/3 4))}\n", "a {\n  b: calc(foo(1, 2/3 4));\n}\n");
+    try expectCompilesTo("@mixin m($v) {a {b: $v}} @include m(calc(foo(1/2)));\n", "a {\n  b: calc(foo(1/2));\n}\n");
+    try expectCompileErrorMessage("@mixin m($v) {a {b: $v}} @include m(calc(foo(1px + 1%)));\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+    try expectCompileErrorMessage("a {b: calc(foo(1px + 1%))}\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+    try expectCompilesTo("a {b: calc(foo(4*2))}\n", "a {\n  b: calc(foo(8));\n}\n");
+    try expectCompilesTo("a {b: calc(1px + foo(4/2 a))}\n", "a {\n  b: calc(1px + foo(4/2 a));\n}\n");
+    try expectCompilesTo("a {b: calc(var(--x, 4/2))}\n", "a {\n  b: calc(var(--x, 4/2));\n}\n");
+    try expectCompilesTo("a {b: min(foo(4/2), 1)}\n", "a {\n  b: min(foo(4/2), 1);\n}\n");
+    try expectCompilesTo("a {b: clamp(1px, foo(4/2), 3px)}\n", "a {\n  b: clamp(1px, foo(4/2), 3px);\n}\n");
+    try expectCompileErrorMessage("$v: calc(foo(1px + 1%)); a {b: $v}\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+    try expectCompileErrorMessage("@function f($v) {@return $v} a {b: f(calc(foo(1px + 1%)))}\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+    try expectCompileErrorMessage("@mixin m($v) {a {b: $v}} @include m(calc(foo(1px + 1%)));\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+    try expectCompileErrorMessage("@mixin m($v) {a {b: $v}} @include m(foo(1px + 1%));\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+    try expectCompileErrorMessage("@mixin m($v) {a {b: $v}} @include m(calc(1px + foo(1px + 1%)));\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+    try expectCompileErrorMessage("@mixin m($v) {a {b: $v}} @include m(min(foo(1px + 1%), 1px));\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+    try expectCompileErrorMessage("@mixin m($v) {a {b: $v}} @include m((calc(foo(1px + 1%)), 1));\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+}
+
+test "api: a sum that cannot be added up is kept only in a calculation" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@mixin m($v) {a {b: $v}} @include m(foo(1px + 2px));\n", "a {\n  b: foo(3px);\n}\n");
+    try expectCompileErrorMessage("@mixin m($v) {a {b: $v}} @include m(foo(1px + 1%));\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+    try expectCompileErrorMessage("@mixin m($v) {a {b: $v}} @include m(1px + 1%);\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+    try expectCompileErrorMessage("@mixin m($v) {a {b: $v}} @include m(foo(1px + red));\n", "/tmp/in.scss", "Undefined operation \"1px + red\".");
+    try expectCompileErrorMessage("@mixin m($v) {a {b: $v}} @include m(foo(1 % 0px + 1s));\n", "/tmp/in.scss", "calc(NaN * 1px) and 1s have incompatible units.");
+    try expectCompileErrorMessage("@mixin m($v) {a {b: $v}} @include m(foo(1px + 1%), 1);\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+    try expectCompileErrorMessage("@mixin m($v) {a {b: $v}} $x: 1%; @include m(foo(1px + $x));\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+    try expectCompileErrorMessage("@mixin m($v) {a {b: $v}} @include m(1px - 1%);\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+    try expectCompilesTo("@mixin m($v) {a {b: $v}} @include m(calc(1px + 1%));\n", "a {\n  b: calc(1px + 1%);\n}\n");
+    try expectCompilesTo("@mixin m($v) {a {b: $v}} @include m(calc(1px - 1%) );\n", "a {\n  b: calc(1px - 1%);\n}\n");
+    try expectCompileErrorMessage("@mixin m($v: 1px + 1%) {a {b: $v}} @include m;\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+    try expectCompileErrorMessage("@function f($v: 1px - 1%) {@return $v} a {b: f()}\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

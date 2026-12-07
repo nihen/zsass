@@ -942,6 +942,26 @@ fn cssVarOrEnvCallEnd(expr: []const u8, i: usize) ?usize {
     return null;
 }
 
+/// Where the call of a function no calculation knows ends, when one
+/// starts at `i`: its arguments are its own, written as they are.
+fn unknownFunctionCallEnd(expr: []const u8, i: usize) ?usize {
+    if (i >= expr.len or !isCssIdentStartByte(expr[i])) return null;
+    if (i > 0 and (isCssIdentCharByte(expr[i - 1]) or expr[i - 1] == '.')) return null;
+    var j = i;
+    while (j < expr.len and isCssIdentCharByte(expr[j])) : (j += 1) {}
+    if (j >= expr.len or expr[j] != '(') return null;
+    const name = expr[i..j];
+    const known = [_][]const u8{
+        "calc", "min",  "max",   "clamp", "round", "mod",   "rem", "sin", "cos", "tan",  "asin",
+        "acos", "atan", "atan2", "pow",   "sqrt",  "hypot", "log", "exp", "abs", "sign", "calc-size",
+    };
+    for (known) |k| {
+        if (std.ascii.eqlIgnoreCase(name, k)) return null;
+    }
+    if (name[0] == '-' and std.ascii.endsWithIgnoreCase(name, "calc")) return null;
+    return findFunctionClose(expr, j);
+}
+
 fn normalizeCssSpecialFunctionWhitespace(allocator: std.mem.Allocator, call: []const u8) ![]const u8 {
     if (std.mem.indexOf(u8, call, "/*") != null or std.mem.indexOf(u8, call, "//") != null) return call;
 
@@ -1127,6 +1147,11 @@ fn normalizeCalcOperatorSpacing(allocator: std.mem.Allocator, expr: []const u8) 
             const normalized_call = try normalizeCssSpecialFunctionWhitespace(allocator, raw_call);
             defer if (!sameSliceStorage(normalized_call, raw_call)) allocator.free(normalized_call);
             try out.appendSlice(allocator, normalized_call);
+            i = end_i + 1;
+            continue;
+        }
+        if (unknownFunctionCallEnd(expr, i)) |end_i| {
+            try out.appendSlice(allocator, expr[i .. end_i + 1]);
             i = end_i + 1;
             continue;
         }
@@ -1672,6 +1697,23 @@ pub fn interpolationTextEnd(text: []const u8, start: usize) ?usize {
 /// A `calc()` that holds one interpolation and nothing else, as it is
 /// written in a calculation around it: the text alone when it is one
 /// word, and in parentheses otherwise. Null for any other text.
+/// `calc(T)` whose T is one text and no operation, as another calculation
+/// takes it: T, in parentheses when it has whitespace, `/` or `*` in it
+/// or starts with `var(`. Null for anything else.
+pub fn textCalcAsOperand(alloc: std.mem.Allocator, text: []const u8) !?[]const u8 {
+    const t = std.mem.trim(u8, text, " \t\r\n");
+    if (t.len < 7 or !std.ascii.startsWithIgnoreCase(t, "calc(") or t[t.len - 1] != ')') return null;
+    const close = findMatchingParen(t, 4) orelse return null;
+    if (close != t.len - 1) return null;
+    const inner = std.mem.trim(u8, t[5..close], " \t\r\n");
+    if (inner.len == 0 or std.mem.indexOfScalar(u8, inner, 0x01) != null) return null;
+    if (std.ascii.isDigit(inner[0]) or inner[0] == '.' or isSignedNumberLikeToken(inner)) return null;
+    if (calcExprHasAdditiveOp(inner) or calcExprHasMultiplicativeOp(inner)) return null;
+    const needs_parens = std.mem.indexOfAny(u8, inner, " \t\r\n/*") != null or std.ascii.startsWithIgnoreCase(inner, "var(");
+    if (!needs_parens) return try alloc.dupe(u8, inner);
+    return try std.fmt.allocPrint(alloc, "({s})", .{inner});
+}
+
 pub fn interpolationCalcAsOperand(alloc: std.mem.Allocator, text: []const u8) !?[]const u8 {
     const t = std.mem.trim(u8, text, " \t\r\n");
     if (t.len < 6 or !std.ascii.startsWithIgnoreCase(t, "calc(") or t[t.len - 1] != ')') return null;

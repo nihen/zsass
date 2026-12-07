@@ -2760,6 +2760,19 @@ pub const VM = struct {
     /// The value of parentheses written in a calculation. Text that is no
     /// operation and no calculation keeps them: `calc((x))`,
     /// `min((var(--a)), 1)`.
+    /// Whether `text` is one identifier with a hyphen before a digit in
+    /// it, which reads like a subtraction written without whitespace.
+    fn calcTextIsOneIdentifier(text: []const u8) bool {
+        if (text.len == 0 or std.ascii.isDigit(text[0])) return false;
+        var hyphen_digit = false;
+        for (text, 0..) |c, i| {
+            if (!(std.ascii.isAlphanumeric(c) or c == '-' or c == '_')) return false;
+            if (c == '-' and i > 0 and i + 1 < text.len and std.ascii.isDigit(text[i + 1])) hyphen_digit = true;
+        }
+        if (text[0] == '-' and (text.len < 2 or std.ascii.isDigit(text[1]))) return false;
+        return hyphen_digit;
+    }
+
     fn calcParenValue(self: *VM, value: Value) VMError!Value {
         if (value.kind() != .string or value.stringQuoted(value_mod.empty_string_flags_pool)) return value;
         const raw = self.intern_pool.get(value.stringIntern());
@@ -8802,8 +8815,14 @@ pub const VM = struct {
         if (trimmed.len == 0) return error.SassError;
         if (!source_interp_marked and self.hasTopLevelCommaInCalcText(trimmed)) return error.SassError;
         // Text the browser reads keeps its signs as written: calc(a -1).
-        const opaque_list = self.calcSpaceListNeedsPassthrough(source_arg);
-        if (!opaque_list and !source_interp_marked and calc_utils.calcHasBadWhitespace(trimmed)) return error.SassError;
+        // One identifier is itself, hyphens and all: calc(pi-1).
+        const one_identifier = source_arg.kind() == .string and !source_arg.stringQuoted(self.string_flags_pool.items) and
+            calcTextIsOneIdentifier(trimmed);
+        if (one_identifier) {
+            const kept = try std.fmt.allocPrint(self.allocator, "calc({s})", .{trimmed});
+            defer self.allocator.free(kept);
+            return Value.string(try internGeneratedString(self.intern_pool, kept), false).withPreserveLiteralText();
+        }
         if (calcTextComplexNestedCalcAddend(trimmed)) |number| {
             var msg_buf: [256]u8 = undefined;
             if (std.fmt.bufPrint(&msg_buf, "Number {s} isn't compatible with CSS calculations.", .{number})) |msg| {
@@ -8823,7 +8842,7 @@ pub const VM = struct {
             source_arg.kind() == .string and
             hasOuterWrappingParensVm(trimmed) and
             std.mem.indexOfAny(u8, trimmed, "+-*/") != null;
-        const list_passthrough = opaque_list;
+        const list_passthrough = self.calcSpaceListNeedsPassthrough(source_arg);
         const needs_passthrough =
             source_interp_marked or has_special_var_call or marked_outer_parens or string_outer_parens_with_op or list_passthrough;
         if (needs_passthrough) {
@@ -8892,7 +8911,9 @@ pub const VM = struct {
         // What the arithmetic kept is written as it is: adding its
         // numbers up again would join those of a sum in parentheses
         // (`1px + (2px + 1%)` is `1px + 2px + 1%`).
-        if (source_marked and std.mem.indexOf(u8, trimmed, "calc(") == null) {
+        // So is a function the calculation does not know: its arguments
+        // are its own, not the calculation's.
+        if ((source_marked or calcTextContainsUnknownFunctionLike(trimmed)) and std.mem.indexOf(u8, trimmed, "calc(") == null) {
             const kept = try self.allocator.print("calc({s})", .{trimmed});
             defer self.allocator.free(kept);
             return Value.string(try self.intern_pool.intern(kept), false);
@@ -10947,6 +10968,10 @@ fn coerceCalculationOperand(
     if (in_calculation and v.kind() == .string and !v.stringQuoted(value_mod.empty_string_flags_pool)) {
         const raw = calc_utils.stripCalcArgMarker(pool.get(v.stringIntern()));
         if (try calc_utils.interpolationCalcAsOperand(alloc, raw)) |operand| {
+            defer alloc.free(operand);
+            return try internCalcString(pool, alloc, operand, true);
+        }
+        if (try calc_utils.textCalcAsOperand(alloc, raw)) |operand| {
             defer alloc.free(operand);
             return try internCalcString(pool, alloc, operand, true);
         }
