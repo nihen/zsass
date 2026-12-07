@@ -4359,6 +4359,43 @@ test "api: what @at-root keeps in an inner at-rule goes in a copy of it" {
     try expectCompileErrorMessage("a {@at-root b; c: d}\n", "/tmp/in.scss", "expected \"{\".");
 }
 
+test "api: declarations and comments written in an @at-root go with it" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@supports (display: grid) {@page {@at-root (without: supports) {size: A4; @top-left {content: \"x\"}}}}\n", "@supports (display: grid) {\n  @page {}\n}\n@page {\n  size: A4;\n  @top-left {\n    content: \"x\";\n  }\n}\n");
+    try expectCompilesTo("@supports (display: grid) {@page {margin: 0; @at-root (without: supports) {size: A4} padding: 0}}\n", "@supports (display: grid) {\n  @page {\n    margin: 0;\n    padding: 0;\n  }\n}\n@page {\n  size: A4;\n}\n");
+    try expectCompilesTo("@foo {@bar {@at-root (without: foo) {x: y}}}\n", "@foo {\n  @bar {}\n}\n@bar {\n  x: y;\n}\n");
+    try expectCompilesTo("@foo {@bar {@at-root (without: foo) {x: y; b {c: d} z: w}}}\n", "@foo {\n  @bar {}\n}\n@bar {\n  x: y;\n  b {\n    c: d;\n  }\n  z: w;\n}\n");
+    try expectCompilesTo("@foo {@bar {@baz {@at-root (without: foo) {x: y}}}}\n", "@foo {\n  @bar {\n    @baz {}\n  }\n}\n@bar {\n  @baz {\n    x: y;\n  }\n}\n");
+    try expectCompilesTo("@foo {@bar {@baz {@at-root (without: bar) {x: y}}}}\n", "@foo {\n  @bar {\n    @baz {}\n  }\n  @baz {\n    x: y;\n  }\n}\n");
+    try expectCompilesTo("a {@foo {@bar {@at-root (without: bar) {x: y}}}}\n", "@foo {\n  @bar {}\n  a {\n    x: y;\n  }\n}\n");
+    try expectCompilesTo("@foo {a {@bar {@at-root (without: bar) {x: y}}}}\n", "@foo {\n  @bar {}\n  a {\n    x: y;\n  }\n}\n");
+    try expectCompilesTo("@foo {@font-face {@at-root (without: foo) {x: y}}}\n", "@foo {\n  @font-face {}\n}\n@font-face {\n  x: y;\n}\n");
+    try expectCompilesTo("@foo {@bar {@at-root (without: foo) {/* c */\n x: y}}}\n", "@foo {\n  @bar {}\n}\n@bar { /* c */\n  x: y;\n}\n");
+    try expectCompilesTo("@foo {@bar {@at-root (without: bar) {@baz {x: y}}}}\n", "@foo {\n  @bar {}\n  @baz {\n    x: y;\n  }\n}\n");
+    try expectCompilesTo("a {@at-root (without: zzz) {x: y}}\n", "a {\n  x: y;\n}\n");
+    try expectCompilesTo("@foo {@at-root (without: zzz) {x: y}}\n", "@foo {\n  x: y;\n}\n");
+    try expectCompileErrorMessage("@foo {@bar {@at-root (without: bar) {x: y}}}\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("@foo {@at-root (without: foo) {x: y}}\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("@foo {@bar {@baz {@at-root (without: baz) {x: y}}}}\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("@media x {@foo {@at-root (without: foo) {y: z}}}\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("@foo {@bar {@at-root (with: foo) {x: y}}}\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("@foo {a {@at-root (without: rule) {x: y}}}\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("a {@foo {@at-root (without: rule) {x: y}}}\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("@mixin m {x: y}\n@foo {@bar {@at-root (without: bar) {@include m}}}\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("@foo {@bar {@at-root (without: bar) {b {c: d} x: y}}}\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("@foo {@bar {@at-root (without: bar) {--x: y}}}\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+}
+
+test "api: an @at-root inside another shares the copy the outer one made" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@foo {@layer {@at-root (without: foo) {#a {color: red} @at-root (with: layer) {a {color: blue}}}}}\n", "@foo {\n  @layer {}\n}\n@layer {\n  #a {\n    color: red;\n  }\n  a {\n    color: blue;\n  }\n}\n");
+    try expectCompilesTo("@foo {@layer {@at-root (without: foo) {#a {color: red} @at-root (without: zzz) {a {color: blue}}}}}\n", "@foo {\n  @layer {}\n}\n@layer {\n  #a {\n    color: red;\n  }\n  a {\n    color: blue;\n  }\n}\n");
+    try expectCompilesTo("@foo {@layer {@at-root (without: foo) {#a {color: red} @at-root {a {color: blue}}}}}\n", "@foo {\n  @layer {}\n}\n@layer {\n  #a {\n    color: red;\n  }\n  a {\n    color: blue;\n  }\n}\n");
+    try expectCompilesTo("@A {@P {@at-root (without: zzz) {b {x: y} @at-root (without: A) {c {x: y}} d {x: y} @at-root (without: A) {e {x: y}}}}}\n", "@A {\n  @P {\n    b {\n      x: y;\n    }\n    d {\n      x: y;\n    }\n  }\n}\n@P {\n  c {\n    x: y;\n  }\n}\n@P {\n  e {\n    x: y;\n  }\n}\n");
+    try expectCompilesTo("@A {@P {@at-root (without: A) {b {x: y} @at-root (without: A) {c {x: y}} d {x: y}}}}\n", "@A {\n  @P {}\n}\n@P {\n  b {\n    x: y;\n  }\n  c {\n    x: y;\n  }\n  d {\n    x: y;\n  }\n}\n");
+    try expectCompilesTo("@A {@P {@at-root (without: A) {b {x: y} @at-root (without: P) {c {x: y}} d {x: y}}}}\n", "@A {\n  @P {}\n}\n@P {\n  b {\n    x: y;\n  }\n}\nc {\n  x: y;\n}\n\n@P {\n  d {\n    x: y;\n  }\n}\n");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

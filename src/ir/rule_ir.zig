@@ -445,6 +445,13 @@ pub const at_root_bubble_media_mask: u32 = 1 << 0;
 pub const at_root_bubble_supports_mask: u32 = 1 << 1;
 pub const at_root_bubble_layer_mask: u32 = 1 << 2;
 pub const at_root_bubble_other_mask: u32 = 1 << 3;
+/// One `@at-root` whose block left at-rules: what its query leaves, and
+/// the `@at-root` it is directly in, if any.
+pub const AtRootGroup = struct {
+    mask: u32,
+    parent: u32 = 0,
+};
+
 pub const at_root_bubble_named_base: u5 = 4;
 pub const at_root_bubble_named_max: usize = 19;
 pub const at_root_bubble_all_mask: u32 = (1 << 23) - 1;
@@ -973,10 +980,15 @@ pub const RuleIR = struct {
     /// The at-rules `@at-root` queries have named besides `@media`,
     /// `@supports`, and `@layer`: the place of a name is its bit.
     at_root_named_types: std.ArrayListUnmanaged(InternId) = .empty,
-    /// Which `@at-root` wrote a node that leaves at-rules, by where the
-    /// node keeps its flags: what one `@at-root` wrote stays together.
+    /// The innermost `@at-root` that wrote a node, by the node's payload:
+    /// what one `@at-root` wrote stays together.
     at_root_groups: std.AutoHashMapUnmanaged(u32, u32) = .empty,
-    at_root_group_count: u32 = 0,
+    /// The `@at-root` blocks that left at-rules; a group is one more than
+    /// its index here.
+    at_root_group_infos: std.ArrayListUnmanaged(AtRootGroup) = .empty,
+    /// What declarations and comments written directly in an `@at-root`
+    /// leave, by payload: they have no flags to say so.
+    at_root_loose_masks: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     /// Borrowed from VM during `runTop()` for cross-module @extend scope checks.
     module_visibility_matrix: []const bool = &.{},
     module_visibility_n: u32 = 0,
@@ -1048,6 +1060,8 @@ pub const RuleIR = struct {
         self.extend_relation_media.deinit(allocator);
         self.at_root_named_types.deinit(allocator);
         self.at_root_groups.deinit(allocator);
+        self.at_root_group_infos.deinit(allocator);
+        self.at_root_loose_masks.deinit(allocator);
         self.strings.deinit(allocator);
         self.extra.deinit(allocator);
         self.node_source_files.deinit(allocator);
@@ -1676,24 +1690,38 @@ pub const RuleIR = struct {
     pub fn markTopLevelRangeBubbleFlags(self: *RuleIR, allocator: std.mem.Allocator, start_idx: usize, end_idx: usize, mask: u32) error{OutOfMemory}!void {
         if (mask == 0 or start_idx >= end_idx or end_idx > self.nodes.items.len) return;
         const bubble_flags = bubbleMaskToNodeFlags(mask);
-        self.at_root_group_count += 1;
-        const group = self.at_root_group_count;
+        try self.at_root_group_infos.append(allocator, .{ .mask = mask });
+        const group: u32 = @intCast(self.at_root_group_infos.items.len);
         var i = start_idx;
         while (i < end_idx) {
             const item_end = self.topLevelItemEnd(i) catch return;
             if (i >= end_idx or item_end > end_idx) return;
-            switch (self.nodes.items[i].kind) {
-                .rule_begin, .at_rule_begin, .at_rule_simple => {
+            const node = self.nodes.items[i];
+            const marked = switch (node.kind) {
+                .rule_begin, .at_rule_begin, .at_rule_simple => blk: {
                     var flags = self.getNodeFlagsAt(i);
                     flags |= bubble_flags;
                     self.setNodeFlagsAt(i, flags);
-                    // What an inner `@at-root` wrote keeps its own group.
-                    if (nodeFlagsOffset(self.nodes.items[i])) |off| {
-                        const gop = try self.at_root_groups.getOrPut(allocator, @intCast(off));
-                        if (!gop.found_existing) gop.value_ptr.* = group;
-                    }
+                    break :blk true;
                 },
-                else => {},
+                .decl, .decl_raw, .comment => blk: {
+                    const gop = try self.at_root_loose_masks.getOrPut(allocator, node.payload);
+                    gop.value_ptr.* = (if (gop.found_existing) gop.value_ptr.* else 0) | mask;
+                    break :blk true;
+                },
+                else => false,
+            };
+            if (marked) {
+                const gop = try self.at_root_groups.getOrPut(allocator, node.payload);
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = group;
+                } else {
+                    // What an inner `@at-root` wrote keeps its group; the
+                    // outermost one of those is in this one.
+                    var root = gop.value_ptr.*;
+                    while (self.at_root_group_infos.items[root - 1].parent != 0) root = self.at_root_group_infos.items[root - 1].parent;
+                    if (root != group) self.at_root_group_infos.items[root - 1].parent = group;
+                }
             }
             i = item_end;
         }
@@ -2355,9 +2383,46 @@ pub const RuleIR = struct {
         bit: u32,
     };
 
-    fn atRootGroupForNode(self: *const RuleIR, node: Node) u32 {
-        const off = nodeFlagsOffset(node) orelse return 0;
-        return self.at_root_groups.get(@intCast(off)) orelse 0;
+    /// The bits of the at-rules `node` leaves.
+    fn bubbleMaskOfNode(self: *const RuleIR, node: Node) u32 {
+        return switch (node.kind) {
+            .rule_begin, .at_rule_begin, .at_rule_simple => nodeFlagsToBubbleMask(self.getNodeFlagsForNode(node)),
+            .decl, .decl_raw, .comment => self.at_root_loose_masks.get(node.payload) orelse 0,
+            else => 0,
+        };
+    }
+
+    fn addBubbleMaskOfNode(self: *RuleIR, node: Node, mask: u32) void {
+        if (mask == 0) return;
+        switch (node.kind) {
+            .rule_begin, .at_rule_begin, .at_rule_simple => self.addBubbleMaskForNode(node, mask),
+            // Marked before, so the entry is there.
+            .decl, .decl_raw, .comment => if (self.at_root_loose_masks.getPtr(node.payload)) |m| {
+                m.* |= mask;
+            },
+            else => {},
+        }
+    }
+
+    fn clearBubbleMaskOfNode(self: *RuleIR, node: Node) void {
+        switch (node.kind) {
+            .rule_begin, .at_rule_begin, .at_rule_simple => self.clearBubbleMaskForNode(node, at_root_bubble_all_mask),
+            .decl, .decl_raw, .comment => _ = self.at_root_loose_masks.remove(node.payload),
+            else => {},
+        }
+    }
+
+    /// The `@at-root` that makes `node` leave the at-rules of `leaving`:
+    /// the outermost one around the node whose query leaves any of them.
+    /// What several nested ones wrote goes together from there.
+    fn atRootGroupLeaving(self: *const RuleIR, node: Node, leaving: u32) u32 {
+        const innermost = self.at_root_groups.get(node.payload) orelse return 0;
+        var chosen = innermost;
+        var group = innermost;
+        while (group != 0) : (group = self.at_root_group_infos.items[group - 1].parent) {
+            if ((self.at_root_group_infos.items[group - 1].mask & leaving) != 0) chosen = group;
+        }
+        return chosen;
     }
 
     /// A copy of the header of an at-rule, to hold what leaves an at-rule
@@ -2369,7 +2434,7 @@ pub const RuleIR = struct {
         self.extra.appendAssumeCapacity(bubbleMaskToNodeFlags(mask));
         var copy = begin;
         copy.payload = extra_off;
-        if (group != 0) try self.at_root_groups.put(allocator, extra_off + 4, group);
+        if (group != 0) try self.at_root_groups.put(allocator, extra_off, group);
         return copy;
     }
 
@@ -2396,7 +2461,7 @@ pub const RuleIR = struct {
         const child_ancestor_mask = outer_mask | (if (parent) |p| p.bit else 0);
         // The copy the last child went into, while nothing follows it.
         var open_copy_group: u32 = 0;
-        var open_copy_mask: u32 = 0;
+        var open_copy_leaving: u32 = 0;
         var open_copy_end: usize = 0;
 
         var i = start_idx;
@@ -2418,32 +2483,32 @@ pub const RuleIR = struct {
                     continue;
                 };
                 const start_node = item_nodes[0];
-                const own = nodeFlagsToBubbleMask(self.getNodeFlagsForNode(start_node));
+                const own = self.bubbleMaskOfNode(start_node);
                 // What leaves an at-rule goes where the at-rule goes.
                 const parent_own = nodeFlagsToBubbleMask(self.getNodeFlagsForNode(p.begin));
+                const leaving = own & outer_mask;
                 if ((own & p.bit) != 0) {
                     // The bit stays: an at-rule of the same kind around
                     // this one is left as well.
-                    self.addBubbleMaskForNode(start_node, parent_own);
+                    self.addBubbleMaskOfNode(start_node, parent_own);
                     try out.after.appendSlice(allocator, item_nodes, item_files);
-                } else if ((own & outer_mask) != 0) {
-                    const group = self.atRootGroupForNode(start_node);
-                    const copy_mask = own | parent_own;
-                    self.clearBubbleMaskForNode(start_node, at_root_bubble_all_mask);
-                    if (group != 0 and group == open_copy_group and copy_mask == open_copy_mask and
+                } else if (leaving != 0) {
+                    const group = self.atRootGroupLeaving(start_node, leaving);
+                    self.clearBubbleMaskOfNode(start_node);
+                    if (group != 0 and group == open_copy_group and leaving == open_copy_leaving and
                         open_copy_end + 1 == out.after.nodes.items.len)
                     {
                         try out.after.nodes.insertSlice(allocator, open_copy_end, item_nodes);
                         try out.after.files.insertSlice(allocator, open_copy_end, item_files);
                         open_copy_end += item_nodes.len;
                     } else {
-                        const copy = try self.copyAtRuleBeginForBubble(allocator, p.begin, copy_mask, group);
+                        const copy = try self.copyAtRuleBeginForBubble(allocator, p.begin, own | parent_own, group);
                         try out.after.appendSlice(allocator, &.{copy}, &.{p.begin_file});
                         try out.after.appendSlice(allocator, item_nodes, item_files);
                         open_copy_end = out.after.nodes.items.len;
                         try out.after.appendSlice(allocator, &.{p.end}, &.{p.end_file});
                         open_copy_group = group;
-                        open_copy_mask = copy_mask;
+                        open_copy_leaving = leaving;
                     }
                 } else {
                     try out.kept.appendSlice(allocator, item_nodes, item_files);

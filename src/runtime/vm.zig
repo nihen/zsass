@@ -360,6 +360,13 @@ const AtRootBubbleFrame = struct {
 const AtRootQueryFrame = struct {
     scoped: bool,
     bubbled: bool,
+    /// A declaration written directly in the block has no place: the
+    /// query left the style rule, or with none the at-rule it was in.
+    decl_forbidden: bool,
+    /// How deep the selectors and the open at-rules are in the block
+    /// itself.
+    selector_len: usize,
+    at_rule_len: usize,
 };
 
 const EvaluatedTextDiag = struct {
@@ -5631,9 +5638,23 @@ pub const VM = struct {
         else if (query.include) all & ~named else named;
         const keeps_rule = if (query.all) query.include else query.include == query.rule;
 
+        const decl_forbidden = if (self.selector_stack.items.len > 0)
+            !keeps_rule
+        else if (self.open_at_rule_bubble_stack.getLastOrNull()) |entry| blk: {
+            const full_name = self.intern_pool.get(entry.name_id);
+            const raw_name = if (full_name.len > 0 and full_name[0] == '@') full_name[1..] else full_name;
+            break :blk (self.rule_ir.atRootBubbleMaskForName(self.intern_pool, raw_name) & mask) != 0;
+        } else false;
+
         if (!keeps_rule) try self.pushAtRootScope(false);
         try self.pushAtRootBubble(mask);
-        try self.at_root_query_stack.append(self.allocator, .{ .scoped = !keeps_rule, .bubbled = mask != 0 });
+        try self.at_root_query_stack.append(self.allocator, .{
+            .scoped = !keeps_rule,
+            .bubbled = mask != 0,
+            .decl_forbidden = decl_forbidden,
+            .selector_len = self.selector_stack.items.len,
+            .at_rule_len = self.open_at_rule_bubble_stack.items.len,
+        });
     }
 
     fn openAtRuleIsNamed(self: *const VM, name: []const u8) bool {
@@ -6806,6 +6827,14 @@ pub const VM = struct {
     }
 
     fn ensureDeclarationInStyleRule(self: *VM) VMError!void {
+        if (self.at_root_query_stack.getLastOrNull()) |frame| {
+            if (frame.decl_forbidden and self.selector_stack.items.len == frame.selector_len and
+                self.open_at_rule_bubble_stack.items.len == frame.at_rule_len)
+            {
+                error_format.setContextMessage("Declarations may only be used within style rules.");
+                return error.SassError;
+            }
+        }
         if (self.open_block_depth == 0 or (self.load_css_strict_top_level and self.open_rule_depth == 0) or
             (self.mediaQueryActive() and self.open_rule_depth == 0 and !self.declarationAtRuleActive()))
         {
