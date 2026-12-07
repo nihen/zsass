@@ -4080,6 +4080,25 @@ test "api: a written division that is no quotient is its operands around the sla
     try expectCompilesTo("@use \"sass:list\"; $a: list.slash(calc(1px + 2%), 2); a {b: $a; d: #{$a}}\n", "a {\n  b: calc(1px + 2%) / 2;\n  d: calc(1px + 2%) / 2;\n}\n");
 }
 
+test "api: a division that is an element of a parenthesized comma list or a map is its quotient" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {b: (1/2, 3/4)}\n", "a {\n  b: 0.5, 0.75;\n}\n");
+    try expectCompilesTo("a {b: (1/2 3/4)}\n", "a {\n  b: 1/2 3/4;\n}\n");
+    try expectCompilesTo("$l: (1/2, 3/4); a {b: $l; c: nth($l, 1)}\n", "a {\n  b: 0.5, 0.75;\n  c: 0.5;\n}\n");
+    try expectCompilesTo("$m: (a: 1/2); a {b: map-get($m, a)}\n", "a {\n  b: 0.5;\n}\n");
+    try expectCompilesTo("a {b: [1/2, 3/4]; c: (1/2,); d: ((1/2), 3/4)}\n", "a {\n  b: [1/2, 3/4];\n  c: 0.5;\n  d: 0.5, 0.75;\n}\n");
+    try expectCompilesTo("a {b: (1/2, (3/4 1/5))}\n", "a {\n  b: 0.5, 3/4 1/5;\n}\n");
+    try expectCompilesTo("a {b: f((1/2, 3/4)); c: nth((1/2, 3/4), 1)}\n", "a {\n  b: f(0.5, 0.75);\n  c: 0.5;\n}\n");
+    try expectCompilesTo("a {b: 1/2, 3/4; c: 1/2 3/4}\n", "a {\n  b: 1/2, 3/4;\n  c: 1/2 3/4;\n}\n");
+    try expectCompilesTo("@function f($a) {@return $a} a {b: f(1/2); c: f((1/2, 3/4)); d: f(1/2 3/4)}\n", "a {\n  b: 0.5;\n  c: 0.5, 0.75;\n  d: 1/2 3/4;\n}\n");
+    try expectCompilesTo("a {b: (1px/2, 3/4em, a/b)}\n", "a {\n  b: 0.5px, calc(0.75 / 1em), a/b;\n}\n");
+    try expectCompilesTo("a {b: (1/2, 3/4) 5; c: 5 (1/2, 3/4)}\n", "a {\n  b: 0.5, 0.75 5;\n  c: 5 0.5, 0.75;\n}\n");
+    try expectCompilesTo("@mixin m($a) {b: $a} a {@include m((1/2, 3/4))}\n", "a {\n  b: 0.5, 0.75;\n}\n");
+    try expectCompilesTo("@each $i in (1/2, 3/4) {a {b: $i}}\n", "a {\n  b: 0.5;\n}\n\na {\n  b: 0.75;\n}\n");
+    try expectCompilesTo("a {b: ((1/2, 3/4)); c: (1/2, 3/4, ); d: (1/2, #{3}/4)}\n", "a {\n  b: 0.5, 0.75;\n  c: 0.5, 0.75;\n  d: 0.5, 3/4;\n}\n");
+    try expectCompileErrorMessage("a {b: (a: 1/2)}\n", "/tmp/in.scss", "(a: 0.5) isn't a valid CSS value.");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

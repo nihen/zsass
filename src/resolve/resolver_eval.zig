@@ -331,6 +331,12 @@ fn evalList(env: anytype, prog: anytype, payload: u32) Error!Value {
     defer items.deinit(env.allocator());
     try items.ensureTotalCapacity(env.allocator(), exprs.len);
     for (exprs) |item_expr| {
+        // A division that is an element of a map or of a comma-separated
+        // list in parentheses is its quotient, which run time works out.
+        if (!list.bracketed and (list.is_map or list.divide_items)) {
+            const item = prog.exprs.items[item_expr];
+            if (item.kind == .list and prog.list_exprs.items[item.payload].separator == .slash) return error.NonStaticExpr;
+        }
         try items.append(env.allocator(), try eval(env, prog, item_expr));
     }
     return try env.pushStaticList(items.items, list.separator, list.bracketed, list.is_map, list.slash_coercible);

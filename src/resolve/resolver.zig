@@ -4639,7 +4639,13 @@ fn resolveExprRecorded(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex, n: 
             defer if (parenthesized) {
                 ctx.slash_paren_depth = saved_slash_paren_depth;
             };
-            return try resolveList(ast, ctx, children.items, separator, false, span);
+            const list_expr = try resolveList(ast, ctx, children.items, separator, false, span);
+            if (parenthesized) {
+                // An element that is a division is its quotient.
+                const resolved_list = ctx.prog.exprs.items[list_expr];
+                if (resolved_list.kind == .list) ctx.prog.list_exprs.items[resolved_list.payload].divide_items = true;
+            }
+            return list_expr;
         },
         .expr_bracketed_list => {
             const off: ExtraIndex = n.payload;

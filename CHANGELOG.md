@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- A division that is an element of a comma-separated list written in
+  parentheses, or a value of a map, is its quotient: `(1/2, 3/4)` is
+  `0.5, 0.75`, also as a declaration's value, an argument, or the list
+  of `@each`. A space-separated or bracketed list keeps its slashes
+  (`(1/2, (3/4 1/5))` is `0.5, 3/4 1/5`).
 - A unary `/` starts an expression wherever a sign does: `@return /2px`,
   `@debug /2px`, `@if /2px == /2px`, `@else if /1`, `not /1`,
   `1 + /2`, and `[/2]`.
