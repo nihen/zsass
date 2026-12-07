@@ -2418,6 +2418,7 @@ fn mapUnaryOpcode(op: UnaryOp) Opcode {
         .css_text => .css_text,
         .calc_paren => .calc_paren,
         .calc_list_paren => .calc_list_paren,
+        .css_check => .css_text,
     };
 }
 
@@ -2633,7 +2634,14 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
         .unary => {
             const u = resolved.unary_exprs.items[ex.payload];
             try compileExpr(ctx, u.operand);
-            try ctx.cb.emit(mapUnaryOpcode(u.op), 0, 0);
+            // A value that is no CSS is reported where it is written.
+            const saved_span = ctx.cb.current_span;
+            if (u.op == .css_text or u.op == .css_check) {
+                const operand_span = exprAt(resolved, u.operand).span;
+                if (operand_span.end > operand_span.start) ctx.cb.setSourceSpan(operand_span);
+            }
+            try ctx.cb.emit(mapUnaryOpcode(u.op), if (u.op == .css_check) 1 else 0, 0);
+            ctx.cb.current_span = saved_span;
         },
         .call => {
             const c = resolved.call_exprs.items[ex.payload];

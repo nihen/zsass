@@ -114,6 +114,8 @@ pub const UnaryOp = enum(u8) {
     /// Parentheses around an element of a space-separated list in a
     /// calculation: an operation that is left keeps them.
     calc_list_paren,
+    /// The value, which must have a CSS form.
+    css_check,
 };
 
 pub const ExprKind = enum(u8) {

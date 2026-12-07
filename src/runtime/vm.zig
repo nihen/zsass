@@ -3119,6 +3119,11 @@ pub const VM = struct {
             .css_text => {
                 const a = try self.maybeResolveParentSelectorValue(try self.pop());
                 try self.ensureCssDeclarationValue(a, false);
+                // Only checked: the value stays as it is.
+                if (inst.arg_a == 1) {
+                    try self.push(a);
+                    return .continue_exec;
+                }
                 const id = try valueToInternIdDecl(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, a, false);
                 try self.push(Value.string(id, false));
             },
@@ -8097,7 +8102,7 @@ pub const VM = struct {
                         try unaryPrefixValue(self, "+", value, .require_non_calc),
                     .slash_prefix => try unaryPrefixValue(self, "/", value, .allow_calc),
                     .not_op => if (value.isTruthy()) Value.false_v else Value.true_v,
-                    .css_text => return error.InternalError,
+                    .css_text, .css_check => return error.InternalError,
                     .calc_paren => try self.calcParenValue(value),
                     .calc_list_paren => try self.calcListParenValue(value),
                 };

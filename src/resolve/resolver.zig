@@ -6384,7 +6384,9 @@ fn resolveAtRootQueryExpr(ctx: *Ctx, raw: []const u8, span: Span) ResolveError!E
         }
         const first = std.mem.indexOfNonePos(u8, raw, piece[0], ws) orelse raw.len;
         if (first >= piece[1]) return fail.at("Expected expression.", base, piece[1]);
-        parts[n] = try parseSubExprAt(ctx, raw[piece[0]..piece[1]], span, if (base) |b| b + @as(u32, @intCast(piece[0])) else null);
+        const piece_expr = try parseSubExprAt(ctx, raw[piece[0]..piece[1]], span, if (base) |b| b + @as(u32, @intCast(piece[0])) else null);
+        // A value that is no CSS is reported where it is written.
+        parts[n] = if (i == 1) try appendUnaryResolvedExpr(ctx, piece_expr, .css_check, span) else piece_expr;
         n += 1;
     }
     parts[n] = try appendRawTextLiteralExpr(ctx.prog, ctx.a, try ctx.pool.intern(")"), span);
@@ -7666,6 +7668,20 @@ fn supportsOperandNeedsEvaluation(ctx: *Ctx, text: []const u8) bool {
     return true;
 }
 
+/// Where `text` is in the module's source, when it is part of it.
+fn sourceOffsetOf(ctx: *Ctx, text: []const u8) ?u32 {
+    if (supports_text_origin) |origin| {
+        const start = @intFromPtr(origin.text.ptr);
+        const pos = @intFromPtr(text.ptr);
+        if (pos >= start and pos + text.len <= start + origin.text.len) return origin.base + @as(u32, @intCast(pos - start));
+    }
+    const source = ctx.ast.source;
+    const base = @intFromPtr(source.ptr);
+    const pos = @intFromPtr(text.ptr);
+    if (pos < base or pos + text.len > base + source.len) return null;
+    return @intCast(pos - base);
+}
+
 fn resolveSupportsDynamicOperandExpr(ctx: *Ctx, text: []const u8, span: Span) ResolveError!ExprIndex {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     if (trimmed.len == 0) {
@@ -7708,7 +7724,7 @@ fn resolveSupportsDynamicOperandExpr(ctx: *Ctx, text: []const u8, span: Span) Re
         return try resolveInterpolatedTextExpr(ctx, trimmed, span, true);
     }
     // The value is written as CSS: a string keeps its quotes.
-    return try appendUnaryResolvedExpr(ctx, try parseSubExpr(ctx, trimmed, span), .css_text, span);
+    return try appendUnaryResolvedExpr(ctx, try parseSubExprAt(ctx, trimmed, span, sourceOffsetOf(ctx, trimmed)), .css_text, span);
 }
 
 /// Whether a declaration's value holds nothing but whitespace and comments.
@@ -7785,7 +7801,14 @@ fn resolveSupportsDeclarationExpr(
     return finishConcatExprParts(ctx, parts.items, span);
 }
 
-fn resolveSupportsPreludeExpr(ctx: *Ctx, text: []const u8, span: Span) ResolveError!ExprIndex {
+/// The text of a `@supports` condition being read and where the source
+/// holds it, when it does.
+threadlocal var supports_text_origin: ?struct { text: []const u8, base: u32 } = null;
+
+fn resolveSupportsPreludeExpr(ctx: *Ctx, text: []const u8, span: Span, base: ?u32) ResolveError!ExprIndex {
+    const saved_origin = supports_text_origin;
+    supports_text_origin = if (base) |b| .{ .text = text, .base = b } else null;
+    defer supports_text_origin = saved_origin;
     var parts: std.ArrayListUnmanaged(ExprIndex) = .empty;
     defer parts.deinit(ctx.a);
     try appendSupportsPreludeParts(ctx, &parts, text, span);
