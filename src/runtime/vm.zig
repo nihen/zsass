@@ -5538,12 +5538,13 @@ pub const VM = struct {
         }
     }
 
-    /// Whether the rules written here are in the at-rules around them:
-    /// not inside an `@at-root` that leaves some.
+    /// Whether the rules written here are in the innermost at-rule around
+    /// them: not inside an `@at-root`, written in it, that leaves some.
     fn rulesStayInOpenAtRules(self: *const VM) bool {
-        if (self.open_at_rule_bubble_stack.items.len == 0) return false;
-        for (self.at_root_query_stack.items) |frame| {
-            if (frame.bubbled) return false;
+        const innermost = self.open_at_rule_bubble_stack.getLastOrNull() orelse return false;
+        // An `@at-root` around that at-rule does not take them out of it.
+        for (self.at_root_bubble_stack.items) |frame| {
+            if (frame.start_idx > innermost.node_idx) return false;
         }
         return true;
     }

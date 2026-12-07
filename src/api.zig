@@ -4456,6 +4456,14 @@ test "api: a blank line follows what left an at-rule only where its style rule e
     try expectCompilesTo("a {@media x {@at-root (without: media) {b {c: d}}} e: f}\n", "a b {\n  c: d;\n}\na {\n  e: f;\n}\n");
 }
 
+test "api: a style rule stays in an at-rule written inside an outer @at-root" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@media screen {@at-root (without: media) {@layer {a {color: red !important; @at-root (without: layer) {b {color: blue}} color: green !important}}}}\n", "@layer {\n  a {\n    color: red !important;\n    color: green !important;\n  }\n}\na b {\n  color: blue;\n}\n");
+    try expectCompilesTo("@media x {@at-root (without: media) {@media y {a {c: d; @at-root (without: media) {b {e: f}} g: h}}}}\n", "@media y {\n  a {\n    c: d;\n    g: h;\n  }\n}\na b {\n  e: f;\n}\n");
+    try expectCompilesTo("@foo {@at-root (without: foo) {@bar {a {c: d; @at-root (without: bar) {b {e: f}} g: h; k {l: m}}}}}\n", "@foo {}\n@bar {\n  a {\n    c: d;\n    g: h;\n  }\n}\na b {\n  e: f;\n}\n@bar {\n  a k {\n    l: m;\n  }\n}\n");
+    try expectCompilesTo("@foo {a {@at-root (without: zzz) {@bar {c: d; @at-root (without: bar) {b {e: f}} g: h}}}}\n", "@foo {\n  @bar {\n    a {\n      c: d;\n      g: h;\n    }\n  }\n  a b {\n    e: f;\n  }\n}\n");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");
