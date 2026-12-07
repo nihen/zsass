@@ -625,18 +625,9 @@ fn emitDeprecationAt(
     }
     opts.emitted.insert(kind);
 
-    var err_file = std.Io.File.stderr();
-    var err_buf: [1024]u8 = undefined;
-    var err_w = err_file.writerStreaming(zsass_io.io, err_buf[0..]);
-    err_w.interface.print("DEPRECATION WARNING [{s}]: {s}\n\n", .{ kind.kindName(), msg }) catch {};
-    err_w.interface.flush() catch |flush_err| {
-        switch (flush_err) {
-            else => {},
-        }
-    }; // best-effort logging
+    error_format.stderrPrint("DEPRECATION WARNING [{s}]: {s}\n\n", .{ kind.kindName(), msg });
     writeWarningLocation(path, line, col, end_col);
-    err_w.interface.writeAll("\n") catch {};
-    err_w.interface.flush() catch {};
+    error_format.stderrPrint("\n", .{});
 
     if (opts.trace_deprecation) {
         error_format.writeStackTrace(std.heap.c_allocator) catch |trace_err| switch (trace_err) {
@@ -666,14 +657,9 @@ pub fn emitBuiltinWarning(opts: *DeprecationOpts, msg: []const u8) !void {
             if (end_pos.line == pos.line) at_end_col = end_pos.col;
         }
     }
-    var err_file = std.Io.File.stderr();
-    var err_buf: [1024]u8 = undefined;
-    var err_w = err_file.writerStreaming(zsass_io.io, err_buf[0..]);
-    err_w.interface.print("WARNING: {s}\n\n", .{msg}) catch {};
-    err_w.interface.flush() catch {};
+    error_format.stderrPrint("WARNING: {s}\n\n", .{msg});
     writeWarningLocation(at_path, at_line, at_col, at_end_col);
-    err_w.interface.writeAll("\n") catch {};
-    err_w.interface.flush() catch {};
+    error_format.stderrPrint("\n", .{});
 }
 
 /// As the official CLI: five warnings of each kind, then a count.

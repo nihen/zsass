@@ -47,6 +47,7 @@ pub const Opcode = enum(u8) {
     not_op,
     css_text,
     calc_paren,
+    calc_list_paren,
     eq,
     neq,
     lt,
@@ -108,6 +109,8 @@ pub const Opcode = enum(u8) {
     emit_error,
     /// Pop value, stringify diagnostic message, and print to stderr (compile continues).
     emit_debug,
+    /// argB: intern id of diagnostics text written to stderr as it is.
+    emit_stderr_text,
     /// Pop value, stringify diagnostic message, print warning to stderr (compile continues).
     emit_warn,
     /// Load the top-level stmt boundary marker into Rule IR. writer at rule_begin/at_rule_begin

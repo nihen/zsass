@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- A quoted `@import` URL with interpolation loads the file its text names,
+  as written, unless it is a plain CSS import; the query and fragment of
+  an `@import`, `@use` or `@forward` URL name no part of the file.
+- A declaration directly in a top-level at-rule reports its missing `{`
+  at its `;` or at what follows it.
+- An operation in parentheses that is a value of a space-separated list in
+  a calculation keeps its parentheses, written with a space around each
+  operator also in compressed output.
+- Comments that follow a rule, a statement, an empty block or another
+  comment on the same source line are written on the same output line,
+  and a block that holds one such comment is closed on that line.
 - The `import` deprecation of every `@import` of a file is given when the
   file is parsed, in source order with its other parse-time warnings, and
   a Sass `@import` in control flow or a callable fails the parse even

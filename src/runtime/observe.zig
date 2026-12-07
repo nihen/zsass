@@ -192,7 +192,7 @@ fn disassembleInstruction(
         .list_len, .list_item, .coerce_slash_free => try std.fmt.bufPrint(&arg_buf, "", .{}),
         .make_selector => try std.fmt.bufPrint(&arg_buf, "parts={d}", .{inst.arg_a}),
         .emit_rule_begin_dynamic, .push_selector_scope_dynamic, .emit_decl_dynamic, .push_at_root_scope, .pop_at_root_scope, .push_at_root_bubble, .pop_at_root_bubble, .push_at_root_query, .pop_at_root_query, .push_prop_namespace, .pop_prop_namespace, .load_parent_selector => try std.fmt.bufPrint(&arg_buf, "", .{}),
-        .nop, .halt, .pop, .dup, .add, .sub, .mul, .div, .mod, .neg, .pos, .slash_prefix, .not_op, .css_text, .calc_paren, .eq, .neq, .lt, .gt, .le, .ge, .and_op, .or_op, .single_eq, .ret, .ret_value, .ret_void, .leave_frame, .emit_rule_end, .emit_rule_end_maybe, .emit_rule_end_if_open, .emit_at_rule_end, .pop_rule_scope, .emit_comment_dynamic, .emit_error, .emit_debug, .emit_warn, .emit_stmt_gap => try std.fmt.bufPrint(&arg_buf, "", .{}),
+        .nop, .halt, .pop, .dup, .add, .sub, .mul, .div, .mod, .neg, .pos, .slash_prefix, .not_op, .css_text, .calc_paren, .calc_list_paren, .eq, .neq, .lt, .gt, .le, .ge, .and_op, .or_op, .single_eq, .ret, .ret_value, .ret_void, .leave_frame, .emit_rule_end, .emit_rule_end_maybe, .emit_rule_end_if_open, .emit_at_rule_end, .pop_rule_scope, .emit_comment_dynamic, .emit_error, .emit_debug, .emit_stderr_text, .emit_warn, .emit_stmt_gap => try std.fmt.bufPrint(&arg_buf, "", .{}),
         ._op_count => unreachable,
     };
 

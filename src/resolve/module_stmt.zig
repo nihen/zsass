@@ -90,10 +90,12 @@ pub fn resolveUseStmt(ctx: anytype, n: AstNode, span: Span, is_top_level_stmt: b
 
     if (!as_star and namespace_id == .none) {
         // A URL's scheme is not part of its namespace (`pkg:a` is `a`).
-        const path_part = if (std.mem.indexOfScalar(u8, url, ':')) |colon|
-            (if (std.mem.indexOfScalar(u8, url[0..colon], '/') == null) url[colon + 1 ..] else url)
+        // Nor are its query and fragment.
+        const url_path = url[0 .. std.mem.indexOfAny(u8, url, "?#") orelse url.len];
+        const path_part = if (std.mem.indexOfScalar(u8, url_path, ':')) |colon|
+            (if (std.mem.indexOfScalar(u8, url_path[0..colon], '/') == null) url_path[colon + 1 ..] else url_path)
         else
-            url;
+            url_path;
         const default_ns = defaultNamespaceForUse(path_part);
         if (!isSassIdentifier(default_ns)) {
             var buf: [512]u8 = undefined;
@@ -424,7 +426,9 @@ pub fn resolveImportStmt(ctx: anytype, n: AstNode, span: Span, comptime deps: an
             return error.SassError;
         }
     }
-    const css_only = in_plain_css_module or has_conds or url_has_dynamic or isPlainCssImport(url_raw, url_inner);
+    // A quoted URL is loaded by its text as written, interpolation and all.
+    const url_quoted = url_raw.len != 0 and (url_raw[0] == '"' or url_raw[0] == '\'');
+    const css_only = in_plain_css_module or has_conds or (url_has_dynamic and !url_quoted) or isPlainCssImport(url_raw, url_inner);
     if (!css_only) {
         if (ctx.flow_control_depth > 0 or ctx.in_callable) {
             error_format.setContextMessage("This at-rule is not allowed here.");

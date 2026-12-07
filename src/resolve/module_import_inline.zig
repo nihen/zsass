@@ -31,7 +31,9 @@ const spanStartLineColOneBased = data.spanStartLineColOneBased;
 /// Inline expansion of Sass file `@import` to parent ctx.
 /// `url_span` is the span of the URL token within the parent source (used
 /// for the parent line of dart-style error stack traces).
-pub fn resolveImportedFile(ctx: anytype, url: []const u8, span: Span, url_span: Span, comptime deps: anytype) ResolveError!StmtIndex {
+pub fn resolveImportedFile(ctx: anytype, url_text: []const u8, span: Span, url_span: Span, comptime deps: anytype) ResolveError!StmtIndex {
+    // The URL's query and fragment name no part of the file.
+    const url = url_text[0 .. std.mem.indexOfAny(u8, url_text, "?#") orelse url_text.len];
     const entering_import_context = ctx.visiting_imports.items.len == 0;
     const saved_static_config_len = ctx.static_config_vars.items.len;
     var captured_import_config = false;
@@ -155,7 +157,15 @@ pub fn resolveImportedFile(ctx: anytype, url: []const u8, span: Span, url_span: 
     error_format.setTopFrameSpan(url_span.start, url_span.end);
     error_format.pushFrame(shownPath(resolved_path), child_ast_ptr.source, "@import");
     defer error_format.popFrame();
-    try deps.warnOnParse(ctx);
+    // Its parse-time warnings come when the compile reaches the import.
+    var deferred_warnings = std.Io.Writer.Allocating.init(ctx.a);
+    defer deferred_warnings.deinit();
+    {
+        const outer_capture = error_format.stderr_capture;
+        error_format.stderr_capture = &deferred_warnings;
+        defer error_format.stderr_capture = outer_capture;
+        try deps.warnOnParse(ctx);
+    }
     defer {
         ctx.ast = saved_ast;
         ctx.module_path = saved_path;
@@ -222,6 +232,16 @@ pub fn resolveImportedFile(ctx: anytype, url: []const u8, span: Span, url_span: 
     }
     var expanded_top: std.ArrayListUnmanaged(StmtIndex) = .empty;
     defer expanded_top.deinit(ctx.a);
+    if (deferred_warnings.written().len != 0) {
+        const text_id = try ctx.pool.intern(deferred_warnings.written());
+        try expanded_top.append(ctx.a, @intCast(ctx.prog.stmts.items.len));
+        try ctx.prog.stmts.append(ctx.a, .{
+            .kind = .stderr_text,
+            .payload = @backingInt(text_id),
+            .span = span,
+            .origin_id = ctx.currentOrigin(),
+        });
+    }
     try deps.predeclareTopLevelCallables(ctx, child_raw);
     const saved_root_scopes = ctx.file_root_scopes;
     const saved_root_nested = ctx.file_root_nested_depth;

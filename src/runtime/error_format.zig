@@ -9,7 +9,15 @@ const zsass_io = @import("io.zig");
 const resource_budget = @import("resource_budget.zig");
 const stack_guard = @import("stack_guard.zig");
 
+/// While set, diagnostics are kept here instead of written: the warnings
+/// of a file loaded before its turn, written when the compile reaches it.
+pub threadlocal var stderr_capture: ?*std.Io.Writer.Allocating = null;
+
 pub fn stderrPrint(comptime fmt: []const u8, args: anytype) void {
+    if (stderr_capture) |capture| {
+        capture.writer.print(fmt, args) catch {};
+        return;
+    }
     var buf: [8192]u8 = undefined;
     var err_file = std.Io.File.stderr();
     // Streaming (write(2)) honors the kernel stdio file position so
@@ -40,6 +48,10 @@ fn unicodeDiagnosticsEnabled() bool {
 
 /// User-facing diagnostics (dart-compatible frames). Avoid std.debug.print (zlint no-print).
 fn eprint(comptime fmt: []const u8, args: anytype) void {
+    if (stderr_capture) |capture| {
+        capture.writer.print(fmt, args) catch {};
+        return;
+    }
     var buf: [16384]u8 = undefined;
     var err_file = std.Io.File.stderr();
     // See `stderrPrint` -- positional mode rewinds on regular files.
@@ -54,6 +66,10 @@ fn eprintRepeat(ch: u8, n: usize) void {
     var chunk: [4096]u8 = undefined;
     @memset(&chunk, ch);
     var left = n;
+    if (stderr_capture) |capture| {
+        capture.writer.splatByteAll(ch, n) catch {};
+        return;
+    }
     var buf: [256]u8 = undefined;
     var err_file = std.Io.File.stderr();
     var w = err_file.writerStreaming(zsass_io.io, buf[0..]);
@@ -265,6 +281,16 @@ pub fn recordErrorSpan(start: u32, end: u32, file_id: u32) void {
         f.has_span = true;
         snapshotErrorStack();
     }
+}
+
+/// Where a declaration that ends at `end` in `src` reads as a selector
+/// missing its `{`: at its `;`, or at what follows the whitespace after it.
+pub fn missingBraceOffset(src: []const u8, end: u32) u32 {
+    if (end == 0 or end > src.len) return end;
+    if (src[end - 1] == ';') return end - 1;
+    var i: usize = end;
+    while (i < src.len and (src[i] == ' ' or src[i] == '\t' or src[i] == '\n' or src[i] == '\r' or src[i] == '\x0c')) i += 1;
+    return @intCast(i);
 }
 
 pub fn recordErrorTag(err: anyerror) void {

@@ -5479,3 +5479,25 @@ test "api: a Sass @import in control flow or a callable fails before anything ru
     try expectCompileErrorMessage("@function f() {@import \"x\"; @return 1;}\n", "/tmp/in.scss", "This at-rule is not allowed here.");
     try expectCompilesTo("@if true {@import \"a.css\";}\n", "@import \"a.css\";\n");
 }
+
+test "api: an operation in parentheses in a calculation's space list keeps them" {
+    try expectCompilesTo("a {b: calc((foo - 1px) (bar)); c: min((foo * 2) bar, 1px)}\n", "a {\n  b: calc((foo - 1px) (bar));\n  c: min((foo * 2) bar, 1px);\n}\n");
+}
+
+test "api: comments on one source line stay on one output line" {
+    try expectCompilesTo("@foo; /* c */ /* d */\n", "@foo; /* c */ /* d */\n");
+    try expectCompilesTo("@foo {/* c */}\n", "@foo { /* c */ }\n");
+    try expectCompilesTo("a {/* c */ /* d */}\n", "a { /* c */ /* d */\n}\n");
+    try expectCompilesTo("/* a */ /* b */\n", "/* a */ /* b */\n");
+    try expectCompilesTo("@foo {@bar {} /* c */}\n", "@foo {\n  @bar {} /* c */\n}\n");
+}
+
+test "api: a declaration in a top-level at-rule is missing its brace at its end" {
+    try expectCompileErrorMessage("@media m {x: y; a {b: c}}\n", "/tmp/in.scss", "expected \"{\".");
+}
+
+test "api: an interpolated quoted @import URL is loaded by its text" {
+    try expectCompileErrorMessage("@import \"#{x}\";\n", "/tmp/in.scss", "This file is already being loaded.");
+    try expectCompileErrorMessage("@if false {@import \"#{x}\";}\n", "/tmp/in.scss", "This at-rule is not allowed here.");
+    try expectCompilesTo("@import \"a#{1}.css\";\n", "@import \"a#{1}.css\";\n");
+}

@@ -314,6 +314,8 @@ pub const ModuleChunks = struct {
     line_starts: []u32 = &.{},
     /// Source byte length (for source-map offset clamping).
     source_len: u32 = 0,
+    /// The source text, for an error that points past its span.
+    source: []const u8 = "",
     /// local slot undeclared Fallback slot when reading (no fallback if index=slot, value=maxInt(u32)).
     local_fallback_slots: []u32 = &.{},
     /// Slots the resolver made for a variable a callable used that nothing
@@ -2404,6 +2406,7 @@ fn mapUnaryOpcode(op: UnaryOp) Opcode {
         .not_op => .not_op,
         .css_text => .css_text,
         .calc_paren => .calc_paren,
+        .calc_list_paren => .calc_list_paren,
     };
 }
 
@@ -3084,8 +3087,8 @@ fn tryCompileMergedMediaBody(
                     defer ctx.cb.current_span = prev_span;
                     // The `{` it lacks is looked for where it ends.
                     var at_end = grand.span;
-                    at_end.start = grand.span.end;
-                    at_end.end = grand.span.end + 1;
+                    at_end.start = error_format.missingBraceOffset(ctx.resolved.source, grand.span.end);
+                    at_end.end = at_end.start + 1;
                     ctx.cb.setSourceSpan(at_end);
                     try emitSassErrorMessage(ctx, "expected \"{\".");
                     break;
@@ -4086,6 +4089,7 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
             try compileExpr(ctx, value_expr);
             try ctx.cb.emit(.emit_debug, 0, 0);
         },
+        .stderr_text => try ctx.cb.emit(.emit_stderr_text, 0, st.payload),
         .warn_stmt => {
             const value_expr: ExprIndex = st.payload;
             try compileExpr(ctx, value_expr);
@@ -4308,7 +4312,7 @@ fn compileSourceOrderedBody(
                 // is a reopen and must suppress the top-level fallback blank.
                 state.suppress_blank_on_next_parent_open = true;
             },
-            .assign_var, .noop, .extend, .debug_stmt, .warn_stmt, .error_stmt, .static_error => {
+            .assign_var, .noop, .extend, .debug_stmt, .stderr_text, .warn_stmt, .error_stmt, .static_error => {
                 try compileStmt(ctx, child_si);
             },
             .module_dep => {
@@ -5740,6 +5744,7 @@ fn compileOneModule(
         .global_slot_count = resolved.next_global_slot,
         .max_slot = resolved.max_slot,
         .line_starts = try arena.dupe(u32, resolved.line_starts),
+        .source = try arena.dupe(u8, resolved.source),
         .source_len = resolved.source_len,
         .local_fallback_slots = local_fallback_slots,
         .unknown_global_slots = unknown_global_slots,

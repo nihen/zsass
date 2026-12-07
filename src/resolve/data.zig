@@ -111,6 +111,9 @@ pub const UnaryOp = enum(u8) {
     /// Parentheses written in a calculation: text that is no operation
     /// keeps them.
     calc_paren,
+    /// Parentheses around an element of a space-separated list in a
+    /// calculation: an operation that is left keeps them.
+    calc_list_paren,
 };
 
 pub const ExprKind = enum(u8) {
@@ -172,6 +175,9 @@ pub const StmtKind = enum(u8) {
     return_stmt,
     assign_var,
     debug_stmt,
+    /// Diagnostics given when the file was loaded, written when the
+    /// compile reaches it: payload is the text's intern id.
+    stderr_text,
     warn_stmt,
     error_stmt,
     /// Fails at run time with a message the resolver found; payload is its
@@ -556,6 +562,8 @@ pub const ResolvedProgram = struct {
     line_starts: []u32 = &.{},
     /// Source byte length (for span clamping during source-map projection).
     source_len: u32 = 0,
+    /// The source text, which lives as long as the parse it came from.
+    source: []const u8 = "",
 
     pub fn deinit(self: *ResolvedProgram) void {
         const alloc = self.arena.allocator();

@@ -5947,6 +5947,32 @@ pub const RuleIR = struct {
 
     /// An at-rule other than @media and @supports keeps its empty block
     /// (); a style rule and those two lose it.
+    /// Whether the `(` at `open` in `text` is one value of a space-separated
+    /// list: a space and no operator before or after it.
+    fn parenIsSpaceListElement(text: []const u8, open: usize, written: []const u8) bool {
+        const isOperator = struct {
+            fn f(c: u8) bool {
+                return c == '+' or c == '-' or c == '*' or c == '/';
+            }
+        }.f;
+        if (written.len >= 2 and written[written.len - 1] == ' ' and !isOperator(written[written.len - 2]) and written[written.len - 2] != '(' and written[written.len - 2] != ',') return true;
+        var depth: usize = 0;
+        var k = open;
+        while (k < text.len) : (k += 1) {
+            switch (text[k]) {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if (depth == 0) break;
+                },
+                else => {},
+            }
+        }
+        if (k + 2 >= text.len or text[k + 1] != ' ') return false;
+        const after = text[k + 2];
+        return !isOperator(after) and after != ')' and after != ',';
+    }
+
     fn compressedEmptyBlockIsKept(statement: []const u8) bool {
         if (statement.len < 2 or statement[0] != '@') return false;
         var end: usize = 1;
@@ -6403,7 +6429,10 @@ pub const RuleIR = struct {
                     // A `calc()` written inside a calculation was put there
                     // as text; a real one would have been merged into it.
                     const nested_calc_text = calc_func_depth != 0 and std.ascii.eqlIgnoreCase(name, "calc");
-                    if (!nested_calc_text and (css_utils.isCalculationFunctionName(name) or (name.len == 0 and calc_func_depth != 0))) {
+                    // Parentheses that are one value of a space-separated
+                    // list in a calculation hold text, which is no operation.
+                    const list_element = name.len == 0 and calc_func_depth != 0 and parenIsSpaceListElement(first.items, i, out.items);
+                    if (!nested_calc_text and !list_element and (css_utils.isCalculationFunctionName(name) or (name.len == 0 and calc_func_depth != 0))) {
                         if (calc_func_depth == 0) calc_func_depth = paren_depth;
                     } else {
                         verbatim_depth = paren_depth;
@@ -10865,7 +10894,9 @@ pub const RuleIR = struct {
                 if (try inlineCommentAfter(self_ir, intern_pool_, skip_flags, temp_alloc, source_locations_, idx, false)) |inline_comment| {
                     try emit_ctx.writeByte(' ');
                     try emit_ctx.writeAll(inline_comment.text);
-                    skip_flags[inline_comment.idx] = true;
+                    for (inline_comment.idx..inline_comment.last + 1) |chained| {
+                        if (self_ir.nodes.items[chained].kind == .comment) skip_flags[chained] = true;
+                    }
                     had_inline_comment = true;
                 }
                 try emit_ctx.writeByte('\n');
@@ -11047,15 +11078,19 @@ pub const RuleIR = struct {
                 if (try inlineCommentAfter(self_ir, intern_pool_, skip_flags, temp_alloc, source_locations_, idx, true)) |inline_comment| {
                     try emit_ctx.writeByte(' ');
                     try emit_ctx.writeAll(inline_comment.text);
-                    skip_flags[inline_comment.idx] = true;
+                    for (inline_comment.idx..inline_comment.last + 1) |chained| {
+                        if (self_ir.nodes.items[chained].kind == .comment) skip_flags[chained] = true;
+                    }
                 } else if (try inlineCommentAfter(self_ir, intern_pool_, skip_flags, temp_alloc, source_locations_, idx, false)) |inline_comment| {
-                    const next_after_comment = nextRenderableNodeIndex(self_ir.nodes.items, skip_flags, inline_comment.idx);
+                    const next_after_comment = nextRenderableNodeIndex(self_ir.nodes.items, skip_flags, inline_comment.last);
                     if (next_after_comment) |after_idx| {
                         switch (self_ir.nodes.items[after_idx].kind) {
                             .rule_end, .at_rule_end => {
                                 try emit_ctx.writeByte(' ');
                                 try emit_ctx.writeAll(inline_comment.text);
-                                skip_flags[inline_comment.idx] = true;
+                                for (inline_comment.idx..inline_comment.last + 1) |chained| {
+                                    if (self_ir.nodes.items[chained].kind == .comment) skip_flags[chained] = true;
+                                }
                             },
                             else => {},
                         }
@@ -11219,15 +11254,19 @@ pub const RuleIR = struct {
                 if (try inlineCommentAfter(self_ir, intern_pool_, skip_flags, temp_alloc, source_locations_, idx, true)) |inline_comment| {
                     try emit_ctx.writeByte(' ');
                     try emit_ctx.writeAll(inline_comment.text);
-                    skip_flags[inline_comment.idx] = true;
+                    for (inline_comment.idx..inline_comment.last + 1) |chained| {
+                        if (self_ir.nodes.items[chained].kind == .comment) skip_flags[chained] = true;
+                    }
                 } else if (try inlineCommentAfter(self_ir, intern_pool_, skip_flags, temp_alloc, source_locations_, idx, false)) |inline_comment| {
-                    const next_after_comment = nextRenderableNodeIndex(self_ir.nodes.items, skip_flags, inline_comment.idx);
+                    const next_after_comment = nextRenderableNodeIndex(self_ir.nodes.items, skip_flags, inline_comment.last);
                     if (next_after_comment) |after_idx| {
                         switch (self_ir.nodes.items[after_idx].kind) {
                             .rule_end, .at_rule_end => {
                                 try emit_ctx.writeByte(' ');
                                 try emit_ctx.writeAll(inline_comment.text);
-                                skip_flags[inline_comment.idx] = true;
+                                for (inline_comment.idx..inline_comment.last + 1) |chained| {
+                                    if (self_ir.nodes.items[chained].kind == .comment) skip_flags[chained] = true;
+                                }
                             },
                             else => {},
                         }
@@ -11241,7 +11280,7 @@ pub const RuleIR = struct {
                 self_ir: *const RuleIR,
                 emit_ctx: *EmitCtx,
                 intern_pool_: *const InternPool,
-                skip_flags: []const bool,
+                skip_flags: []bool,
                 temp_alloc: std.mem.Allocator,
                 state: *EmitLoopState,
                 idx: usize,
@@ -11285,7 +11324,11 @@ pub const RuleIR = struct {
                 const newline_pos = std.mem.findScalar(u8, text, '\n');
                 if (newline_pos == null) {
                     try writeCurrentIndent(emit_ctx, state.indent_level);
-                    try emit_ctx.writeAll(text);
+                    const chained = try chainSameLineComments(self_ir, intern_pool_, skip_flags, temp_alloc, idx, text);
+                    try emit_ctx.writeAll(chained.text);
+                    for (chained.idx + 1..chained.last + 1) |k| {
+                        if (self_ir.nodes.items[k].kind == .comment) skip_flags[k] = true;
+                    }
                     try emit_ctx.writeByte('\n');
                     state.has_output = true;
                     state.prev_visible_is_comment = true;
@@ -11646,13 +11689,16 @@ pub const RuleIR = struct {
                     }
                     try WriterHelpers.writeIndentedMultiline(&emit, sel_str, emit_state.indent_level);
                     if (try inlineCommentAfter(self, intern_pool, skip, temp, source_locations, i, true)) |inline_comment| {
-                        const next_after_comment = nextRenderableNodeIndex(self.nodes.items, skip, inline_comment.idx);
+                        const next_after_comment = nextRenderableNodeIndex(self.nodes.items, skip, inline_comment.last);
                         if (next_after_comment) |after_idx| {
-                            if (self.nodes.items[after_idx].kind == .rule_end) {
+                            // One comment closes the block on its line; more do not.
+                            if (self.nodes.items[after_idx].kind == .rule_end and inline_comment.last == inline_comment.idx) {
                                 try emit.writeAll(" { ");
                                 try emit.writeAll(inline_comment.text);
                                 try emit.writeAll(" }\n");
-                                skip[inline_comment.idx] = true;
+                                for (inline_comment.idx..inline_comment.last + 1) |chained| {
+                                    if (self.nodes.items[chained].kind == .comment) skip[chained] = true;
+                                }
                                 skip[after_idx] = true;
                                 emit_state.has_output = true;
                                 emit_state.prev_visible_is_comment = false;
@@ -11667,9 +11713,9 @@ pub const RuleIR = struct {
                     // Leave on the opening brace line. This is reopened parent after nested rule
                     // Same thing with comment (`.a { .b{} /* note */ }`).
                     if (try inlineCommentAfter(self, intern_pool, skip, temp, source_locations, i, true)) |inline_comment| {
-                        const after_first = nextRenderableNodeIndex(self.nodes.items, skip, inline_comment.idx);
+                        const after_first = nextRenderableNodeIndex(self.nodes.items, skip, inline_comment.last);
                         if (after_first) |after_idx| {
-                            if (self.nodes.items[after_idx].kind == .comment) {
+                            if (self.nodes.items[after_idx].kind == .comment or self.nodes.items[after_idx].kind == .rule_end) {
                                 var scan_idx = after_idx;
                                 var comments_then_end = false;
                                 while (true) {
@@ -11689,7 +11735,9 @@ pub const RuleIR = struct {
                                     try emit.writeAll(" { ");
                                     try emit.writeAll(inline_comment.text);
                                     try emit.writeByte('\n');
-                                    skip[inline_comment.idx] = true;
+                                    for (inline_comment.idx..inline_comment.last + 1) |chained| {
+                                        if (self.nodes.items[chained].kind == .comment) skip[chained] = true;
+                                    }
                                     emit_state.indent_level += 1;
                                     emit_state.has_output = true;
                                     emit_state.prev_visible_is_comment = false;
@@ -11703,7 +11751,7 @@ pub const RuleIR = struct {
                     const only_child_is_same_line_content_comment = blk: {
                         const ic = (try inlineCommentAfter(self, intern_pool, skip, temp, source_locations, i, true)) orelse break :blk false;
                         if (isEmptyBlockCommentText(ic.text)) break :blk false;
-                        const after = nextRenderableNodeIndex(self.nodes.items, skip, ic.idx) orelse break :blk false;
+                        const after = nextRenderableNodeIndex(self.nodes.items, skip, ic.last) orelse break :blk false;
                         break :blk self.nodes.items[after].kind == .rule_end;
                     };
                     // Put the @at-root hoisted flag on the stack and pop it on
@@ -11735,7 +11783,9 @@ pub const RuleIR = struct {
                             try emit.writeAll(" { ");
                             try emit.writeAll(inline_comment.text);
                             try emit.writeByte('\n');
-                            skip[inline_comment.idx] = true;
+                            for (inline_comment.idx..inline_comment.last + 1) |chained| {
+                                if (self.nodes.items[chained].kind == .comment) skip[chained] = true;
+                            }
                             emit_state.indent_level += 1;
                             emit_state.has_output = true;
                             emit_state.prev_visible_is_comment = false;
@@ -11871,7 +11921,15 @@ pub const RuleIR = struct {
                         try emit.writeAll(" ");
                         try emit.writeAll(normalized);
                     }
-                    try emit.writeAll(";\n");
+                    try emit.writeAll(";");
+                    if (try inlineCommentAfter(self, intern_pool, skip, temp, source_locations, i, true)) |inline_comment| {
+                        try emit.writeByte(' ');
+                        try emit.writeAll(inline_comment.text);
+                        for (inline_comment.idx..inline_comment.last + 1) |chained| {
+                            if (self.nodes.items[chained].kind == .comment) skip[chained] = true;
+                        }
+                    }
+                    try emit.writeAll("\n");
                     emit_state.has_output = true;
                 },
                 .at_rule_begin => {
@@ -11939,7 +11997,15 @@ pub const RuleIR = struct {
                         try emit.writeAll(normalized);
                     }
                     if (empty_end != std.math.maxInt(u32)) {
-                        try emit.writeAll(" {}\n");
+                        try emit.writeAll(" {}");
+                        if (try inlineCommentAfter(self, intern_pool, skip, temp, source_locations, empty_end, true)) |inline_comment| {
+                            try emit.writeByte(' ');
+                            try emit.writeAll(inline_comment.text);
+                            for (inline_comment.idx..inline_comment.last + 1) |chained| {
+                                if (self.nodes.items[chained].kind == .comment) skip[chained] = true;
+                            }
+                        }
+                        try emit.writeByte('\n');
                         emit_state.has_output = true;
                         emit_state.prev_visible_is_comment = false;
                         emit_state.prev_visible_is_top_import = false;
@@ -11950,15 +12016,21 @@ pub const RuleIR = struct {
                         continue;
                     }
                     if (try inlineCommentAfter(self, intern_pool, skip, temp, source_locations, i, false)) |inline_comment| {
-                        const next_after_comment = nextRenderableNodeIndex(self.nodes.items, skip, inline_comment.idx);
+                        const next_after_comment = nextRenderableNodeIndex(self.nodes.items, skip, inline_comment.last);
                         if (next_after_comment) |after_idx| {
+                            const same_line_single = if (try inlineCommentAfter(self, intern_pool, skip, temp, source_locations, i, true)) |same_line|
+                                same_line.last == same_line.idx
+                            else
+                                false;
                             if (self.nodes.items[after_idx].kind == .at_rule_end and
-                                isEmptyBlockCommentText(inline_comment.text))
+                                (isEmptyBlockCommentText(inline_comment.text) or same_line_single))
                             {
                                 try emit.writeAll(" { ");
                                 try emit.writeAll(inline_comment.text);
                                 try emit.writeAll(" }\n");
-                                skip[inline_comment.idx] = true;
+                                for (inline_comment.idx..inline_comment.last + 1) |chained| {
+                                    if (self.nodes.items[chained].kind == .comment) skip[chained] = true;
+                                }
                                 skip[after_idx] = true;
                                 emit_state.has_output = true;
                                 emit_state.prev_visible_is_comment = false;
@@ -11983,7 +12055,9 @@ pub const RuleIR = struct {
                         try emit.writeAll(" { ");
                         try emit.writeAll(inline_comment.text);
                         try emit.writeByte('\n');
-                        skip[inline_comment.idx] = true;
+                        for (inline_comment.idx..inline_comment.last + 1) |chained| {
+                            if (self.nodes.items[chained].kind == .comment) skip[chained] = true;
+                        }
                     } else {
                         try emit.writeAll(" {\n");
                     }
@@ -12150,6 +12224,9 @@ pub const RuleIR = struct {
 
     const InlineComment = struct {
         idx: usize,
+        /// The last of the comments written on the line: each that follows
+        /// on the same source line goes after the one before it.
+        last: usize,
         text: []const u8,
     };
 
@@ -12426,7 +12503,37 @@ pub const RuleIR = struct {
             }
         }
         if (std.mem.findScalar(u8, text, '\n') != null) return null;
-        return .{ .idx = next_idx, .text = text };
+        return try chainSameLineComments(self_ir, intern_pool_, skip_flags, allocator, next_idx, text);
+    }
+
+    /// The comments that follow `first` on its source line, each written
+    /// after the one before it.
+    fn chainSameLineComments(
+        self_ir: *const RuleIR,
+        intern_pool_: *const InternPool,
+        skip_flags: []bool,
+        allocator: std.mem.Allocator,
+        first: usize,
+        first_text: []const u8,
+    ) !InlineComment {
+        var last = first;
+        var joined: std.ArrayListUnmanaged(u8) = .empty;
+        while (nextRenderableNodeIndex(self_ir.nodes.items, skip_flags, last)) |next| {
+            const node = self_ir.nodes.items[next];
+            if (node.kind != .comment) break;
+            const leading_slot = node.payload + 2;
+            if (leading_slot >= self_ir.extra.items.len or self_ir.extra.items[leading_slot] == 0) break;
+            if (next >= self_ir.node_source_files.items.len or first >= self_ir.node_source_files.items.len or
+                self_ir.node_source_files.items[next] != self_ir.node_source_files.items[first]) break;
+            const raw = intern_pool_.get(@fromBackingInt(@intCast(self_ir.extra.items[node.payload])));
+            const text = try normalizeCommentTextForEmit(allocator, raw);
+            if (std.mem.findScalar(u8, text, '\n') != null) break;
+            if (joined.items.len == 0) try joined.appendSlice(allocator, first_text);
+            try joined.append(allocator, ' ');
+            try joined.appendSlice(allocator, text);
+            last = next;
+        }
+        return .{ .idx = first, .last = last, .text = if (joined.items.len == 0) first_text else joined.items };
     }
 
     fn inlineCommentAfterOpeningBraceHeuristic(
@@ -12471,7 +12578,7 @@ pub const RuleIR = struct {
             }
         }
         if (std.mem.findScalar(u8, text, '\n') != null) return null;
-        return .{ .idx = next_idx, .text = text };
+        return try chainSameLineComments(self_ir, intern_pool_, skip_flags, allocator, next_idx, text);
     }
 
     fn appendUniqueSelector(

@@ -2794,6 +2794,44 @@ pub const VM = struct {
         return hyphen_digit;
     }
 
+    /// An operation of a calculation that is an element of a space-separated
+    /// list is written in parentheses, with spaces around each operator.
+    fn calcListParenValue(self: *VM, value: Value) VMError!Value {
+        if (value.kind() != .string or value.stringQuoted(value_mod.empty_string_flags_pool)) return value;
+        const text = std.mem.trim(u8, calc_utils.stripCalcArgMarker(self.intern_pool.get(value.stringIntern())), " \t\r\n");
+        if (text.len == 0 or text[0] == '(') return value;
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        defer out.deinit(self.allocator);
+        try out.append(self.allocator, '(');
+        var depth: usize = 0;
+        var quote: u8 = 0;
+        var operation = false;
+        for (text, 0..) |c, i| {
+            if (quote != 0) {
+                if (c == quote) quote = 0;
+            } else switch (c) {
+                '"', '\'' => quote = c,
+                '(' => depth += 1,
+                ')' => depth -|= 1,
+                '*', '/' => if (depth == 0) {
+                    operation = true;
+                    if (out.items.len > 1 and out.items[out.items.len - 1] != ' ') try out.append(self.allocator, ' ');
+                    try out.append(self.allocator, c);
+                    if (i + 1 < text.len and text[i + 1] != ' ') try out.append(self.allocator, ' ');
+                    continue;
+                },
+                '+', '-' => if (depth == 0 and i > 0 and text[i - 1] == ' ' and i + 1 < text.len and text[i + 1] == ' ') {
+                    operation = true;
+                },
+                else => {},
+            }
+            try out.append(self.allocator, c);
+        }
+        if (!operation) return value;
+        try out.append(self.allocator, ')');
+        return Value.string(try internGeneratedString(self.intern_pool, out.items), false).withPreserveLiteralText();
+    }
+
     fn calcParenValue(self: *VM, value: Value) VMError!Value {
         // A space-separated list in parentheses keeps them.
         if (value.kind() == .list and !value.listBracketed(self.list_meta_pool.items) and
@@ -3022,6 +3060,7 @@ pub const VM = struct {
             },
             .not_op => try self.opNotOp(),
             .calc_paren => try self.push(try self.calcParenValue(try self.pop())),
+            .calc_list_paren => try self.push(try self.calcListParenValue(try self.pop())),
             .css_text => {
                 const a = try self.maybeResolveParentSelectorValue(try self.pop());
                 try self.ensureCssDeclarationValue(a, false);
@@ -3110,6 +3149,7 @@ pub const VM = struct {
             .emit_comment_dynamic,
             .emit_error,
             .emit_debug,
+            .emit_stderr_text,
             .emit_warn,
             .emit_stmt_gap,
             .emit_fragment,
@@ -5156,6 +5196,10 @@ pub const VM = struct {
                 self.error_at_call_site = true;
                 return error.SassError;
             },
+            .emit_stderr_text => {
+                if (self.suppress_diagnostics) return .continue_exec;
+                error_format.stderrPrint("{s}", .{self.intern_pool.get(@fromBackingInt(inst.arg_b))});
+            },
             .emit_debug => {
                 if (self.deprecation_opts.quiet) return .continue_exec;
                 if (self.suppress_diagnostics) return .continue_exec;
@@ -7153,8 +7197,8 @@ pub const VM = struct {
                 error_format.setContextMessage("expected \"{\".");
                 // The `{` it lacks is looked for where it ends.
                 var at_end = self.current_source_span;
-                at_end.start = at_end.end;
-                at_end.end += 1;
+                at_end.start = error_format.missingBraceOffset(if (fid < self.program.modules.len) self.program.modules[fid].source else "", at_end.end);
+                at_end.end = at_end.start + 1;
                 self.failure_span = at_end;
                 error_format.recordErrorSpan(at_end.start, at_end.end, at_end.file_id);
                 return error.SassError;
@@ -7880,6 +7924,7 @@ pub const VM = struct {
                     .not_op => if (value.isTruthy()) Value.false_v else Value.true_v,
                     .css_text => return error.InternalError,
                     .calc_paren => try self.calcParenValue(value),
+                    .calc_list_paren => try self.calcListParenValue(value),
                 };
             },
         };

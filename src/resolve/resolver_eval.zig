@@ -322,6 +322,7 @@ fn evalUnary(env: anytype, prog: anytype, payload: u32) Error!Value {
         .not_op => if (operand.isTruthy()) Value.false_v else Value.true_v,
         .css_text => error.NonStaticExpr,
         .calc_paren => try calcParenValue(env, operand),
+        .calc_list_paren => error.NonStaticExpr,
     };
 }
 

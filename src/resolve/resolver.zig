@@ -1657,6 +1657,16 @@ fn markCalcInterpText(ctx: *Ctx, raw: []const u8) ResolveError!InternId {
     return try ctx.pool.intern(marked);
 }
 
+fn spaceListHasNonNumber(ast: *const ast_flat.Ast, n: AstNode) bool {
+    const off: ExtraIndex = n.payload;
+    const count = ast.getExtraU32(off);
+    for (0..count) |i| {
+        const item = ast.getNode(@fromBackingInt(@intCast(ast.getExtraU32(off + 1 + @as(u32, @intCast(i))))));
+        if (item.tag != .expr_number_literal and item.tag != .expr_number_immediate) return true;
+    }
+    return false;
+}
+
 fn shouldPreserveCalcParensNode(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) bool {
     const n = ast.getNode(node);
     return switch (n.tag) {
@@ -3866,6 +3876,11 @@ fn resolveExprParen(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Span)
         const parts = [_]ExprIndex{ open_e, inner_e, close_e };
         return try appendInterpExprResolved(ctx, &parts, span, false);
     }
+    // Space-separated values that are not all numbers keep their
+    // parentheses, whatever their values are.
+    if (ctx.calc_arg_mode and inner_node.tag == .expr_space_list and spaceListHasNonNumber(ast, inner_node)) {
+        return try appendUnaryResolvedExpr(ctx, try resolveExpr(ast, ctx, inner), .calc_paren, span);
+    }
     if (ctx.calc_arg_mode and shouldPreserveCalcParensNode(ast, ctx, inner) and span.start <= span.end and span.end <= ast.source.len) {
         const raw_paren = std.mem.trim(u8, ast.source[span.start..span.end], " \t\r\n");
         if (raw_paren.len != 0) {
@@ -5931,8 +5946,18 @@ fn resolveList(
     var elems: std.ArrayListUnmanaged(ExprIndex) = .empty;
     defer elems.deinit(ctx.a);
     try elems.ensureTotalCapacity(ctx.a, children.len);
+    const in_calculation = separator == .space and (ctx.in_calculation_args or ctx.calc_arg_mode);
     for (children) |ch| {
-        try elems.append(ctx.a, try resolveExpr(ast, ctx, ch));
+        const e = try resolveExpr(ast, ctx, ch);
+        const child = ast.getNode(ch);
+        if (in_calculation and child.tag == .expr_paren) {
+            const inner_tag = ast.getNode(@fromBackingInt(@intCast(child.payload))).tag;
+            if (inner_tag == .expr_binary_op or inner_tag == .expr_slash_expr) {
+                try elems.append(ctx.a, try appendUnaryResolvedExpr(ctx, e, .calc_list_paren, .{ .start = child.span_start, .end = child.span_end }));
+                continue;
+            }
+        }
+        try elems.append(ctx.a, e);
     }
     var effective_separator = separator;
     if (!bracketed and effective_separator == .comma and children.len == 0) {
@@ -9431,15 +9456,8 @@ fn checkImportPlacement(ctx: *Ctx) ResolveError!void {
 /// media query follows it, and it is no plain CSS import. An interpolated
 /// quoted URL is one too.
 fn importUrlIsDeprecated(ctx: *Ctx, stmt: AstNode, url_node: NodeIndex) bool {
-    if (ctx.ast.getExtraU32(stmt.payload + 1) != std.math.maxInt(u32)) return false;
-    if (astTextNodeStaticText(ctx.ast, ctx.pool, url_node)) |url_static| {
-        const url_raw = std.mem.trim(u8, url_static, " \t\n\r");
-        return !isPlainCssImport(url_raw, stripOuterQuotes(url_raw));
-    }
-    const url_ast = ctx.ast.getNode(url_node);
-    if (url_ast.span_start >= ctx.ast.source.len) return false;
-    const first = ctx.ast.source[url_ast.span_start];
-    return first == '"' or first == '\'';
+    _ = url_node;
+    return !importStmtIsCssOnly(ctx, stmt);
 }
 
 fn warnLegacyIfFunction(ast: *const ast_flat.Ast, ctx: *Ctx, call_extra: ExtraIndex, arg_count: u32, span: Span) ResolveError!void {
@@ -12679,7 +12697,14 @@ fn importStmtIsCssOnly(ctx: *Ctx, n: AstNode) bool {
     const off: ExtraIndex = n.payload;
     const url_node: NodeIndex = @fromBackingInt(@intCast(ctx.ast.getExtraU32(off)));
     const cond_slot = ctx.ast.getExtraU32(off + 1);
-    const url_static = astTextNodeStaticText(ctx.ast, ctx.pool, url_node) orelse return true;
+    // A quoted URL with interpolation is loaded by its text as written.
+    const url_static = astTextNodeStaticText(ctx.ast, ctx.pool, url_node) orelse blk: {
+        const url_ast = ctx.ast.getNode(url_node);
+        if (url_ast.span_start >= url_ast.span_end or url_ast.span_end > ctx.ast.source.len) return true;
+        const text = ctx.ast.source[url_ast.span_start..url_ast.span_end];
+        if (text[0] != '"' and text[0] != '\'') return true;
+        break :blk text;
+    };
     const url_raw = std.mem.trim(u8, url_static, " \t\n\r");
     const url_inner = stripOuterQuotes(url_raw);
     const has_conds = cond_slot != std.math.maxInt(u32);
@@ -12793,6 +12818,7 @@ const preamble_prog_skip = [_][]const u8{
     "module_path",
     "line_starts",
     "source_len",
+    "source",
     // Built from top_list at end of module; empty at the boundary.
     "top_stmts",
 };
@@ -13668,6 +13694,7 @@ fn resolveSingleAst(
     prog.module_path = try a2.dupe(u8, module_path);
     prog.line_starts = try buildLineStarts(a2, ast.source);
     prog.source_len = @intCast(ast.source.len);
+    prog.source = ast.source;
 
     var ctx: Ctx = .{
         .ast = ast,
