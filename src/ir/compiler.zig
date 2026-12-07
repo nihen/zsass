@@ -368,6 +368,8 @@ pub const ModuleChunks = struct {
 
     /// Modules named by a literal `meta.load()` URL (see ResolvedProgram.meta_load_deps).
     meta_load_deps: []const u32 = &.{},
+    /// Spans an error shows beside its own (`emit_error` with arg_a 3).
+    static_error_spans: []const @import("../resolve/data.zig").StaticErrorSpan = &.{},
 
     /// introspection metadata: name -> slot
     global_slots: std.StringHashMapUnmanaged(u32) = .empty,
@@ -4309,7 +4311,9 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
         .static_error => {
             const msg_idx = try ctx.cb.addConst(Value.string(@fromBackingInt(st.payload), false));
             try ctx.cb.emit(.load_const, 0, msg_idx);
-            try ctx.cb.emit(.emit_error, 1, 0);
+            for (ctx.resolved.static_error_spans.items, 0..) |note, i| {
+                if (note.stmt == si) break try ctx.cb.emit(.emit_error, 3, @intCast(i));
+            } else try ctx.cb.emit(.emit_error, 1, 0);
         },
     }
 }
@@ -5981,6 +5985,7 @@ fn compileOneModule(
         .unknown_global_slots = unknown_global_slots,
         .cross_entry_pure_top = topChunkIsCrossEntryPure(&top),
         .meta_load_deps = try arena.dupe(u32, resolved.meta_load_deps.items),
+        .static_error_spans = try arena.dupe(@import("../resolve/data.zig").StaticErrorSpan, resolved.static_error_spans.items),
     };
 
     // Copy metadata maps

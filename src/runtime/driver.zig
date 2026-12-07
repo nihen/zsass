@@ -147,6 +147,10 @@ const USAGE =
 const SourceMapMode = enum { off, file, @"inline", auto };
 
 fn cliErrPrint(comptime fmt: []const u8, args: anytype) void {
+    if (error_format.stderr_capture) |capture| {
+        capture.writer.print(fmt, args) catch {};
+        return;
+    }
     var buf: [65536]u8 = undefined;
     var err_file = std.Io.File.stderr();
     // See `writeStderrAll` for why streaming is required: positional
@@ -706,9 +710,20 @@ fn writeErrorCssIfNeeded(
     opts: RunOpts,
     source_hint: ?[]const u8,
     line_starts_hint: ?[]const u32,
+    /// The report as written to stderr, when it was kept.
+    report: ?[]const u8,
 ) void {
     if (!opts.error_css_enabled) return;
     if (std.mem.eql(u8, output_path, "-")) return;
+    if (report) |text| {
+        const plain = stripAnsi(allocator, text);
+        defer if (plain) |p| allocator.free(p);
+        if (error_format.formatErrorCssFromDiagnosticAlloc(allocator, plain orelse text)) |css| {
+            defer allocator.free(css);
+            writeFileAtomic(output_path, css) catch {};
+            return;
+        }
+    }
 
     // Resolve source / line_starts: use hint if present, reread entry if not.
     var source_owned: ?[]const u8 = null;
@@ -759,6 +774,39 @@ fn writeErrorCssIfNeeded(
         switch (write_err) {
             else => {},
         }
+    };
+}
+
+/// The error report of the current compile as written to stderr, which its
+/// error CSS shows.
+threadlocal var last_error_report: ?[]u8 = null;
+
+fn keepErrorReport(text: ?[]const u8) void {
+    if (last_error_report) |old| std.heap.c_allocator.free(old);
+    last_error_report = null;
+    if (text) |t| last_error_report = std.heap.c_allocator.dupe(u8, t) catch null;
+}
+
+/// `text` without its ANSI color sequences, owned by the caller.
+fn stripAnsi(allocator: std.mem.Allocator, text: []const u8) ?[]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == 0x1b and i + 1 < text.len and text[i + 1] == '[') {
+            i += 2;
+            while (i < text.len and !(text[i] >= 0x40 and text[i] <= 0x7e)) i += 1;
+            i += 1;
+            continue;
+        }
+        out.append(allocator, text[i]) catch {
+            out.deinit(allocator);
+            return null;
+        };
+        i += 1;
+    }
+    return out.toOwnedSlice(allocator) catch {
+        out.deinit(allocator);
+        return null;
     };
 }
 
@@ -2744,6 +2792,7 @@ fn runEnd2EndWithBudget(
     // CLI-FIX-E Step 2: 1 Clear error context before starting compile. The top thread is
     // Avoid referencing the remains of the previous compile.
     error_format.clearErrorContext();
+    keepErrorReport(null);
     error_format.setCliDiagnostics(if (opts.diagnostic_ansi_set) opts.diagnostic_ansi else stderrIsTty(), opts.diagnostic_unicode);
 
     var deprecation_opts = opts.deprecation;
@@ -2768,10 +2817,24 @@ fn runEnd2EndWithBudget(
     // CSS payload and only want to surface a mismatch upstream.
     var suppress_error_css = false;
     errdefer if (phase_aggregator == null and !suppress_error_css) {
+        // The report is written now, so that the error CSS shows it.
+        if (last_error_report == null and opts.error_css_enabled and !std.mem.eql(u8, output_path, "-") and
+            !error_format.error_state.reported and error_format.stderr_capture == null)
+        {
+            var report: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
+            defer report.deinit();
+            error_format.stderr_capture = &report;
+            printUserFacingError(error_format.lastErrorOr(error.CompileFailed), input_path);
+            error_format.stderr_capture = null;
+            if (opts.diagnostics_enabled) cliErrPrint("{s}", .{report.written()});
+            keepErrorReport(report.written());
+            error_format.error_state.reported = true;
+        }
         const tag = error_format.lastErrorOr(error.CompileFailed);
         const ctx_for_css = error_format.error_state.last_error_ctx;
         const css_source: ?[]const u8 = if (ctx_for_css.has_value and ctx_for_css.file_id != 0) null else source;
-        writeErrorCssIfNeeded(allocator, output_path, tag, module_path, opts, css_source, null);
+        defer keepErrorReport(null);
+        writeErrorCssIfNeeded(allocator, output_path, tag, module_path, opts, css_source, null, last_error_report);
     };
 
     var phase_timer: observe_mod.PhaseTimer = .{};
@@ -2956,6 +3019,11 @@ fn runEnd2EndWithBudget(
             cliErrPrint("zsass: VM error: {}\n", .{err});
         }
         error_format.collapseExpectedErrorSpan(vm.error_message_full orelse error_format.errorToUserMessageWithContext(err));
+        // The report is kept to write the error CSS from, as it reads.
+        var report: std.Io.Writer.Allocating = .init(diag_alloc);
+        defer report.deinit();
+        const outer_capture = error_format.stderr_capture;
+        if (outer_capture == null) error_format.stderr_capture = &report;
         cliErrPrint("Error: {s}\n", .{vm.error_message_full orelse error_format.errorToUserMessageWithContext(err)});
         // CLI-FIX-E Step 2/2c: Output source frame from span recorded by VM step.
         // file_id == root_index uses entry source, != root_index is program.modules[file_id]
@@ -3007,11 +3075,17 @@ fn runEnd2EndWithBudget(
         // Reflect the function/mixin name in the inner frame label.
         // Code an @import brought in is placed in the imported file, reached
         // through each @import.
-        const imported_frames = if (ctx.has_value and !(at_call_site and vm.current_origin == .invalid))
+        const imported_frames = if (vm.module_error_frames != 0)
+            null
+        else if (ctx.has_value and !(at_call_site and vm.current_origin == .invalid))
             vm.importedErrorTrace(&error_format.error_state.error_stack_snapshot, ctx.file_id, ctx.span_start, ctx.span_end)
         else
             null;
-        if (vm.evaluated_text_diag != null) {
+        if (vm.module_error_frames != 0) {
+            // Placed in the module that raised it, while it ran.
+            error_format.error_state.error_stack_snapshot_len = vm.module_error_frames;
+            error_format.writeStackTrace(diag_alloc) catch {};
+        } else if (vm.evaluated_text_diag != null) {
             // The error is in text an expression gave: the trace shows
             // that text in place of the source.
             const count = vm.buildDiagnosticTrace(&error_format.error_state.error_stack_snapshot);
@@ -3044,6 +3118,11 @@ fn runEnd2EndWithBudget(
             cliErrPrint("  {s}\n", .{frame_info.path});
         }
         error_format.error_state.reported = true;
+        if (outer_capture == null) {
+            error_format.stderr_capture = null;
+            cliErrPrint("{s}", .{report.written()});
+            keepErrorReport(report.written());
+        }
         // CLI-FIX-E Step 3 (C-6): Write error CSS template to out.css in file output mode.
         writeErrorCssIfNeeded(
             diag_alloc,
@@ -3053,6 +3132,7 @@ fn runEnd2EndWithBudget(
             opts,
             if (frame_info.has_frame) frame_info.source else null,
             if (frame_info.has_frame) frame_info.line_starts else null,
+            last_error_report,
         );
         // Worker thread must not call std.process.exit; let the caller
         // (single-entry top-level / batch coordinator) decide the exit code
@@ -3821,6 +3901,55 @@ fn buildExpectedCssWithTrailer(
     try tw.flush();
     out = aw.toArrayList();
     return try out.toOwnedSlice(allocator);
+}
+
+test "an error while a loaded module runs is placed in that module" {
+    var threaded = std.Io.Threaded.init(std.heap.c_allocator, .{});
+    defer threaded.deinit();
+    const saved_io = zsass_io_mod.io;
+    defer zsass_io_mod.io = saved_io;
+    zsass_io_mod.io = threaded.io();
+    const allocator = std.testing.allocator;
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    const sub = td.sub_path[0..];
+    const Case = struct { entry: []const u8, want: []const []const u8 };
+    const cases = [_]Case{
+        .{ .entry = "@use \"e\";\n", .want = &.{ "1px + 1em", "_e.scss 1:7  @use" } },
+        .{ .entry = "@use \"sass:meta\";\na {@include meta.load-css(\"e\");}\n", .want = &.{ "1px + 1em", "_e.scss 1:7  load-css()" } },
+        .{ .entry = "@use \"f\";\n", .want = &.{ "a {b: f()}", "_f.scss 2:7  @use" } },
+        .{ .entry = "@use \"c\";\n", .want = &.{ "a {@include m {@error", "_c.scss 1:11  m()", "_c.scss 2:4   @use" } },
+        .{ .entry = "@use \"theme\";\n@use \"other\" as theme;\n", .want = &.{ "original @use", "new @use" } },
+    };
+    const files = [_][2][]const u8{
+        .{ "_e.scss", "a {b: 1px + 1em}\n" },
+        .{ "_f.scss", "@function f() {@error \"w\";}\na {b: f()}\n" },
+        .{ "_c.scss", "@mixin m {@content;}\na {@include m {@error \"c\";}}\n" },
+        .{ "_theme.scss", "$c: red;\n" },
+        .{ "_other.scss", "$c: 1;\n" },
+    };
+    for (files) |f| {
+        const path = try allocator.print(".zig-cache/tmp/{s}/{s}", .{ sub, f[0] });
+        defer allocator.free(path);
+        try writeFileAll(path, f[1]);
+    }
+    for (cases) |c| {
+        const input_path = try allocator.print(".zig-cache/tmp/{s}/in.scss", .{sub});
+        defer allocator.free(input_path);
+        try writeFileAll(input_path, c.entry);
+        const output_path = try allocator.print(".zig-cache/tmp/{s}/out.css", .{sub});
+        defer allocator.free(output_path);
+        const jobs = [_]FileJob{.{ .input_path = input_path, .output_path = output_path, .opts = .{ .source_map_mode = .off, .diagnostics_enabled = false } }};
+        try std.testing.expectError(error.SassError, compileFiles(allocator, &jobs));
+        const got = try readFileToStringAlloc(allocator, output_path);
+        defer allocator.free(got);
+        for (c.want) |w| {
+            if (std.mem.indexOf(u8, got, w) == null) {
+                std.debug.print("missing {s} in:\n{s}\n", .{ w, got });
+                return error.TestExpectedEqual;
+            }
+        }
+    }
 }
 
 test "runEnd2End output matches API for source map off/file/inline" {

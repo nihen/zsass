@@ -549,6 +549,11 @@ pub const ResolvedProgram = struct {
     default_vars: std.StringHashMapUnmanaged(SlotId) = .empty,
     /// Set from `@use` (namespace string  ->  binding).
     use_map: std.StringHashMapUnmanaged(UseBinding) = .empty,
+    /// Where each namespace in `use_map` was taken, for an error that
+    /// takes it again.
+    use_spans: std.StringHashMapUnmanaged(UseSpan) = .empty,
+    /// The span a `static_error` statement shows beside its own.
+    static_error_spans: std.ArrayListUnmanaged(StaticErrorSpan) = .empty,
     /// Variable metadata (for runtime meta.*) included with `@use "...\" as *`.
     star_vars: std.StringHashMapUnmanaged(VarTarget) = .empty,
     /// Variable name that conflicted with `@use "...\" as *` (for meta.global-variable-exists conflict determination).
@@ -648,6 +653,8 @@ pub const ResolvedProgram = struct {
         self.declared_global_names.deinit(alloc);
         self.default_vars.deinit(alloc);
         self.use_map.deinit(alloc);
+        self.use_spans.deinit(alloc);
+        self.static_error_spans.deinit(alloc);
         self.star_vars.deinit(alloc);
         self.ambiguous_star_vars.deinit(alloc);
         self.star_mixins.deinit(alloc);
@@ -667,6 +674,9 @@ pub const ResolvedProgram = struct {
         self.arena.deinit();
     }
 };
+
+pub const UseSpan = struct { span: Span, origin: OriginId };
+pub const StaticErrorSpan = struct { stmt: StmtIndex, span: Span };
 
 pub const UseBinding = union(enum) {
     /// `sass:math`  ->  slice `"math"` (from InternPool).

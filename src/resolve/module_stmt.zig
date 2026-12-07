@@ -84,6 +84,7 @@ pub fn resolveUseStmt(ctx: anytype, n: AstNode, span: Span, is_top_level_stmt: b
                 }
             }
             try ctx.prog.use_map.put(ctx.a, ns_key, .{ .builtin_module = mod_path });
+            try ctx.prog.use_spans.put(ctx.a, ns_key, .{ .span = span, .origin = ctx.currentOrigin() });
         }
         return try deps.appendNoop(ctx, span);
     }
@@ -139,9 +140,9 @@ pub fn resolveUseStmt(ctx: anytype, n: AstNode, span: Span, is_top_level_stmt: b
             defaultNamespaceForUse(url);
         if (lookupUseBinding(&ctx.prog.use_map, ns_key)) |existing| {
             switch (existing) {
-                .builtin_module => return reportNamespaceTaken(ns_key),
+                .builtin_module => return appendNamespaceTaken(ctx, ns_key, span),
                 .user_module => |existing_mid| {
-                    if (existing_mid != mid) return reportNamespaceTaken(ns_key);
+                    if (existing_mid != mid) return appendNamespaceTaken(ctx, ns_key, span);
                     if (config_entries.len != 0) return error.SassError;
                     if (ctx.visiting_imports.items.len != 0) {
                         return try appendModuleDep(ctx, mid, span, true, false);
@@ -151,6 +152,7 @@ pub fn resolveUseStmt(ctx: anytype, n: AstNode, span: Span, is_top_level_stmt: b
             }
         }
         try ctx.prog.use_map.put(ctx.a, ns_key, .{ .user_module = mid });
+        try ctx.prog.use_spans.put(ctx.a, ns_key, .{ .span = span, .origin = ctx.currentOrigin() });
     }
     const rerun_each_call = ctx.visiting_imports.items.len != 0;
     return try appendModuleDep(ctx, mid, span, rerun_each_call, false);
@@ -202,14 +204,13 @@ fn appendNamespaceTaken(ctx: anytype, namespace: []const u8, span: Span) Resolve
         .span = span,
         .origin_id = ctx.currentOrigin(),
     });
+    // Beside it, the @use that took the namespace, when in the same file.
+    if (ctx.prog.use_spans.get(namespace)) |taken| {
+        if (taken.origin == ctx.currentOrigin()) {
+            try ctx.prog.static_error_spans.append(ctx.a, .{ .stmt = idx, .span = taken.span });
+        }
+    }
     return idx;
-}
-
-fn reportNamespaceTaken(namespace: []const u8) ResolveError {
-    var buf: [256]u8 = undefined;
-    const msg = std.fmt.bufPrint(&buf, "There's already a module with namespace \"{s}\".", .{namespace}) catch return error.SassError;
-    error_format.setContextMessage(msg);
-    return error.SassError;
 }
 
 /// The name a forwarded member `forwarded` has inside the forwarded module,

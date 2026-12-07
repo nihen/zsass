@@ -623,6 +623,10 @@ pub const VM = struct {
     /// The `@use`/`@forward` that is running each module running now,
     /// outermost first: in which module and where, for warnings' traces.
     module_run_sites: std.ArrayListUnmanaged(ModuleRunSite) = .empty,
+    /// The trace of an error raised while a `@use`d or `@forward`ed module
+    /// ran, taken there before the rule's state is restored; its length in
+    /// `error_format.error_state.error_stack_snapshot`.
+    module_error_frames: usize = 0,
     /// Legacy global builtin lookup cache for Indirect CSS/string callable fallback.
     /// value=maxInt(u32) is miss sentinel.
     legacy_global_builtin_cache: std.AutoHashMapUnmanaged(InternId, u32) = .empty,
@@ -2785,6 +2789,8 @@ pub const VM = struct {
     fn recordStepFailure(self: *VM, err: VMError, chunk: *const Chunk, inst: Instruction) VMError {
         // A kept error has its place already.
         if (self.deferred_error_raised) return err;
+        // So has one raised while a loaded module ran.
+        if (self.module_error_frames != 0) return err;
         // CLI-FIX-E Step 2: To build source frame in driver's catch path,
         // Record the span where the most recent error occurred in the thread-local context.
         const span = self.failure_span orelse self.current_source_span;
@@ -5576,6 +5582,14 @@ pub const VM = struct {
                     error_format.setContextMessage(self.intern_pool.get(val.stringIntern()));
                     if (inst.arg_a == 2) {
                         self.callable_decl_error = .{ .module_id = 0, .start = 0, .end = 0, .name = "", .callee_frame = false, .builtin_url = "", .builtin_text = resolver_mod.legacy_if_declaration };
+                    } else if (inst.arg_a == 3) {
+                        // A namespace taken again: the @use that took it.
+                        const fid = self.diagnosticModuleIndex();
+                        if (fid < self.program.modules.len and inst.arg_b < self.program.modules[fid].static_error_spans.len) {
+                            const taken = self.program.modules[fid].static_error_spans[inst.arg_b].span;
+                            self.callable_decl_error = .{ .module_id = @intCast(fid), .start = taken.start, .end = taken.end, .name = "", .callee_frame = false, .path = vm_dispatch.importedFilePath(self) };
+                            error_format.setSpanLabelsSharedBox("new @use", "original @use");
+                        }
                     }
                     return error.SassError;
                 }
@@ -10506,6 +10520,67 @@ pub const VM = struct {
         const n = self.buildDiagnosticTrace(out);
         if (n == 0 or out[n - 1].line_text_len == 0) return null;
         return n;
+    }
+
+    /// Take the trace of an error raised while a loaded module runs, at
+    /// the innermost module, while its rule and calls are still in place.
+    pub fn noteModuleRunError(self: *VM) void {
+        if (self.module_error_frames != 0 or self.deferred_error_raised) return;
+        const ctx = error_format.error_state.last_error_ctx;
+        if (!ctx.has_value) return;
+        const saved = self.current_source_span;
+        defer self.current_source_span = saved;
+        self.current_source_span = .{ .start = ctx.span_start, .end = ctx.span_end, .file_id = ctx.file_id };
+        // An @error is reported at the call of the callable it is in; one
+        // in a content block, at the @include that passed the block.
+        var all: [error_format.max_error_stack]CallSite = undefined;
+        const count = self.callSites(&all);
+        const at_call = self.error_at_call_site and !self.error_outside_calls and count > 0;
+        var snippet_site: ?CallSite = null;
+        var from_end: usize = 0;
+        if (at_call) {
+            const call = all[count - 1];
+            self.current_source_span = .{ .start = call.span_start, .end = call.span_end, .file_id = call.module_id };
+            if (self.innerMostChunkRef() == .content and count > 1) {
+                from_end = 1;
+                var i = count - 1;
+                while (i > 0 and all[i].chunk == .content) : (i -= 1) from_end += 1;
+                if (from_end < count) snippet_site = all[count - 1 - from_end];
+            }
+        }
+        const frames = &error_format.error_state.error_stack_snapshot;
+        var n = self.buildDiagnosticTrace(frames);
+        if (n == 0 or frames[n - 1].line_text_len == 0) return;
+        if (at_call and n > 1) {
+            // The call's frame takes the place of the callable's.
+            const caller = frames[n - 2];
+            frames[n - 2] = frames[n - 1];
+            frames[n - 2].label_buf = caller.label_buf;
+            frames[n - 2].label_len = caller.label_len;
+            n -= 1;
+        }
+        if (snippet_site) |site| {
+            if (from_end < n and site.module_id < self.program.modules.len) {
+                const src = self.program.modules[site.module_id].source;
+                const frame = &frames[n - 1 - from_end];
+                if (site.span_start <= src.len and frame.line_text_len == 0) {
+                    const line_start = error_format.lineStartBefore(src, site.span_start);
+                    const text = src[line_start..error_format.lineTextEnd(src, line_start)];
+                    const len = @min(text.len, frame.line_text_buf.len);
+                    @memcpy(frame.line_text_buf[0..len], text[0..len]);
+                    frame.line_text_len = len;
+                    // The snippet covers the call, on its line.
+                    const line_end = line_start + text.len;
+                    if (site.span_end > site.span_start and site.span_end <= line_end) {
+                        frame.end_line_no = frame.line_no;
+                        frame.end_col_no = @intCast(site.span_end - line_start + 1);
+                    }
+                    error_format.error_state.snippet_frame_from_end = from_end;
+                }
+            }
+        }
+        error_format.error_state.error_stack_snapshot_len = n;
+        self.module_error_frames = n;
     }
 
     pub fn buildDiagnosticTrace(self: *VM, out: []error_format.ErrorTraceFrame) usize {

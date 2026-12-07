@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- An error raised while a `@use`d, `@forward`ed or `meta.load-css()`
+  module runs is reported where it is in that module, with the module's
+  frame in the trace, rather than at the rule that loaded it.
+- A namespace taken twice shows the original `@use` beside the new one.
+- The error CSS written for a failed compilation holds the error report as
+  the official CLI writes it: its message, snippet and trace, in ASCII in
+  the comment and escaped in the `content` string.
 - `@use` with a query or fragment in its URL takes the namespace of the
   path, for the members it exposes and for a namespace already taken.
 - A fatal `fs-importer-cwd` deprecation is reported inside the load, and

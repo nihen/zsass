@@ -13667,6 +13667,7 @@ const preamble_prog_skip = [_][]const u8{
 
 /// Append-only arrays of POD rows (u32 indices / InternIds / pool handles).
 const preamble_prog_pod_lists = [_][]const u8{
+    "static_error_spans",
     "exprs",
     "binary_exprs",
     "unary_exprs",
@@ -13722,6 +13723,7 @@ const preamble_prog_string_maps = .{
     .{ "global_slots_mixed_alias", SlotId },
     .{ "declared_global_names", void },
     .{ "default_vars", SlotId },
+    .{ "use_spans", data_mod.UseSpan },
     .{ "star_vars", VarTarget },
     .{ "ambiguous_star_vars", void },
     .{ "star_mixins", CallableTarget },

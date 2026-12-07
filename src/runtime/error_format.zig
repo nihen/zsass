@@ -1425,13 +1425,18 @@ pub fn formatErrorCssFromDiagnosticAlloc(allocator: std.mem.Allocator, diagnosti
 fn writeErrorCssFromDiagnostic(writer: *std.Io.Writer, diagnostic: []const u8) !void {
     const text = std.mem.trimEnd(u8, diagnostic, "\n");
 
+    // The comment shows the report as `--no-unicode` writes it.
     try writer.writeAll("/* ");
     var comment_lines = std.mem.splitScalar(u8, text, '\n');
     var first = true;
+    var ascii_line: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
+    defer ascii_line.deinit();
     while (comment_lines.next()) |line| {
         if (!first) try writer.writeAll("\n * ");
         first = false;
-        try writeCommentSafe(writer, line);
+        ascii_line.clearRetainingCapacity();
+        try writeAsciiSnippetLine(&ascii_line.writer, line);
+        try writeCommentSafe(writer, ascii_line.written());
     }
     try writer.writeAll(" */\n\n");
 
@@ -1444,16 +1449,66 @@ fn writeErrorCssFromDiagnostic(writer: *std.Io.Writer, diagnostic: []const u8) !
         \\  padding: 1em;
         \\  margin-bottom: 1em;
         \\  border-bottom: 2px solid black;
-        \\  content: "
+        \\  content:
     );
-    var content_lines = std.mem.splitScalar(u8, text, '\n');
-    first = true;
-    while (content_lines.next()) |line| {
-        if (!first) try writer.writeAll("\\a ");
-        first = false;
-        try writeCssEscapedString(writer, line);
+    try writer.writeByte(' ');
+    // A quoted string as Sass writes one in ASCII: in double quotes unless
+    // only single quotes are free, each other character escaped.
+    const quote: u8 = if (std.mem.indexOfScalar(u8, text, '"') != null and std.mem.indexOfScalar(u8, text, '\'') == null) '\'' else '"';
+    try writer.writeByte(quote);
+    const view = std.unicode.Utf8View.init(text) catch std.unicode.Utf8View.initUnchecked(text);
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (cp == quote or cp == '\\') {
+            try writer.writeByte('\\');
+            try writer.writeByte(@intCast(cp));
+        } else if (cp < 0x20 or cp >= 0x7f) {
+            try writer.print("\\{x} ", .{cp});
+        } else {
+            try writer.writeByte(@intCast(cp));
+        }
     }
-    try writer.writeAll("\";\n}\n");
+    try writer.writeByte(quote);
+    try writer.writeAll(";\n}\n");
+}
+
+/// A line of a report with the box-drawing glyphs of its snippet written as
+/// the ASCII ones `--no-unicode` uses; a source line keeps its text.
+fn writeAsciiSnippetLine(w: *std.Io.Writer, line: []const u8) !void {
+    var i: usize = 0;
+    while (i < line.len and line[i] == ' ') i += 1;
+    var digits = i;
+    while (digits < line.len and std.ascii.isDigit(line[digits])) digits += 1;
+    const numbered = digits > i and std.mem.startsWith(u8, line[digits..], " \u{2502}");
+    if (!numbered and asciiGlyph(line[i..]) == null) return w.writeAll(line);
+    // A numbered line's glyphs end where its source text starts.
+    var mapping = true;
+    var j: usize = 0;
+    while (j < line.len) {
+        if (mapping) {
+            if (asciiGlyph(line[j..])) |g| {
+                try w.writeAll(g.ascii);
+                j += g.len;
+                continue;
+            }
+            if (numbered and j > digits and line[j] != ' ') mapping = false;
+        }
+        try w.writeByte(line[j]);
+        j += 1;
+    }
+}
+
+const AsciiGlyph = struct { ascii: []const u8, len: usize };
+
+fn asciiGlyph(s: []const u8) ?AsciiGlyph {
+    const pairs = [_]struct { []const u8, []const u8 }{
+        .{ "\u{2577}", "," },  .{ "\u{2575}", "'" }, .{ "\u{2502}", "|" }, .{ "\u{250C}", "," },
+        .{ "\u{2514}", "'" },  .{ "\u{2500}", "-" }, .{ "\u{2501}", "=" },
+    };
+    for (pairs) |p| {
+        if (std.mem.startsWith(u8, s, p[0])) return .{ .ascii = p[1], .len = p[0].len };
+    }
+    return null;
 }
 
 pub fn computeLineStarts(allocator: std.mem.Allocator, source: []const u8) ![]u32 {
@@ -1493,7 +1548,16 @@ test "formatErrorCssFromDiagnosticAlloc wraps diagnostic as comment and body::be
     defer alloc.free(css);
     try std.testing.expect(std.mem.indexOf(u8, css, "/* Error: \"boom\" * /\n *   a.scss 1:1  root stylesheet */\n\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, css, "body::before {") != null);
-    try std.testing.expect(std.mem.indexOf(u8, css, "content: \"Error: \\\"boom\\\" */\\a   a.scss 1:1  root stylesheet\";\n}\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, css, "content: 'Error: \"boom\" */\\a   a.scss 1:1  root stylesheet';\n}\n") != null);
+}
+
+test "error CSS shows the report in ASCII and escapes its content" {
+    const alloc = std.testing.allocator;
+    const report = "Error: x\n  \u{2577}\n1 \u{2502} a {b: \"\u{e9}\u{2502}\"}\n  \u{2502}    \u{2501}\u{2501} original\n  \u{2575}\n  a.scss 1:1  root stylesheet\n";
+    const css = formatErrorCssFromDiagnosticAlloc(alloc, report).?;
+    defer alloc.free(css);
+    try std.testing.expect(std.mem.indexOf(u8, css, "/* Error: x\n *   ,\n * 1 | a {b: \"\u{e9}\u{2502}\"}\n *   |    == original\n *   '\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, css, "content: 'Error: x\\a   \\2577 \\a 1 \\2502  a {b: \"\\e9 \\2502 \"}\\a   \\2502     \\2501 \\2501  original\\a   \\2575 \\a   a.scss 1:1  root stylesheet';") != null);
 }
 
 test "errorToUserMessage covers main resolver errors" {
