@@ -6034,7 +6034,16 @@ pub const RuleIR = struct {
                 // Once a search finds no end, no later one will.
                 const comment_end = if (first_no_comment_end) null else std.mem.indexOfPos(u8, expanded, i + 2, "*/");
                 if (comment_end == null) first_no_comment_end = true;
-                const kept = std.mem.startsWith(u8, statementWithoutDeclHint(first.items[first_statement_start..]), "--");
+                const statement_so_far = std.mem.trimStart(u8, statementWithoutDeclHint(first.items[first_statement_start..]), " \t\n");
+                // The prelude of an at-rule is text, comments and all.
+                if (std.mem.startsWith(u8, statement_so_far, "@")) {
+                    if (comment_end) |end| {
+                        try first.appendSlice(allocator, expanded[i .. end + 2]);
+                        i = end + 1;
+                        continue;
+                    }
+                }
+                const kept = std.mem.startsWith(u8, statement_so_far, "--");
                 if (!kept) {
                     // A `/*!` comment that is a statement of its own stays.
                     // Its later lines lose the indentation the comment
@@ -7237,78 +7246,14 @@ pub const RuleIR = struct {
                 return allocator.dupe(u8, unwrapped);
             }
 
-            fn stripMozDocumentTopLevelLoudComments(
-                allocator: std.mem.Allocator,
-                text: []const u8,
-            ) ![]const u8 {
-                if (std.mem.find(u8, text, "/*") == null) return text;
-
-                var buf: std.ArrayListUnmanaged(u8) = .empty;
-                errdefer buf.deinit(allocator);
-                var i: usize = 0;
-                var in_string: u8 = 0;
-                var paren_depth: u32 = 0;
-
-                while (i < text.len) {
-                    const c = text[i];
-                    if (in_string != 0) {
-                        try buf.append(allocator, c);
-                        if (c == '\\' and i + 1 < text.len) {
-                            i += 1;
-                            try buf.append(allocator, text[i]);
-                        } else if (c == in_string) {
-                            in_string = 0;
-                        }
-                        i += 1;
-                        continue;
-                    }
-
-                    if (c == '"' or c == '\'') {
-                        in_string = c;
-                        try buf.append(allocator, c);
-                        i += 1;
-                        continue;
-                    }
-                    if (c == '(') {
-                        paren_depth += 1;
-                        try buf.append(allocator, c);
-                        i += 1;
-                        continue;
-                    }
-                    if (c == ')') {
-                        if (paren_depth > 0) paren_depth -= 1;
-                        try buf.append(allocator, c);
-                        i += 1;
-                        continue;
-                    }
-                    if (paren_depth == 0 and c == '/' and i + 1 < text.len and text[i + 1] == '*') {
-                        i += 2;
-                        while (i + 1 < text.len) : (i += 1) {
-                            if (text[i] == '*' and text[i + 1] == '/') {
-                                i += 2;
-                                break;
-                            }
-                        }
-                        continue;
-                    }
-
-                    try buf.append(allocator, c);
-                    i += 1;
-                }
-
-                return buf.toOwnedSlice(allocator);
-            }
-
             fn normalizeMozDocumentPrelude(
                 allocator: std.mem.Allocator,
                 text: []const u8,
             ) ![]const u8 {
-                const stripped = try stripMozDocumentTopLevelLoudComments(allocator, text);
-                const trimmed = std.mem.trim(u8, stripped, " \t\r\n");
-                if (trimmed.ptr == text.ptr and trimmed.len == text.len) return text;
-                if (trimmed.ptr == stripped.ptr and trimmed.len == stripped.len) return stripped;
-                defer if (stripped.ptr != text.ptr) allocator.free(stripped);
-                return allocator.dupe(u8, trimmed);
+                // The parser has left out what Sass drops; comments between
+                // the functions stay.
+                _ = allocator;
+                return std.mem.trim(u8, text, " \t\r\n");
             }
 
             /// The value of custom-property declaration like `@supports (--foo:)`

@@ -173,6 +173,7 @@ pub fn resolveImportedFile(ctx: anytype, url: []const u8, span: Span, url_span: 
     error_format.setTopFrameSpan(url_span.start, url_span.end);
     error_format.pushFrame(shownPath(resolved_path), child_ast_ptr.source, "@import");
     defer error_format.popFrame();
+    try deps.warnMozDocumentRules(ctx);
     defer {
         ctx.ast = saved_ast;
         ctx.module_path = saved_path;

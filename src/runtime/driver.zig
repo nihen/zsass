@@ -251,11 +251,8 @@ fn printUserFacingError(err: anyerror, input_path: []const u8) void {
         return;
     }
     const msg = error_format.errorToUserMessageWithContext(err);
-    if (error_format.ansiDiagnosticsEnabled()) {
-        cliErrPrint("\x1b[31mError:\x1b[0m {s}\n", .{msg});
-    } else {
-        cliErrPrint("Error: {s}\n", .{msg});
-    }
+    // The official CLI writes the word uncolored, `--color` or not.
+    cliErrPrint("Error: {s}\n", .{msg});
 
     // CLI-FIX-E Step 2c+: If there is a snapshot stack, draw a multi-stage trace (resolver-time error route).
     // The snapshot is finalized at the time recordErrorSpan is called and is retained until the driver catch path is reached.
@@ -947,7 +944,7 @@ const RunOpts = struct {
     /// Include `sourcesContent` in emitted `.map` JSON (`--embed-sources`).
     embed_sources: bool = false,
     /// ANSI color in user-facing diagnostics (`--color` / `--no-color`).
-    diagnostic_ansi: bool = true,
+    diagnostic_ansi: bool = false,
     /// Unicode box-drawing in source frames (`--unicode` / `--no-unicode`).
     diagnostic_unicode: bool = true,
     /// Print user-facing diagnostics when compilation fails.

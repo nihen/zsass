@@ -21,7 +21,7 @@ pub fn stderrPrint(comptime fmt: []const u8, args: anytype) void {
     w.interface.flush() catch return;
 }
 
-threadlocal var cli_diag_ansi: bool = true;
+threadlocal var cli_diag_ansi: bool = false;
 threadlocal var cli_diag_unicode: bool = true;
 
 /// Configure stderr diagnostics for the current compile (CLI `--color` / `--unicode`).

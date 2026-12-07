@@ -7,6 +7,7 @@
 const std = @import("std");
 const token_mod = @import("../frontend/token.zig");
 const lexer_mod = @import("lexer.zig");
+const moz_document = @import("moz_document.zig");
 const Token = token_mod.Token;
 const Span = token_mod.Span;
 const ast_flat = @import("ast_flat.zig");
@@ -180,6 +181,8 @@ pub const Parser = struct {
     max_syntax_depth: u32 = resource_budget.default_max_syntax_depth,
     /// Set while an at-rule's prelude is read as text.
     collapse_text_range_whitespace: bool = false,
+    /// Whitespace and comments a prelude's text leaves out.
+    text_range_drops: []const moz_document.Range = &.{},
     /// The text range is an `@supports` condition, where a URL is written
     /// in one way only in the arguments of a function.
     text_range_is_supports: bool = false,
@@ -3907,6 +3910,7 @@ pub const Parser = struct {
         const is_media_at_rule = std.mem.eql(u8, name_text, "media");
         const preserve_line_comments_in_prelude = is_media_at_rule or
             is_supports_at_rule or
+            std.mem.eql(u8, name_text, "-moz-document") or
             std.mem.eql(u8, name_text, "layer") or
             std.mem.eql(u8, name_text, "container");
         const header_line_start = self.lineStartAtByte(at_tok.span.start);
@@ -4000,6 +4004,17 @@ pub const Parser = struct {
             self.advance();
         }
         self.skipWhitespaceAndComments();
+        var warns_moz_document = false;
+        var moz_document_scan: ?moz_document.Scan = null;
+        if (!self.is_indented_syntax and !has_glued_interp and std.mem.eql(u8, name_text, "-moz-document")) {
+            const prelude_scan = moz_document.scan(self.source, name_span_end);
+            if (prelude_scan.failure) |failure| {
+                noteSyntaxHint(failure.message, failure.start, failure.end);
+                return error.SyntaxError;
+            }
+            warns_moz_document = !prelude_scan.only_empty_prefix;
+            moz_document_scan = prelude_scan;
+        }
         if (self.is_indented_syntax and atRuleRequiresSameLinePreludeInIndented(name_text) and !self.isAtEnd()) {
             const next_tok = self.current();
             if (next_tok.tag != .lbrace and next_tok.tag != .semicolon and next_tok.tag != .eof and next_tok.tag != .rbrace and
@@ -4188,11 +4203,15 @@ pub const Parser = struct {
         {
             const saved_collapse = self.collapse_text_range_whitespace;
             const saved_is_supports = self.text_range_is_supports;
-            self.collapse_text_range_whitespace = !is_media_at_rule;
+            const saved_drops = self.text_range_drops;
+            // `@-moz-document` is written as it is, but for what its scan drops.
+            self.collapse_text_range_whitespace = !is_media_at_rule and moz_document_scan == null;
             self.text_range_is_supports = is_supports_at_rule;
+            if (moz_document_scan) |*md| self.text_range_drops = md.drops[0..md.drop_count];
             defer {
                 self.collapse_text_range_whitespace = saved_collapse;
                 self.text_range_is_supports = saved_is_supports;
+                self.text_range_drops = saved_drops;
             }
             if (try self.emitUnquotedTextExprFromTokenRange(
                 ast,
@@ -4232,6 +4251,7 @@ pub const Parser = struct {
         const extra_off = try ast.appendExtraU32(@backingInt(name_id));
         _ = try ast.appendExtraU32(prelude_slot);
         _ = try ast.appendExtraU32(body_extra);
+        if (warns_moz_document) try ast.moz_document_rules.append(ast.arena, .{ at_tok.span.start, end_pos });
 
         return try ast.addNode(.{
             .tag = .stmt_at_rule,
@@ -4516,6 +4536,7 @@ pub const Parser = struct {
                 pending_dropped_line_comment_space = collapse_dropped_line_comment_whitespace;
                 continue;
             }
+            if (self.text_range_drops.len != 0 and dropsCover(self.text_range_drops, tok.span.start, tok.span.end)) continue;
             if (self.collapse_text_range_whitespace and tok.tag == .lparen and i > start_idx and
                 self.tokens[i - 1].span.end == tok.span.start and
                 std.mem.eql(u8, self.tokens[i - 1].slice(self.source), "url") and
@@ -4687,6 +4708,13 @@ pub const Parser = struct {
             .span_start = span_start,
             .span_end = span_end,
         });
+    }
+
+    fn dropsCover(drops: []const moz_document.Range, start: u32, end: u32) bool {
+        for (drops) |d| {
+            if (d.start <= start and end <= d.end) return true;
+        }
+        return false;
     }
 
     fn atRuleRequiresSameLinePreludeInIndented(name_text: []const u8) bool {

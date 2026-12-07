@@ -308,6 +308,9 @@ pub const Ast = struct {
     /// Allocator (compile arena or std.testing.allocator in tests).
     arena: std.mem.Allocator,
     is_indented_syntax: bool = false,
+    /// The `@-moz-document` rules Sass warns about when it parses them:
+    /// the start and end of each.
+    moz_document_rules: std.ArrayListUnmanaged([2]u32) = .empty,
     /// Create an empty Ast backed by `arena`.  `source` is borrowed.
     pub fn init(arena: std.mem.Allocator, source: []const u8, source_path: InternId) Ast {
         return .{

@@ -5355,6 +5355,31 @@ test "api: math.div of non-numbers, legacy color amounts and hsl channel units" 
     try expectCompilesTo("a {b: adjust-hue(red, 10px)}\n", "a {\n  b: rgb(100%, 16.6666666667%, 0%);\n}\n");
 }
 
+test "api: @-moz-document preludes and comments in at-rule preludes" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("@media m {@-moz-document x {x: y}}\n", "/tmp/in.scss", "Invalid function name.");
+    try expectCompileErrorMessage("@-moz-document foo(x) {a {b: c}}\n", "/tmp/in.scss", "Invalid function name.");
+    try expectCompileErrorMessage("@-moz-document \"x\" {a {b: c}}\n", "/tmp/in.scss", "Expected identifier.");
+    try expectCompileErrorMessage("@-moz-document  {a {b: c}}\n", "/tmp/in.scss", "Expected identifier.");
+    try expectCompileErrorMessage("@-moz-document url(x) domain(y) {a {b: c}}\n", "/tmp/in.scss", "expected \"{\".");
+    try expectCompileErrorMessage("@-moz-document url(x), {a {b: c}}\n", "/tmp/in.scss", "Expected identifier.");
+    try expectCompileErrorMessage("@-moz-document regexp(x) {a {b: c}}\n", "/tmp/in.scss", "Expected string.");
+    try expectCompileErrorMessage("@-moz-document domain(a b) {a {b: c}}\n", "/tmp/in.scss", "Expected string.");
+    try expectCompileErrorMessage("@-moz-document url-prefix(\"a\" b) {a {b: c}}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("@-moz-document u#{r}l(a) {a {b: c}}\n", "/tmp/in.scss", "Invalid function name.");
+    try expectCompileErrorMessage("@-moz-document url (x) {a {b: c}}\n", "/tmp/in.scss", "expected \"(\".");
+    try expectCompileErrorMessage("@-moz-document #{x}(a) {a {b: c}}\n", "/tmp/in.scss", "expected \"{\".");
+    try expectCompilesTo("@-moz-document url-prefix( ) {a {b: c}}\n", "@-moz-document url-prefix() {\n  a {\n    b: c;\n  }\n}\n");
+    try expectCompilesTo("@-moz-document url(x)  ,  domain(y) {a {b: c}}\n", "@-moz-document url(x),  domain(y) {\n  a {\n    b: c;\n  }\n}\n");
+    try expectCompilesTo("@-moz-document url(x),/* c */domain(y) {a {b: c}}\n", "@-moz-document url(x),/* c */domain(y) {\n  a {\n    b: c;\n  }\n}\n");
+    try expectCompilesTo("@-moz-document url(x) /* c */ {a {b: c}}\n", "@-moz-document url(x) {\n  a {\n    b: c;\n  }\n}\n");
+    try expectCompilesTo("@-moz-document url-prefix( a ) {a {b: c}}\n", "@-moz-document url-prefix(a) {\n  a {\n    b: c;\n  }\n}\n");
+    try expectCompilesTo("@-moz-document url(#{\"a\"} ) {a {b: c}}\n", "@-moz-document url(a) {\n  a {\n    b: c;\n  }\n}\n");
+    try expectCompilesTo("@if false {@-moz-document url(x) {a {b: c}}}\n", "");
+    try expectCompilesTo("@foo a /* c */ b {@bar c /* d */ {x: y}}\n", "@foo a /* c */ b {\n  @bar c /* d */ {\n    x: y;\n  }\n}\n");
+    try expectCompilesTo("@layer a /* c */ {a {x: y}}\n", "@layer a /* c */ {\n  a {\n    x: y;\n  }\n}\n");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

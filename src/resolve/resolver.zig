@@ -1,4 +1,5 @@
 const std = @import("std");
+const moz_document = @import("../frontend/moz_document.zig");
 const stack_guard = @import("../runtime/stack_guard.zig");
 const resource_budget = @import("../runtime/resource_budget.zig");
 const perf = @import("../runtime/perf.zig");
@@ -9348,6 +9349,34 @@ fn clearLegacyIfArgumentMessage() void {
     if (std.mem.eql(u8, msg, legacy_if_missing_condition) or std.mem.eql(u8, msg, legacy_if_missing_if_true)) error_format.clearContextMessage();
 }
 
+/// `@-moz-document` is deprecated, which Sass says as it parses each rule
+/// other than the `url-prefix()` browsers still support.
+fn resolverWarnMozDocumentRules(ctx: *Ctx) ResolveError!void {
+    return warnMozDocumentRules(ctx);
+}
+
+fn warnMozDocumentRules(ctx: *Ctx) ResolveError!void {
+    if (ctx.ast.moz_document_rules.items.len == 0) return;
+    const loader = ctx.loader orelse return;
+    const opts = loader.deprecation_opts orelse return;
+    const file_source = if (ctx.file_source.len > 0) ctx.file_source else ctx.ast.source;
+    if (ctx.warning_source.ptr != file_source.ptr or ctx.warning_source.len != file_source.len) {
+        ctx.warning_line_starts = try buildLineStarts(ctx.a, file_source);
+        ctx.warning_source = file_source;
+    }
+    for (ctx.ast.moz_document_rules.items) |rule| {
+        const pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, rule[0]);
+        const end_pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, rule[1]);
+        deprecation_mod.emitDeprecationSpan(opts, .moz_document, "@-moz-document is deprecated and support will be removed in Dart Sass 2.0.0.\n\nFor details, see https://sass-lang.com/d/moz-document.", ctx.module_path, pos.line, pos.col, if (end_pos.line == pos.line) end_pos.col else 0) catch |err| switch (err) {
+            error.FatalDeprecation => {
+                error_format.recordErrorSpan(rule[0], rule[1], 0);
+                return error.SassError;
+            },
+            else => return error.SassError,
+        };
+    }
+}
+
 fn warnLegacyIfFunction(ast: *const ast_flat.Ast, ctx: *Ctx, call_extra: ExtraIndex, arg_count: u32, span: Span) ResolveError!void {
     const loader = ctx.loader orelse return;
     const opts = loader.deprecation_opts orelse return;
@@ -11345,6 +11374,7 @@ fn resolveStmtRecorded(ctx: *Ctx, n: ast_flat.AstNode, span: Span) ResolveError!
 }
 
 const ModuleStmtDeps = struct {
+    pub const warnMozDocumentRules = resolverWarnMozDocumentRules;
     pub const parseWithConfigEntries = resolverParseWithConfigEntries;
     pub const requireModuleLoader = resolverRequireModuleLoader;
     pub const requireModuleBasePath = resolverRequireModuleBasePath;
@@ -13601,6 +13631,7 @@ fn resolveSingleAst(
     ctx.next_function_id = @intCast(ctx.prog.function_names.count());
     try predeclareTopLevelCallables(&ctx, raw);
     try checkModuleRulePlacement(&ctx, raw);
+    try warnMozDocumentRules(&ctx);
     var top_list: std.ArrayListUnmanaged(StmtIndex) = .empty;
     defer top_list.deinit(a2);
     const rest = try resolvePreambleCheckpointPrefix(&ctx, mr, raw, &top_list);

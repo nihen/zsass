@@ -18,6 +18,7 @@ pub const DeprecationKind = enum {
     css_function_mixin, // CSS level/mixin name conflict
     global_builtin, // a global built-in function with a module equivalent
     if_function, // the Sass if() function syntax
+    moz_document, // @-moz-document other than an empty url-prefix()
 
     pub fn kindName(k: DeprecationKind) []const u8 {
         return switch (k) {
@@ -34,6 +35,7 @@ pub const DeprecationKind = enum {
             .css_function_mixin => "css-function-mixin",
             .global_builtin => "global-builtin",
             .if_function => "if-function",
+            .moz_document => "moz-document",
         };
     }
 

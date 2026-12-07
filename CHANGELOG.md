@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- `@-moz-document` takes a comma-separated list of `url()`, `url-prefix()`,
+  `domain()` and `regexp()` (or an interpolation) and reports any other
+  prelude as the official CLI does; it gives the `moz-document`
+  deprecation when it is parsed, unless it is an empty `url-prefix()`, and
+  is written without the whitespace and comments Sass drops.
+- A comment in the prelude of an at-rule other than `@media`,
+  `@supports` and `@import` stays in compressed output.
+- An error is written without color unless `--color` is given, and its
+  `Error:` without color in any case.
 - `math.div()` warns when an argument is no number, divides a color as
   `/` does (an error), writes null as nothing and keeps a quoted string's
   quotes.
