@@ -4036,6 +4036,50 @@ test "api: an error shows a number with all of its digits" {
     try expectCompileErrorMessage("$a: 1/3; a {b: darken($a, 1)}\n", "/tmp/in.scss", "$color: 0.3333333333333333 is not a color.");
 }
 
+test "api: a unary slash starts an expression wherever a sign does" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@function h() {@return /2px} a {b: h()}\n", "a {\n  b: /2px;\n}\n");
+    try expectCompilesTo("@function h() {@return -/2px} a {b: h()}\n", "a {\n  b: -/2px;\n}\n");
+    try expectCompilesTo("@function h() {@return /2px + 1} a {b: h()}\n", "a {\n  b: /2px1;\n}\n");
+    try expectCompilesTo("@debug /2px; a {b: c}\n", "a {\n  b: c;\n}\n");
+    try expectCompilesTo("@if /2px == /2px {a {b: c}}\n", "a {\n  b: c;\n}\n");
+    try expectCompilesTo("@if not /1 {a {b: c}} @else {d {e: f}}\n", "d {\n  e: f;\n}\n");
+    try expectCompilesTo("@if false {} @else if /1 {a {b: c}}\n", "a {\n  b: c;\n}\n");
+    try expectCompilesTo("a {b: 1 and /2; c: 1 or /2; d: not /2; f: [/2]; g: 1 == /2}\n", "a {\n  b: /2;\n  c: 1;\n  d: false;\n  f: [/2];\n  g: false;\n}\n");
+    try expectCompilesTo("a {b: 1 + /2; c: 1 - /2; d: a + /2 + /3; e: [/2, /3]}\n", "a {\n  b: 1/2;\n  c: 1-/2;\n  d: a/2/3;\n  e: [/2, /3];\n}\n");
+    try expectCompilesTo("a {b: /1; c: / 1; d: 1 /2; e: a /b}\n", "a {\n  b: /1;\n  c: /1;\n  d: 1/2;\n  e: a/b;\n}\n");
+}
+
+test "api: a sign before text or a list that holds a calculation is written before it" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@use \"sass:string\"; $u: string.unquote(\"calc(1px + 2%)\"); a {b: -$u; c: +$u; d: /$u}\n", "a {\n  b: -calc(1px + 2%);\n  c: +calc(1px + 2%);\n  d: /calc(1px + 2%);\n}\n");
+    try expectCompilesTo("@use \"sass:string\"; $u: string.unquote(\"min(1px, 2%)\"); a {b: -$u; c: +$u}\n", "a {\n  b: -min(1px, 2%);\n  c: +min(1px, 2%);\n}\n");
+    try expectCompilesTo("$a: calc(1px + 2%)/2; a {b: -$a; c: +$a}\n", "a {\n  b: -calc(1px + 2%)/2;\n  c: +calc(1px + 2%)/2;\n}\n");
+    try expectCompilesTo("$a: 1/calc(2px + 2%); a {b: -$a}\n", "a {\n  b: -1/calc(2px + 2%);\n}\n");
+    try expectCompilesTo("$a: calc(1px + 2%) calc(2px + 2%); a {b: -$a}\n", "a {\n  b: -calc(1px + 2%) calc(2px + 2%);\n}\n");
+    try expectCompilesTo("@use \"sass:list\"; $a: list.slash(calc(1px + 2%), 2); a {b: -$a; c: +$a}\n", "a {\n  b: -calc(1px + 2%) / 2;\n  c: +calc(1px + 2%) / 2;\n}\n");
+    try expectCompilesTo("@use \"sass:list\"; $l: list.slash(1, 2); a {b: -$l; c: +$l; d: /$l}\n", "a {\n  b: -1 / 2;\n  c: +1 / 2;\n  d: /1 / 2;\n}\n");
+    try expectCompilesTo("$a: calc(1px + 2%); a {b: -#{$a}; c: +#{$a}}\n", "a {\n  b: -calc(1px + 2%);\n  c: +calc(1px + 2%);\n}\n");
+    try expectCompileErrorMessage("$a: calc(1px + 2%); a {b: -$a}\n", "/tmp/in.scss", "Undefined operation \"-calc(1px + 2%)\".");
+    try expectCompileErrorMessage("$a: calc(1px + 2%); a {b: +$a}\n", "/tmp/in.scss", "Undefined operation \"+calc(1px + 2%)\".");
+    try expectCompileErrorMessage("$a: min(1px, 2%); a {b: -$a}\n", "/tmp/in.scss", "Undefined operation \"-min(1px, 2%)\".");
+    try expectCompileErrorMessage("$a: clamp(1px, 2%, 3px); a {b: +$a}\n", "/tmp/in.scss", "Undefined operation \"+clamp(1px, 2%, 3px)\".");
+    try expectCompileErrorMessage("a {b: -(calc(1px + 2%))}\n", "/tmp/in.scss", "Undefined operation \"-calc(1px + 2%)\".");
+}
+
+test "api: a written division that is no quotient is its operands around the slash" {
+    // Verified with the official CLI.
+    try expectCompilesTo("$a: calc(1px + 2%)/2; a {b: $a; c: $a 1; d: #{$a}}\n", "a {\n  b: calc(1px + 2%)/2;\n  c: calc(1px + 2%)/2 1;\n  d: calc(1px + 2%)/2;\n}\n");
+    try expectCompilesTo("$a: 1/calc(1px + 2%); a {b: $a}\n", "a {\n  b: 1/calc(1px + 2%);\n}\n");
+    try expectCompilesTo("$a: calc(1px + 2%)/calc(2px + 2%); a {b: $a}\n", "a {\n  b: calc(1px + 2%)/calc(2px + 2%);\n}\n");
+    try expectCompilesTo("$a: calc(1px + 2%)/2/3; a {b: $a}\n", "a {\n  b: calc(1px + 2%)/2/3;\n}\n");
+    try expectCompilesTo("@function f() {@return calc(1px + 2%)/2} a {b: f()}\n", "a {\n  b: calc(1px + 2%)/2;\n}\n");
+    try expectCompilesTo("a {b: f(calc(1px + 2%)/2)}\n", "a {\n  b: f(calc(1px + 2%)/2);\n}\n");
+    try expectCompilesTo("a {font: 12px/calc(1px + 2%) a; grid-area: calc(1 + var(--x)) / 2}\n", "a {\n  font: 12px/calc(1px + 2%) a;\n  grid-area: calc(1 + var(--x))/2;\n}\n");
+    try expectCompilesTo("$a: calc(1px + 2%)/2; a {b: $a + a; c: $a == $a; d: \"#{$a}\"}\n", "a {\n  b: calc(1px + 2%)/2a;\n  c: true;\n  d: \"calc(1px + 2%)/2\";\n}\n");
+    try expectCompilesTo("@use \"sass:list\"; $a: list.slash(calc(1px + 2%), 2); a {b: $a; d: #{$a}}\n", "a {\n  b: calc(1px + 2%) / 2;\n  d: calc(1px + 2%) / 2;\n}\n");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

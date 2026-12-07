@@ -7419,7 +7419,7 @@ pub const Parser = struct {
             => true,
             .ident => blk: {
                 const text = self.tokens[prev].slice(self.source);
-                break :blk unary_context_keywords.has(text);
+                break :blk unary_context_keywords.has(text) or self.identIsElseIf(prev);
             },
             else => false,
         };
@@ -7431,6 +7431,17 @@ pub const Parser = struct {
     /// non-trivia token is `(`, `,`, `:` (start of a variable, keyword
     /// argument, or map value), or another `/` produced by an enclosing
     /// slash expression.
+    /// Whether the identifier at `index` is the `if` of an `@else if`.
+    fn identIsElseIf(self: *const Parser, index: usize) bool {
+        if (!std.mem.eql(u8, self.tokens[index].slice(self.source), "if") or index == 0) return false;
+        var prev = index - 1;
+        while (prev > 0) : (prev -= 1) {
+            const t = self.tokens[prev].tag;
+            if (t != .whitespace and t != .newline and t != .comment) break;
+        }
+        return self.tokens[prev].tag == .at_else;
+    }
+
     fn isSlashUnaryPrefixContext(self: *const Parser) bool {
         if (!self.isUnaryContext()) return false;
         // A fragment is a whole value, which `/` may start.
@@ -7443,6 +7454,26 @@ pub const Parser = struct {
         return switch (self.tokens[prev].tag) {
             .lparen, .comma, .slash, .colon, .hash_lbrace => true,
             .whitespace, .newline, .comment => true,
+            // The expression of an at-rule, and what a keyword operator
+            // such as `not` applies to.
+            .at_return, .at_debug, .at_warn, .at_error, .at_if, .at_while => true,
+            // The right operand of an operator.
+            .lbracket,
+            .plus,
+            .minus,
+            .star,
+            .percent,
+            .equal_equal,
+            .bang_equal,
+            .less_than,
+            .less_than_equal,
+            .greater_than,
+            .greater_than_equal,
+            => true,
+            .ident => blk: {
+                const text = self.tokens[prev].slice(self.source);
+                break :blk unary_context_keywords.has(text) or self.identIsElseIf(prev);
+            },
             else => false,
         };
     }

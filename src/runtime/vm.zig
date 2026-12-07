@@ -6692,7 +6692,9 @@ pub const VM = struct {
     fn undefinedUnaryOperation(self: *VM, err: VMError, operand: Value, op: []const u8) VMError {
         if (err != error.SassError or error_format.currentContextMessage() != null) return err;
         const text = self.inspectForMessage(operand) catch return err;
-        const parens = std.mem.eql(u8, op, "-") and !std.mem.startsWith(u8, text, "calc(");
+        const open_paren = std.mem.indexOfScalar(u8, text, '(');
+        const is_calculation = open_paren != null and open_paren.? > 0 and css_utils.containsCalcFunction(text[0 .. open_paren.? + 1]);
+        const parens = std.mem.eql(u8, op, "-") and !is_calculation;
         var buf: [512]u8 = undefined;
         const msg = (if (parens)
             std.fmt.bufPrint(&buf, "Undefined operation \"-({s})\".", .{text})
@@ -9743,11 +9745,19 @@ const UnaryCalcPolicy = enum {
 fn unaryPrefixValue(self: *VM, prefix: []const u8, v: Value, calc_policy: UnaryCalcPolicy) VMError!Value {
     const raw = if (v.kind() == .string and v.stringQuoted(self.string_flags_pool.items))
         try serializeQuotedDeclString(self.allocator, calc_utils.stripCalcArgMarker(self.intern_pool.get(v.stringIntern())))
-    else
-        try valueToOpString(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.callable_payload_pool, v);
+    else if (v.kind() == .list and v.listSeparator(self.list_meta_pool.items) == .slash) blk: {
+        // A slash-separated list is written as a declaration writes it.
+        const id = try valueToInternIdDecl(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, v, false);
+        break :blk try self.allocator.dupe(u8, self.intern_pool.get(id));
+    } else try valueToOpString(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.callable_payload_pool, v);
     defer self.allocator.free(raw);
 
-    if (calc_policy == .require_non_calc and css_utils.containsCalcFunction(raw)) {
+    // A calculation has no sign to take; text that spells one, and a list
+    // that holds one, are written after the operator.
+    if (calc_policy == .require_non_calc and v.kind() == .string and
+        !v.stringPreserveLiteralText(self.string_flags_pool.items) and
+        css_utils.containsCalcFunction(raw))
+    {
         return error.SassError;
     }
     // legacy eval2: unary +/- on "." is invalid.
@@ -12334,10 +12344,9 @@ fn listSeparatorCssForEmission(
         if (preserve.contains(v.listHandle())) return v.listSeparatorCss(value_mod.empty_list_meta_pool);
     }
     if (!v.listCoerceSlash(value_mod.empty_list_meta_pool)) return v.listSeparatorCss(value_mod.empty_list_meta_pool);
-    for (items) |item| {
-        if (item.kind() == .nil) continue;
-        if (item.kind() != .number) return v.listSeparatorCss(value_mod.empty_list_meta_pool);
-    }
+    // A division that was written and is no quotient is its operands
+    // around the slash: `12px/calc(1px + 2%)`.
+    _ = items;
     return "/";
 }
 

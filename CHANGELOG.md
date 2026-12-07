@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- A unary `/` starts an expression wherever a sign does: `@return /2px`,
+  `@debug /2px`, `@if /2px == /2px`, `@else if /1`, `not /1`,
+  `1 + /2`, and `[/2]`.
+- A `-` or `+` before text or a list that holds a calculation is written
+  before it (`-calc(1px + 2%)/2`, and `-calc(2)` for
+  `string.unquote("calc(2)")`); only a calculation itself is
+  `Undefined operation`, written without parentheses for `min()` and
+  the other calculation functions.
+- A written division that is no quotient is its operands around the
+  slash, with no spaces: `$a: calc(1px + 2%)/2` is `calc(1px + 2%)/2`,
+  and `font: 12px/calc(1px + 2%) a` keeps its slash. A list made by
+  `list.slash()` keeps its spaces, under a unary operator too.
 - A calculation constant is a number only where a calculation writes
   it: `min(pi, 2)` is `2`, `max(pi, e)` is `3.1415926536`, and
   `min(pi * 1px, 2px)` is `2px`, in any case (`min(PI, 2)`). The text
