@@ -643,6 +643,37 @@ fn emitDeprecationAt(
     }
 }
 
+/// A warning of a built-in function that is no deprecation, located where
+/// the function was called: `WARNING: <message>`.
+pub fn emitBuiltinWarning(opts: *DeprecationOpts, msg: []const u8) !void {
+    if (opts.probe) return error.SassError;
+    if (opts.quiet) return;
+    var at_path: []const u8 = "";
+    var at_line: u32 = 0;
+    var at_col: u32 = 0;
+    var at_end_col: u32 = 0;
+    if (builtin_call_site) |site| {
+        const pos = callSiteLineCol(site);
+        at_path = site.path;
+        at_line = pos.line;
+        at_col = pos.col;
+        if (site.end_offset) |end| {
+            var end_site = site;
+            end_site.offset = end;
+            const end_pos = callSiteLineCol(end_site);
+            if (end_pos.line == pos.line) at_end_col = end_pos.col;
+        }
+    }
+    var err_file = std.Io.File.stderr();
+    var err_buf: [1024]u8 = undefined;
+    var err_w = err_file.writerStreaming(zsass_io.io, err_buf[0..]);
+    err_w.interface.print("WARNING: {s}\n\n", .{msg}) catch {};
+    err_w.interface.flush() catch {};
+    writeWarningLocation(at_path, at_line, at_col, at_end_col);
+    err_w.interface.writeAll("\n") catch {};
+    err_w.interface.flush() catch {};
+}
+
 /// As the official CLI: five warnings of each kind, then a count.
 const max_repeated_warnings: u32 = 5;
 

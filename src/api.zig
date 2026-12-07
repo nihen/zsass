@@ -5328,6 +5328,33 @@ test "api: a declaration in an @media that cannot hold with the outer one is sti
     try expectCompilesTo("@media print {@media screen {a {b: c}}}\n", "");
 }
 
+test "api: math.div of non-numbers, legacy color amounts and hsl channel units" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@use \"sass:math\"; a {b: math.div(a, 2)}\n", "a {\n  b: a/2;\n}\n");
+    try expectCompileErrorMessage("@use \"sass:math\"; a {b: math.div(red, 2)}\n", "/tmp/in.scss", "Undefined operation \"red / 2\".");
+    try expectCompilesTo("@use \"sass:math\"; a {b: math.div(null, 2)}\n", "a {\n  b: /2;\n}\n");
+    try expectCompilesTo("@use \"sass:math\"; a {b: math.div(2, null)}\n", "a {\n  b: 2/;\n}\n");
+    try expectCompilesTo("@use \"sass:math\"; a {b: math.div(\"a\", \"b\")}\n", "a {\n  b: \"a\"/\"b\";\n}\n");
+    try expectCompileErrorMessage("@use \"sass:math\"; a {b: math.div(red, blue)}\n", "/tmp/in.scss", "Undefined operation \"red / blue\".");
+    try expectCompilesTo("@use \"sass:math\"; a {b: math.div(true, 1)}\n", "a {\n  b: true/1;\n}\n");
+    try expectCompileErrorMessage("a {b: lighten(red, 200%)}\n", "/tmp/in.scss", "$amount: Expected 200% to be within 0% and 100%.");
+    try expectCompileErrorMessage("a {b: lighten(red, -1px)}\n", "/tmp/in.scss", "$amount: Expected -1px to be within 0px and 100px.");
+    try expectCompilesTo("a {b: lighten(red, 10px)}\n", "a {\n  b: #ff3333;\n}\n");
+    try expectCompileErrorMessage("a {b: desaturate(red, 101)}\n", "/tmp/in.scss", "$amount: Expected 101 to be within 0 and 100.");
+    try expectCompilesTo("a {b: hsl(10, 20, 30)}\n", "a {\n  b: hsl(10, 20%, 30%);\n}\n");
+    try expectCompilesTo("a {b: hsl(10, 20px, 30%)}\n", "a {\n  b: hsl(10, 20%, 30%);\n}\n");
+    try expectCompilesTo("a {b: hsl(10px, 20%, 30%)}\n", "a {\n  b: hsl(10, 20%, 30%);\n}\n");
+    try expectCompilesTo("a {b: hsl(10px*1px, 20%, 30%)}\n", "a {\n  b: hsl(10, 20%, 30%);\n}\n");
+    try expectCompilesTo("a {b: hsl(10, 20%*1px, 30%)}\n", "a {\n  b: hsl(10, 20%, 30%);\n}\n");
+    try expectCompilesTo("a {b: hsl($hue: 10, $saturation: 20, $lightness: 30%)}\n", "a {\n  b: hsl(10, 20%, 30%);\n}\n");
+    try expectCompilesTo("@use \"sass:color\"; a {b: color.adjust(red, $saturation: 10)}\n", "a {\n  b: hsl(0, 110%, 50%);\n}\n");
+    try expectCompilesTo("@use \"sass:color\"; a {b: color.adjust(red, $hue: 10%)}\n", "a {\n  b: rgb(100%, 16.6666666667%, 0%);\n}\n");
+    try expectCompilesTo("@use \"sass:color\"; a {b: color.change(red, $hue: 10px)}\n", "a {\n  b: rgb(100%, 16.6666666667%, 0%);\n}\n");
+    try expectCompilesTo("@use \"sass:color\"; a {b: color.adjust(red, $alpha: 10%)}\n", "a {\n  b: red;\n}\n");
+    try expectCompileErrorMessage("@use \"sass:color\"; a {b: color.adjust(lch(50% 10 10), $hue: 10px)}\n", "/tmp/in.scss", "$hue: Expected 10px to have an angle unit (deg, grad, rad, turn).");
+    try expectCompilesTo("a {b: adjust-hue(red, 10px)}\n", "a {\n  b: rgb(100%, 16.6666666667%, 0%);\n}\n");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

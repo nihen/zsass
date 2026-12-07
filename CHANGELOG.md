@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- `math.div()` warns when an argument is no number, divides a color as
+  `/` does (an error), writes null as nothing and keeps a quoted string's
+  quotes.
+- The amount of `lighten()`, `darken()`, `saturate()` and `desaturate()`
+  takes any unit, and one outside 0 and 100 is reported as such.
+- `hsl()`, `hsla()`, `adjust-hue()`, `color.adjust()` and `color.change()`
+  give the `function-units` deprecation for a hue that is no angle and a
+  saturation or lightness that is no percentage, as `color.adjust()` does
+  for an alpha with a unit; a legacy hue of any unit is taken as degrees,
+  and `hsl()` takes a unitless saturation or lightness passed by name.
 - A declaration written outside every style rule in an `@media` whose
   query cannot hold with the outer one is `expected "{".` as well
   (`@media m {@media n {x: y}}`), and that error points where the

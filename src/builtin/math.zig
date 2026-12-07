@@ -2562,10 +2562,26 @@ fn mathMaxModulePositional(ctx: *BuiltinContext, args: []const Value, arg_names:
     };
 }
 
+/// An operand of `/` that is no number, as the division writes it: null
+/// is nothing, and a quoted string keeps its quotes.
+fn slashOperandText(ctx: *BuiltinContext, v: Value) BuiltinError![]const u8 {
+    if (v.kind() == .nil) return ctx.allocator.dupe(u8, "");
+    const text = try valueToCssString(ctx, v);
+    if (v.kind() != .string or !v.stringQuoted(ctx.string_flags_pool.items)) return text;
+    defer ctx.allocator.free(text);
+    return ctx.allocator.print("\"{s}\"", .{text});
+}
+
 pub fn math_div(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
     const bound = try bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &.{ "number1", "number2" }, 2);
     const lhs = bound[0].?;
     const rhs = bound[1].?;
+
+    if (lhs.kind() != .number or rhs.kind() != .number) {
+        if (ctx.deprecation_opts) |opts| {
+            try deprecation_mod.emitBuiltinWarning(opts, "math.div() will only support number arguments in a future release.\nUse list.slash() instead for a slash separator.");
+        }
+    }
 
     if (lhs.kind() == .number and rhs.kind() == .number) {
         const a = lhs.asF64(ctx.number_pool);
@@ -2614,9 +2630,23 @@ pub fn math_div(ctx: *BuiltinContext, args: []const Value, arg_names: []const In
         const value = try numberLike(ctx, numerator / b, out_unit);
         return normalizeGeneratedNumberUnit(ctx, value);
     }
-    const sa = try valueToCssString(ctx, lhs);
+    // Otherwise it divides as `/` does: a color is divided by no number
+    // or color, and null is written as nothing.
+    const lhs_color = lhs.kind() == .color or (lhs.kind() == .string and lhs.stringNamedColorLiteral(ctx.string_flags_pool.items));
+    const rhs_color = rhs.kind() == .color or (rhs.kind() == .string and rhs.stringNamedColorLiteral(ctx.string_flags_pool.items));
+    if (lhs_color and (rhs.kind() == .number or rhs_color)) {
+        const la = try valueToCssString(ctx, lhs);
+        defer ctx.allocator.free(la);
+        const lb = try valueToCssString(ctx, rhs);
+        defer ctx.allocator.free(lb);
+        var buf: [256]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "Undefined operation \"{s} / {s}\".", .{ la, lb }) catch return error.SassError;
+        error_format.setContextMessage(msg);
+        return error.SassError;
+    }
+    const sa = try slashOperandText(ctx, lhs);
     defer ctx.allocator.free(sa);
-    const sb = try valueToCssString(ctx, rhs);
+    const sb = try slashOperandText(ctx, rhs);
     defer ctx.allocator.free(sb);
     const text = try ctx.allocator.print("{s}/{s}", .{ sa, sb });
     defer ctx.allocator.free(text);
