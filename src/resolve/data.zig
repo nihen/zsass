@@ -291,6 +291,9 @@ pub const ResolvedMixin = struct {
     body_roots: []StmtIndex,
     accepts_content: bool,
     captures_callers_locals: bool = false,
+    /// The name and parameters where the mixin is declared.
+    decl_start: u32 = 0,
+    decl_end: u32 = 0,
 };
 
 pub const ResolvedFunction = struct {
@@ -304,6 +307,9 @@ pub const ResolvedFunction = struct {
     local_count: u32,
     body_roots: []StmtIndex,
     captures_callers_locals: bool = false,
+    /// The name and parameters where the function is declared.
+    decl_start: u32 = 0,
+    decl_end: u32 = 0,
 };
 
 pub const ResolvedProgram = struct {

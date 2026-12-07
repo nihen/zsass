@@ -386,6 +386,37 @@ fn resolveFrameInfoEx(
 /// mixin it is in, then each call that led there, out to the root
 /// stylesheet. False when a frame cannot be placed; the caller then draws
 /// the single frame.
+/// Sets the declaration an error at a call shows beside it, and the frame
+/// the trace has for the callable.
+fn noteCallableDecl(program_ptr: *compiler_mod.Program, entry_source: []const u8, entry_path: []const u8, decl: vm_mod.VM.CallableDeclError) void {
+    if (decl.module_id >= program_ptr.modules.len) return;
+    const m = &program_ptr.modules[decl.module_id];
+    const is_entry = decl.module_id == program_ptr.root_index;
+    const path = if (is_entry) entry_path else m.module_path;
+    var owned: ?[]u8 = null;
+    defer if (owned) |o| std.heap.c_allocator.free(o);
+    // A module's own source may be gone by now; it is read again.
+    const src: []const u8 = if (is_entry) entry_source else blk: {
+        owned = std.Io.Dir.cwd().readFileAlloc(zsass_io_mod.io, m.module_path, std.heap.c_allocator, .limited(64 << 20)) catch return;
+        break :blk owned.?;
+    };
+    if (decl.end > src.len) return;
+    const state = &error_format.error_state;
+    var frame: error_format.ErrorTraceFrame = .{};
+    const start = computeLineColInline(src, decl.start);
+    const end = computeLineColInline(src, decl.end);
+    // A declaration over several lines is not drawn.
+    if (start.line != end.line) return;
+    error_format.fillTraceFrame(&frame, path, "", start.line + 1, start.col + 1, end.line + 1, end.col + 1, extractLineInline(src, start.line));
+    state.secondary = frame;
+    state.has_secondary = true;
+    state.callee_label_len = 0;
+    if (decl.callee_frame) {
+        const label = std.fmt.bufPrint(&state.callee_label_buf, "{s}()", .{decl.name}) catch return;
+        state.callee_label_len = label.len;
+    }
+}
+
 fn buildVmErrorTrace(
     program_ptr: *compiler_mod.Program,
     inner_source: []const u8,
@@ -2925,6 +2956,7 @@ fn runEnd2EndWithBudget(
         }
         const root_idx: u32 = program_ptr.root_index;
         const file_id_is_entry = (ctx.file_id == root_idx);
+        if (vm.callable_decl_error) |decl| noteCallableDecl(program_ptr, source, module_path, decl);
         const frame_info = resolveFrameInfoEx(diag_alloc, program_ptr, ctx, source, module_path, file_id_is_entry);
         defer if (frame_info.source_owned) |s| diag_alloc.free(s);
 
@@ -2958,7 +2990,7 @@ fn runEnd2EndWithBudget(
             }
             error_format.error_state.error_stack_snapshot_len = count;
             error_format.writeStackTrace(diag_alloc) catch {};
-        } else if (frame_info.has_frame and (call_count > 0 or !file_id_is_entry) and
+        } else if (frame_info.has_frame and (call_count > 0 or !file_id_is_entry or error_format.error_state.has_secondary) and
             buildVmErrorTrace(program_ptr, frame_info.source.?, frame_info.path, ctx.span_start, ctx.span_end, module_path, call_sites[0..call_count], inner_ref, inner_name))
         {
             fillSnippetFrameSource(diag_alloc, program_ptr, source, module_path, call_sites[0..call_count]);

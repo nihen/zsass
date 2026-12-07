@@ -287,6 +287,9 @@ pub const Chunk = struct {
     has_content: bool = false,
     captures_callers_locals: bool = false,
     global_slot_base: u32 = 0,
+    /// Where a user-defined callable's name and parameters are declared.
+    decl_start: u32 = 0,
+    decl_end: u32 = 0,
     /// True when this chunk's bytecode can observe the module-global slot
     /// band [0, global_slot_base) of its own frame (directly, via fallback
     /// slots, via meta variable probes, or by capturing the frame for
@@ -5573,6 +5576,8 @@ fn compileOneModule(
             &cb_scratch,
         );
         ch.has_content = m.accepts_content;
+        ch.decl_start = m.decl_start;
+        ch.decl_end = m.decl_end;
         ch.captures_callers_locals = m.captures_callers_locals;
         ch.global_slot_base = m.global_slot_base;
         if (!ch.has_content and !ch.captures_callers_locals) {
@@ -5609,6 +5614,8 @@ fn compileOneModule(
             false,
             &cb_scratch,
         );
+        ch.decl_start = f.decl_start;
+        ch.decl_end = f.decl_end;
         ch.captures_callers_locals = f.captures_callers_locals;
         ch.global_slot_base = f.global_slot_base;
         if (!ch.captures_callers_locals) {

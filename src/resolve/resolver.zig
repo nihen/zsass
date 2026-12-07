@@ -12660,6 +12660,45 @@ fn misplacedCallableDecl(ctx: *const Ctx, comptime plural: []const u8, comptime 
     return error.Unsupported;
 }
 
+/// A callable's name and parameter list in its declaration, which errors
+/// about its arguments show.
+fn callableDeclSpan(source: []const u8, span: Span) Span {
+    var i: usize = span.start;
+    if (i >= source.len) return span;
+    if (source[i] == '@') {
+        i += 1;
+        while (i < source.len and std.ascii.isAlphabetic(source[i])) i += 1;
+    } else if (source[i] == '=') {
+        i += 1;
+    }
+    while (i < source.len and std.ascii.isWhitespace(source[i])) i += 1;
+    const name_start = i;
+    while (i < source.len) {
+        const c = source[i];
+        if (c == '\\' and i + 1 < source.len) {
+            i += 2;
+        } else if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c >= 0x80) {
+            i += 1;
+        } else break;
+    }
+    var end = i;
+    var j = i;
+    while (j < source.len and std.ascii.isWhitespace(source[j])) j += 1;
+    if (j < source.len and source[j] == '(') {
+        var depth: u32 = 0;
+        while (j < source.len) : (j += 1) {
+            if (source[j] == '(') depth += 1 else if (source[j] == ')') {
+                depth -= 1;
+                if (depth == 0) {
+                    end = j + 1;
+                    break;
+                }
+            }
+        }
+    }
+    return .{ .start = @intCast(name_start), .end = @intCast(end) };
+}
+
 fn resolveMixinDecl(ctx: *Ctx, n: AstNode, span: Span) !void {
     if (ctx.flow_control_depth > 0 or ctx.in_callable) return misplacedCallableDecl(ctx, "Mixins", "mixin");
     const off: ExtraIndex = n.payload;
@@ -12773,12 +12812,13 @@ fn resolveMixinDecl(ctx: *Ctx, n: AstNode, span: Span) !void {
         .body_roots = roots_buf,
         .accepts_content = ctx.mixin_accepts_content,
         .captures_callers_locals = had_outer_scope,
+        .decl_start = callableDeclSpan(ctx.ast.source, span).start,
+        .decl_end = callableDeclSpan(ctx.ast.source, span).end,
     };
     try ensureMixinsLen(ctx, @as(usize, @intCast(mid)) + 1);
     ctx.prog.mixins.items[mid] = resolved;
     reserveGlobalSlotPrefix(ctx, local_count);
     try queueCallableDefaultNodes(ctx, .mixin, mid, default_nodes.items);
-    _ = span;
 }
 
 fn resolveFunctionDecl(ctx: *Ctx, n: AstNode, span: Span) !void {
@@ -12865,12 +12905,13 @@ fn resolveFunctionDecl(ctx: *Ctx, n: AstNode, span: Span) !void {
         .local_count = local_count,
         .body_roots = fn_roots,
         .captures_callers_locals = had_outer_scope,
+        .decl_start = callableDeclSpan(ctx.ast.source, span).start,
+        .decl_end = callableDeclSpan(ctx.ast.source, span).end,
     };
     try ensureFunctionsLen(ctx, @as(usize, @intCast(fid)) + 1);
     ctx.prog.functions.items[fid] = resolved;
     reserveGlobalSlotPrefix(ctx, local_count);
     try queueCallableDefaultNodes(ctx, .function, fid, default_nodes.items);
-    _ = span;
 }
 
 const ResolvedModuleTemp = struct {

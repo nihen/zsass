@@ -413,6 +413,13 @@ pub const ErrorState = struct {
     /// Set once the current error has been written to stderr, so the
     /// caller that receives it does not write it again.
     reported: bool = false,
+    /// A second span the excerpt shows, labeled "declaration", with the
+    /// error's own labeled "invocation".
+    secondary: ErrorTraceFrame = .{},
+    has_secondary: bool = false,
+    /// A frame the trace has for the callable, at its call.
+    callee_label_buf: [64]u8 = @splat(0),
+    callee_label_len: usize = 0,
 };
 
 pub threadlocal var error_state: ErrorState = std.mem.zeroes(ErrorState);
@@ -818,6 +825,11 @@ pub fn writeTraceFrames(allocator: std.mem.Allocator, frames: []const ErrorTrace
         if (pieces[idx].len > max_width) max_width = pieces[idx].len;
     }
 
+    const labeled = with_snippet and error_state.has_secondary;
+    defer if (labeled) {
+        error_state.has_secondary = false;
+        error_state.callee_label_len = 0;
+    };
     if (with_snippet) {
         const from_end = if (error_state.snippet_frame_from_end < slen) error_state.snippet_frame_from_end else 0;
         const inner = frames[slen - 1 - from_end];
@@ -825,11 +837,21 @@ pub fn writeTraceFrames(allocator: std.mem.Allocator, frames: []const ErrorTrace
             var aw = std.Io.Writer.Allocating.init(allocator);
             defer aw.deinit();
             const style: SnippetStyle = .{ .unicode = unicodeDiagnosticsEnabled(), .ansi = ansiDiagnosticsEnabled() };
-            try writeFrameSnippet(&aw.writer, style, &inner);
+            if (labeled) {
+                try writeLabeledSnippets(&aw.writer, style, &inner, &error_state.secondary);
+            } else {
+                try writeFrameSnippet(&aw.writer, style, &inner);
+            }
             eprint("{s}", .{aw.written()});
         }
     }
 
+    if (labeled and error_state.callee_label_len > 0) {
+        const idx = slen - 1;
+        eprint("{s}{s}", .{ indent, pieces[idx] });
+        eprintRepeat(' ', max_width - pieces[idx].len + 2);
+        eprint("{s}\n", .{error_state.callee_label_buf[0..error_state.callee_label_len]});
+    }
     var j: usize = 0;
     while (j < slen) : (j += 1) {
         const idx = slen - 1 - j;
@@ -840,6 +862,117 @@ pub fn writeTraceFrames(allocator: std.mem.Allocator, frames: []const ErrorTrace
         eprintRepeat(' ', pad);
         eprint("{s}\n", .{label});
     }
+}
+
+/// One labeled span of an excerpt: the error's in red, a second in blue.
+const LabeledSpan = struct {
+    frame: *const ErrorTraceFrame,
+    primary: bool,
+
+    fn line(self: LabeledSpan) u32 {
+        return self.frame.line_no;
+    }
+};
+
+fn writeLabeledCaret(w: *std.Io.Writer, style: SnippetStyle, span: LabeledSpan) !void {
+    const f = span.frame;
+    const start = f.col_no -| 1;
+    const end = if (f.end_line_no == f.line_no) @max(f.end_col_no -| 1, start) else @as(u32, @intCast(f.line_text_len));
+    const color = if (span.primary) ansi_red else ansi_blue;
+    if (style.ansi) try w.writeAll(color);
+    try w.splatByteAll(' ', start);
+    const n = @max(end - start, 1);
+    if (span.primary) {
+        try w.splatByteAll('^', n);
+    } else {
+        for (0..n) |_| try w.writeAll(if (style.unicode) "\u{2501}" else "=");
+    }
+    if (style.ansi) try w.writeAll(ansi_reset);
+    try writeColored(w, style.ansi, color, if (span.primary) " invocation" else " declaration");
+    try w.writeByte('\n');
+}
+
+fn writeLabeledSourceLine(w: *std.Io.Writer, style: SnippetStyle, width: usize, f: *const ErrorTraceFrame, highlight: bool) !void {
+    const text = f.line_text_buf[0..f.line_text_len];
+    try writeSnippetGutter(w, style, width, f.line_no);
+    if (!highlight) {
+        try w.writeAll(text);
+    } else {
+        const s: usize = @min(f.col_no -| 1, text.len);
+        const e: usize = if (f.end_line_no == f.line_no) @min(@max(f.end_col_no -| 1, s), text.len) else text.len;
+        try w.writeAll(text[0..s]);
+        try writeColored(w, style.ansi, ansi_red, text[s..e]);
+        try w.writeAll(text[e..]);
+    }
+    try w.writeByte('\n');
+}
+
+fn writeFileHeader(w: *std.Io.Writer, style: SnippetStyle, width: usize, path: []const u8) !void {
+    if (style.ansi) try w.writeAll(ansi_blue);
+    try w.splatByteAll(' ', width + 1);
+    try w.writeAll(if (style.unicode) "\u{250C}" else ",");
+    if (style.ansi) try w.writeAll(ansi_reset);
+    try writeColored(w, style.ansi, ansi_blue, if (style.unicode) "\u{2500}\u{2500}>" else "-->");
+    try w.print(" {s}\n", .{path});
+}
+
+/// The excerpt of an error at a call with the callable's declaration: in
+/// one box, in line order, when both are in one file; in a box each,
+/// headed by its file, when not.
+fn writeLabeledSnippets(w: *std.Io.Writer, style: SnippetStyle, primary: *const ErrorTraceFrame, secondary: *const ErrorTraceFrame) !void {
+    const close = if (style.unicode) "\u{2575}" else "'";
+    const p: LabeledSpan = .{ .frame = primary, .primary = true };
+    const s: LabeledSpan = .{ .frame = secondary, .primary = false };
+    const p_path = primary.path_buf[0..primary.path_len];
+    const s_path = secondary.path_buf[0..secondary.path_len];
+    // Standard input has no URL, so each span is a box of its own, with
+    // no file named.
+    const no_url = std.mem.eql(u8, displayPath(p_path), "-");
+    if (no_url or !std.mem.eql(u8, displayPath(p_path), displayPath(s_path))) {
+        for ([_]LabeledSpan{ p, s }) |span| {
+            const width = decimalWidth(span.line());
+            if (no_url) {
+                try writeSnippetBar(w, style, width, if (style.unicode) "\u{2577}" else ",");
+            } else {
+                try writeFileHeader(w, style, width, displayPath(span.frame.path_buf[0..span.frame.path_len]));
+            }
+            try writeLabeledSourceLine(w, style, width, span.frame, span.primary);
+            try writeSnippetGutter(w, style, width, null);
+            try writeLabeledCaret(w, style, span);
+            try writeSnippetBar(w, style, width, close);
+        }
+        return;
+    }
+    if (p.line() == s.line()) {
+        const width = decimalWidth(p.line());
+        try writeSnippetBar(w, style, width, if (style.unicode) "\u{2577}" else ",");
+        try writeLabeledSourceLine(w, style, width, primary, true);
+        try writeSnippetGutter(w, style, width, null);
+        try writeLabeledCaret(w, style, p);
+        try writeSnippetGutter(w, style, width, null);
+        try writeLabeledCaret(w, style, s);
+        try writeSnippetBar(w, style, width, close);
+        return;
+    }
+    const first = if (p.line() < s.line()) p else s;
+    const second = if (p.line() < s.line()) s else p;
+    const gap = second.line() - first.line() > 1;
+    const width = @max(decimalWidth(second.line()), @as(usize, if (gap) 3 else 0));
+    try writeSnippetBar(w, style, width, if (style.unicode) "\u{2577}" else ",");
+    for ([_]LabeledSpan{ first, second }, 0..) |span, k| {
+        if (k == 1 and gap) {
+            if (style.ansi) try w.writeAll(ansi_blue);
+            try w.writeAll("...");
+            try w.splatByteAll(' ', width - 3);
+            try w.writeAll(if (style.unicode) " \u{2502}" else " |");
+            if (style.ansi) try w.writeAll(ansi_reset);
+            try w.writeByte('\n');
+        }
+        try writeLabeledSourceLine(w, style, width, span.frame, span.primary);
+        try writeSnippetGutter(w, style, width, null);
+        try writeLabeledCaret(w, style, span);
+    }
+    try writeSnippetBar(w, style, width, close);
 }
 
 /// Fills a trace frame.

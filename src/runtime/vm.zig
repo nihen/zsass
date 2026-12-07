@@ -571,6 +571,9 @@ pub const VM = struct {
     /// An @error in a function or mixin is reported at the call that ran
     /// it, as the official CLI reports it.
     error_at_call_site: bool = false,
+    /// The declaration of a user-defined callable whose arguments or
+    /// content block its call got wrong, shown beside the call.
+    callable_decl_error: ?CallableDeclError = null,
     /// An @error message longer than the context buffer, whole, for the
     /// CLI to print.
     error_message_full: ?[]u8 = null,
@@ -8387,6 +8390,26 @@ pub const VM = struct {
         }
     }
 
+    pub const CallableDeclError = struct {
+        module_id: u32,
+        start: u32,
+        end: u32,
+        name: []const u8,
+        /// The trace has a frame for the callable, at its call.
+        callee_frame: bool,
+    };
+
+    fn noteCallableDeclError(self: *VM, module_id: u32, callee: *const Chunk, callee_frame: bool) void {
+        if (callee.decl_end <= callee.decl_start) return;
+        self.callable_decl_error = .{
+            .module_id = module_id,
+            .start = callee.decl_start,
+            .end = callee.decl_end,
+            .name = callee.name,
+            .callee_frame = callee_frame,
+        };
+    }
+
     fn setTooManyArgumentsError(expected: usize, got: usize) VMError {
         var buf: [128]u8 = undefined;
         const msg = error_format.formatTooManyArguments(&buf, expected, got) catch return error.BuiltinArity;
@@ -8441,15 +8464,21 @@ pub const VM = struct {
         const saved_default_ctx = self.param_default_ctx;
         self.param_default_ctx = .{ .module_id = target_module, .declared = declared };
         defer self.param_default_ctx = saved_default_ctx;
-        try self.bindCallableArgs(callee, locals, declared, args, arg_names, rest_separator_override);
+        // A content block the mixin cannot take is reported before its
+        // arguments are.
         const has_pending_content = self.pending_content_chunk != content_none_sentinel;
         if (has_pending_content and switch (target) {
             .mixin => !callee.has_content,
             else => false,
         }) {
             error_format.setContextMessage("Mixin doesn't accept a content block.");
+            self.noteCallableDeclError(target_module, callee, false);
             return error.SassError;
         }
+        self.bindCallableArgs(callee, locals, declared, args, arg_names, rest_separator_override) catch |err| {
+            if (err == error.BuiltinArity) self.noteCallableDeclError(target_module, callee, true);
+            return err;
+        };
         const attach_content = switch (target) {
             .mixin => has_pending_content,
             else => false,

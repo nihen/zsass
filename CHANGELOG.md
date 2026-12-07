@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- An error in the arguments of a call to a user-defined function or mixin,
+  or a content block passed to a mixin that takes none, shows the
+  callable's declaration beside the call, as Sass does; a content block
+  is reported before the arguments.
 - An error that names what is expected has no width, as in Sass, except
   a missing expression after `#{`; a missing name after `.` is pointed
   at past the dot.
