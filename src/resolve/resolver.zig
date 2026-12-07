@@ -954,6 +954,20 @@ const Ctx = struct {
         return default_value;
     }
 
+    /// Where the configured value `lookupInitialConfigValue` finds is
+    /// written.
+    fn lookupInitialConfigOrigin(self: *const Ctx, name: []const u8) ?data_mod.ConfigOrigin {
+        var default_origin: ?data_mod.ConfigOrigin = null;
+        var found_default = false;
+        for (self.initial_config_entries) |entry| {
+            if (!identifierEq(entry.name, name)) continue;
+            if (!entry.is_default) return entry.origin;
+            if (!found_default) default_origin = entry.origin;
+            found_default = true;
+        }
+        return default_origin;
+    }
+
     pub fn truncateStaticConfigVars(self: *Ctx, new_len: usize) void {
         while (self.static_config_vars.items.len > new_len) {
             const idx = self.static_config_vars.items.len - 1;
@@ -1409,8 +1423,18 @@ fn tryAppendStaticValueExpr(ctx: *Ctx, value: value_mod.Value, span: Span) Resol
     }
 }
 
+/// Whether chunks note where the values they store and write come from,
+/// as source maps tell. Chunks that note them are not fused, so each note
+/// stays at the instruction it is for.
+pub threadlocal var note_value_origins: bool = false;
+
 fn resolveExprMaybeStaticLiteral(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) ResolveError!ExprIndex {
     const expr = try resolveExpr(ast, ctx, node);
+    // A source map tells where a variable's value comes from.
+    if (note_value_origins) switch (ctx.prog.exprs.items[expr].kind) {
+        .var_ref, .cross_var_ref => return expr,
+        else => {},
+    };
     // Inside a Flow control (@while/@for/@each/@if) or within a callable body,
     // static_slot_values remains the value at top-level initialization and is not updated, so
     // If static substitution is performed there, it will be inconsistent with the runtime value after reassignment.
@@ -2108,10 +2132,16 @@ fn parseWithConfigEntries(ctx: *Ctx, config_extra: ExtraIndex) ResolveError![]Wi
                 return error.SassError;
             }
         }
+        const origin: ?data_mod.ConfigOrigin = if (note_value_origins)
+            // The path outlives this module's resolution in the pool.
+            .{ .module_path = ctx.pool.get(try ctx.pool.intern(ctx.module_path)), .start = ctx.ast.getNode(expr_node).span_start }
+        else
+            null;
         try out.append(ctx.a, .{
             .name = name,
             .value = value,
             .is_default = (flags & 0b0000_0001) != 0,
+            .origin = origin,
         });
     }
 
@@ -2196,6 +2226,8 @@ fn tryResolveCrossVarStaticExpr(
     cross: CrossVarTarget,
     span: Span,
 ) ResolveError!?ExprIndex {
+    // A source map points the value at where the variable got it.
+    if (note_value_origins) return null;
     // Inside deferred callable-default resolution, keep cross_var_ref rather
     // than materializing the current value. The compiler's compileParamDefault
     //can only encode atom shapes (var_ref/cross_slot/value/binary/...); a
@@ -2890,6 +2922,7 @@ fn collectImplicitUseConfigEntries(
             .name = name,
             .value = value,
             .is_default = false,
+            .origin = ctx.lookupInitialConfigOrigin(name),
         });
     }
 }
@@ -2915,6 +2948,7 @@ fn collectImplicitForwardConfigEntries(
             .name = target_name,
             .value = value,
             .is_default = false,
+            .origin = ctx.lookupInitialConfigOrigin(forwarded_name),
         });
     }
 }
@@ -2934,7 +2968,7 @@ fn applyImplicitImportConfigEntries(
     for (entries) |entry| {
         if (lookupVoidFlagInsensitive(&ex.ambiguous_default_vars, entry.name)) continue;
         const target = lookupExportsDefaultVarTarget(ex, entry.name) orelse continue;
-        try applyConfigTarget(loader, target, entry.value, false);
+        try applyConfigTarget(loader, target, entry.value, false, entry.origin);
     }
 }
 
@@ -4880,7 +4914,20 @@ fn resolveExprRecorded(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex, n: 
             return try appendExpr(ctx.prog, ctx.a, .{ .kind = .unary, .payload = uidx, .span = span });
         },
         .expr_slash_expr => return try resolveExprSlashExpr(ast, ctx, node, n, span),
-        .expr_paren => return try resolveExprParen(ast, ctx, n, span),
+        .expr_paren => {
+            const e = try resolveExprParen(ast, ctx, n, span);
+            if (note_value_origins) switch (ctx.prog.exprs.items[e].kind) {
+                .var_ref, .cross_var_ref => {
+                    var copy = ctx.prog.exprs.items[e];
+                    copy.span = span;
+                    const marked = try appendExpr(ctx.prog, ctx.a, copy);
+                    try ctx.prog.paren_var_refs.put(ctx.a, marked, {});
+                    return marked;
+                },
+                else => try ctx.prog.paren_starts.put(ctx.a, e, span.start),
+            };
+            return e;
+        },
         .expr_comma_list, .expr_space_list => {
             const off: ExtraIndex = n.payload;
             const raw = readChildList(ast, off);
@@ -11760,7 +11807,8 @@ fn resolveForStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
     const step_slot = try ctx.declareLocal(try ctx.pool.intern("__zsass_for_step"));
     // The bounds are checked as the loop starts: `to` with `from`, which
     // is in the cursor by then.
-    const fe = try wrapForBoundCheck(ctx, &.{try resolveExpr(ctx.ast, ctx, from_n)}, span);
+    const from_value = try resolveExpr(ctx.ast, ctx, from_n);
+    const fe = try wrapForBoundCheck(ctx, &.{from_value}, span);
     const from_ref = try appendExpr(ctx.prog, ctx.a, .{ .kind = .var_ref, .payload = cursor_slot, .span = span });
     const te = try wrapForBoundCheck(ctx, &.{ from_ref, try resolveExpr(ctx.ast, ctx, to_n) }, span);
     const body = try resolveStmtListInFlowControl(ctx, body_ex);
@@ -11784,6 +11832,7 @@ fn resolveForStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
         .to_slot = to_slot,
         .step_slot = step_slot,
         .from_expr = fe,
+        .from_value_expr = from_value,
         .to_expr = te,
         .through = through,
         .body_start = fb_start,
@@ -13599,6 +13648,9 @@ pub const PreambleCheckpointStore = data_mod.PreambleCheckpointStore;
 /// Per-entry wiring or per-entry source metadata; never cloned.
 const preamble_prog_skip = [_][]const u8{
     "arena",
+    // Checkpoints are not used while values are noted for source maps.
+    "paren_var_refs",
+    "paren_starts",
     "value_number_pool",
     "value_list_meta_pool",
     "value_string_flags_pool",

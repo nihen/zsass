@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- Source maps match Sass: each value maps to where it is written,
+  through variables, arguments, defaults, rest and spread arguments,
+  `@content` blocks, `!global` assignments, `@each`, `@for` and
+  `@use ... with`, and in the file `@import` brings it from; a
+  parenthesized value maps at its parenthesis; lines of a multi-line
+  selector or comment are mapped; a statement maps at its first character and a closing
+  brace is not mapped; a style rule opened again inside an at-rule, a
+  rule under `@at-root`, a CSS `@import` and a comment map where Sass
+  maps them; compressed output is mapped; columns count UTF-16 code
+  units; the map has Sass's key order and `file`; paths and inline maps
+  are URL-encoded as in Sass; and the `sourceMappingURL` comment follows
+  a blank line in expanded output and the CSS directly in compressed
+  output.
 - A carriage return not followed by a line feed ends a line in the
   positions and excerpts of errors, warnings and `@debug`, as in Sass.
 - A span over several lines that starts or ends its lines' text is drawn

@@ -497,14 +497,7 @@ fn compileOnePathFallible(
 
     try vm_mod.VM.runTop(&vm);
 
-    const source_locations = try work_alloc.alloc(rule_ir_mod.SourceLocation, borrowed.program.modules.len);
-    for (borrowed.program.modules, 0..) |mod, idx| {
-        source_locations[idx] = .{
-            .source_path = mod.module_path,
-            .line_starts = mod.line_starts,
-            .source_len = mod.source_len,
-        };
-    }
+    const source_locations = try vm_mod.sourceMapLocationsAlloc(work_alloc, &borrowed.program);
 
     var sm: ?source_map_mod.SourceMap = null;
     defer if (sm) |*m| m.deinit();

@@ -494,6 +494,28 @@ const ScopeExtendCount = struct {
     count: u32,
 };
 
+/// Where a value was written, as a source map shows it.
+pub const ValueOrigin = struct { file_id: u32, start: u32 };
+
+fn originKey(module: u32, slot_raw: u32) u64 {
+    if (resolver_mod.decodeCrossAssignSlot(slot_raw)) |target| return (@as(u64, target.module_id) << 32) | target.slot;
+    return (@as(u64, module) << 32) | slot_raw;
+}
+
+/// The note of `chunk` for instruction `pc` and argument `arg`.
+fn findValueOrigin(chunk: *const Chunk, pc: u32, arg: u32) ?Chunk.ValueOrigin {
+    const notes = chunk.value_origins;
+    var lo: usize = 0;
+    var hi: usize = notes.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const n = notes[mid];
+        if (n.pc < pc or (n.pc == pc and n.arg < arg)) lo = mid + 1 else hi = mid;
+    }
+    if (lo < notes.len and notes[lo].pc == pc and notes[lo].arg == arg) return notes[lo];
+    return null;
+}
+
 pub const VM = struct {
     stack: std.ArrayListUnmanaged(Value) = .empty,
     stack_source_spans: std.ArrayListUnmanaged(Span) = .empty,
@@ -517,6 +539,34 @@ pub const VM = struct {
     /// Where a list holding a division as written was written, by its
     /// handle: what taking that division out warns at.
     list_written_spans: std.AutoHashMapUnmanaged(u32, Span) = .empty,
+    /// Whether source maps follow where a variable's value comes from.
+    track_value_origins: bool = false,
+    /// Where the style rule last opened with each selector is written, for
+    /// a source map.
+    rule_spans_by_selector: std.AutoHashMapUnmanaged(u32, Span) = .empty,
+    /// The file a style rule whose selector is pushed before its block is
+    /// opened is written in, by selector, for a source map.
+    rule_files_by_selector: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// Where the text of the selector joined last starts, for a source map.
+    selector_text_start: ?u32 = null,
+    /// Where each variable's value comes from, by module and slot.
+    var_origins: std.AutoHashMapUnmanaged(u64, ValueOrigin) = .empty,
+    /// Where the value of a local of a running callable or content block
+    /// comes from, by its frame's storage and slot: two frames alive at once
+    /// use the same slots.
+    frame_origins: std.AutoHashMapUnmanaged(FrameSlotKey, ValueOrigin) = .empty,
+    /// The storage of the frame whose arguments are being bound.
+    bind_locals: ?[*]Value = null,
+    /// Which use of a frame's storage `frame_origins` entries belong to:
+    /// storage is reused by later frames.
+    frame_origin_gens: std.AutoHashMapUnmanaged(usize, u32) = .empty,
+    /// A content block's frame began before its arguments are bound.
+    content_origins_begun: bool = false,
+    next_frame_origin_gen: u32 = 0,
+    /// The frame a parameter default is read in while its origin is found.
+    default_origin_frame: ?struct { locals: [*]Value, global_slot_base: u32 } = null,
+    /// The call whose arguments are being bound, for their origins.
+    bind_origin_call: ?struct { chunk: *const Chunk, pc: u32, callee_module: u32 } = null,
     /// arglist positional list handle -> keyword map list handle.
     arglist_keyword_lists: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     /// Argument lists whose keywords were read, by positional handle.
@@ -958,6 +1008,11 @@ pub const VM = struct {
         self.string_flags_pool.deinit(self.allocator);
         self.list_source_shapes.deinit(self.allocator);
         self.list_written_spans.deinit(self.allocator);
+        self.var_origins.deinit(self.allocator);
+        self.frame_origins.deinit(self.allocator);
+        self.frame_origin_gens.deinit(self.allocator);
+        self.rule_spans_by_selector.deinit(self.allocator);
+        self.rule_files_by_selector.deinit(self.allocator);
         self.arglist_keyword_lists.deinit(self.allocator);
         self.arglist_keywords_read.deinit(self.allocator);
         self.slash_list_preserve.deinit(self.allocator);
@@ -2120,6 +2175,11 @@ pub const VM = struct {
             const row = self.mod_globals_bufs[seed.module_id];
             if (seed.slot >= row.len) return error.InternalError;
             row[seed.slot] = seed.value;
+            // Set only while a source map is written; this runs before the
+            // VM is told so.
+            if (seed.origin) |o| {
+                self.setVarOrigin(seed.module_id, seed.slot, .{ .file_id = o.module_id, .start = o.start });
+            }
         }
 
         for (self.load_css_seed_bindings) |seed| {
@@ -2522,6 +2582,7 @@ pub const VM = struct {
         if (self.pc >= code.len) return error.BadJump;
         if (chunk.code_origin.len == code.len) {
             self.current_origin = chunk.code_origin[self.pc];
+            if (self.track_value_origins) try self.noteMapFile();
         }
         const inst = code[self.pc];
         self.pc += 1;
@@ -2748,6 +2809,7 @@ pub const VM = struct {
         if (self.pc >= chunk.code.len) return error.BadJump;
         if (chunk.code_origin.len == chunk.code.len) {
             self.current_origin = chunk.code_origin[self.pc];
+            if (self.track_value_origins) try self.noteMapFile();
         }
 
         const inst = chunk.code[self.pc];
@@ -3357,6 +3419,7 @@ pub const VM = struct {
             if (target_slot >= row.len) return error.BadJump;
             row[target_slot] = try self.coerceInterpolatedSlashListValue(try self.pop());
             self.markGlobalDeclared(target.module_id, target.slot);
+            if (self.track_value_origins) self.noteStoredOrigin(slot_raw);
             if (self.trace_slot == target.slot and self.trace_slot != std.math.maxInt(u32)) {
                 vmStderrPrint(
                     "zsass-slot-trace STORE_CROSS slot={d} mod={d} pc={d} kind={s}\n",
@@ -3386,12 +3449,170 @@ pub const VM = struct {
             self.writeGlobalSlotImmediate(self.current_module, slot_raw, stored_value);
         }
         self.markGlobalDeclared(self.current_module, slot_raw);
+        if (self.track_value_origins) self.noteStoredOrigin(slot_raw);
         if (self.trace_slot == slot_raw) {
             vmStderrPrint(
                 "zsass-slot-trace STORE slot={d} mod={d} pc={d} kind={s}\n",
                 .{ slot_raw, self.current_module, self.pc - 1, @tagName(fr.locals[slot].kind()) },
             );
         }
+    }
+
+    /// What the variable at `slot_raw` now comes from, as the instruction
+    /// that stored it notes.
+    fn noteStoredOrigin(self: *VM, slot_raw: u32) void {
+        if (self.pc == 0) return;
+        const chunk = self.getChunk(self.current_module, self.current_chunk);
+        const note = findValueOrigin(chunk, @intCast(self.pc - 1), 0);
+        if (note) |n| if (n.kind == .keep) return;
+        self.setVarOrigin(self.current_module, slot_raw, if (note) |n| self.resolveValueOrigin(n) else null);
+    }
+
+    /// Notes for a source map which file the CSS written now comes from:
+    /// a module, or a stylesheet `@import` inlines, numbered as
+    /// `sourceMapLocationsAlloc` lists them.
+    pub fn noteMapFile(self: *VM) VMError!void {
+        self.rule_ir.noteMapFile(self.allocator, self.currentMapFile()) catch return error.OutOfMemory;
+    }
+
+    fn currentMapFile(self: *const VM) u32 {
+        const origin = @backingInt(self.current_origin);
+        return if (origin == 0) self.current_module else origin - 1;
+    }
+
+    /// Notes where the text of a selector joined from `parts` starts: at the
+    /// first part with any text.
+    fn noteSelectorTextStart(self: *VM, parts: []const Value) void {
+        self.selector_text_start = null;
+        if (self.pc == 0) return;
+        const chunk = self.getChunk(self.current_module, self.current_chunk);
+        for (parts, 0..) |part, i| {
+            const n = findValueOrigin(chunk, @intCast(self.pc - 1), @intCast(i)) orelse return;
+            if (part.kind() == .string and self.intern_pool.get(part.stringIntern()).len == 0) continue;
+            if (part.kind() == .nil) continue;
+            self.selector_text_start = n.start;
+            return;
+        }
+    }
+
+    /// The storage of the running frame when it is a callable's or content
+    /// block's, whose locals are its own.
+    fn callableFrameLocals(self: *VM, slot: u32) ?[*]Value {
+        _ = slot;
+        // A default reads the parameters bound before it.
+        if (self.default_origin_frame) |fr| return fr.locals;
+        if (self.current_chunk == .top or self.frame_stack.items.len == 0) return null;
+        const locals = self.frame_stack.items[self.frame_stack.items.len - 1].locals;
+        return if (locals.len == 0) null else locals.ptr;
+    }
+
+    fn frameSlotKey(self: *const VM, locals: [*]const Value, slot: u32) FrameSlotKey {
+        const ptr = @intFromPtr(locals);
+        return .{ .locals = ptr, .gen = self.frame_origin_gens.get(ptr) orelse 0, .slot = slot };
+    }
+
+    /// Starts a new frame on `locals`: the origins earlier frames noted there
+    /// no longer apply.
+    fn beginFrameOrigins(self: *VM, locals: []Value) void {
+        if (!self.track_value_origins or locals.len == 0) return;
+        self.next_frame_origin_gen += 1;
+        self.frame_origin_gens.put(self.allocator, @intFromPtr(locals.ptr), self.next_frame_origin_gen) catch {};
+    }
+
+    fn setFrameOrigin(self: *VM, locals: [*]Value, slot: u32, origin: ?ValueOrigin) void {
+        const key = self.frameSlotKey(locals, slot);
+        if (origin) |o| {
+            self.frame_origins.put(self.allocator, key, o) catch {};
+        } else {
+            _ = self.frame_origins.remove(key);
+        }
+    }
+
+    /// Where the value of a variable comes from now: a local of the running
+    /// callable, else a module's variable.
+    fn getVarOrigin(self: *VM, module: u32, slot_raw: u32) ?ValueOrigin {
+        // Another module's variable is never a local of the running frame.
+        if (module == self.current_module and resolver_mod.decodeCrossAssignSlot(slot_raw) == null) {
+            if (self.callableFrameLocals(slot_raw)) |locals| {
+                if (self.frame_origins.get(self.frameSlotKey(locals, slot_raw))) |o| return o;
+                // An undeclared slot reads its fallback, as `readFrameLocalWithFallback` does.
+                const fr = &self.frame_stack.items[self.frame_stack.items.len - 1];
+                if (self.default_origin_frame == null and slot_raw < fr.declared.len and !fr.declared[slot_raw] and module < self.program.modules.len) {
+                    const fallbacks = self.program.modules[module].local_fallback_slots;
+                    if (slot_raw < fallbacks.len and fallbacks[slot_raw] != std.math.maxInt(u32)) {
+                        const fallback = fallbacks[slot_raw];
+                        if (self.frame_origins.get(self.frameSlotKey(locals, fallback))) |o| return o;
+                        return self.var_origins.get(originKey(module, fallback));
+                    }
+                }
+            }
+        }
+        return self.var_origins.get(originKey(module, slot_raw));
+    }
+
+    /// Carries the origins of a content block's captured locals over to the
+    /// frame it runs in, slot `from` to slot `to`.
+    /// A top-level frame's variables are noted by module.
+    fn copyFrameOrigin(self: *VM, module: u32, from: [*]const Value, from_slot: usize, to: [*]Value, to_slot: usize) void {
+        const o = self.frame_origins.get(self.frameSlotKey(from, @intCast(from_slot))) orelse
+            self.var_origins.get(originKey(module, @intCast(from_slot)));
+        self.setFrameOrigin(to, @intCast(to_slot), o);
+    }
+
+    fn setVarOrigin(self: *VM, module: u32, slot_raw: u32, origin: ?ValueOrigin) void {
+        if (resolver_mod.decodeCrossAssignSlot(slot_raw) == null) {
+            if (self.callableFrameLocals(slot_raw)) |locals| {
+                self.setFrameOrigin(locals, slot_raw, origin);
+                // A slot below the callable's first local is a module variable.
+                if (self.default_origin_frame != null or slot_raw >= self.getChunk(self.current_module, self.current_chunk).global_slot_base) return;
+            }
+        }
+        const key = originKey(module, slot_raw);
+        if (origin) |o| {
+            self.var_origins.put(self.allocator, key, o) catch {};
+        } else {
+            _ = self.var_origins.remove(key);
+        }
+    }
+
+    /// Where the value a note describes comes from now.
+    fn resolveValueOrigin(self: *VM, note: Chunk.ValueOrigin) ?ValueOrigin {
+        // A stylesheet `@import` inlines keeps its own file.
+        const own_file = if (note.file < self.program.modules.len) self.load_css_module_tag_override orelse note.file else note.file;
+        const own: ValueOrigin = .{ .file_id = own_file, .start = note.start };
+        return switch (note.kind) {
+            .span => own,
+            .variable => self.getVarOrigin(note.module, note.slot) orelse own,
+            .copy_slot => self.getVarOrigin(self.current_module, note.slot),
+            .keep => null,
+        };
+    }
+
+    /// A parameter bound to argument `arg` of the call being made, or to
+    /// its default, comes from where they do.
+    fn noteParamOrigin(self: *VM, callee: *const Chunk, arg: ?usize, param: usize) void {
+        const call = self.bind_origin_call orelse return;
+        const slot: u32 = @intCast(callee.arg_base + param);
+        var origin: ?ValueOrigin = null;
+        if (arg) |i| {
+            const note = findValueOrigin(call.chunk, call.pc, @intCast(i)) orelse
+                findValueOrigin(call.chunk, call.pc, compiler_mod.splat_origin_arg);
+            if (note) |n| origin = self.resolveValueOrigin(n);
+        } else if (param < callee.param_default_origins.len) {
+            const n = callee.param_default_origins[param];
+            if (n.kind != .keep) {
+                // A default is written in the callee's module.
+                const saved = self.current_module;
+                defer self.current_module = saved;
+                self.current_module = call.callee_module;
+                const saved_frame = self.default_origin_frame;
+                defer self.default_origin_frame = saved_frame;
+                self.default_origin_frame = if (self.bind_locals) |locals| .{ .locals = locals, .global_slot_base = callee.global_slot_base } else null;
+                origin = self.resolveValueOrigin(n);
+            }
+        }
+        if (self.bind_locals) |locals| return self.setFrameOrigin(locals, slot, origin);
+        self.setVarOrigin(call.callee_module, slot, origin);
     }
 
     inline fn opStoreConstLocal(self: *VM, inst: Instruction, chunk: *const Chunk) VMError!void {
@@ -3566,6 +3787,7 @@ pub const VM = struct {
             fr.locals[meta.var_slot] = cursor;
             fr.declared[meta.var_slot] = true;
             self.markGlobalDeclared(self.current_module, meta.var_slot);
+            if (self.track_value_origins) self.setVarOrigin(self.current_module, meta.var_slot, self.getVarOrigin(self.current_module, meta.cursor_slot));
         } else {
             const off: i32 = @bitCast(inst.arg_b);
             self.pc = @intCast(@as(i64, @intCast(self.pc)) + @as(i64, off));
@@ -3666,6 +3888,7 @@ pub const VM = struct {
         fr.locals[slot] = item;
         fr.declared[slot] = true;
         self.markGlobalDeclared(self.current_module, meta.var_slot);
+        if (self.track_value_origins) self.setVarOrigin(self.current_module, meta.var_slot, self.getVarOrigin(self.current_module, meta.list_slot));
     }
 
     fn opEachStep(self: *VM, inst: Instruction, chunk: *const Chunk) VMError!void {
@@ -3987,6 +4210,7 @@ pub const VM = struct {
                 const n: usize = @intCast(inst.arg_a);
                 if (self.stack.items.len < n) return error.StackUnderflow;
                 const base = self.stack.items.len - n;
+                if (self.track_value_origins) self.noteSelectorTextStart(self.stack.items[base..]);
                 var acc: std.ArrayListUnmanaged(u8) = .empty;
                 defer acc.deinit(self.allocator);
                 const interpolation_context = (inst.arg_b & opcode_mod.make_selector_flag_interpolation_context) != 0;
@@ -4504,7 +4728,25 @@ pub const VM = struct {
     }
 
     fn stepInnerEmit(self: *VM, inst: Instruction, chunk: *const Chunk) VMError!StepResult {
-        _ = chunk;
+        const op = inst.opcode();
+        if (!self.track_value_origins or (op != .emit_decl and op != .emit_raw_decl and op != .emit_decl_raw and op != .emit_decl_dynamic)) return self.stepInnerEmitBody(inst);
+        const before = self.rule_ir.nodes.items.len;
+        const result = try self.stepInnerEmitBody(inst);
+        const nodes = self.rule_ir.nodes.items;
+        if (nodes.len > before and (nodes[nodes.len - 1].kind == .decl or nodes[nodes.len - 1].kind == .decl_raw)) {
+            // A custom property's value is not mapped apart.
+            // A dynamic name is noted only when it is no custom property.
+            const prop = if (op == .emit_decl_dynamic) "" else self.intern_pool.get(@fromBackingInt(@intCast(inst.arg_b)));
+            if (!std.mem.startsWith(u8, prop, "--")) {
+                if (findValueOrigin(chunk, @intCast(self.pc - 1), 0)) |n| if (self.resolveValueOrigin(n)) |o| {
+                    try self.rule_ir.setDeclValueOrigin(self.allocator, nodes[nodes.len - 1].payload, .{ .start = o.start, .end = o.start, .file_id = o.file_id });
+                };
+            }
+        }
+        return result;
+    }
+
+    fn stepInnerEmitBody(self: *VM, inst: Instruction) VMError!StepResult {
         switch (inst.opcode()) {
             .record_extend => {
                 if (self.selector_stack.items.len == 0) {
@@ -5883,6 +6125,12 @@ pub const VM = struct {
             try self.noteRuleEntered();
             var span = self.current_source_span;
             span.file_id = owner_module;
+            if (self.selector_text_start) |start| span.start = start;
+            self.selector_text_start = null;
+            if (self.track_value_origins) {
+                try self.rule_spans_by_selector.put(self.allocator, @backingInt(out_id), span);
+                try self.rule_files_by_selector.put(self.allocator, @backingInt(out_id), self.currentMapFile());
+            }
             try self.rule_ir.appendRuleBegin(self.allocator, @backingInt(out_id), nest_depth, span);
             const new_idx = self.rule_ir.nodes.items.len - 1;
             try self.noteRuleBeginEntry(new_idx);
@@ -5896,6 +6144,13 @@ pub const VM = struct {
             try self.open_rule_selector_depth_stack.append(self.allocator, @intCast(self.selector_stack.items.len));
             self.open_block_depth += 1;
         } else {
+            if (self.track_value_origins) {
+                try self.rule_files_by_selector.put(self.allocator, @backingInt(out_id), self.currentMapFile());
+                var span = self.current_source_span;
+                if (self.selector_text_start) |start| span.start = start;
+                self.selector_text_start = null;
+                try self.rule_spans_by_selector.put(self.allocator, @backingInt(out_id), span);
+            }
             try self.selector_stack.append(self.allocator, out_id);
             try self.noteScopeExtendCount(out_id);
             try self.selector_owner_stack.append(self.allocator, self.currentSelectorPushOwnerModuleTag());
@@ -8487,6 +8742,11 @@ pub const VM = struct {
     ) VMError!void {
         if (arg_names.len != 0 and arg_names.len != args.len) return error.InternalError;
         if (declared.len < locals.len) return error.InternalError;
+        const saved_bind_locals = self.bind_locals;
+        defer self.bind_locals = saved_bind_locals;
+        self.bind_locals = if (locals.len != 0) locals.ptr else null;
+        if (!self.content_origins_begun) self.beginFrameOrigins(locals);
+        self.content_origins_begun = false;
 
         const arg_base: usize = callee.arg_base;
         if (arg_base + callee.argc > callee.local_count) return error.InternalError;
@@ -8536,6 +8796,7 @@ pub const VM = struct {
                     locals[arg_base + next_pos] = arg;
                     declared[arg_base + next_pos] = true;
                     bound[next_pos] = true;
+                    if (self.track_value_origins) self.noteParamOrigin(callee, i, next_pos);
                     next_pos += 1;
                 } else if (has_rest) {
                     try rest_positional.append(self.allocator, arg);
@@ -8570,6 +8831,7 @@ pub const VM = struct {
                 locals[arg_base + slot_idx] = arg;
                 declared[arg_base + slot_idx] = true;
                 bound[slot_idx] = true;
+                if (self.track_value_origins) self.noteParamOrigin(callee, i, slot_idx);
                 continue;
             }
             if (!has_rest) {
@@ -8615,6 +8877,7 @@ pub const VM = struct {
                 if (try self.evalParamDefault(callee.param_defaults[pi], locals)) |dv| {
                     locals[arg_base + pi] = dv;
                     declared[arg_base + pi] = true;
+                    if (self.track_value_origins) self.noteParamOrigin(callee, null, pi);
                     continue;
                 }
             }
@@ -8625,6 +8888,12 @@ pub const VM = struct {
         if (has_rest) {
             const rest_val = try self.buildRestListValue(rest_positional.items, rest_separator_override);
             locals[arg_base + fixed_argc] = rest_val;
+            // Sass points a rest argument at the call that passes it.
+            if (self.track_value_origins) if (self.bind_origin_call) |call| {
+                const o: ValueOrigin = .{ .file_id = self.currentMapFile(), .start = self.current_source_span.start };
+                self.setFrameOrigin(locals.ptr, @intCast(arg_base + fixed_argc), o);
+                _ = call;
+            };
             declared[arg_base + fixed_argc] = true;
             // So that keywords() can determine whether it is an arglist or not,
             //Always record positional-handle -> map-handle even if keyword is empty.
@@ -8730,6 +8999,13 @@ pub const VM = struct {
             return error.SassError;
         }
         self.last_bound_rest_arglist = no_rest_arglist;
+        const saved_bind_call = self.bind_origin_call;
+        defer self.bind_origin_call = saved_bind_call;
+        self.bind_origin_call = if (self.track_value_origins and self.pc > 0) .{
+            .chunk = self.getChunk(caller_mod, self.current_chunk),
+            .pc = @intCast(self.pc - 1),
+            .callee_module = target_module,
+        } else null;
         self.bindCallableArgs(callee, locals, declared, args, arg_names, rest_separator_override) catch |err| {
             if (err == error.BuiltinArity) {
                 self.noteCallableDeclError(target_module, callee, true);
@@ -8942,6 +9218,7 @@ pub const VM = struct {
         if (shift_bias == 0) {
             const n: usize = @min(capture_locals.len, locals.len);
             if (n > 0) @memcpy(locals[0..n], capture_locals[0..n]);
+            if (self.track_value_origins) for (0..n) |i| self.copyFrameOrigin(target_module, capture_locals.ptr, i, locals.ptr, i);
             const dn: usize = @min(capture_declared.len, declared.len);
             if (dn > 0) @memcpy(declared[0..dn], capture_declared[0..dn]);
             return;
@@ -8950,6 +9227,7 @@ pub const VM = struct {
         const same_n: usize = @min(shift_base, @min(capture_locals.len, locals.len));
         if (same_n > 0) {
             @memcpy(locals[0..same_n], capture_locals[0..same_n]);
+            if (self.track_value_origins) for (0..same_n) |i| self.copyFrameOrigin(target_module, capture_locals.ptr, i, locals.ptr, i);
         }
 
         var src: usize = shift_base;
@@ -8957,8 +9235,10 @@ pub const VM = struct {
             const shifted_dst = src + shift_bias;
             if (shifted_dst < locals.len) {
                 locals[shifted_dst] = capture_locals[src];
+                if (self.track_value_origins) self.copyFrameOrigin(target_module, capture_locals.ptr, src, locals.ptr, shifted_dst);
             } else if (allow_direct_overflow_fallback and capture_locals.len == locals.len and src < locals.len) {
                 locals[src] = capture_locals[src];
+                if (self.track_value_origins) self.copyFrameOrigin(target_module, capture_locals.ptr, src, locals.ptr, src);
             } else {
                 break;
             }
@@ -8997,6 +9277,7 @@ pub const VM = struct {
                 if (!capture_declared[direct]) continue;
                 locals[direct] = capture_locals[direct];
                 declared[direct] = true;
+                if (self.track_value_origins) self.copyFrameOrigin(target_module, capture_locals.ptr, direct, locals.ptr, direct);
             }
         }
     }
@@ -9078,6 +9359,8 @@ pub const VM = struct {
             fr.content_parent_chunk_id != content_none_sentinel
         else
             false;
+        self.beginFrameOrigins(locals);
+        self.content_origins_begun = true;
         if (capture_locals.len > 0) {
             self.copyCapturedContentLocals(target_module, callee, capture_locals, capture_declared, locals, declared, allow_direct_capture_fallback);
         }
@@ -24718,3 +25001,19 @@ test "vm: @extend keeps nested extenders in source order before following origin
         \\
     );
 }
+
+/// The files a source map can point at: each module, by its id, and then
+/// each stylesheet `@import` inlines.
+pub fn sourceMapLocationsAlloc(allocator: std.mem.Allocator, program: *const Program) ![]rule_ir_mod.SourceLocation {
+    const imports = if (program.origins.len > program.modules.len + 1) program.origins[program.modules.len + 1 ..] else &.{};
+    const out = try allocator.alloc(rule_ir_mod.SourceLocation, program.modules.len + imports.len);
+    for (program.modules, 0..) |mod, idx| {
+        out[idx] = .{ .source_path = mod.module_path, .line_starts = mod.line_starts, .source_len = mod.source_len };
+    }
+    for (imports, 0..) |origin, idx| {
+        out[program.modules.len + idx] = .{ .source_path = origin.source_path, .line_starts = origin.line_starts, .source_len = std.math.maxInt(u32) };
+    }
+    return out;
+}
+
+const FrameSlotKey = struct { locals: usize, gen: u32, slot: u32 };

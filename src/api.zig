@@ -23,6 +23,7 @@ const resource_budget = @import("runtime/resource_budget.zig");
 const stack_guard = @import("runtime/stack_guard.zig");
 const file_access_mod = @import("resolve/file_access.zig");
 const deprecation_mod = @import("runtime/deprecation.zig");
+const value_origin_resolver = @import("resolve/resolver.zig");
 
 /// Which stylesheets `@use`, `@forward`, `@import`, and `meta.load-css()`
 /// may read. See `CompileOptions.file_import_policy`.
@@ -309,15 +310,8 @@ fn compileSourceToCssInArena(
 
     try vm_mod.VM.runTop(&vm);
 
-    const source_locations = try alloc.alloc(rule_ir_mod.SourceLocation, r.program.modules.len);
+    const source_locations = try vm_mod.sourceMapLocationsAlloc(alloc, &r.program);
     defer alloc.free(source_locations);
-    for (r.program.modules, 0..) |mod, idx| {
-        source_locations[idx] = .{
-            .source_path = mod.module_path,
-            .line_starts = mod.line_starts,
-            .source_len = mod.source_len,
-        };
-    }
 
     var aw = std.Io.Writer.Allocating.init(alloc);
     defer aw.deinit();
@@ -390,7 +384,13 @@ fn compileSourceToCssWithSourceMapInArena(
     const saved_read_sources = deprecation_mod.read_sources_for_warnings;
     deprecation_mod.read_sources_for_warnings = false;
     defer deprecation_mod.read_sources_for_warnings = saved_read_sources;
-    var r = try compiler_mod.parseResolveCompileWithPathAndBudget(alloc, source, file_path, load_paths, budget);
+    // A source map points each value at where it comes from.
+    const saved_note_value_origins = value_origin_resolver.note_value_origins;
+    value_origin_resolver.note_value_origins = true;
+    var r = r: {
+        defer value_origin_resolver.note_value_origins = saved_note_value_origins;
+        break :r try compiler_mod.parseResolveCompileWithPathAndBudget(alloc, source, file_path, load_paths, budget);
+    };
     try budget.checkCancelled();
     defer r.pool.deinit(alloc);
     defer r.color_pool.deinit(alloc);
@@ -408,22 +408,17 @@ fn compileSourceToCssWithSourceMapInArena(
     // Warnings show the source given here, never a file read again.
     vm.diag_entry_source = source;
     vm.diag_read_files = false;
+    vm.track_value_origins = true;
     defer vm.deinit();
 
     try vm_mod.VM.runTop(&vm);
 
-    const source_locations = try alloc.alloc(rule_ir_mod.SourceLocation, r.program.modules.len);
+    const source_locations = try vm_mod.sourceMapLocationsAlloc(alloc, &r.program);
     defer alloc.free(source_locations);
-    for (r.program.modules, 0..) |mod, idx| {
-        source_locations[idx] = .{
-            .source_path = mod.module_path,
-            .line_starts = mod.line_starts,
-            .source_len = mod.source_len,
-        };
-    }
 
     var sm = source_map_mod.SourceMap.init(alloc);
     defer sm.deinit();
+    if (source_map_output_css_path) |css_out| try sm.setFile(css_out);
 
     var sm_out_dir: ?[]const u8 = null;
     defer if (sm_out_dir) |d| alloc.free(d);
@@ -5596,4 +5591,72 @@ test "api: @-moz-document reads line comments in interpolation and rejects escap
     // Verified with the official CLI.
     try expectCompilesTo("@-moz-document url-prefix(#{1 // }\n}) { a { x: y } }\n", "@-moz-document url-prefix(1) {\n  a {\n    x: y;\n  }\n}\n");
     try expectCompileErrorMessage("@-moz-document \\200075rl(x) { a { x: y } }\n", "/tmp/in.scss", "Invalid function name.");
+}
+
+fn expectSourceMapMappings(source: []const u8, style: OutputStyle, want: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var out = try compileSourceToCssWithSourceMap(alloc, source, "t.scss", &.{}, null, .{ .output_style = style });
+    defer out.deinit(alloc);
+    const key = "\"mappings\":\"";
+    const at = (std.mem.indexOf(u8, out.source_map_json, key) orelse return error.TestUnexpectedResult) + key.len;
+    const end = std.mem.indexOfScalarPos(u8, out.source_map_json, at, '"') orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(want, out.source_map_json[at..end]);
+}
+
+test "a source map points a value at where a variable got it and a reopened rule at the rule" {
+    const source =
+        \\$a: 1px;
+        \\.x {
+        \\  w: $a;
+        \\  @media print { v: 2; }
+        \\}
+        \\
+    ;
+    try expectSourceMapMappings(source, .expanded, "AACA;EACE,GAFE;;AAGF;EAFF;IAEiB");
+    try expectSourceMapMappings(source, .compressed, "AACA,GACE,EAFE,IAGF,aAFF,GAEiB");
+}
+
+test "a source map maps a comment at its line and counts columns in UTF-16 units" {
+    const source = ".a {\n  /* c */\n  b: \"\xc3\xbc\" 1;\n}\n";
+    try expectSourceMapMappings(source, .expanded, ";AAAA;AACE;EACA");
+    try expectSourceMapMappings(source, .compressed, "CAAA,GAEE");
+}
+
+test "a source map follows an argument into a content block of another mixin" {
+    const source =
+        \\@mixin p {
+        \\  &:x {
+        \\    @content;
+        \\  }
+        \\}
+        \\@mixin m($c) {
+        \\  @include p {
+        \\    a: $c;
+        \\  }
+        \\}
+        \\$k: 1px;
+        \\.n {
+        \\  @include m($k);
+        \\}
+        \\
+    ;
+    try expectSourceMapMappings(source, .expanded, "AACE;EAME,GAGA");
+    try expectSourceMapMappings(source, .compressed, "AACE,KAME,EAGA");
+}
+
+test "a source map points a value set by a global assignment in a mixin there" {
+    const source =
+        \\$g: null;
+        \\@mixin set {
+        \\  $g: 2px !global;
+        \\}
+        \\@include set;
+        \\.y {
+        \\  w: $g;
+        \\  h: (1px + 2px);
+        \\}
+        \\
+    ;
+    try expectSourceMapMappings(source, .expanded, "AAKA;EACE,GAJI;EAKJ");
+    try expectSourceMapMappings(source, .compressed, "AAKA,GACE,EAJI,IAKJ");
 }

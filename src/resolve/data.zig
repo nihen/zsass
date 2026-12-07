@@ -317,6 +317,11 @@ pub const ResolvedFunction = struct {
 pub const ResolvedProgram = struct {
     arena: std.heap.ArenaAllocator,
     exprs: std.ArrayListUnmanaged(ResolvedExpr) = .empty,
+    /// Variable references in parentheses: a source map takes their value
+    /// from them, not from the variable.
+    paren_var_refs: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// Where the parentheses around an expression start, for a source map.
+    paren_starts: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     binary_exprs: std.ArrayListUnmanaged(struct {
         lhs: ExprIndex,
         rhs: ExprIndex,
@@ -452,6 +457,11 @@ pub const ResolvedProgram = struct {
         at_root_is_query: bool = false,
         /// The query as the source has it.
         at_root_query_raw: InternId = .none,
+        /// Where the selector of `@at-root` starts, or 0 without one.
+        at_root_selector_start: u32 = 0,
+        /// Where a source map shows the rule, when not at its start: a CSS
+        /// `@import` at its URL. 0 for the start.
+        map_start: u32 = 0,
         body_direct: []StmtIndex,
         had_block: bool,
     }) = .empty,
@@ -476,6 +486,8 @@ pub const ResolvedProgram = struct {
         to_slot: SlotId,
         step_slot: SlotId,
         from_expr: ExprIndex,
+        /// `from` as written, without the check of the bounds.
+        from_value_expr: ExprIndex = 0,
         to_expr: ExprIndex,
         through: bool,
         body_start: StmtIndex,
@@ -586,6 +598,8 @@ pub const ResolvedProgram = struct {
     pub fn deinit(self: *ResolvedProgram) void {
         const alloc = self.arena.allocator();
         self.exprs.deinit(alloc);
+        self.paren_var_refs.deinit(alloc);
+        self.paren_starts.deinit(alloc);
         self.binary_exprs.deinit(alloc);
         self.unary_exprs.deinit(alloc);
         self.call_exprs.deinit(alloc);
@@ -670,7 +684,14 @@ pub const ConfigSeed = struct {
     module_id: u32,
     slot: SlotId,
     value: value_mod.Value,
+    /// Where the value is written, for a source map: a module and an
+    /// offset in it.
+    origin: ?struct { module_id: u32, start: u32 } = null,
 };
+
+/// Where a configured value is written: the path of its module, which has
+/// no id while it is resolved, and an offset in it.
+pub const ConfigOrigin = struct { module_path: []const u8, start: u32 };
 
 pub fn packConfigSeedKey(module_id: u32, slot: SlotId) u64 {
     return (@as(u64, module_id) << 32) | @as(u64, slot);
@@ -873,6 +894,7 @@ pub const WithConfigEntry = struct {
     name: []const u8,
     value: value_mod.Value,
     is_default: bool = false,
+    origin: ?ConfigOrigin = null,
 };
 
 // Module resolver data records. Kept data-only so resolver logic can be split without
@@ -978,8 +1000,10 @@ pub const PreambleCheckpointStore = preamble_checkpoint_mod.PreambleCheckpointSt
 pub const ConfigSeedAccum = struct {
     explicit_set: bool = false,
     explicit_value: value_mod.Value = value_mod.Value.nil_v,
+    explicit_origin: ?ConfigOrigin = null,
     default_set: bool = false,
     default_value: value_mod.Value = value_mod.Value.nil_v,
+    default_origin: ?ConfigOrigin = null,
 };
 
 pub const StaticEvalListStore = struct {

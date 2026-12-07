@@ -590,6 +590,7 @@ pub fn applyConfigTarget(
     target: VarTarget,
     value: value_mod.Value,
     is_default: bool,
+    origin: ?data.ConfigOrigin,
 ) ResolveError!void {
     const key = packSeedKey(target.module_id, target.slot);
     const gop = try self.config_seed_accum.getOrPut(self.meta, key);
@@ -605,6 +606,7 @@ pub fn applyConfigTarget(
         if (acc.default_set and value.kind() == .nil) return;
         acc.default_set = true;
         acc.default_value = value;
+        acc.default_origin = origin;
         return;
     }
 
@@ -614,6 +616,7 @@ pub fn applyConfigTarget(
     }
     acc.explicit_set = true;
     acc.explicit_value = value;
+    acc.explicit_origin = origin;
 }
 
 /// The official CLI's error for configuring a variable the module does not
@@ -688,6 +691,6 @@ pub fn applyUseOrForwardConfig(
             error_format.setContextMessage("This module was already loaded, so it can't be configured using \"with\".");
             return error.SassError;
         }
-        try applyConfigTarget(self, target, entry.value, entry.is_default);
+        try applyConfigTarget(self, target, entry.value, entry.is_default, entry.origin);
     }
 }

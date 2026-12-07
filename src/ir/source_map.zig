@@ -23,10 +23,15 @@ pub const SourceMap = struct {
     sources_content_ranges: std.ArrayListUnmanaged(SourceContentRange) = .empty,
     /// Parallel to `sources`: filesystem path (or entry virtual path) used to load `sourcesContent`.
     sources_embed_from: std.ArrayListUnmanaged([]const u8) = .empty,
+    /// Whether the sources are embedded: then `sourcesContent` is written
+    /// even with no sources.
+    embeds_sources: bool = false,
     names: std.ArrayListUnmanaged([]const u8) = .empty,
     source_index_by_path: std.StringHashMapUnmanaged(u32) = .empty,
     name_index_by_name: std.StringHashMapUnmanaged(u32) = .empty,
     mappings: std.ArrayListUnmanaged(u8) = .empty,
+    /// The URL of the CSS the map is for, written as `file` when known.
+    file: ?[]u8 = null,
 
     generated_line: u32 = 0,
     prev_generated_column: i64 = 0,
@@ -35,6 +40,11 @@ pub const SourceMap = struct {
     prev_source_column: i64 = 0,
     prev_name_index: i64 = 0,
     has_segment_on_line: bool = false,
+    /// The source line of the last segment on the generated line: one more
+    /// from a line with that number is left out, as Sass leaves it out, even
+    /// from another source.
+    last_source_index: ?u32 = null,
+    last_source_line: u32 = 0,
 
     pub fn init(allocator: std.mem.Allocator) SourceMap {
         return .{ .allocator = allocator };
@@ -58,6 +68,14 @@ pub const SourceMap = struct {
         self.source_index_by_path.deinit(self.allocator);
         self.name_index_by_name.deinit(self.allocator);
         self.mappings.deinit(self.allocator);
+        if (self.file) |f| self.allocator.free(f);
+    }
+
+    /// Sets the `file` of the map to the URL of `css_path`'s basename.
+    pub fn setFile(self: *SourceMap, css_path: []const u8) !void {
+        const url = try encodeUrlPath(self.allocator, std.fs.path.basename(css_path));
+        if (self.file) |f| self.allocator.free(f);
+        self.file = url;
     }
 
     pub fn addSource(self: *SourceMap, displayed_path: []const u8, content_source_path: []const u8) !u32 {
@@ -89,6 +107,7 @@ pub const SourceMap = struct {
     /// or continue without `sourcesContent`.
     pub fn populateEmbedContents(self: *SourceMap, scratch_alloc: std.mem.Allocator, entry_path: []const u8, entry_source: []const u8) !void {
         if (self.sources_embed_from.items.len != self.sources.items.len) return error.InvalidSourceLocation;
+        self.embeds_sources = true;
 
         var staged_bytes: std.ArrayListUnmanaged(u8) = .empty;
         errdefer staged_bytes.deinit(self.allocator);
@@ -146,6 +165,7 @@ pub const SourceMap = struct {
         self.generated_line += 1;
         self.prev_generated_column = 0;
         self.has_segment_on_line = false;
+        self.last_source_index = null;
     }
 
     pub fn appendSegment(
@@ -161,6 +181,12 @@ pub const SourceMap = struct {
         while (self.generated_line < gen_line) {
             try self.newGeneratedLine();
         }
+
+        if (source_index) |src_idx| if (src_line) |line| {
+            if (self.last_source_index != null and self.last_source_line == line) return;
+            self.last_source_index = src_idx;
+            self.last_source_line = line;
+        };
 
         const gen_col_i64: i64 = @intCast(gen_col);
         // Generated columns must monotonically increase within a single line:
@@ -206,29 +232,34 @@ pub const SourceMap = struct {
     }
 
     fn writeJson(self: *const SourceMap, writer: anytype) !void {
-        try writer.writeAll("{\"version\":3,\"sources\":[");
+        // The keys in the order Sass writes them.
+        try writer.writeAll("{\"version\":3,\"sourceRoot\":\"\",\"sources\":[");
         for (self.sources.items, 0..) |src, i| {
             if (i != 0) try writer.writeByte(',');
             try writeJsonString(writer, src);
         }
-        if (self.sources_content_ranges.items.len == self.sources.items.len) {
-            try writer.writeAll("],\"sourcesContent\":[");
-            for (self.sources_content_ranges.items, 0..) |range, j| {
-                if (j != 0) try writer.writeByte(',');
-                const raw = self.sources_content_bytes.items[range.start..range.end];
-                try writeJsonString(writer, raw);
-            }
-            try writer.writeAll("],\"names\":[");
-        } else {
-            try writer.writeAll("],\"names\":[");
-        }
+        try writer.writeAll("],\"names\":[");
         for (self.names.items, 0..) |name, i| {
             if (i != 0) try writer.writeByte(',');
             try writeJsonString(writer, name);
         }
         try writer.writeAll("],\"mappings\":\"");
         try writer.writeAll(self.mappings.items);
-        try writer.writeAll("\"}");
+        try writer.writeByte('"');
+        if (self.file) |f| {
+            try writer.writeAll(",\"file\":");
+            try writeJsonString(writer, f);
+        }
+        if ((self.sources.items.len != 0 or self.embeds_sources) and self.sources_content_ranges.items.len == self.sources.items.len) {
+            try writer.writeAll(",\"sourcesContent\":[");
+            for (self.sources_content_ranges.items, 0..) |range, j| {
+                if (j != 0) try writer.writeByte(',');
+                const raw = self.sources_content_bytes.items[range.start..range.end];
+                try writeJsonString(writer, raw);
+            }
+            try writer.writeByte(']');
+        }
+        try writer.writeByte('}');
     }
 
     pub fn toJsonAlloc(self: *const SourceMap, allocator: std.mem.Allocator) ![]u8 {
@@ -264,12 +295,11 @@ pub fn percentEncode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     try out.ensureTotalCapacity(allocator, input.len);
 
     const hex = "0123456789ABCDEF";
-    for (input) |c| {
-        if ((c >= 'A' and c <= 'Z') or
-            (c >= 'a' and c <= 'z') or
-            (c >= '0' and c <= '9') or
-            c == '-' or c == '_' or c == '.' or c == '~')
-        {
+    for (input, 0..) |c, i| {
+        // What a data URL keeps as it is, as Sass writes one; a `*` before
+        // a `/` is encoded so the comment holding the URL does not end.
+        const kept = isUrlPathChar(c) or c == '?';
+        if (kept and !(c == '*' and i + 1 < input.len and input[i + 1] == '/')) {
             try out.append(allocator, c);
         } else {
             try out.ensureUnusedCapacity(allocator, 3);
@@ -279,6 +309,25 @@ pub fn percentEncode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
         }
     }
 
+    return try out.toOwnedSlice(allocator);
+}
+
+fn isUrlPathChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "-._~!$&'()*+,;=:@/", c) != null;
+}
+
+/// A file path as a URL path: bytes a path may not hold percent-encoded.
+pub fn encodeUrlPath(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    const hex = "0123456789ABCDEF";
+    for (path) |c| {
+        if (isUrlPathChar(c)) {
+            try out.append(allocator, c);
+        } else {
+            try out.appendSlice(allocator, &.{ '%', hex[c >> 4], hex[c & 0x0f] });
+        }
+    }
     return try out.toOwnedSlice(allocator);
 }
 

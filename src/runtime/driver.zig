@@ -20,6 +20,7 @@ const ast_cache_mod = @import("../resolve/ast_cache.zig");
 const persistent_resolver_mod = @import("../resolve/persistent_resolver.zig");
 const cross_entry_state_mod = @import("cross_entry_state.zig");
 const source_map_mod = @import("../ir/source_map.zig");
+const value_origin_resolver = @import("../resolve/resolver.zig");
 const syntax_override_mod = @import("syntax_override.zig");
 const resource_budget = @import("resource_budget.zig");
 const stack_guard = @import("stack_guard.zig");
@@ -2784,12 +2785,17 @@ fn runEnd2EndWithBudget(
     var color_pool_ptr: *value_mod.ColorPool = undefined;
     // SAFETY: Assigned from shared or owned compile result before any use.
     var program_ptr: *compiler_mod.Program = undefined;
+    // A source map tells where values come from, which chunks then note.
+    const maps_values = resolveSourceMapMode(opts.source_map_mode, std.mem.eql(u8, output_path, "-")) != .off;
+    const saved_note_value_origins = value_origin_resolver.note_value_origins;
+    value_origin_resolver.note_value_origins = maps_values;
+    defer value_origin_resolver.note_value_origins = saved_note_value_origins;
     if (shared_pool) |pool| {
         const persistent_ctx: ?compiler_mod.PersistentCompileContext = if (persistent_state) |ps| ps.contextFor(source) else null;
         // Import-preamble checkpoints serve exactly the entries the persistent
         // opt-out leaves cold (kill switch: ZSASS_PREAMBLE_CHECKPOINT=0).
         const preamble_store: ?*persistent_resolver_mod.PersistentResolverState.PreambleStore = if (persistent_state) |ps|
-            if (persistent_ctx == null and !envFlagDisabled("ZSASS_PREAMBLE_CHECKPOINT")) &ps.preamble_checkpoints else null
+            if (persistent_ctx == null and !maps_values and !envFlagDisabled("ZSASS_PREAMBLE_CHECKPOINT")) &ps.preamble_checkpoints else null
         else
             null;
         borrowed_result = try compiler_mod.parseResolveCompileWithPoolPhaseTimerCachesAndPersistent(allocator, source, module_path, opts.load_paths, phase_timer_ptr, pool, source_cache, ast_cache, persistent_ctx, &deprecation_opts, preamble_store, budget);
@@ -2882,6 +2888,7 @@ fn runEnd2EndWithBudget(
     defer rule_ir.deinit(allocator);
 
     var vm = try vm_mod.VM.init(allocator, pool_ptr, color_pool_ptr, &rule_ir, program_ptr);
+    vm.track_value_origins = maps_values;
     vm.error_sink_fd = api_mod.compileErrorSinkFd();
     vm.budget = budget;
     defer vm.deinit();
@@ -3083,14 +3090,7 @@ fn runEnd2EndWithBudget(
     // Always pass line_starts even when source-map is off.
     var source_locations: []rule_ir_mod.SourceLocation = &.{};
     defer if (source_locations.len != 0) allocator.free(source_locations);
-    source_locations = try allocator.alloc(rule_ir_mod.SourceLocation, program_ptr.modules.len);
-    for (program_ptr.modules, 0..) |mod, idx| {
-        source_locations[idx] = .{
-            .source_path = mod.module_path,
-            .line_starts = mod.line_starts,
-            .source_len = mod.source_len,
-        };
-    }
+    source_locations = try vm_mod.sourceMapLocationsAlloc(allocator, program_ptr);
     var source_map: ?source_map_mod.SourceMap = null;
     if (resolved_sm_mode != .off) {
         source_map = source_map_mod.SourceMap.init(allocator);
@@ -3162,7 +3162,7 @@ fn runEnd2EndWithBudget(
             if (source_map) |*sm| {
                 try rule_ir.writeToWithSourceMap(&tw.writer, pool_ptr, sm, source_locations, opts.output_style, write_sm_opts);
                 if (opts.embed_sources) try sm.populateEmbedContents(allocator, module_path, source);
-                try appendSourceMapTrailer(&tw, allocator, sm, resolved_sm_mode, output_path, opts.source_map_file, opts.source_map_url);
+                try appendSourceMapTrailer(&tw, allocator, sm, resolved_sm_mode, output_path, opts.source_map_file, opts.source_map_url, opts.output_style == .compressed);
             } else {
                 try rule_ir.writeToWithSourceMap(&tw.writer, pool_ptr, null, source_locations, opts.output_style, write_sm_opts);
             }
@@ -3222,7 +3222,7 @@ fn runEnd2EndWithBudget(
                 if (error_format.verboseErrorsEnabled()) cliErrPrint("zsass-emit phase=embed-sources err={}\n", .{err});
                 return err;
             };
-            try appendSourceMapTrailer(&tw, allocator, sm, resolved_sm_mode, output_path, opts.source_map_file, opts.source_map_url);
+            try appendSourceMapTrailer(&tw, allocator, sm, resolved_sm_mode, output_path, opts.source_map_file, opts.source_map_url, opts.output_style == .compressed);
         } else {
             rule_ir.writeToWithSourceMap(&tw.writer, pool_ptr, null, source_locations, opts.output_style, write_sm_opts) catch |err| {
                 placeAfterRunError(&vm);
@@ -3660,13 +3660,15 @@ fn appendSourceMapTrailer(
     output_path: []const u8,
     source_map_file: ?[]const u8,
     source_map_url_override: ?[]const u8,
+    compressed: bool,
 ) !void {
+    if (!std.mem.eql(u8, output_path, "-") and output_path.len != 0) try source_map.setFile(output_path);
     switch (mode) {
         .off, .auto => {},
         .@"inline" => {
             const inline_comment = try source_map.toInlineCommentAlloc(allocator);
             defer allocator.free(inline_comment);
-            try appendCssComment(out, inline_comment);
+            try appendSourceMapComment(out, inline_comment, compressed);
         },
         .file => {
             const map_path = if (source_map_file) |smf|
@@ -3675,8 +3677,11 @@ fn appendSourceMapTrailer(
                 try inferSourceMapPath(allocator, output_path);
             defer allocator.free(map_path);
 
-            const map_url: []const u8 = if (source_map_url_override) |u| u else std.fs.path.basename(map_path);
-            try appendSourceMapUrlComment(out, allocator, map_url);
+            const map_url: []const u8 = if (source_map_url_override) |u| u else try source_map_mod.encodeUrlPath(allocator, std.fs.path.basename(map_path));
+            defer if (source_map_url_override == null) allocator.free(map_url);
+            const comment = try allocator.print("/*# sourceMappingURL={s} */", .{map_url});
+            defer allocator.free(comment);
+            try appendSourceMapComment(out, comment, compressed);
 
             const json = try source_map.toJsonAlloc(allocator);
             defer allocator.free(json);
@@ -3685,18 +3690,25 @@ fn appendSourceMapTrailer(
     }
 }
 
-fn appendCssComment(out: *TrackingWriter, comment: []const u8) !void {
-    if (out.bytes_written == 0 or out.last_byte != '\n') {
+/// The comment pointing at a source map, as Sass ends the CSS with it:
+/// after a blank line, or right after compressed CSS.
+fn appendSourceMapComment(out: *TrackingWriter, comment: []const u8, compressed: bool) !void {
+    // Expanded output puts a blank line before the comment, even after
+    // no CSS at all.
+    if (!compressed) {
+        if (out.bytes_written == 0 or out.last_byte != '\n') try out.writeAll("\n");
         try out.writeAll("\n");
     }
     try out.writeAll(comment);
     try out.writeAll("\n");
 }
 
-fn appendSourceMapUrlComment(out: *TrackingWriter, allocator: std.mem.Allocator, map_url: []const u8) !void {
-    const comment = try allocator.print("/*# sourceMappingURL={s} */", .{map_url});
-    defer allocator.free(comment);
-    try appendCssComment(out, comment);
+fn appendCssComment(out: *TrackingWriter, comment: []const u8) !void {
+    if (out.bytes_written == 0 or out.last_byte != '\n') {
+        try out.writeAll("\n");
+    }
+    try out.writeAll(comment);
+    try out.writeAll("\n");
 }
 
 fn writeSourceMapFile(path: []const u8, json: []const u8) !void {
@@ -3791,7 +3803,9 @@ fn buildExpectedCssWithTrailer(
         .file => {
             const map_path = try inferSourceMapPath(allocator, output_path);
             defer allocator.free(map_path);
-            try appendSourceMapUrlComment(&tw, allocator, std.fs.path.basename(map_path));
+            const comment = try allocator.print("/*# sourceMappingURL={s} */", .{std.fs.path.basename(map_path)});
+            defer allocator.free(comment);
+            try appendSourceMapComment(&tw, comment, false);
         },
         .@"inline" => {
             const encoded = try source_map_mod.percentEncode(allocator, source_map_json);
@@ -3801,7 +3815,7 @@ fn buildExpectedCssWithTrailer(
                 .{encoded},
             );
             defer allocator.free(inline_comment);
-            try appendCssComment(&tw, inline_comment);
+            try appendSourceMapComment(&tw, inline_comment, false);
         },
     }
     try tw.flush();

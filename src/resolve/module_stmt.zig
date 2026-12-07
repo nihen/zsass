@@ -257,7 +257,7 @@ fn forwardedInitialConfig(
                 if (!identifierEq(target_name, entry.name)) continue;
                 // Configuring a variable with `null` leaves its default in place.
                 if (up.value.kind() != .nil) {
-                    merged = .{ .name = entry.name, .value = up.value, .is_default = up.is_default };
+                    merged = .{ .name = entry.name, .value = up.value, .is_default = up.is_default, .origin = up.origin };
                 }
                 break;
             }
@@ -271,7 +271,7 @@ fn forwardedInitialConfig(
             if (identifierEq(entry.name, target_name)) break true;
         } else false;
         if (covered) continue;
-        out.appendAssumeCapacity(.{ .name = target_name, .value = up.value, .is_default = up.is_default });
+        out.appendAssumeCapacity(.{ .name = target_name, .value = up.value, .is_default = up.is_default, .origin = up.origin });
     }
     return try out.toOwnedSlice(ctx.a);
 }
@@ -574,6 +574,7 @@ fn emitImportAtRuleCssOnly(
         .is_plain_css = in_plain_css_module,
         .body_direct = &.{},
         .had_block = false,
+        .map_start = ctx.ast.getNode(url_node).span_start,
     });
     try ctx.prog.stmts.append(ctx.a, .{
         .kind = .at_rule,

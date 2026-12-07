@@ -379,6 +379,7 @@ pub fn resolveAtRootStmt(ctx: anytype, n: AstNode, span: Span, comptime deps: an
         .is_plain_css = isPlainCssStylesheetPath(ctx.module_path),
         .at_root_is_query = query_raw != null,
         .at_root_query_raw = if (query_raw) |raw| try ctx.pool.intern(raw) else .none,
+        .at_root_selector_start = if (query_raw == null and selector_slot != std.math.maxInt(u32)) ctx.ast.getNode(@fromBackingInt(@intCast(selector_slot))).span_start else 0,
         .body_direct = body_roots,
         .had_block = body_extra != std.math.maxInt(u32),
     });

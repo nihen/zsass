@@ -283,9 +283,9 @@ fn sourcePathForSourceMap(
                     break :blk try std.fs.path.resolve(arena, &.{ cwd, effective });
                 };
                 const cwd_for_rel = try zsass_io.realPathAlloc(std.Io.Dir.cwd(), ".", arena);
-                return try std.fs.path.relativePosix(arena, cwd_for_rel, out_dir, src_abs);
+                return try source_map_mod.encodeUrlPath(arena, try std.fs.path.relativePosix(arena, cwd_for_rel, out_dir, src_abs));
             }
-            return try arena.dupe(u8, effective);
+            return try source_map_mod.encodeUrlPath(arena, effective);
         },
         .absolute => {
             const abs_path: []const u8 = if (std.mem.eql(u8, effective, "<stdin>")) blk: {
@@ -300,10 +300,11 @@ fn sourcePathForSourceMap(
                 const cwd = try zsass_io.realPathAlloc(std.Io.Dir.cwd(), ".", arena);
                 break :blk try std.fs.path.resolve(arena, &.{ cwd, effective });
             };
+            const url_path = try source_map_mod.encodeUrlPath(arena, abs_path);
             if (std.mem.startsWith(u8, abs_path, "/")) {
-                return try arena.print("file://{s}", .{abs_path});
+                return try arena.print("file://{s}", .{url_path});
             }
-            return try arena.print("file:///{s}", .{abs_path});
+            return try arena.print("file:///{s}", .{url_path});
         },
     }
 }
@@ -381,6 +382,155 @@ fn declHintMarkerLen(text: []const u8) usize {
     if ((text[decl_hint_marker.len] -% '0') & decl_hint_has_tokens == 0) return fixed;
     const end = std.mem.indexOfScalarPos(u8, text, fixed, decl_token_list_end) orelse return 0;
     return end + 1;
+}
+
+/// How many UTF-16 code units `text` takes: source map columns count them.
+fn utf16Len(text: []const u8) u32 {
+    var n: u32 = 0;
+    for (text) |b| {
+        if (b & 0xC0 != 0x80) n += 1;
+        if (b >= 0xF0) n += 1;
+    }
+    return n;
+}
+
+/// A segment of a source map written before its CSS is compressed: where
+/// in the expanded CSS it starts.
+const DeferredSegment = struct { offset: usize, file_id: u32, line: u32, col: u32 };
+
+/// Where a statement of CSS starts, and its value when it is a declaration.
+const CssStatement = struct {
+    start: usize,
+    value: ?usize,
+    sig: [12]u8,
+    sig_len: u8,
+    /// A rule whose block holds nothing but comments, which compression
+    /// drops.
+    empty_block: bool = false,
+};
+
+/// The statements of `text` in order: rule and at-rule preludes,
+/// declarations and comments. Hint markers in front of a statement are
+/// part of it.
+fn cssStatements(allocator: std.mem.Allocator, text: []const u8) ![]CssStatement {
+    var out: std.ArrayListUnmanaged(CssStatement) = .empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < text.len) {
+        while (i < text.len and (text[i] == ' ' or text[i] == '\n' or text[i] == '\t' or text[i] == '\r' or text[i] == '{' or text[i] == '}' or text[i] == ';')) i += 1;
+        if (i >= text.len) break;
+        var st: CssStatement = .{ .start = i, .value = null, .sig = undefined, .sig_len = 0 };
+        if (std.mem.startsWith(u8, text[i..], "/*")) {
+            const end = if (std.mem.indexOfPos(u8, text, i + 2, "*/")) |e| e + 2 else text.len;
+            st.sig_len = @intCast(@min(st.sig.len, end - i));
+            @memcpy(st.sig[0..st.sig_len], text[i .. i + st.sig_len]);
+            try out.append(allocator, st);
+            i = end;
+            continue;
+        }
+        i += declHintMarkerLen(text[i..]);
+        var colon: ?usize = null;
+        var quote: u8 = 0;
+        var depth: usize = 0;
+        var ends_block = false;
+        // An at-rule is known by its name: compression may rewrite its
+        // prelude.
+        const at_rule = text[i] == '@';
+        var sig_done = false;
+        while (i < text.len) : (i += 1) {
+            const c = text[i];
+            if (quote != 0) {
+                if (c == '\\') i += 1 else if (c == quote) quote = 0;
+                continue;
+            }
+            switch (c) {
+                '"', '\'' => quote = c,
+                '\\' => i += 1,
+                '(', '[' => depth += 1,
+                ')', ']' => depth -|= 1,
+                ':' => if (depth == 0 and colon == null) {
+                    colon = i;
+                },
+                '{' => if (depth == 0) {
+                    ends_block = true;
+                    break;
+                },
+                ';', '}' => if (depth == 0) break,
+                else => {},
+            }
+            const in_name = !at_rule or st.sig_len == 0 or std.ascii.isAlphanumeric(c) or c == '-' or c == '_';
+            if (at_rule and !in_name) sig_done = true;
+            if (!sig_done and st.sig_len < st.sig.len and c != ' ' and c != '\n' and c != '\t' and colon == null) {
+                st.sig[st.sig_len] = c;
+                st.sig_len += 1;
+            }
+        }
+        if (ends_block) {
+            var b = i + 1;
+            while (b < text.len) {
+                if (text[b] == ' ' or text[b] == '\n' or text[b] == '\t') {
+                    b += 1;
+                } else if (std.mem.startsWith(u8, text[b..], "/*") and !std.mem.startsWith(u8, text[b..], "/*!")) {
+                    b = if (std.mem.indexOfPos(u8, text, b + 2, "*/")) |e| e + 2 else text.len;
+                } else break;
+            }
+            st.empty_block = b < text.len and text[b] == '}';
+        }
+        if (!ends_block) if (colon) |c| {
+            var v = c + 1;
+            while (v < text.len and (text[v] == ' ' or text[v] == '\n')) v += 1;
+            st.value = v;
+        };
+        try out.append(allocator, st);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Where in `compressed` each segment noted in `expanded` falls, matching
+/// their statements in order; a segment of a statement compression drops
+/// is left out.
+fn compressedSegmentOffsets(allocator: std.mem.Allocator, expanded: []const u8, compressed: []const u8, segments: []const DeferredSegment) ![]?usize {
+    const from = try cssStatements(allocator, expanded);
+    defer allocator.free(from);
+    const to = try cssStatements(allocator, compressed);
+    defer allocator.free(to);
+    // The statement of `to` each one of `from` became.
+    const paired = try allocator.alloc(?usize, from.len);
+    defer allocator.free(paired);
+    var j: usize = 0;
+    for (from, 0..) |st, k| {
+        paired[k] = null;
+        if (st.empty_block) continue;
+        var look: usize = j;
+        while (look < to.len and look < j + 4) : (look += 1) {
+            if (std.mem.eql(u8, st.sig[0..st.sig_len], to[look].sig[0..to[look].sig_len])) {
+                paired[k] = look;
+                j = look + 1;
+                break;
+            }
+        }
+    }
+    const out = try allocator.alloc(?usize, segments.len);
+    var k: usize = 0;
+    for (segments, 0..) |seg, n| {
+        out[n] = null;
+        while (k + 1 < from.len and from[k + 1].start <= seg.offset) k += 1;
+        if (k >= from.len or from[k].start > seg.offset) continue;
+        const target = paired[k] orelse continue;
+        if (seg.offset == from[k].start) {
+            out[n] = to[target].start;
+        } else if (from[k].value != null and seg.offset == from[k].value.? and to[target].value != null) {
+            out[n] = to[target].value.?;
+        } else if (std.mem.startsWith(u8, expanded[from[k].start..], "/*")) {
+            // A line inside a comment compression keeps, which it keeps as
+            // written.
+            const delta = seg.offset - from[k].start;
+            if (to[target].start + delta < compressed.len and std.mem.startsWith(u8, compressed[to[target].start..], expanded[from[k].start .. from[k].start + delta])) {
+                out[n] = to[target].start + delta;
+            }
+        }
+    }
+    return out;
 }
 
 /// `statement` without the indentation and the hint marker in front of it.
@@ -992,6 +1142,13 @@ pub const SourceLocation = struct {
 };
 
 pub const RuleIR = struct {
+    /// Where the value of a declaration comes from, by its payload, when
+    /// it is not where the declaration is written.
+    decl_value_origins: std.AutoHashMapUnmanaged(u32, Span) = .empty,
+    /// For a source map, the file the nodes come from, by their payload:
+    /// each entry holds for payloads from its start up to the next one.
+    /// The file of a stylesheet `@import` inlines is not its module's.
+    map_files: std.ArrayListUnmanaged(MapFileRange) = .empty,
     nodes: std.ArrayListUnmanaged(Node) = .empty,
     node_source_files: std.ArrayListUnmanaged(u32) = .empty,
     extra: std.ArrayListUnmanaged(u32) = .empty,
@@ -1096,6 +1253,8 @@ pub const RuleIR = struct {
         self.decl_token_set_index.deinit(allocator);
         self.flushed_chunks.deinit(allocator);
         self.extend_edges.deinit(allocator);
+        self.decl_value_origins.deinit(allocator);
+        self.map_files.deinit(allocator);
         self.extend_relation_media.deinit(allocator);
         self.at_root_named_types.deinit(allocator);
         self.at_root_groups.deinit(allocator);
@@ -1185,6 +1344,34 @@ pub const RuleIR = struct {
         });
         try self.node_source_files.append(allocator, span.file_id);
         self.last_visible_emit_node_count = self.nodes.items.len;
+    }
+
+    pub const MapFileRange = struct { start: u32, file: u32 };
+
+    /// Notes that nodes written from now on come from `file`.
+    pub fn noteMapFile(self: *RuleIR, allocator: std.mem.Allocator, file: u32) !void {
+        const at: u32 = @intCast(self.extra.items.len);
+        // Payloads past `at` were taken back and are given out again.
+        while (self.map_files.items.len != 0 and self.map_files.items[self.map_files.items.len - 1].start >= at) {
+            self.map_files.items.len -= 1;
+        }
+        if (self.map_files.items.len != 0 and self.map_files.items[self.map_files.items.len - 1].file == file) return;
+        try self.map_files.append(allocator, .{ .start = at, .file = file });
+    }
+
+    /// The file a node with `payload` comes from, if noted.
+    fn mapFileOf(ranges: []const MapFileRange, payload: u32) ?u32 {
+        var lo: usize = 0;
+        var hi: usize = ranges.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (ranges[mid].start <= payload) lo = mid + 1 else hi = mid;
+        }
+        return if (lo == 0) null else ranges[lo - 1].file;
+    }
+
+    pub fn setDeclValueOrigin(self: *RuleIR, allocator: std.mem.Allocator, payload: u32, origin: Span) !void {
+        try self.decl_value_origins.put(allocator, payload, origin);
     }
 
     /// Add hints to the declaration appended last.
@@ -6652,51 +6839,133 @@ pub const RuleIR = struct {
             compressed: bool,
             gen_line: u32 = 0,
             gen_col: u32 = 0,
+            /// Bytes written, and the segments noted at them while the CSS
+            /// is written to be compressed.
+            byte_pos: usize = 0,
+            map_files: []const RuleIR.MapFileRange = &.{},
+            deferred_segments: ?*std.ArrayListUnmanaged(DeferredSegment) = null,
+            deferred_alloc: std.mem.Allocator = undefined,
+            /// A node to map at the first text written for it: Sass maps
+            /// where a statement's text starts, past its indentation.
+            pending_mark: ?Mark = null,
+            /// The mark the lines after the current one take, while the
+            /// text it maps goes on.
+            continue_mark: ?Mark = null,
+            /// The mark the next line takes once it has text.
+            line_mark: ?Mark = null,
+            /// `at_comment`: a mark taken where the comment starts, not at
+            /// the first text written.
+            const Mark = struct { file_id: u32, node: Node, at_comment: bool = false };
 
             fn writeAll(ctx: *@This(), text: []const u8) !void {
+                if (ctx.pending_mark == null and ctx.continue_mark == null and ctx.line_mark == null) return ctx.writeTracked(text);
+                var start: usize = 0;
+                for (text, 0..) |c, k| {
+                    // A line that goes on a selector or comment is mapped
+                    // at its start, unless it is empty.
+                    if (ctx.line_mark) |mark| if (c != '\n') {
+                        ctx.line_mark = null;
+                        try ctx.writeTracked(text[start..k]);
+                        start = k;
+                        try ctx.flushMark(mark.file_id, mark.node);
+                    };
+                    if (ctx.pending_mark) |mark| {
+                        if (c == ' ' or c == '\n' or c == '\t') continue;
+                        if (mark.at_comment and c != '/') continue;
+                        try ctx.writeTracked(text[start..k]);
+                        start = k;
+                        ctx.pending_mark = null;
+                        try ctx.flushMark(mark.file_id, mark.node);
+                        ctx.continue_mark = mark;
+                    }
+                    // Sass maps each line of a selector or comment that
+                    // runs over several lines where its first line maps.
+                    if (ctx.continue_mark) |mark| switch (c) {
+                        '{', ';', '}' => if (mark.node.kind != .comment) {
+                            ctx.continue_mark = null;
+                        },
+                        '/' => if (k > 0 and text[k - 1] == '*') {
+                            ctx.continue_mark = null;
+                        },
+                        // At the start of the next line, indentation and all.
+                        '\n' => ctx.line_mark = mark,
+                        else => {},
+                    };
+                }
+                return ctx.writeTracked(text[start..]);
+            }
+
+            fn writeTracked(ctx: *@This(), text: []const u8) !void {
                 try ctx.writer.writeAll(text);
                 if (!ctx.track_generated_positions) return;
-                // Batch runs between '\n' - same line/col accounting as the per-byte loop.
+                ctx.byte_pos += text.len;
+                // Columns count UTF-16 code units, as source maps do.
                 var rest: []const u8 = text;
                 while (rest.len != 0) {
                     if (std.mem.findScalar(u8, rest, '\n')) |rel_nl| {
-                        ctx.gen_col += @as(u32, @intCast(rel_nl));
                         ctx.gen_line += 1;
                         ctx.gen_col = 0;
                         rest = rest[rel_nl + 1 ..];
                     } else {
-                        ctx.gen_col += @as(u32, @intCast(rest.len));
+                        ctx.gen_col += utf16Len(rest);
                         break;
                     }
                 }
             }
 
             fn writeByte(ctx: *@This(), b: u8) !void {
+                if (ctx.pending_mark != null or ctx.continue_mark != null or ctx.line_mark != null) return ctx.writeAll(&.{b});
                 try ctx.writer.writeByte(b);
                 if (!ctx.track_generated_positions) return;
+                ctx.byte_pos += 1;
                 if (b == '\n') {
                     ctx.gen_line += 1;
                     ctx.gen_col = 0;
                 } else {
-                    ctx.gen_col += 1;
+                    ctx.gen_col += utf16Len(&.{b});
                 }
+            }
+
+            /// Maps the value written next to where it comes from.
+            fn markValue(ctx: *@This(), origin: Span) void {
+                if (!ctx.track_generated_positions) return;
+                ctx.pending_mark = .{ .file_id = origin.file_id, .node = .{ .kind = .decl, .payload = 0, .source_start = origin.start, .source_end = origin.start } };
             }
 
             fn markNode(ctx: *@This(), file_id: u32, node: Node) !void {
                 if (!ctx.track_generated_positions) return;
-                const sm = ctx.source_map orelse return;
-                const locs = ctx.source_locations orelse return;
-                if (file_id >= locs.len or file_id >= ctx.source_index_cache.len) return;
+                const file = if (node.kind == .rule_end) null else RuleIR.mapFileOf(ctx.map_files, node.payload);
+                ctx.pending_mark = .{ .file_id = file orelse file_id, .node = node };
+                ctx.continue_mark = null;
+                ctx.line_mark = null;
+            }
 
+            /// The index in the source map of the file `file_id`, added the
+            /// first time a segment points at it.
+            fn sourceIndexFor(ctx: *@This(), sm: *source_map_mod.SourceMap, file_id: u32) !u32 {
+                const locs = ctx.source_locations.?;
                 var source_idx = ctx.source_index_cache[file_id];
                 if (source_idx == std.math.maxInt(u32)) {
                     const mapped = try sourcePathForSourceMap(ctx.path_arena, ctx.urls_mode, locs[file_id].source_path, ctx.source_map_output_dir_abs);
                     source_idx = try sm.addSource(mapped, locs[file_id].source_path);
                     ctx.source_index_cache[file_id] = source_idx;
                 }
+                return source_idx;
+            }
+
+            fn flushMark(ctx: *@This(), file_id: u32, node: Node) !void {
+                const sm = ctx.source_map orelse return;
+                const locs = ctx.source_locations orelse return;
+                if (file_id >= locs.len or file_id >= ctx.source_index_cache.len) return;
 
                 const src = RuleIR.sourceOffsetToLineCol(locs[file_id], node.source_start);
-                try sm.appendSegment(ctx.gen_line, ctx.gen_col, source_idx, src.line, src.col, null);
+                // Compression may drop the text, and a source is listed
+                // only once a segment that is kept points at it.
+                if (ctx.deferred_segments) |list| {
+                    try list.append(ctx.deferred_alloc, .{ .offset = ctx.byte_pos, .file_id = file_id, .line = src.line, .col = src.col });
+                    return;
+                }
+                try sm.appendSegment(ctx.gen_line, ctx.gen_col, try ctx.sourceIndexFor(sm, file_id), src.line, src.col, null);
             }
         };
 
@@ -10910,13 +11179,15 @@ pub const RuleIR = struct {
                 source_file_id: u32,
                 state: *EmitLoopState,
             ) !void {
-                try emit_ctx.markNode(source_file_id, node);
+                _ = node;
+                _ = source_file_id;
                 if (state.indent_level > 0) state.indent_level -= 1;
                 try writeCurrentIndent(emit_ctx, state.indent_level);
                 try emit_ctx.writeAll("}");
                 var had_inline_comment = false;
                 if (try inlineCommentAfter(self_ir, intern_pool_, skip_flags, temp_alloc, source_locations_, idx, false)) |inline_comment| {
                     try emit_ctx.writeByte(' ');
+                    try emit_ctx.markNode(self_ir.node_source_files.items[inline_comment.idx], self_ir.nodes.items[inline_comment.idx]);
                     try emit_ctx.writeAll(inline_comment.text);
                     for (inline_comment.idx..inline_comment.last + 1) |chained| {
                         if (self_ir.nodes.items[chained].kind == .comment) skip_flags[chained] = true;
@@ -10967,6 +11238,7 @@ pub const RuleIR = struct {
                 if (emit_ctx.compressed) try self_ir.writeDeclHintMarker(emit_ctx, node);
                 try emit_ctx.writeAll(prop_str);
                 try emit_ctx.writeAll(": ");
+                if (self_ir.decl_value_origins.get(node.payload)) |origin| emit_ctx.markValue(origin);
                 var value_text = val_str;
                 var value_owned: ?[]const u8 = null;
                 defer if (value_owned) |owned| temp_alloc.free(owned);
@@ -11101,6 +11373,7 @@ pub const RuleIR = struct {
                 try emit_ctx.writeAll(";");
                 if (try inlineCommentAfter(self_ir, intern_pool_, skip_flags, temp_alloc, source_locations_, idx, true)) |inline_comment| {
                     try emit_ctx.writeByte(' ');
+                    try emit_ctx.markNode(self_ir.node_source_files.items[inline_comment.idx], self_ir.nodes.items[inline_comment.idx]);
                     try emit_ctx.writeAll(inline_comment.text);
                     for (inline_comment.idx..inline_comment.last + 1) |chained| {
                         if (self_ir.nodes.items[chained].kind == .comment) skip_flags[chained] = true;
@@ -11111,6 +11384,7 @@ pub const RuleIR = struct {
                         switch (self_ir.nodes.items[after_idx].kind) {
                             .rule_end, .at_rule_end => {
                                 try emit_ctx.writeByte(' ');
+                                try emit_ctx.markNode(self_ir.node_source_files.items[inline_comment.idx], self_ir.nodes.items[inline_comment.idx]);
                                 try emit_ctx.writeAll(inline_comment.text);
                                 for (inline_comment.idx..inline_comment.last + 1) |chained| {
                                     if (self_ir.nodes.items[chained].kind == .comment) skip_flags[chained] = true;
@@ -11184,9 +11458,13 @@ pub const RuleIR = struct {
                         break :blk null;
                     };
                     try emit_ctx.writeByte(':');
+                    // Only a name Sass reads as a custom property only once
+                    // it is interpolated has its value mapped apart.
+                    if (self_ir.decl_value_origins.get(node.payload)) |origin| emit_ctx.markValue(origin);
                     try WriterHelpers.writeCustomPropertyValue(emit_ctx, temp_alloc, val_str, state.indent_level, source_decl_col);
                 } else {
                     try emit_ctx.writeAll(": ");
+                    if (self_ir.decl_value_origins.get(node.payload)) |origin| emit_ctx.markValue(origin);
                     var value_text = val_str;
                     var value_owned: ?[]const u8 = null;
                     defer if (value_owned) |owned| temp_alloc.free(owned);
@@ -11277,6 +11555,7 @@ pub const RuleIR = struct {
                 try emit_ctx.writeAll(";");
                 if (try inlineCommentAfter(self_ir, intern_pool_, skip_flags, temp_alloc, source_locations_, idx, true)) |inline_comment| {
                     try emit_ctx.writeByte(' ');
+                    try emit_ctx.markNode(self_ir.node_source_files.items[inline_comment.idx], self_ir.nodes.items[inline_comment.idx]);
                     try emit_ctx.writeAll(inline_comment.text);
                     for (inline_comment.idx..inline_comment.last + 1) |chained| {
                         if (self_ir.nodes.items[chained].kind == .comment) skip_flags[chained] = true;
@@ -11287,6 +11566,7 @@ pub const RuleIR = struct {
                         switch (self_ir.nodes.items[after_idx].kind) {
                             .rule_end, .at_rule_end => {
                                 try emit_ctx.writeByte(' ');
+                                try emit_ctx.markNode(self_ir.node_source_files.items[inline_comment.idx], self_ir.nodes.items[inline_comment.idx]);
                                 try emit_ctx.writeAll(inline_comment.text);
                                 for (inline_comment.idx..inline_comment.last + 1) |chained| {
                                     if (self_ir.nodes.items[chained].kind == .comment) skip_flags[chained] = true;
@@ -11330,7 +11610,17 @@ pub const RuleIR = struct {
                     }
                 }
                 try consumeStandardPendingBlank(emit_ctx, state);
+                // Sass maps a comment that starts a line where the line starts.
                 try emit_ctx.markNode(source_file_id, node);
+                if (emit_ctx.pending_mark) |mark| {
+                    if (emit_ctx.gen_col == 0) {
+                        emit_ctx.pending_mark = null;
+                        emit_ctx.continue_mark = mark;
+                        try emit_ctx.flushMark(mark.file_id, mark.node);
+                    } else {
+                        emit_ctx.pending_mark.?.at_comment = true;
+                    }
+                }
                 const text_id = self_ir.extra.items[node.payload];
                 const raw_text = intern_pool_.get(@fromBackingInt(@intCast(text_id)));
                 const text = try normalizeCommentTextForEmit(temp_alloc, raw_text);
@@ -11446,12 +11736,18 @@ pub const RuleIR = struct {
             .source_map = source_map,
             .source_locations = source_locations,
             .source_index_cache = source_index_cache,
-            .track_generated_positions = source_map != null and source_locations != null and output_style != .compressed,
+            .map_files = self.map_files.items,
+            .track_generated_positions = source_map != null and source_locations != null,
             .path_arena = temp,
             .urls_mode = opts.source_map_urls_mode,
             .source_map_output_dir_abs = opts.source_map_output_dir_abs,
             .compressed = output_style == .compressed or opts.emit_compress_markers,
         };
+        var deferred_segments: std.ArrayListUnmanaged(DeferredSegment) = .empty;
+        if (output_style == .compressed and emit.track_generated_positions) {
+            emit.deferred_segments = &deferred_segments;
+            emit.deferred_alloc = temp;
+        }
 
         var emit_state: EmitLoopState = .{};
         // Should the open at-rule block "retain blank after termination (= hoisted @media)"?
@@ -11718,6 +12014,7 @@ pub const RuleIR = struct {
                             // One comment closes the block on its line; more do not.
                             if (self.nodes.items[after_idx].kind == .rule_end and inline_comment.last == inline_comment.idx) {
                                 try emit.writeAll(" { ");
+                                try emit.markNode(self.node_source_files.items[inline_comment.idx], self.nodes.items[inline_comment.idx]);
                                 try emit.writeAll(inline_comment.text);
                                 try emit.writeAll(" }");
                                 for (inline_comment.idx..inline_comment.last + 1) |chained| {
@@ -11726,6 +12023,7 @@ pub const RuleIR = struct {
                                 skip[after_idx] = true;
                                 if (try inlineCommentAfter(self, intern_pool, skip, temp, source_locations, after_idx, true)) |trailing| {
                                     try emit.writeByte(' ');
+                                    try emit.markNode(self.node_source_files.items[trailing.idx], self.nodes.items[trailing.idx]);
                                     try emit.writeAll(trailing.text);
                                     for (trailing.idx..trailing.last + 1) |chained| {
                                         if (self.nodes.items[chained].kind == .comment) skip[chained] = true;
@@ -11765,6 +12063,7 @@ pub const RuleIR = struct {
                                 }
                                 if (comments_then_end) {
                                     try emit.writeAll(" { ");
+                                    try emit.markNode(self.node_source_files.items[inline_comment.idx], self.nodes.items[inline_comment.idx]);
                                     try emit.writeAll(inline_comment.text);
                                     try emit.writeByte('\n');
                                     for (inline_comment.idx..inline_comment.last + 1) |chained| {
@@ -11813,6 +12112,7 @@ pub const RuleIR = struct {
                             )) |inline_comment|
                         {
                             try emit.writeAll(" { ");
+                            try emit.markNode(self.node_source_files.items[inline_comment.idx], self.nodes.items[inline_comment.idx]);
                             try emit.writeAll(inline_comment.text);
                             try emit.writeByte('\n');
                             for (inline_comment.idx..inline_comment.last + 1) |chained| {
@@ -11956,6 +12256,7 @@ pub const RuleIR = struct {
                     try emit.writeAll(";");
                     if (try inlineCommentAfter(self, intern_pool, skip, temp, source_locations, i, true)) |inline_comment| {
                         try emit.writeByte(' ');
+                        try emit.markNode(self.node_source_files.items[inline_comment.idx], self.nodes.items[inline_comment.idx]);
                         try emit.writeAll(inline_comment.text);
                         for (inline_comment.idx..inline_comment.last + 1) |chained| {
                             if (self.nodes.items[chained].kind == .comment) skip[chained] = true;
@@ -12032,6 +12333,7 @@ pub const RuleIR = struct {
                         try emit.writeAll(" {}");
                         if (try inlineCommentAfter(self, intern_pool, skip, temp, source_locations, empty_end, true)) |inline_comment| {
                             try emit.writeByte(' ');
+                            try emit.markNode(self.node_source_files.items[inline_comment.idx], self.nodes.items[inline_comment.idx]);
                             try emit.writeAll(inline_comment.text);
                             for (inline_comment.idx..inline_comment.last + 1) |chained| {
                                 if (self.nodes.items[chained].kind == .comment) skip[chained] = true;
@@ -12058,6 +12360,7 @@ pub const RuleIR = struct {
                                 (isEmptyBlockCommentText(inline_comment.text) or same_line_single))
                             {
                                 try emit.writeAll(" { ");
+                                try emit.markNode(self.node_source_files.items[inline_comment.idx], self.nodes.items[inline_comment.idx]);
                                 try emit.writeAll(inline_comment.text);
                                 try emit.writeAll(" }");
                                 for (inline_comment.idx..inline_comment.last + 1) |chained| {
@@ -12066,6 +12369,7 @@ pub const RuleIR = struct {
                                 skip[after_idx] = true;
                                 if (try inlineCommentAfter(self, intern_pool, skip, temp, source_locations, after_idx, true)) |trailing| {
                                     try emit.writeByte(' ');
+                                    try emit.markNode(self.node_source_files.items[trailing.idx], self.nodes.items[trailing.idx]);
                                     try emit.writeAll(trailing.text);
                                     for (trailing.idx..trailing.last + 1) |chained| {
                                         if (self.nodes.items[chained].kind == .comment) skip[chained] = true;
@@ -12093,6 +12397,7 @@ pub const RuleIR = struct {
                         )) |inline_comment|
                     {
                         try emit.writeAll(" { ");
+                        try emit.markNode(self.node_source_files.items[inline_comment.idx], self.nodes.items[inline_comment.idx]);
                         try emit.writeAll(inline_comment.text);
                         try emit.writeByte('\n');
                         for (inline_comment.idx..inline_comment.last + 1) |chained| {
@@ -12253,11 +12558,34 @@ pub const RuleIR = struct {
                 const compressed = try compressCss(temp, compress_buf.items);
 
                 // Emit UTF-8 BOM if compressed output contains non-ASCII characters
-                if (renderedNeedsCharset(compressed)) {
+                const bom = renderedNeedsCharset(compressed);
+                if (bom) {
                     try writer.writeAll("\xEF\xBB\xBF");
                 }
                 try writer.writeAll(compressed);
-                try writer.writeAll("\n");
+                if (source_map) |sm| {
+                    const offsets = try compressedSegmentOffsets(temp, compress_buf.items, compressed, deferred_segments.items);
+                    var line: u32 = 0;
+                    var line_start: usize = 0;
+                    var scanned: usize = 0;
+                    for (deferred_segments.items, offsets) |seg, maybe_off| {
+                        const off = maybe_off orelse continue;
+                        if (off < scanned) continue;
+                        while (scanned < off) : (scanned += 1) {
+                            if (compressed[scanned] == '\n') {
+                                line += 1;
+                                line_start = scanned + 1;
+                            }
+                        }
+                        // The byte order mark counts on the first line.
+                        const col = utf16Len(compressed[line_start..off]) + @intFromBool(bom and line == 0);
+                        try sm.appendSegment(line, col, try emit.sourceIndexFor(sm, seg.file_id), seg.line, seg.col, null);
+                    }
+                } else {
+                    // The comment pointing at a source map follows the CSS
+                    // right away.
+                    try writer.writeAll("\n");
+                }
             }
         }
     }

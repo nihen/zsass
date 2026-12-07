@@ -32,12 +32,26 @@ pub fn appendCurrentRuleBegin(self: anytype, suppress_top_level_blank: bool) !vo
     else
         saturateNestDepth(parent_depth);
     self.rule_ir.next_rule_extend_snapshot = self.currentScopeExtendCount();
+    var span = self.currentSelectorOwnerSpan();
+    if (self.track_value_origins) {
+        // A source map shows a style rule opened again, as inside a media
+        // rule, where the style rule is written.
+        if (self.rule_spans_by_selector.get(@backingInt(selector_id))) |written| {
+            span.start = written.start;
+            span.end = written.end;
+        }
+    }
+    // A rule opened only when its first declaration is written comes from
+    // where its selector is written, not from what writes the declaration.
+    const pushed_file = if (self.track_value_origins) self.rule_files_by_selector.get(@backingInt(selector_id)) else null;
+    if (pushed_file) |file| try self.rule_ir.noteMapFile(self.allocator, file);
     try self.rule_ir.appendRuleBegin(
         self.allocator,
         @backingInt(selector_id),
         nest_depth,
-        self.currentSelectorOwnerSpan(),
+        span,
     );
+    if (pushed_file != null) try self.noteMapFile();
     const new_idx = self.rule_ir.nodes.items.len - 1;
     try self.noteRuleBeginEntry(new_idx);
     applyPendingSuppressNextRuleBeginBlank(self, new_idx);
@@ -93,12 +107,21 @@ pub fn emitCommentWithRuleWrap(self: anytype, text_id: InternId, source_col: u32
     if (need_wrap) {
         const selector_id = self.selector_stack.items[self.selector_stack.items.len - 1];
         const parent_depth: usize = self.selector_stack.items.len - 1;
+        // A source map shows the rule where its selector is written.
+        var span = self.currentSelectorOwnerSpan();
+        const pushed_file = if (self.track_value_origins) self.rule_files_by_selector.get(@backingInt(selector_id)) else null;
+        if (self.track_value_origins) if (self.rule_spans_by_selector.get(@backingInt(selector_id))) |written| {
+            span.start = written.start;
+            span.end = written.end;
+        };
+        if (pushed_file) |file| try self.rule_ir.noteMapFile(self.allocator, file);
         try self.rule_ir.appendRuleBegin(
             self.allocator,
             @backingInt(selector_id),
             saturateNestDepth(parent_depth),
-            self.currentSelectorOwnerSpan(),
+            span,
         );
+        if (pushed_file != null) try self.noteMapFile();
         const begin_idx = self.rule_ir.nodes.items.len - 1;
         self.rule_ir.setOriginReopenAt(begin_idx, true);
         // This wrapper is a continuation of the current nested parent, not a

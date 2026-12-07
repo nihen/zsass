@@ -120,18 +120,17 @@ pub fn buildResolvedBundleFromResolver(
     while (sit.next()) |entry| {
         const unpacked = unpackConfigSeedKey(entry.key_ptr.*);
         const acc = entry.value_ptr.*;
-        const effective = if (acc.explicit_set and acc.explicit_value.kind() != .nil)
-            acc.explicit_value
-        else if (acc.default_set)
-            acc.default_value
-        else if (acc.explicit_set)
-            acc.explicit_value
-        else
-            continue;
+        const use_explicit = acc.explicit_set and (acc.explicit_value.kind() != .nil or !acc.default_set);
+        if (!use_explicit and !acc.default_set) continue;
         config_seeds[si] = .{
             .module_id = unpacked.module_id,
             .slot = unpacked.slot,
-            .value = effective,
+            .value = if (use_explicit) acc.explicit_value else acc.default_value,
+            .origin = origin: {
+                const o = (if (use_explicit) acc.explicit_origin else acc.default_origin) orelse break :origin null;
+                const id = mr.id_by_path_ptr.get(o.module_path) orelse break :origin null;
+                break :origin .{ .module_id = id, .start = o.start };
+            },
         };
         si += 1;
     }
