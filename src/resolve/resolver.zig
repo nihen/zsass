@@ -430,6 +430,9 @@ const Ctx = struct {
     /// A root statement fails whenever it runs (a namespace already taken),
     /// so the statements after it are not resolved.
     root_halted: bool = false,
+    /// A @debug or @warn has been resolved: an error found later waits for
+    /// the run, so that what they write comes first.
+    has_runtime_diagnostics: bool = false,
     /// True once a star-imported mixin key contains both `-` and `_`.
     /// While false, star mixin lookups can skip the rare O(map) identifierEq fallback.
     star_mixins_have_mixed_alias_keys: bool = false,
@@ -1169,7 +1172,8 @@ const ResolverEvalEnv = struct {
             ctx.module_path,
             pos.line,
             pos.col,
-            if (end_pos.line == pos.line) end_pos.col else 0,
+            end_pos.line,
+            end_pos.col,
         ) catch |err| switch (err) {
             error.FatalDeprecation => {
                 error_format.recordErrorSpan(span.start, span.end, 0);
@@ -9418,7 +9422,7 @@ fn warnOnParse(ctx: *Ctx) ResolveError!void {
             .moz_document => "@-moz-document is deprecated and support will be removed in Dart Sass 2.0.0.\n\nFor details, see https://sass-lang.com/d/moz-document.",
             else => "Sass @import rules are deprecated and will be removed in Dart Sass 3.0.0.\n\nMore info and automated migrator: https://sass-lang.com/d/import",
         };
-        deprecation_mod.emitDeprecationSpan(opts, w.kind, msg, ctx.module_path, pos.line, pos.col, if (end_pos.line == pos.line) end_pos.col else 0) catch |err| switch (err) {
+        deprecation_mod.emitDeprecationSpan(opts, w.kind, msg, ctx.module_path, pos.line, pos.col, end_pos.line, end_pos.col) catch |err| switch (err) {
             error.FatalDeprecation => {
                 error_format.recordErrorSpan(w.start, w.end, 0);
                 return error.SassError;
@@ -9503,7 +9507,7 @@ fn warnLegacyIfFunction(ast: *const ast_flat.Ast, ctx: *Ctx, call_extra: ExtraIn
     }
     const pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, start);
     const end_pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, end);
-    deprecation_mod.emitDeprecationSpan(opts, .if_function, msg, ctx.module_path, pos.line, pos.col, if (end_pos.line == pos.line) end_pos.col else 0) catch |err| switch (err) {
+    deprecation_mod.emitDeprecationSpan(opts, .if_function, msg, ctx.module_path, pos.line, pos.col, end_pos.line, end_pos.col) catch |err| switch (err) {
         error.FatalDeprecation => {
             error_format.recordErrorSpan(start, end, 0);
             return error.SassError;
@@ -10270,6 +10274,7 @@ fn resolveErrorStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
 }
 
 fn resolveDebugStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
+    ctx.has_runtime_diagnostics = true;
     const expr_node: NodeIndex = @fromBackingInt(@intCast(n.payload));
     const expr_idx = try resolveExpr(ctx.ast, ctx, expr_node);
     const idx: StmtIndex = @intCast(ctx.prog.stmts.items.len);
@@ -10283,6 +10288,7 @@ fn resolveDebugStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
 }
 
 fn resolveWarnStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
+    ctx.has_runtime_diagnostics = true;
     const expr_node: NodeIndex = @fromBackingInt(@intCast(n.payload));
     const expr_idx = try resolveExpr(ctx.ast, ctx, expr_node);
     const idx: StmtIndex = @intCast(ctx.prog.stmts.items.len);
@@ -12738,6 +12744,28 @@ fn appendResolvedRootStmt(
     }
 }
 
+/// A statement that fails to resolve fails when the compile reaches it, as
+/// Sass evaluates it there: what comes before it is still written.
+fn appendResolvedRootStmtOrDeferError(
+    ctx: *Ctx,
+    out: *std.ArrayListUnmanaged(StmtIndex),
+    node: NodeIndex,
+    merge_import_forwards: bool,
+) ResolveError!void {
+    appendResolvedRootStmt(ctx, out, node, merge_import_forwards) catch |err| {
+        if (!ctx.has_runtime_diagnostics or !error_format.deferCurrentError(err)) return err;
+        ctx.root_halted = true;
+        const idx: StmtIndex = @intCast(ctx.prog.stmts.items.len);
+        try ctx.prog.stmts.append(ctx.a, .{
+            .kind = .deferred_error,
+            .payload = 0,
+            .span = .{ .start = 0, .end = 0 },
+            .origin_id = ctx.currentOrigin(),
+        });
+        try out.append(ctx.a, idx);
+    };
+}
+
 fn resolveRootStmtSequence(
     ctx: *Ctx,
     raw: []const u32,
@@ -12749,7 +12777,7 @@ fn resolveRootStmtSequence(
         const node: NodeIndex = @fromBackingInt(@intCast(raw[i]));
         const n = ctx.ast.getNode(node);
         if (n.tag != .stmt_import) {
-            try appendResolvedRootStmt(ctx, out, node, merge_import_forwards);
+            try appendResolvedRootStmtOrDeferError(ctx, out, node, merge_import_forwards);
             i += 1;
             continue;
         }
@@ -12766,7 +12794,7 @@ fn resolveRootStmtSequence(
         }
 
         if (group_end == i + 1) {
-            try appendResolvedRootStmt(ctx, out, node, merge_import_forwards);
+            try appendResolvedRootStmtOrDeferError(ctx, out, node, merge_import_forwards);
             i = group_end;
             continue;
         }
@@ -12779,7 +12807,7 @@ fn resolveRootStmtSequence(
                 const import_node: NodeIndex = @fromBackingInt(@intCast(raw[j]));
                 const import_stmt = ctx.ast.getNode(import_node);
                 if (importStmtIsCssOnly(ctx, import_stmt) != want_css_only) continue;
-                try appendResolvedRootStmt(ctx, out, import_node, merge_import_forwards);
+                try appendResolvedRootStmtOrDeferError(ctx, out, import_node, merge_import_forwards);
             }
         }
 
@@ -12957,6 +12985,7 @@ const preamble_ctx_default_only = [_][]const u8{
     "plain_css_validate_values",
     "mixin_accepts_content",
     "root_halted",
+    "has_runtime_diagnostics",
 };
 
 const preamble_ctx_string_maps = .{
@@ -13495,6 +13524,7 @@ fn capturePreambleCheckpoint(
         const rows = try arena.dupe(origin_mod.CssOrigin, mr.import_origins_ptr.items);
         for (rows) |*row| {
             row.source_path = try arena.dupe(u8, row.source_path);
+            row.line_starts = try arena.dupe(u32, row.line_starts);
         }
         break :blk rows;
     };

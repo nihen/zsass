@@ -358,11 +358,9 @@ pub const Parser = struct {
             if (syntax_hint) |hint| {
                 if (error_format.currentContextMessage() == null) {
                     error_format.setContextMessage(hint.message);
-                    const at = if (std.ascii.startsWithIgnoreCase(hint.message, "expected "))
-                        self.pointBeforeLineBreak(hint.start)
-                    else
-                        hint.start;
-                    if (at != hint.start) {
+                    const expects = std.ascii.startsWithIgnoreCase(hint.message, "expected ");
+                    const at = if (expects) self.pointBeforeLineBreak(hint.start) else hint.start;
+                    if (expects or at != hint.start) {
                         error_format.recordErrorSpanIfUnset(at, at, 0);
                     } else {
                         error_format.recordErrorSpanIfUnset(hint.start, hint.end, 0);
@@ -374,7 +372,8 @@ pub const Parser = struct {
             const span = self.currentTokenSpan();
             const expected_message = if (error_format.currentContextMessage()) |m| std.ascii.startsWithIgnoreCase(m, "expected ") else false;
             const at = if (expected_message) self.pointBeforeLineBreak(span.start) else span.start;
-            if (at != span.start) {
+            // What was expected is missing: the error has no width.
+            if (expected_message or at != span.start) {
                 error_format.recordErrorSpanIfUnset(at, at, 0);
             } else {
                 error_format.recordErrorSpanIfUnset(span.start, span.end, 0);
@@ -3093,10 +3092,9 @@ pub const Parser = struct {
 
         var end_pos: u32 = last_significant_end;
         self.skipWhitespaceAndComments();
-        if (!self.isAtEnd() and self.current().tag == .semicolon) {
-            end_pos = self.current().span.end;
-            self.advance();
-        }
+        // The rule ends where what follows it starts, its `;` left out.
+        if (!self.isAtEnd()) end_pos = self.current().span.start;
+        if (!self.isAtEnd() and self.current().tag == .semicolon) self.advance();
 
         const extra_off = try ast.appendExtraU32(sel_node.toU32());
 

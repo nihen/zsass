@@ -421,6 +421,12 @@ pub const ExtendEdge = struct {
     relation_branch_index: ?u32 = null,
     relation_branch_leading_newline: bool = false,
     module_group_start_order: ?u32 = null,
+    /// Where the @extend is written, for the error when it extends nothing.
+    span_start: u32 = 0,
+    span_end: u32 = 0,
+    span_file: u32 = std.math.maxInt(u32),
+    /// The origin of the code it is in: an @import brings in another file.
+    span_origin: u32 = std.math.maxInt(u32),
 };
 
 const FlushedChunk = struct {
@@ -991,6 +997,8 @@ pub const RuleIR = struct {
     extra: std.ArrayListUnmanaged(u32) = .empty,
     strings: std.ArrayListUnmanaged([]const u8) = .empty,
     extend_edges: std.ArrayListUnmanaged(ExtendEdge) = .empty,
+    /// Where the @extend being added is written: start, end and file.
+    extend_source_span: ?[4]u32 = null,
     extend_relation_media: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     /// The at-rules `@at-root` queries have named besides `@media`,
     /// `@supports`, and `@layer`: the place of a name is its bit.
@@ -1780,7 +1788,16 @@ pub const RuleIR = struct {
         self.setNodeFlagsAt(node_idx, flags);
     }
 
-    pub fn appendExtendEdge(self: *RuleIR, allocator: std.mem.Allocator, edge: ExtendEdge) !void {
+    pub fn appendExtendEdge(self: *RuleIR, allocator: std.mem.Allocator, edge_in: ExtendEdge) !void {
+        var edge = edge_in;
+        if (edge.span_file == std.math.maxInt(u32)) {
+            if (self.extend_source_span) |span| {
+                edge.span_start = span[0];
+                edge.span_end = span[1];
+                edge.span_file = span[2];
+                edge.span_origin = span[3];
+            }
+        }
         try self.extend_edges.append(allocator, edge);
     }
 
@@ -5338,7 +5355,7 @@ pub const RuleIR = struct {
                             edge.target_module,
                         },
                     );
-                    reportExtendTargetNotFound(intern_pool.get(edge.target_selector));
+                    reportExtendTargetNotFound(intern_pool.get(edge.target_selector), edge);
                     return error.SassError;
                 }
                 continue;
@@ -5375,14 +5392,21 @@ pub const RuleIR = struct {
                         },
                     );
                 }
-                reportExtendTargetNotFound(intern_pool.get(entry.key_ptr.*.target_selector));
+                const first_edge = for (self.extend_edges.items) |edge| {
+                    if (edge.relation_id == entry.key_ptr.*.relation_id and edge.target_selector == entry.key_ptr.*.target_selector) break edge;
+                } else ExtendEdge{ .extending_selector = .none, .target_selector = .none, .optional = false, .is_placeholder = false };
+                reportExtendTargetNotFound(intern_pool.get(entry.key_ptr.*.target_selector), first_edge);
                 return error.SassError;
             }
         }
     }
 
     /// The official CLI's error for a required @extend that extends nothing.
-    fn reportExtendTargetNotFound(target: []const u8) void {
+    fn reportExtendTargetNotFound(target: []const u8, edge: ExtendEdge) void {
+        if (edge.span_file != std.math.maxInt(u32)) {
+            error_format.recordErrorSpan(edge.span_start, edge.span_end, edge.span_file);
+            error_format.error_origin = edge.span_origin;
+        }
         var buf: [512]u8 = undefined;
         const shown = std.mem.trim(u8, target, " \t\r\n");
         if (std.fmt.bufPrint(&buf, "The target selector was not found.\nUse \"@extend {s} !optional\" to avoid this error.", .{shown})) |msg| {
@@ -11695,11 +11719,19 @@ pub const RuleIR = struct {
                             if (self.nodes.items[after_idx].kind == .rule_end and inline_comment.last == inline_comment.idx) {
                                 try emit.writeAll(" { ");
                                 try emit.writeAll(inline_comment.text);
-                                try emit.writeAll(" }\n");
+                                try emit.writeAll(" }");
                                 for (inline_comment.idx..inline_comment.last + 1) |chained| {
                                     if (self.nodes.items[chained].kind == .comment) skip[chained] = true;
                                 }
                                 skip[after_idx] = true;
+                                if (try inlineCommentAfter(self, intern_pool, skip, temp, source_locations, after_idx, true)) |trailing| {
+                                    try emit.writeByte(' ');
+                                    try emit.writeAll(trailing.text);
+                                    for (trailing.idx..trailing.last + 1) |chained| {
+                                        if (self.nodes.items[chained].kind == .comment) skip[chained] = true;
+                                    }
+                                }
+                                try emit.writeByte('\n');
                                 emit_state.has_output = true;
                                 emit_state.prev_visible_is_comment = false;
                                 emit_state.prev_visible_is_top_import = false;
@@ -12027,11 +12059,19 @@ pub const RuleIR = struct {
                             {
                                 try emit.writeAll(" { ");
                                 try emit.writeAll(inline_comment.text);
-                                try emit.writeAll(" }\n");
+                                try emit.writeAll(" }");
                                 for (inline_comment.idx..inline_comment.last + 1) |chained| {
                                     if (self.nodes.items[chained].kind == .comment) skip[chained] = true;
                                 }
                                 skip[after_idx] = true;
+                                if (try inlineCommentAfter(self, intern_pool, skip, temp, source_locations, after_idx, true)) |trailing| {
+                                    try emit.writeByte(' ');
+                                    try emit.writeAll(trailing.text);
+                                    for (trailing.idx..trailing.last + 1) |chained| {
+                                        if (self.nodes.items[chained].kind == .comment) skip[chained] = true;
+                                    }
+                                }
+                                try emit.writeByte('\n');
                                 emit_state.has_output = true;
                                 emit_state.prev_visible_is_comment = false;
                                 emit_state.prev_visible_is_top_import = false;

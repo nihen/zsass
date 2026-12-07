@@ -178,6 +178,8 @@ pub const StmtKind = enum(u8) {
     /// Diagnostics given when the file was loaded, written when the
     /// compile reaches it: payload is the text's intern id.
     stderr_text,
+    /// An error found while resolving, raised when the compile reaches it.
+    deferred_error,
     warn_stmt,
     error_stmt,
     /// Fails at run time with a message the resolver found; payload is its
@@ -692,6 +694,8 @@ pub const ResolvedBundle = struct {
     /// concatenated back-to-back; each origin holds a borrowed slice into this
     /// buffer. A single `free(import_origin_path_bytes)` releases every path.
     import_origin_path_bytes: []u8 = &.{},
+    /// The line starts of every import origin, which theirs are slices of.
+    import_origin_line_starts: []u32 = &.{},
     config_seeds: []ConfigSeed = &.{},
     static_eval_lists: []const []const value_mod.Value = &.{},
     alloc: std.mem.Allocator,
@@ -742,6 +746,8 @@ pub const ResolvedBundle = struct {
         if (self.import_origin_path_bytes.len != 0) {
             self.alloc.free(self.import_origin_path_bytes);
         }
+        if (self.import_origin_line_starts.len != 0) self.alloc.free(self.import_origin_line_starts);
+        self.import_origin_line_starts = &.{};
         if (self.config_seeds.len != 0) self.alloc.free(self.config_seeds);
         if (self.static_eval_lists.len != 0) self.alloc.free(self.static_eval_lists);
         self.import_origins = &.{};

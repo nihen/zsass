@@ -4090,6 +4090,7 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
             try ctx.cb.emit(.emit_debug, 0, 0);
         },
         .stderr_text => try ctx.cb.emit(.emit_stderr_text, 0, st.payload),
+        .deferred_error => try ctx.cb.emit(.raise_deferred_error, 0, 0),
         .warn_stmt => {
             const value_expr: ExprIndex = st.payload;
             try compileExpr(ctx, value_expr);
@@ -4312,7 +4313,7 @@ fn compileSourceOrderedBody(
                 // is a reopen and must suppress the top-level fallback blank.
                 state.suppress_blank_on_next_parent_open = true;
             },
-            .assign_var, .noop, .extend, .debug_stmt, .stderr_text, .warn_stmt, .error_stmt, .static_error => {
+            .assign_var, .noop, .extend, .debug_stmt, .stderr_text, .deferred_error, .warn_stmt, .error_stmt, .static_error => {
                 try compileStmt(ctx, child_si);
             },
             .module_dep => {

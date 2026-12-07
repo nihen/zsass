@@ -111,6 +111,8 @@ pub const Opcode = enum(u8) {
     emit_debug,
     /// argB: intern id of diagnostics text written to stderr as it is.
     emit_stderr_text,
+    /// Raise the error the resolver kept for this point.
+    raise_deferred_error,
     /// Pop value, stringify diagnostic message, print warning to stderr (compile continues).
     emit_warn,
     /// Load the top-level stmt boundary marker into Rule IR. writer at rule_begin/at_rule_begin

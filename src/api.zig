@@ -5501,3 +5501,15 @@ test "api: an interpolated quoted @import URL is loaded by its text" {
     try expectCompileErrorMessage("@if false {@import \"#{x}\";}\n", "/tmp/in.scss", "This at-rule is not allowed here.");
     try expectCompilesTo("@import \"a#{1}.css\";\n", "@import \"a#{1}.css\";\n");
 }
+
+test "api: an unknown at-rule bubbled out of a style rule follows it without a blank line" {
+    try expectCompilesTo("a {c {d: e} @foo {f {g: h}}}\n", "a c {\n  d: e;\n}\n@foo {\n  a f {\n    g: h;\n  }\n}\n");
+}
+
+test "api: a comment after a block that holds only a comment stays on its line" {
+    try expectCompilesTo("@foo {@bar {/* c */} /* d */}\n", "@foo {\n  @bar { /* c */ } /* d */\n}\n");
+}
+
+test "api: an error found before the run comes after what runs before it" {
+    try expectCompileErrorMessage("@debug 0;\nc {d: $nope}\n", "/tmp/in.scss", "Undefined variable.");
+}

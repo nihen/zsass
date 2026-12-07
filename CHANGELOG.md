@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- An error or warning whose span covers several lines shows each of
+  them, with a line from its start to its end, and the line-number
+  gutter is as wide as the widest number, as in Sass. Without Unicode
+  the excerpt is framed by `,` and `'`.
+- Errors and warnings are colored when standard error is a terminal or
+  with `--color`, as in Sass; `--no-color` turns color off.
+- Errors, warnings and `@debug` output for standard input name it `-`
+  and show its excerpt, as Sass does.
+- An unknown at-rule bubbled out of a style rule follows it without a
+  blank line, as `@media` does.
+- `@debug` in an imported file shows that file and its line, and the
+  warnings given while an imported file is read, as an error found before
+  the compile runs, come after what the code before them writes.
+- The error of an `@extend` that extends nothing points at the rule
+  without its `;`, in the file it is written in; outside a mixin, the
+  error of `@extend` outside a style rule points at its name.
+- A comment after a block that holds only a comment stays on its line.
 - A quoted `@import` URL with interpolation loads the file its text names,
   as written, unless it is a plain CSS import; the query and fragment of
   an `@import`, `@use` or `@forward` URL name no part of the file.

@@ -28,6 +28,7 @@ fn copyStaticEvalLists(allocator: std.mem.Allocator, lists: []const []const valu
 const CopiedOrigins = struct {
     origins: []CssOrigin,
     path_bytes: []u8,
+    line_starts: []u32,
 };
 
 /// Copy `origins` into bundle-owned storage.
@@ -37,10 +38,16 @@ const CopiedOrigins = struct {
 /// This replaces per-element `dupe` with bulk allocations and lets
 /// `ResolvedBundle.deinit` free everything in two `free` calls.
 fn copyOrigins(allocator: std.mem.Allocator, origins: []const CssOrigin) !CopiedOrigins {
-    if (origins.len == 0) return .{ .origins = &.{}, .path_bytes = &.{} };
+    if (origins.len == 0) return .{ .origins = &.{}, .path_bytes = &.{}, .line_starts = &.{} };
 
     var path_total: usize = 0;
-    for (origins) |o| path_total += o.source_path.len;
+    var lines_total: usize = 0;
+    for (origins) |o| {
+        path_total += o.source_path.len;
+        lines_total += o.line_starts.len;
+    }
+    const line_starts: []u32 = if (lines_total == 0) &.{} else try allocator.alloc(u32, lines_total);
+    errdefer if (lines_total != 0) allocator.free(line_starts);
 
     const path_bytes: []u8 = if (path_total == 0)
         &.{}
@@ -52,7 +59,12 @@ fn copyOrigins(allocator: std.mem.Allocator, origins: []const CssOrigin) !Copied
     errdefer allocator.free(out);
 
     var path_cursor: usize = 0;
+    var lines_cursor: usize = 0;
     for (origins, 0..) |origin, i| {
+        const lines_end = lines_cursor + origin.line_starts.len;
+        @memcpy(line_starts[lines_cursor..lines_end], origin.line_starts);
+        const lines_slice = line_starts[lines_cursor..lines_end];
+        lines_cursor = lines_end;
         const path_end = path_cursor + origin.source_path.len;
         @memcpy(path_bytes[path_cursor..path_end], origin.source_path);
         const path_slice = path_bytes[path_cursor..path_end];
@@ -61,12 +73,13 @@ fn copyOrigins(allocator: std.mem.Allocator, origins: []const CssOrigin) !Copied
         out[i] = .{
             .kind = origin.kind,
             .source_path = path_slice,
+            .line_starts = lines_slice,
             .module_id = origin.module_id,
             .parent_import_origin = origin.parent_import_origin,
             .import_offset = origin.import_offset,
         };
     }
-    return .{ .origins = out, .path_bytes = path_bytes };
+    return .{ .origins = out, .path_bytes = path_bytes, .line_starts = line_starts };
 }
 
 pub fn buildResolvedBundleFromResolver(
@@ -138,6 +151,7 @@ pub fn buildResolvedBundleFromResolver(
     errdefer {
         if (copied_origins.origins.len != 0) allocator.free(copied_origins.origins);
         if (copied_origins.path_bytes.len != 0) allocator.free(copied_origins.path_bytes);
+        if (copied_origins.line_starts.len != 0) allocator.free(copied_origins.line_starts);
     }
 
     return .{
@@ -145,6 +159,7 @@ pub fn buildResolvedBundleFromResolver(
         .root_index = root_id,
         .import_origins = copied_origins.origins,
         .import_origin_path_bytes = copied_origins.path_bytes,
+        .import_origin_line_starts = copied_origins.line_starts,
         .config_seeds = config_seeds,
         .static_eval_lists = static_eval_lists,
         .alloc = allocator,

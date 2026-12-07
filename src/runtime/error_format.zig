@@ -42,6 +42,17 @@ pub fn ansiDiagnosticsEnabled() bool {
     return cli_diag_ansi;
 }
 
+/// The heading of a warning: `WARNING` without color, `Warning` in bold
+/// yellow with it.
+pub fn warningHeading() []const u8 {
+    return if (cli_diag_ansi) "\x1b[33m\x1b[1mWarning\x1b[0m" else "WARNING";
+}
+
+/// The heading of a @debug message.
+pub fn debugHeading() []const u8 {
+    return if (cli_diag_ansi) "\x1b[1mDebug\x1b[0m" else "DEBUG";
+}
+
 fn unicodeDiagnosticsEnabled() bool {
     return cli_diag_unicode;
 }
@@ -305,6 +316,8 @@ pub fn recordErrorSpanIfUnset(start: u32, end: u32, file_id: u32) void {
 }
 
 pub fn clearErrorContext() void {
+    dropDeferredError();
+    error_origin = null;
     error_state.last_error_ctx = .{};
     error_state.error_stack_len = 0;
     error_state.error_stack_overflow = 0;
@@ -386,6 +399,43 @@ pub const ErrorState = struct {
 
 pub threadlocal var error_state: ErrorState = std.mem.zeroes(ErrorState);
 
+/// The origin of code an error found after the run is in, when that is
+/// not the code running last: the trace is the one frame of its file.
+pub threadlocal var error_origin: ?u32 = null;
+
+/// An error found before the compile ran, raised when it reaches the code
+/// that failed: what was written before it comes first.
+threadlocal var deferred_error: ?*ErrorState = null;
+
+/// Keep the current error, `err`, to raise later; false when it is no
+/// error of the stylesheet or one is kept already.
+pub fn deferCurrentError(err: anyerror) bool {
+    if (deferred_error != null) return false;
+    if (err == error.OutOfMemory or err == error.FileImportDenied or resource_budget.limitMessage(err) != null or stack_guard.tripped()) return false;
+    if (currentContextMessage() == null) setContextMessage(errorToUserMessageWithContext(err));
+    const saved = std.heap.c_allocator.create(ErrorState) catch return false;
+    saved.* = error_state;
+    deferred_error = saved;
+    return true;
+}
+
+/// Make the kept error the current one again.
+pub fn restoreDeferredError() bool {
+    const saved = deferred_error orelse return false;
+    error_state = saved.*;
+    // Its frames point into what the resolver freed; the snapshot stays.
+    error_state.error_stack_len = 0;
+    error_state.error_stack_overflow = 0;
+    std.heap.c_allocator.destroy(saved);
+    deferred_error = null;
+    return true;
+}
+
+fn dropDeferredError() void {
+    if (deferred_error) |saved| std.heap.c_allocator.destroy(saved);
+    deferred_error = null;
+}
+
 pub fn pushFrame(path: []const u8, source: []const u8, label: []const u8) void {
     if (error_state.error_stack_len >= max_error_stack) {
         // Keep push/pop balanced for callers' `defer popFrame()`: count the
@@ -429,8 +479,9 @@ fn snapshotErrorStack() void {
         var dst = ErrorTraceFrame{};
 
         // path dup (truncate if > 256)
-        const plen = @min(src.path.len, dst.path_buf.len);
-        @memcpy(dst.path_buf[0..plen], src.path[0..plen]);
+        const shown_path = displayPath(src.path);
+        const plen = @min(shown_path.len, dst.path_buf.len);
+        @memcpy(dst.path_buf[0..plen], shown_path[0..plen]);
         dst.path_len = plen;
 
         // label dup
@@ -515,54 +566,200 @@ fn writeSourceFrameWithLabel(
 ) void {
     const start_pos = offsetToLineCol(line_starts, source.len, span_start);
     const end_pos = offsetToLineCol(line_starts, source.len, span_end);
-    const line_text = extractLine(source, line_starts, start_pos.line);
-    const lineno_text = formatLinenoText(start_pos.line + 1);
-
-    // Top of source-frame bar.
-    if (unicodeDiagnosticsEnabled()) {
-        eprint("  \u{2577}\n", .{});
-    } else {
-        eprint("  >\n", .{});
+    var lines: [max_snippet_lines][]const u8 = undefined;
+    var count: usize = 0;
+    var line = start_pos.line;
+    while (line <= end_pos.line and count < lines.len) : (line += 1) {
+        lines[count] = extractLine(source, line_starts, line);
+        count += 1;
     }
-    if (unicodeDiagnosticsEnabled()) {
-        eprint("{s} \u{2502} {s}\n", .{ lineno_text, line_text });
-    } else {
-        eprint("{s} | {s}\n", .{ lineno_text, line_text });
-    }
-    // caret indicator
-    const lineno_pad = "        ";
-    const pad_count = lineno_text.len;
-    const indicator_pad_str = lineno_pad[0..pad_count];
-    if (unicodeDiagnosticsEnabled()) {
-        eprint("{s} \u{2502} ", .{indicator_pad_str});
-    } else {
-        eprint("{s} | ", .{indicator_pad_str});
-    }
-    var col: usize = 0;
-    eprintRepeat(' ', start_pos.col);
-    col = start_pos.col;
-
-    // End-start number of bytes if span is within the same line (UTF-8 byte count ~ col in BMP range, assuming ASCII).
-    // If multi-byte characters are included, dart is also column-based, so approximation is OK.
-    const caret_len: usize = if (start_pos.line == end_pos.line)
-        @max(end_pos.col -| start_pos.col, 1)
-    else
-        @max(line_text.len -| start_pos.col, 1);
-    eprintRepeat('^', caret_len);
-    eprint("\n", .{});
-
-    // Bottom of source-frame bar.
-    if (unicodeDiagnosticsEnabled()) {
-        eprint("  \u{2575}\n", .{});
-    } else {
-        eprint("  <\n", .{});
-    }
+    writeSnippetToStderr(start_pos.line + 1, start_pos.col, end_pos.line + 1, end_pos.col, lines[0..count]);
     eprint("  {s} {d}:{d}  {s}\n", .{
-        path,
+        displayPath(path),
         start_pos.line + 1,
         start_pos.col + 1,
         label,
     });
+}
+
+/// Lines of a span past the first that a drawing shows at most; a longer
+/// span is drawn on its first line.
+const max_snippet_lines = 256;
+
+const SnippetStyle = struct {
+    unicode: bool,
+    ansi: bool,
+};
+
+const ansi_blue = "\x1b[34m";
+const ansi_red = "\x1b[31m";
+const ansi_reset = "\x1b[0m";
+
+fn decimalWidth(n: u32) usize {
+    var width: usize = 1;
+    var v = n;
+    while (v >= 10) : (v /= 10) width += 1;
+    return width;
+}
+
+fn writeColored(w: *std.Io.Writer, on: bool, color: []const u8, text: []const u8) !void {
+    if (on) try w.writeAll(color);
+    try w.writeAll(text);
+    if (on) try w.writeAll(ansi_reset);
+}
+
+/// The line number (or the room for one) and the bar after it.
+fn writeSnippetGutter(w: *std.Io.Writer, style: SnippetStyle, width: usize, line_no: ?u32) !void {
+    if (style.ansi) try w.writeAll(ansi_blue);
+    if (line_no) |n| {
+        try w.print("{d}", .{n});
+        try w.splatByteAll(' ', width - decimalWidth(n));
+    } else {
+        try w.splatByteAll(' ', width);
+    }
+    try w.writeAll(if (style.unicode) " \u{2502}" else " |");
+    if (style.ansi) try w.writeAll(ansi_reset);
+    try w.writeByte(' ');
+}
+
+fn writeSnippetBar(w: *std.Io.Writer, style: SnippetStyle, width: usize, bar: []const u8) !void {
+    if (style.ansi) try w.writeAll(ansi_blue);
+    try w.splatByteAll(' ', width + 1);
+    try w.writeAll(bar);
+    if (style.ansi) try w.writeAll(ansi_reset);
+    try w.writeByte('\n');
+}
+
+/// The excerpt of the source a span covers, as Sass draws it: the line it
+/// is on with carets under it, or, when `lines` holds every line of a span
+/// over several, those lines with a line from its start to its end.
+/// Lines are 1-based, columns 0-based; `end_col` is past the span.
+fn writeSnippet(w: *std.Io.Writer, style: SnippetStyle, line_no: u32, start_col: u32, end_line_no: u32, end_col: u32, lines: []const []const u8) !void {
+    if (lines.len == 0) return;
+    const multi = end_line_no > line_no and lines.len == end_line_no - line_no + 1;
+    const width = decimalWidth(if (multi) end_line_no else line_no);
+    try writeSnippetBar(w, style, width, if (style.unicode) "\u{2577}" else ",");
+    const first = lines[0];
+    const s: usize = @min(start_col, first.len);
+    if (!multi) {
+        const caret_end: u32 = if (end_line_no == line_no) @max(end_col, start_col) else @intCast(@max(first.len, start_col));
+        const e: usize = @min(@max(caret_end, s), first.len);
+        try writeSnippetGutter(w, style, width, line_no);
+        try w.writeAll(first[0..s]);
+        try writeColored(w, style.ansi, ansi_red, first[s..e]);
+        try w.writeAll(first[e..]);
+        try w.writeByte('\n');
+        try writeSnippetGutter(w, style, width, null);
+        if (style.ansi) try w.writeAll(ansi_red);
+        try w.splatByteAll(' ', start_col);
+        try w.splatByteAll('^', @max(caret_end - start_col, 1));
+        if (style.ansi) try w.writeAll(ansi_reset);
+        try w.writeByte('\n');
+    } else {
+        const dash = if (style.unicode) "\u{2500}" else "-";
+        const bar = if (style.unicode) "\u{2502}" else "|";
+        try writeSnippetGutter(w, style, width, line_no);
+        try w.writeAll("  ");
+        try w.writeAll(first[0..s]);
+        try writeColored(w, style.ansi, ansi_red, first[s..]);
+        try w.writeByte('\n');
+        try writeSnippetGutter(w, style, width, null);
+        try writeColored(w, style.ansi, ansi_red, if (style.unicode) "\u{250C}" else ",");
+        if (style.ansi) try w.writeAll(ansi_red);
+        for (0..start_col + 1) |_| try w.writeAll(dash);
+        try w.writeByte('^');
+        if (style.ansi) try w.writeAll(ansi_reset);
+        try w.writeByte('\n');
+        for (lines[1..], 1..) |text, k| {
+            const e: usize = if (k == lines.len - 1) @min(end_col, text.len) else text.len;
+            try writeSnippetGutter(w, style, width, line_no + @as(u32, @intCast(k)));
+            try writeColored(w, style.ansi, ansi_red, bar);
+            try w.writeByte(' ');
+            try writeColored(w, style.ansi, ansi_red, text[0..e]);
+            try w.writeAll(text[e..]);
+            try w.writeByte('\n');
+        }
+        try writeSnippetGutter(w, style, width, null);
+        try writeColored(w, style.ansi, ansi_red, if (style.unicode) "\u{2514}" else "'");
+        if (style.ansi) try w.writeAll(ansi_red);
+        for (0..end_col) |_| try w.writeAll(dash);
+        try w.writeByte('^');
+        if (style.ansi) try w.writeAll(ansi_reset);
+        try w.writeByte('\n');
+    }
+    try writeSnippetBar(w, style, width, if (style.unicode) "\u{2575}" else "'");
+}
+
+fn writeSnippetToStderr(line_no: u32, start_col: u32, end_line_no: u32, end_col: u32, lines: []const []const u8) void {
+    var aw = std.Io.Writer.Allocating.init(std.heap.c_allocator);
+    defer aw.deinit();
+    const style: SnippetStyle = .{ .unicode = unicodeDiagnosticsEnabled(), .ansi = ansiDiagnosticsEnabled() };
+    writeSnippet(&aw.writer, style, line_no, start_col, end_line_no, end_col, lines) catch return;
+    eprint("{s}", .{aw.written()});
+}
+
+/// The source the entry was read from, for drawing a span over several
+/// lines of it; other files are read again by their path.
+threadlocal var snippet_entry_path: []u8 = &.{};
+threadlocal var snippet_entry_source: []u8 = &.{};
+
+/// Keeps a copy of the entry's path, as traces show it, and source.
+pub fn setSnippetEntrySource(path: []const u8, source: []const u8) void {
+    std.heap.c_allocator.free(snippet_entry_path);
+    std.heap.c_allocator.free(snippet_entry_source);
+    snippet_entry_path = std.heap.c_allocator.dupe(u8, displayPath(path)) catch &.{};
+    snippet_entry_source = std.heap.c_allocator.dupe(u8, source) catch &.{};
+}
+
+/// The entry's source when `path` names it, as traces show it.
+pub fn snippetEntrySourceFor(path: []const u8) ?[]const u8 {
+    if (snippet_entry_source.len == 0) return null;
+    if (!std.mem.eql(u8, withoutDotSlash(displayPath(path)), withoutDotSlash(snippet_entry_path))) return null;
+    return snippet_entry_source;
+}
+
+/// A path as diagnostics show it: standard input is `-`.
+pub fn displayPath(path: []const u8) []const u8 {
+    return if (std.mem.eql(u8, path, "<stdin>")) "-" else path;
+}
+
+fn withoutDotSlash(path: []const u8) []const u8 {
+    var p = path;
+    while (std.mem.startsWith(u8, p, "./")) p = p[2..];
+    return p;
+}
+
+/// Draws the excerpt of `frame`, with every line of its span when the
+/// source of its file can be had.
+fn writeFrameSnippet(w: *std.Io.Writer, style: SnippetStyle, frame: *const ErrorTraceFrame) !void {
+    const first_line = frame.line_text_buf[0..frame.line_text_len];
+    const start_col = frame.col_no -| 1;
+    const end_col = frame.end_col_no -| 1;
+    if (frame.end_line_no > frame.line_no and frame.end_line_no - frame.line_no < max_snippet_lines) {
+        const path = frame.path_buf[0..frame.path_len];
+        var owned: ?[]u8 = null;
+        defer if (owned) |o| std.heap.c_allocator.free(o);
+        const source: ?[]const u8 = snippetEntrySourceFor(path) orelse blk: {
+            owned = std.Io.Dir.cwd().readFileAlloc(zsass_io.io, path, std.heap.c_allocator, .limited(64 << 20)) catch null;
+            break :blk owned;
+        };
+        if (source) |src| {
+            var lines: [max_snippet_lines][]const u8 = undefined;
+            var count: usize = 0;
+            var it = std.mem.splitScalar(u8, src, '\n');
+            var current: u32 = 1;
+            while (it.next()) |text| : (current += 1) {
+                if (current < frame.line_no) continue;
+                if (current > frame.end_line_no) break;
+                lines[count] = std.mem.trimEnd(u8, text, "\r");
+                count += 1;
+            }
+            if (count == frame.end_line_no - frame.line_no + 1) {
+                return writeSnippet(w, style, frame.line_no, start_col, frame.end_line_no, end_col, lines[0..count]);
+            }
+        }
+    }
+    try writeSnippet(w, style, frame.line_no, start_col, frame.end_line_no, end_col, &.{first_line});
 }
 
 /// Draw a multi-level stack trace from error_stack_snapshot. If snapshot is empty, do nothing,
@@ -607,8 +804,11 @@ pub fn writeTraceFrames(allocator: std.mem.Allocator, frames: []const ErrorTrace
         const from_end = if (error_state.snippet_frame_from_end < slen) error_state.snippet_frame_from_end else 0;
         const inner = frames[slen - 1 - from_end];
         if (inner.has_span and inner.line_text_len > 0) {
-            const line_text = inner.line_text_buf[0..inner.line_text_len];
-            writeSourceFrameAsciiOnlyFromSnapshot(line_text, inner.line_no, inner.col_no, inner.end_line_no, inner.end_col_no);
+            var aw = std.Io.Writer.Allocating.init(allocator);
+            defer aw.deinit();
+            const style: SnippetStyle = .{ .unicode = unicodeDiagnosticsEnabled(), .ansi = ansiDiagnosticsEnabled() };
+            try writeFrameSnippet(&aw.writer, style, &inner);
+            eprint("{s}", .{aw.written()});
         }
     }
 
@@ -625,8 +825,9 @@ pub fn writeTraceFrames(allocator: std.mem.Allocator, frames: []const ErrorTrace
 }
 
 /// Fills a trace frame.
-pub fn fillTraceFrame(frame: *ErrorTraceFrame, path: []const u8, label: []const u8, line_no: u32, col_no: u32, end_line_no: u32, end_col_no: u32, line_text: []const u8) void {
+pub fn fillTraceFrame(frame: *ErrorTraceFrame, path_in: []const u8, label: []const u8, line_no: u32, col_no: u32, end_line_no: u32, end_col_no: u32, line_text: []const u8) void {
     frame.* = .{};
+    const path = displayPath(path_in);
     const p_len = @min(path.len, frame.path_buf.len);
     @memcpy(frame.path_buf[0..p_len], path[0..p_len]);
     frame.path_len = p_len;
@@ -641,49 +842,6 @@ pub fn fillTraceFrame(frame: *ErrorTraceFrame, path: []const u8, label: []const 
     @memcpy(frame.line_text_buf[0..t_len], line_text[0..t_len]);
     frame.line_text_len = t_len;
     frame.has_span = true;
-}
-
-fn writeSourceFrameAsciiOnlyFromSnapshot(
-    line_text: []const u8,
-    line_no: u32,
-    col_no: u32,
-    end_line_no: u32,
-    end_col_no: u32,
-) void {
-    const lineno_text = formatLinenoText(line_no);
-
-    if (unicodeDiagnosticsEnabled()) {
-        eprint("  \u{2577}\n", .{});
-        eprint("{s} \u{2502} {s}\n", .{ lineno_text, line_text });
-    } else {
-        eprint("  >\n", .{});
-        eprint("{s} | {s}\n", .{ lineno_text, line_text });
-    }
-
-    const lineno_pad = "        ";
-    const pad_count = lineno_text.len;
-    const indicator_pad_str = lineno_pad[0..pad_count];
-    if (unicodeDiagnosticsEnabled()) {
-        eprint("{s} \u{2502} ", .{indicator_pad_str});
-    } else {
-        eprint("{s} | ", .{indicator_pad_str});
-    }
-    var col: u32 = 1;
-    eprintRepeat(' ', col_no -| col);
-    col = col_no;
-
-    const caret_len: u32 = if (line_no == end_line_no)
-        @max(end_col_no -| col_no, 1)
-    else
-        @max(@as(u32, @intCast(line_text.len)) -| (col_no - 1), 1);
-    eprintRepeat('^', caret_len);
-    eprint("\n", .{});
-
-    if (unicodeDiagnosticsEnabled()) {
-        eprint("  \u{2575}\n", .{});
-    } else {
-        eprint("  <\n", .{});
-    }
 }
 
 /// Render the current diagnostic (message + inner-most source frame + stack
@@ -708,30 +866,10 @@ fn formatDiagnosticToWriter(w: *std.Io.Writer, err: anyerror) !void {
     const slen = error_state.error_stack_snapshot_len;
     if (slen == 0) return;
 
-    // Inner-most source frame (same layout as writeSourceFrameAsciiOnlyFromSnapshot,
-    // honoring the unicode/ASCII diagnostics toggle).
-    const unicode = unicodeDiagnosticsEnabled();
-    const bar_top: []const u8 = if (unicode) "  \u{2577}\n" else "  >\n";
-    const bar_mid: []const u8 = if (unicode) " \u{2502} " else " | ";
-    const bar_bottom: []const u8 = if (unicode) "  \u{2575}\n" else "  <\n";
+    // Inner-most source frame, honoring the unicode/ASCII diagnostics toggle.
     const inner = &error_state.error_stack_snapshot[slen - 1];
     if (inner.has_span and inner.line_text_len > 0) {
-        const line_text = inner.line_text_buf[0..inner.line_text_len];
-        var lineno_text_buf: [12]u8 = undefined;
-        const lineno_text = std.fmt.bufPrint(&lineno_text_buf, "{d}", .{inner.line_no}) catch "?";
-        try w.writeAll(bar_top);
-        try w.print("{s}{s}{s}\n", .{ lineno_text, bar_mid, line_text });
-        try writeSpaces(w, lineno_text.len);
-        try w.writeAll(bar_mid);
-        try writeSpaces(w, inner.col_no -| 1);
-        const caret_len: u32 = if (inner.line_no == inner.end_line_no)
-            @max(inner.end_col_no -| inner.col_no, 1)
-        else
-            @max(@as(u32, @intCast(line_text.len)) -| (inner.col_no - 1), 1);
-        var ci: u32 = 0;
-        while (ci < caret_len) : (ci += 1) try w.writeAll("^");
-        try w.writeAll("\n");
-        try w.writeAll(bar_bottom);
+        try writeFrameSnippet(w, .{ .unicode = unicodeDiagnosticsEnabled(), .ansi = false }, inner);
     }
 
     // Trace lines, inner -> outer, with the label column aligned (dart compatible).
@@ -1027,4 +1165,32 @@ test "errorToUserMessage maps file IO errors" {
     try std.testing.expectEqualStrings("Cannot open file.", errorToUserMessage(error.AccessDenied));
     try std.testing.expectEqualStrings("Cannot open file.", errorToUserMessage(error.IsDir));
     try std.testing.expectEqualStrings("Cannot open file.", errorToUserMessage(error.BadPathName));
+}
+
+test "snippet: a span over several lines is drawn from its start to its end" {
+    var aw = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer aw.deinit();
+    try writeSnippet(&aw.writer, .{ .unicode = false, .ansi = false }, 2, 5, 3, 5, &.{ "  b: 1px +", "  1em;" });
+    try std.testing.expectEqualStrings(
+        \\  ,
+        \\2 |     b: 1px +
+        \\  | ,------^
+        \\3 | |   1em;
+        \\  | '-----^
+        \\  '
+        \\
+    , aw.written());
+}
+
+test "snippet: the gutter is as wide as the line number, and color marks the span" {
+    var aw = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer aw.deinit();
+    try writeSnippet(&aw.writer, .{ .unicode = true, .ansi = true }, 12, 8, 12, 8, &.{"a {b: c(}"});
+    try std.testing.expectEqualStrings(
+        "\x1b[34m   \u{2577}\x1b[0m\n" ++
+            "\x1b[34m12 \u{2502}\x1b[0m a {b: c(\x1b[31m\x1b[0m}\n" ++
+            "\x1b[34m   \u{2502}\x1b[0m \x1b[31m        ^\x1b[0m\n" ++
+            "\x1b[34m   \u{2575}\x1b[0m\n",
+        aw.written(),
+    );
 }

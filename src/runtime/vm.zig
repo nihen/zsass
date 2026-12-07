@@ -565,6 +565,8 @@ pub const VM = struct {
     deprecation_opts: deprecation_mod.DeprecationOpts = .{},
     /// Suppress direct VM diagnostics for tests that intentionally exercise
     /// user-facing failures. CLI/API callers keep the default false.
+    /// The error the step fails with was kept by the resolver, with its place.
+    deferred_error_raised: bool = false,
     suppress_diagnostics: bool = builtin.is_test,
     /// An @error in a function or mixin is reported at the call that ran
     /// it, as the official CLI reports it.
@@ -2690,6 +2692,8 @@ pub const VM = struct {
     }
 
     fn recordStepFailure(self: *VM, err: VMError, chunk: *const Chunk, inst: Instruction) VMError {
+        // A kept error has its place already.
+        if (self.deferred_error_raised) return err;
         // CLI-FIX-E Step 2: To build source frame in driver's catch path,
         // Record the span where the most recent error occurred in the thread-local context.
         const span = self.failure_span orelse self.current_source_span;
@@ -3150,6 +3154,7 @@ pub const VM = struct {
             .emit_error,
             .emit_debug,
             .emit_stderr_text,
+            .raise_deferred_error,
             .emit_warn,
             .emit_stmt_gap,
             .emit_fragment,
@@ -4396,6 +4401,17 @@ pub const VM = struct {
             .record_extend => {
                 if (self.selector_stack.items.len == 0) {
                     error_format.setContextMessage("@extend may only be used within style rules.");
+                    // Outside a mixin: the name and the whitespace after it.
+                    var span = self.currentSourceSpan();
+                    if (self.innerMostChunkRef() != .top) return error.SassError;
+                    const fid: usize = self.diagnosticModuleIndex();
+                    const src = if (fid < self.program.modules.len) self.program.modules[fid].source else "";
+                    if (span.start + "@extend".len <= src.len and std.mem.startsWith(u8, src[span.start..], "@extend")) {
+                        var end: usize = span.start + "@extend".len;
+                        while (end < src.len and std.ascii.isWhitespace(src[end])) end += 1;
+                        span.end = @intCast(end);
+                        self.failure_span = span;
+                    }
                     return error.SassError;
                 }
                 const extending_selector = self.selector_stack.items[self.selector_stack.items.len - 1];
@@ -4421,6 +4437,9 @@ pub const VM = struct {
                     relation_id,
                     try self.currentMediaContext(),
                 );
+                const extend_span = self.currentSourceSpan();
+                self.rule_ir.extend_source_span = .{ extend_span.start, extend_span.end, extend_span.file_id, @backingInt(self.current_origin) };
+                defer self.rule_ir.extend_source_span = null;
                 if (self.load_css_module_tag_override) |_| {
                     const group_start = self.extendModuleGroupStartOrder(source_module, self.current_module);
                     try self.rule_ir.appendExtendRelationScoped(
@@ -4983,7 +5002,6 @@ pub const VM = struct {
                 const is_media = std.mem.eql(u8, raw_name, "media");
                 const is_supports = std.mem.eql(u8, raw_name, "supports");
                 const is_layer = std.mem.eql(u8, raw_name, "layer");
-                const is_container = std.mem.eql(u8, raw_name, "container");
                 const is_keyframes = rule_ir_mod.isKeyframesAtRuleName(raw_name);
                 // @supports/@media/@layer inside a keyframe step remain nested
                 // and wrap body declarations with the outer non-keyframe selector.
@@ -5040,8 +5058,8 @@ pub const VM = struct {
                 // an at_rule_begin issued from an at-rule block that is already open).
                 // Targeted by hoist (= kept blank after block ends) in normalizeNestedMediaRuleIR.
                 // Add flag to begin node to achieve blank retention after hoist from writer.
-                const is_bubbling_terminal = rule_ir_mod.isBubblingTerminalAtRuleName(raw_name);
-                if ((is_media or is_supports or is_bubbling_terminal or is_container or is_layer) and self.selector_stack.items.len > 0) {
+                // Every at-rule with a block bubbles out of a style rule.
+                if (self.selector_stack.items.len > 0) {
                     // @media emitted from the context of parent style_rule is
                     // hoisted outside parent with normalizeNestedMediaRuleIR. The
                     // official Sass CLI keeps blank after @media block exits after hoist.
@@ -5196,6 +5214,10 @@ pub const VM = struct {
                 self.error_at_call_site = true;
                 return error.SassError;
             },
+            .raise_deferred_error => {
+                if (error_format.restoreDeferredError()) self.deferred_error_raised = true;
+                return error.SassError;
+            },
             .emit_stderr_text => {
                 if (self.suppress_diagnostics) return .continue_exec;
                 error_format.stderrPrint("{s}", .{self.intern_pool.get(@fromBackingInt(inst.arg_b))});
@@ -5210,10 +5232,22 @@ pub const VM = struct {
                 const file_id: usize = self.diagnosticModuleIndex();
                 if (file_id < self.program.modules.len) {
                     const module = self.program.modules[file_id];
-                    const pos = sourceOffsetToLineColVm(module.line_starts, module.source_len, self.current_source_span.start);
-                    vmStderrPrint("{s}:{d} DEBUG: {s}\n", .{ module.module_path, pos.line + 1, msg });
+                    // Code an @import brought in was written in the imported file.
+                    var path = module.module_path;
+                    var line_starts: []const u32 = module.line_starts;
+                    const origin_index: usize = @backingInt(self.current_origin);
+                    if (self.current_origin != .invalid and origin_index < self.program.origins.len and
+                        self.program.origins[origin_index].kind == .import_stylesheet and
+                        self.program.origins[origin_index].source_path.len != 0)
+                    {
+                        path = self.program.origins[origin_index].source_path;
+                        line_starts = self.program.origins[origin_index].line_starts;
+                    }
+                    var line: usize = 0;
+                    while (line + 1 < line_starts.len and line_starts[line + 1] <= self.current_source_span.start) line += 1;
+                    vmStderrPrint("{s}:{d} {s}: {s}\n", .{ error_format.displayPath(path), line + 1, error_format.debugHeading(), msg });
                 } else {
-                    vmStderrPrint("DEBUG: {s}\n", .{msg});
+                    vmStderrPrint("{s}: {s}\n", .{ error_format.debugHeading(), msg });
                 }
             },
             .emit_warn => {
@@ -5222,7 +5256,7 @@ pub const VM = struct {
                 const val = try self.pop();
                 const msg = try self.valueToDiagnosticMessage(val, false);
                 // The message, then the trace of calls that led here.
-                vmStderrPrint("WARNING: {s}\n", .{msg});
+                vmStderrPrint("{s}: {s}\n", .{ error_format.warningHeading(), msg });
                 var frames: [error_format.max_error_stack]error_format.ErrorTraceFrame = undefined;
                 const frame_count = self.buildDiagnosticTrace(&frames);
                 if (frame_count > 0) {
@@ -9870,10 +9904,9 @@ pub const VM = struct {
         const line_end = std.mem.indexOfScalarPos(u8, source, span_start, '\n') orelse source.len;
         const line_no: u32 = @intCast(std.mem.count(u8, source[0..line_start], "\n") + 1);
         const col_no: u32 = @intCast(span_start - line_start + 1);
-        const end_on_line = @min(span_end, line_end);
-        const end_col: u32 = @intCast(end_on_line - line_start + 1);
+        const end_pos = sourceLineCol(source, @intCast(span_end));
         const line_text = std.mem.trimEnd(u8, source[line_start..line_end], "\r");
-        error_format.fillTraceFrame(&out[n], path, inner_label, line_no, col_no, line_no, end_col, line_text);
+        error_format.fillTraceFrame(&out[n], path, inner_label, line_no, col_no, end_pos.line, end_pos.col, line_text);
         n += 1;
         return n;
     }

@@ -265,6 +265,18 @@ fn printUserFacingError(err: anyerror, input_path: []const u8) void {
     }
 
     const ctx = error_format.error_state.last_error_ctx;
+    if (ctx.has_value and ctx.file_id == 0) {
+        if (error_format.snippetEntrySourceFor(input_path)) |entry_source| {
+            const allocator = std.heap.c_allocator;
+            const line_starts = computeLineStarts(allocator, entry_source) catch {
+                cliErrPrint("  {s}\n", .{error_format.displayPath(input_path)});
+                return;
+            };
+            defer allocator.free(line_starts);
+            error_format.writeSourceFrame(entry_source, line_starts, ctx.span_start, ctx.span_end, input_path);
+            return;
+        }
+    }
     if (ctx.has_value and ctx.file_id == 0 and !std.mem.eql(u8, input_path, "<stdin>")) {
         // error in entry module: frame is constructed by reloading file. line_starts is recalculated.
         const allocator = std.heap.c_allocator;
@@ -282,6 +294,24 @@ fn printUserFacingError(err: anyerror, input_path: []const u8) void {
     } else {
         cliErrPrint("  {s}\n", .{input_path});
     }
+}
+
+/// An error found once the run is done, such as an @extend that extends
+/// nothing, is placed where its code is written, as its file's root.
+fn placeAfterRunError(vm: *vm_mod.VM) void {
+    const origin = error_format.error_origin orelse return;
+    const ctx = error_format.error_state.last_error_ctx;
+    if (!ctx.has_value) return;
+    vm.current_origin = @fromBackingInt(origin);
+    vm.current_source_span = .{ .start = ctx.span_start, .end = ctx.span_end, .file_id = ctx.file_id };
+    const frames = &error_format.error_state.error_stack_snapshot;
+    const n = vm.buildDiagnosticTrace(frames);
+    if (n == 0 or frames[n - 1].line_text_len == 0) return;
+    frames[0] = frames[n - 1];
+    const label = "root stylesheet";
+    @memcpy(frames[0].label_buf[0..label.len], label);
+    frames[0].label_len = label.len;
+    error_format.error_state.error_stack_snapshot_len = 1;
 }
 
 /// CLI-FIX-E Step 2c: Look at file_id in error context and resolve source/line_starts/path for drawing frame.
@@ -945,6 +975,9 @@ const RunOpts = struct {
     embed_sources: bool = false,
     /// ANSI color in user-facing diagnostics (`--color` / `--no-color`).
     diagnostic_ansi: bool = false,
+    /// `--color` or `--no-color` was given; without either, color follows
+    /// whether standard error is a terminal.
+    diagnostic_ansi_set: bool = false,
     /// Unicode box-drawing in source frames (`--unicode` / `--no-unicode`).
     diagnostic_unicode: bool = true,
     /// Print user-facing diagnostics when compilation fails.
@@ -1380,8 +1413,10 @@ pub fn main(init: std.process.Init) !void {
             opts.deprecation.trace_deprecation = false;
         } else if (std.mem.eql(u8, a, "--color") or std.mem.eql(u8, a, "-c")) {
             opts.diagnostic_ansi = true;
+            opts.diagnostic_ansi_set = true;
         } else if (std.mem.eql(u8, a, "--no-color")) {
             opts.diagnostic_ansi = false;
+            opts.diagnostic_ansi_set = true;
         } else if (std.mem.eql(u8, a, "--unicode")) {
             opts.diagnostic_unicode = true;
         } else if (std.mem.eql(u8, a, "--no-unicode")) {
@@ -2645,7 +2680,7 @@ fn runEnd2EndWithBudget(
     // CLI-FIX-E Step 2: 1 Clear error context before starting compile. The top thread is
     // Avoid referencing the remains of the previous compile.
     error_format.clearErrorContext();
-    error_format.setCliDiagnostics(opts.diagnostic_ansi, opts.diagnostic_unicode);
+    error_format.setCliDiagnostics(if (opts.diagnostic_ansi_set) opts.diagnostic_ansi else std.c.isatty(2) != 0, opts.diagnostic_unicode);
 
     var deprecation_opts = opts.deprecation;
 
@@ -2657,6 +2692,7 @@ fn runEnd2EndWithBudget(
         break :blk .{ file_source, input_path, true };
     };
     defer if (source_owned) allocator.free(source);
+    error_format.setSnippetEntrySource(module_path, source);
 
     // CLI-FIX-E Step 3 (C-6): Exit runEnd2EndWithPool error CSS template with error path
     //Write to the output file (if file output mode and --no-error-css are not specified).
@@ -3021,6 +3057,7 @@ fn runEnd2EndWithBudget(
         var tw = TrackingWriter.init(&limited.interface);
         if (source_map) |*sm| {
             rule_ir.writeToWithSourceMap(&tw.writer, pool_ptr, sm, source_locations, opts.output_style, write_sm_opts) catch |err| {
+                placeAfterRunError(&vm);
                 if (error_format.verboseErrorsEnabled()) cliErrPrint("zsass-check phase=writeTo-sm err={}\n", .{err});
                 return err;
             };
@@ -3030,6 +3067,7 @@ fn runEnd2EndWithBudget(
             };
         } else {
             rule_ir.writeToWithSourceMap(&tw.writer, pool_ptr, null, source_locations, opts.output_style, write_sm_opts) catch |err| {
+                placeAfterRunError(&vm);
                 if (error_format.verboseErrorsEnabled()) cliErrPrint("zsass-check phase=writeTo err={}\n", .{err});
                 return err;
             };
@@ -3107,6 +3145,7 @@ fn runEnd2EndWithBudget(
         var tw = TrackingWriter.init(&limited.interface);
         if (source_map) |*sm| {
             rule_ir.writeToWithSourceMap(&tw.writer, pool_ptr, sm, source_locations, opts.output_style, write_sm_opts) catch |err| {
+                placeAfterRunError(&vm);
                 if (error_format.verboseErrorsEnabled()) cliErrPrint("zsass-emit phase=writeTo-sm err={}\n", .{err});
                 return err;
             };
@@ -3117,6 +3156,7 @@ fn runEnd2EndWithBudget(
             try appendSourceMapTrailer(&tw, allocator, sm, resolved_sm_mode, output_path, opts.source_map_file, opts.source_map_url);
         } else {
             rule_ir.writeToWithSourceMap(&tw.writer, pool_ptr, null, source_locations, opts.output_style, write_sm_opts) catch |err| {
+                placeAfterRunError(&vm);
                 if (error_format.verboseErrorsEnabled()) cliErrPrint("zsass-emit phase=writeTo err={}\n", .{err});
                 return err;
             };

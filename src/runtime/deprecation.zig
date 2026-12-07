@@ -493,6 +493,7 @@ pub fn emitDeprecation(
     var at_path = path;
     var at_line = line;
     var at_col = col;
+    var at_end_line: u32 = 0;
     var at_end_col: u32 = 0;
     if (path.len == 0) {
         if (builtin_call_site) |site| {
@@ -504,11 +505,14 @@ pub fn emitDeprecation(
                 var end_site = site;
                 end_site.offset = end;
                 const end_pos = callSiteLineCol(end_site);
-                if (end_pos.line == pos.line) at_end_col = end_pos.col;
+                {
+                    at_end_line = end_pos.line;
+                    at_end_col = end_pos.col;
+                }
             }
         }
     }
-    return emitDeprecationAt(opts, kind, msg, at_path, at_line, at_col, at_end_col);
+    return emitDeprecationAt(opts, kind, msg, at_path, at_line, at_col, at_end_line, at_end_col);
 }
 
 /// `emitDeprecation` with the column the warning's span ends at on its
@@ -520,15 +524,16 @@ pub fn emitDeprecationSpan(
     path: []const u8,
     line: u32,
     col: u32,
+    end_line: u32,
     end_col: u32,
 ) !void {
-    return emitDeprecationAt(opts, kind, msg, path, line, col, end_col);
+    return emitDeprecationAt(opts, kind, msg, path, line, col, end_line, end_col);
 }
 
 /// Where a warning happened, as Sass shows it: the source line with a
 /// caret, then the trace. The running VM supplies the trace; otherwise it
 /// is the one position given, in the root stylesheet.
-fn writeWarningLocation(path: []const u8, line: u32, col: u32, end_col: u32) void {
+fn writeWarningLocation(path: []const u8, line: u32, col: u32, end_line_in: u32, end_col: u32) void {
     var frames: [error_format.max_error_stack]error_format.ErrorTraceFrame = undefined;
     if (trace_provider) |provider| {
         const n = provider.build(provider.ctx, &frames);
@@ -538,11 +543,13 @@ fn writeWarningLocation(path: []const u8, line: u32, col: u32, end_col: u32) voi
         }
     }
     if (path.len == 0) return;
-    const source = if (read_sources_for_warnings)
+    const entry_source = error_format.snippetEntrySourceFor(path);
+    const owned_source = if (entry_source == null and read_sources_for_warnings)
         std.Io.Dir.cwd().readFileAlloc(zsass_io.io, path, std.heap.c_allocator, .limited(64 << 20)) catch null
     else
         null;
-    defer if (source) |src| std.heap.c_allocator.free(src);
+    defer if (owned_source) |src| std.heap.c_allocator.free(src);
+    const source: ?[]const u8 = entry_source orelse owned_source;
     var line_text: []const u8 = "";
     if (source) |src| {
         var it = std.mem.splitScalar(u8, src, '\n');
@@ -554,7 +561,8 @@ fn writeWarningLocation(path: []const u8, line: u32, col: u32, end_col: u32) voi
             }
         }
     }
-    const end = if (end_col > col) end_col else col + 1;
+    const end_line = if (end_line_in > line) end_line_in else line;
+    const end = if (end_line > line) end_col else if (end_col > col) end_col else col + 1;
     // Sass writes a path relative to the working directory without "./".
     var shown = path;
     while (std.mem.startsWith(u8, shown, "./")) shown = shown[2..];
@@ -577,9 +585,9 @@ fn writeWarningLocation(path: []const u8, line: u32, col: u32, end_col: u32) voi
             n += 1;
         }
         const label = if (stack.len == 1) root_label else stack[stack.len - 1].label;
-        error_format.fillTraceFrame(&frames[n], shown, label, line, col, line, end, line_text);
+        error_format.fillTraceFrame(&frames[n], shown, label, line, col, end_line, end, line_text);
     } else {
-        error_format.fillTraceFrame(&frames[n], shown, root_label, line, col, line, end, line_text);
+        error_format.fillTraceFrame(&frames[n], shown, root_label, line, col, end_line, end, line_text);
     }
     n += 1;
     error_format.writeTraceFrames(std.heap.c_allocator, frames[0..n], line_text.len != 0, "    ") catch {};
@@ -598,6 +606,7 @@ fn emitDeprecationAt(
     path: []const u8,
     line: u32,
     col: u32,
+    end_line: u32,
     end_col: u32,
 ) !void {
     if (opts.probe) return error.SassError;
@@ -625,8 +634,12 @@ fn emitDeprecationAt(
     }
     opts.emitted.insert(kind);
 
-    error_format.stderrPrint("DEPRECATION WARNING [{s}]: {s}\n\n", .{ kind.kindName(), msg });
-    writeWarningLocation(path, line, col, end_col);
+    if (error_format.ansiDiagnosticsEnabled()) {
+        error_format.stderrPrint("\x1b[33m\x1b[1mDeprecation Warning\x1b[0m [\x1b[34m{s}\x1b[0m]: {s}\n\n", .{ kind.kindName(), msg });
+    } else {
+        error_format.stderrPrint("DEPRECATION WARNING [{s}]: {s}\n\n", .{ kind.kindName(), msg });
+    }
+    writeWarningLocation(path, line, col, end_line, end_col);
     error_format.stderrPrint("\n", .{});
 
     if (opts.trace_deprecation) {
@@ -644,6 +657,7 @@ pub fn emitBuiltinWarning(opts: *DeprecationOpts, msg: []const u8) !void {
     var at_path: []const u8 = "";
     var at_line: u32 = 0;
     var at_col: u32 = 0;
+    var at_end_line: u32 = 0;
     var at_end_col: u32 = 0;
     if (builtin_call_site) |site| {
         const pos = callSiteLineCol(site);
@@ -654,11 +668,14 @@ pub fn emitBuiltinWarning(opts: *DeprecationOpts, msg: []const u8) !void {
             var end_site = site;
             end_site.offset = end;
             const end_pos = callSiteLineCol(end_site);
-            if (end_pos.line == pos.line) at_end_col = end_pos.col;
+            {
+                at_end_line = end_pos.line;
+                at_end_col = end_pos.col;
+            }
         }
     }
-    error_format.stderrPrint("WARNING: {s}\n\n", .{msg});
-    writeWarningLocation(at_path, at_line, at_col, at_end_col);
+    error_format.stderrPrint("{s}: {s}\n\n", .{ error_format.warningHeading(), msg });
+    writeWarningLocation(at_path, at_line, at_col, at_end_line, at_end_col);
     error_format.stderrPrint("\n", .{});
 }
 
@@ -686,7 +703,7 @@ pub fn writeOmittedSummary(opts: *const DeprecationOpts) void {
     var err_file = std.Io.File.stderr();
     var err_buf: [256]u8 = undefined;
     var err_w = err_file.writerStreaming(zsass_io.io, err_buf[0..]);
-    err_w.interface.print("WARNING: {d} repetitive deprecation warnings omitted.\nRun in verbose mode to see all warnings.\n\n", .{opts.omitted}) catch {};
+    err_w.interface.print("{s}: {d} repetitive deprecation warnings omitted.\nRun in verbose mode to see all warnings.\n\n", .{ error_format.warningHeading(), opts.omitted }) catch {};
     err_w.interface.flush() catch {};
 }
 

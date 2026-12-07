@@ -157,15 +157,18 @@ pub fn resolveImportedFile(ctx: anytype, url_text: []const u8, span: Span, url_s
     error_format.setTopFrameSpan(url_span.start, url_span.end);
     error_format.pushFrame(shownPath(resolved_path), child_ast_ptr.source, "@import");
     defer error_format.popFrame();
-    // Its parse-time warnings come when the compile reaches the import.
+    // The warnings given while it is read come when the compile reaches
+    // the import; before an error, they come first.
     var deferred_warnings = std.Io.Writer.Allocating.init(ctx.a);
     defer deferred_warnings.deinit();
-    {
-        const outer_capture = error_format.stderr_capture;
-        error_format.stderr_capture = &deferred_warnings;
-        defer error_format.stderr_capture = outer_capture;
-        try deps.warnOnParse(ctx);
-    }
+    const outer_capture = error_format.stderr_capture;
+    error_format.stderr_capture = &deferred_warnings;
+    var capturing = true;
+    defer if (capturing) {
+        error_format.stderr_capture = outer_capture;
+        error_format.stderrPrint("{s}", .{deferred_warnings.written()});
+    };
+    try deps.warnOnParse(ctx);
     defer {
         ctx.ast = saved_ast;
         ctx.module_path = saved_path;
@@ -232,16 +235,15 @@ pub fn resolveImportedFile(ctx: anytype, url_text: []const u8, span: Span, url_s
     }
     var expanded_top: std.ArrayListUnmanaged(StmtIndex) = .empty;
     defer expanded_top.deinit(ctx.a);
-    if (deferred_warnings.written().len != 0) {
-        const text_id = try ctx.pool.intern(deferred_warnings.written());
-        try expanded_top.append(ctx.a, @intCast(ctx.prog.stmts.items.len));
-        try ctx.prog.stmts.append(ctx.a, .{
-            .kind = .stderr_text,
-            .payload = @backingInt(text_id),
-            .span = span,
-            .origin_id = ctx.currentOrigin(),
-        });
-    }
+    // The first statement writes the warnings, once they are all known.
+    const warnings_slot: StmtIndex = @intCast(ctx.prog.stmts.items.len);
+    try expanded_top.append(ctx.a, warnings_slot);
+    try ctx.prog.stmts.append(ctx.a, .{
+        .kind = .noop,
+        .payload = 0,
+        .span = span,
+        .origin_id = ctx.currentOrigin(),
+    });
     try deps.predeclareTopLevelCallables(ctx, child_raw);
     const saved_root_scopes = ctx.file_root_scopes;
     const saved_root_nested = ctx.file_root_nested_depth;
@@ -259,6 +261,15 @@ pub fn resolveImportedFile(ctx: anytype, url_text: []const u8, span: Span, url_s
     };
     if (import_is_top_level) {
         ctx.popInlineImportStarLayer(ctx.a);
+    }
+    capturing = false;
+    error_format.stderr_capture = outer_capture;
+    if (deferred_warnings.written().len != 0) {
+        const text_id = try ctx.pool.intern(deferred_warnings.written());
+        ctx.prog.stmts.items[warnings_slot].kind = .stderr_text;
+        ctx.prog.stmts.items[warnings_slot].payload = @backingInt(text_id);
+    } else {
+        _ = expanded_top.orderedRemove(0);
     }
     var fi: usize = import_forward_before;
     while (fi < ctx.forward_rules.items.len) : (fi += 1) {
