@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- `if()` named in any other case than `if` is the CSS `if()`, and a CSS
+  `if()` condition that is none is an error, as Sass reports it.
+- Taking a division as written out of a bracketed or comma list warns, and
+  `@each` over a variable warns where its list was written.
 - A selector an interpolation writes that is none is shown in the text it
   wrote, beside the interpolation, as Sass does, and one with a brace or a
   semicolon is an error.

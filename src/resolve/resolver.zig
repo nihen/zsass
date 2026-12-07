@@ -4179,7 +4179,7 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         }
     }
 
-    if (ns_id == .none and std.mem.eql(u8, raw_name_for_if, "if")) {
+    if (ns_id == .none and std.ascii.eqlIgnoreCase(raw_name_for_if, "if")) {
         if (span.start <= span.end and span.end <= ast.source.len) {
             if (try resolveCssIfSyntaxExpr(ctx, ast.source[span.start..span.end], span)) |expr_idx| {
                 return expr_idx;
@@ -7933,7 +7933,7 @@ const CssIfToken = struct {
 fn isCssIfCallText(text: []const u8) bool {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     if (trimmed.len < 4) return false;
-    if (!std.mem.eql(u8, trimmed[0..2], "if")) return false;
+    if (!std.ascii.eqlIgnoreCase(trimmed[0..2], "if")) return false;
     return trimmed[2] == '(';
 }
 
@@ -8261,6 +8261,71 @@ test "CSS if diagnostic grammar honors syntax nesting limit" {
     @memset(nested[64..], ')');
     try std.testing.expectError(error.OutOfMemory, CssIfConditionGrammar.message(nested));
     try std.testing.expect(stack_guard.tripped());
+}
+
+/// The first condition of a CSS if() that is none, and where in `args` it
+/// fails: a name that is no function, or what is no name.
+fn cssIfConditionProblem(args: []const u8) ?struct { message: []const u8, offset: usize } {
+    var clause_start: usize = 0;
+    while (clause_start <= args.len) {
+        const clause_end = topLevelIndexOf(args, clause_start, ';') orelse args.len;
+        const cond_end = topLevelIndexOf(args[0..clause_end], clause_start, ':') orelse clause_end;
+        var i = clause_start;
+        while (i < cond_end) {
+            const c = args[i];
+            if (std.ascii.isWhitespace(c)) {
+                i += 1;
+                continue;
+            }
+            if (c == '(') {
+                i = (findMatchingParenSimple(args, i) orelse return null) + 1;
+                continue;
+            }
+            if (c == '#' and i + 1 < args.len and args[i + 1] == '{') {
+                i = (css_utils.interpolationEnd(args, i + 2, 1) orelse return null) + 1;
+                continue;
+            }
+            if (std.ascii.isAlphabetic(c) or c == '-' or c == '_' or c >= 0x80) {
+                const start = i;
+                while (i < args.len and (isCssIfIdentChar(args[i]) or args[i] >= 0x80)) i += 1;
+                if (i < args.len and args[i] == '(') {
+                    i = (findMatchingParenSimple(args, i) orelse return null) + 1;
+                    continue;
+                }
+                if (cssIfKeywordKind(args[start..i]) != null) continue;
+                return .{ .message = "expected \"(\".", .offset = i };
+            }
+            return .{ .message = "Expected identifier.", .offset = i };
+        }
+        if (clause_end >= args.len) break;
+        clause_start = clause_end + 1;
+    }
+    return null;
+}
+
+/// The first `c` from `from` outside parentheses, strings, and
+/// interpolations.
+fn topLevelIndexOf(text: []const u8, from: usize, c: u8) ?usize {
+    var depth: usize = 0;
+    var i = from;
+    while (i < text.len) : (i += 1) {
+        const ch = text[i];
+        if (ch == '"' or ch == '\'') {
+            i += 1;
+            while (i < text.len and text[i] != ch) : (i += 1) {
+                if (text[i] == '\\') i += 1;
+            }
+            continue;
+        }
+        if (ch == '#' and i + 1 < text.len and text[i + 1] == '{') {
+            i = css_utils.interpolationEnd(text, i + 2, 1) orelse return null;
+            continue;
+        }
+        if (ch == '(') depth += 1;
+        if (ch == ')' and depth > 0) depth -= 1;
+        if (ch == c and depth == 0) return i;
+    }
+    return null;
 }
 
 fn cssIfFail(comptime message: []const u8) bool {
@@ -10206,6 +10271,16 @@ fn resolveCssIfSyntaxExpr(ctx: *Ctx, raw_call: []const u8, span: Span) ResolveEr
     const close_idx = findMatchingParenSimple(call_text, open_idx) orelse return null;
     if (close_idx != call_text.len - 1) return null;
     const args = call_text[open_idx + 1 .. close_idx];
+    const css_only = !std.mem.eql(u8, call_text[0..open_idx], "if");
+    if (css_only or isCssIfSyntax(args)) {
+        if (cssIfConditionProblem(args)) |problem| {
+            error_format.setContextMessage(problem.message);
+            const lead: u32 = @intCast(raw_call.len - std.mem.trimStart(u8, raw_call, " \t\r\n").len);
+            const pos: u32 = span.start + lead + @as(u32, @intCast(open_idx + 1 + problem.offset));
+            error_format.recordErrorSpan(pos, pos, 0);
+            return error.SassError;
+        }
+    }
     if (!isCssIfSyntax(args)) return null;
     if (!(try validateCssIfArguments(ctx.a, args))) {
         // spec: malformed css-if operator / substitution layout is rejected

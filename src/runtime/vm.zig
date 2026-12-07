@@ -509,6 +509,9 @@ pub const VM = struct {
     flow_saved_slots: std.ArrayListUnmanaged(FlowSavedSlot) = .empty,
     list_pool: std.ArrayListUnmanaged([]Value) = .empty,
     list_source_shapes: std.AutoHashMapUnmanaged(u32, ListSourceShape) = .empty,
+    /// Where a list holding a division as written was written, by its
+    /// handle: what taking that division out warns at.
+    list_written_spans: std.AutoHashMapUnmanaged(u32, Span) = .empty,
     /// arglist positional list handle -> keyword map list handle.
     arglist_keyword_lists: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     /// A collection of handles to avoid coercion of slash-list to slash-free number.
@@ -945,6 +948,7 @@ pub const VM = struct {
         self.list_meta_pool.deinit(self.allocator);
         self.string_flags_pool.deinit(self.allocator);
         self.list_source_shapes.deinit(self.allocator);
+        self.list_written_spans.deinit(self.allocator);
         self.arglist_keyword_lists.deinit(self.allocator);
         self.slash_list_preserve.deinit(self.allocator);
         self.calc_zero_forms.deinit(self.allocator);
@@ -3352,8 +3356,15 @@ pub const VM = struct {
         if (slot >= fr.locals.len) return error.BadJump;
         if (slot >= fr.declared.len) return error.BadJump;
         if (!writeback) try self.snapshotFlowScopeSlot(slot, fr);
+        const popped = try self.popWithSpan();
+        // A list taken from a variable warns where the variable got it.
+        if (self.track_stack_source_spans and popped.value.kind() == .list) {
+            if (self.list_written_spans.getPtr(popped.value.listHandle())) |written| {
+                if (popped.span.file_id == written.file_id and popped.span.end > popped.span.start) written.* = popped.span;
+            }
+        }
         // A variable holds what a division gives, not how it was written.
-        const stored_value = try self.coerceInterpolatedSlashListValue(try self.pop());
+        const stored_value = try self.coerceInterpolatedSlashListValue(popped.value);
         fr.locals[slot] = stored_value;
         fr.declared[slot] = true;
         if (writeback) {
@@ -3625,7 +3636,13 @@ pub const VM = struct {
         const item = try self.pop();
         {
             const list = self.frame_stack.items[self.frame_stack.items.len - 1].locals[meta.list_slot];
-            if (list.kind() == .list and !list.listComma(self.list_meta_pool.items) and self.isWrittenDivision(item)) {
+            if (list.kind() == .list and self.isWrittenDivision(item)) {
+                // At the list, where it was written.
+                const saved_span = self.current_source_span;
+                defer self.current_source_span = saved_span;
+                if (inst.arg_b == 1) if (self.list_written_spans.get(list.listHandle())) |written| {
+                    if (written.file_id == saved_span.file_id) self.current_source_span = written;
+                };
                 try self.warnBoundDivision(item);
             }
         }
@@ -3915,6 +3932,11 @@ pub const VM = struct {
                 }
                 const h: u32 = @intCast(self.list_pool.items.len);
                 try self.list_pool.append(self.allocator, items);
+                for (items) |item| {
+                    if (!self.isWrittenDivision(item)) continue;
+                    try self.list_written_spans.put(self.allocator, h, self.current_source_span);
+                    break;
+                }
                 if (self.track_stack_source_spans) {
                     var shape: ListSourceShape = .{};
                     if (len > 0 and item_spans[0].start > self.current_source_span.start) {
@@ -7537,7 +7559,20 @@ pub const VM = struct {
         self.pc = fr.return_pc;
         self.current_chunk = decodeChunkRef(fr.return_chunk);
         self.current_module = fr.caller_module_id;
+        self.noteListReturnedAt(v);
         return .continue_exec;
+    }
+
+    /// A list holding a division as written that a call returns is
+    /// written, for what takes it out later, where the call is.
+    fn noteListReturnedAt(self: *VM, v: Value) void {
+        if (v.kind() != .list or self.pc == 0) return;
+        const written = self.list_written_spans.getPtr(v.listHandle()) orelse return;
+        const chunk = self.getChunk(self.current_module, self.current_chunk);
+        if (chunk.source_locs.len != chunk.code.len or self.pc > chunk.code.len) return;
+        const loc = chunk.source_locs[self.pc - 1];
+        if (loc.end <= loc.start) return;
+        written.* = .{ .start = loc.start, .end = loc.end, .file_id = self.load_css_module_tag_override orelse loc.module_id };
     }
 
     fn doRetVoid(self: *VM) VMError!StepResult {
@@ -10183,7 +10218,6 @@ pub const VM = struct {
     fn isWrittenDivision(self: *VM, item: Value) bool {
         const meta = self.list_meta_pool.items;
         if (item.kind() != .list or !item.listSlash(meta) or item.listBracketed(meta) or item.listIsMap(meta) or item.listFromBuiltinSlash()) return false;
-        if (self.isSlashListPreserved(item)) return false;
         const items = self.list_pool.items[item.listHandle()];
         if (items.len < 2) return false;
         for (items) |v| if (v.kind() != .number) return false;

@@ -376,9 +376,8 @@ pub fn list_nth(ctx: *BuiltinContext, args: []const Value, arg_names: []const In
     const resolved = resolveOneBasedListIndex(view.items.len, idx) orelse return reportInvalidListIndex("n", idx, view.items.len);
     const item = view.items[resolved];
     const out = coerceSlashFreeNumberishTopLevel(ctx, item);
-    // A division a list without commas keeps as written is one when it is
-    // taken out.
-    if (!list_value.listComma(ctx.list_meta_pool.items) and isWrittenDivision(ctx, item)) try warnSlashDivOfItem(ctx, item);
+    // A division a list keeps as written is one when it is taken out.
+    if (isWrittenDivision(ctx, item)) try warnSlashDivOfItem(ctx, item);
     return out;
 }
 

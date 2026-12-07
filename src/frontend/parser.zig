@@ -9777,6 +9777,12 @@ pub const Parser = struct {
     /// Return value true: consumed (`self.pos` follows `)`).
     /// Return value false: Not applicable to CSS if raw fallback.
     fn tryConsumeCssIfRawArgs(self: *Parser, rparen_end_out: *u32) bool {
+        return self.tryConsumeCssIfRawArgsWith(rparen_end_out, true);
+    }
+
+    /// The arguments of a CSS `if()` as text; without `require_colon`,
+    /// whatever they are, for the resolver to report.
+    fn tryConsumeCssIfRawArgsWith(self: *Parser, rparen_end_out: *u32, require_colon: bool) bool {
         if (self.isAtEnd() or self.current().tag != .lparen) return false;
 
         const lparen_tok = self.current();
@@ -9794,7 +9800,7 @@ pub const Parser = struct {
                         if (inner_end < inner_start or inner_end > self.source.len) return false;
                         const inner = std.mem.trim(u8, self.source[inner_start..inner_end], " \t\r\n");
                         if (inner.len == 0) return false;
-                        if (std.mem.findScalar(u8, inner, ':') == null) return false;
+                        if (require_colon and std.mem.findScalar(u8, inner, ':') == null) return false;
 
                         self.pos = p + 1;
                         rparen_end_out.* = tok.span.end;
@@ -9835,7 +9841,11 @@ pub const Parser = struct {
         const allow_plain_equals_named_args = shouldAllowPlainEqualsNamedArgs(raw_name, namespace_id, raw_namespace);
         const escalate_call_syntax_error = shouldEscalateCallSyntaxError(raw_name, namespace_id, raw_namespace);
         const saved_pos_before_args = self.pos;
-        self.parseCallArgsListRaw(
+        // `if` in any other case is the CSS if().
+        const css_if_only = namespace_id == .none and std.ascii.eqlIgnoreCase(raw_name, "if") and !std.mem.eql(u8, raw_name, "if");
+        if (css_if_only and self.tryConsumeCssIfRawArgsWith(&rparen_end, false)) {
+            // CSS if() raw: args is reparsed from source span on the resolver side.
+        } else self.parseCallArgsListRaw(
             ast,
             &arg_nodes,
             &arg_names,

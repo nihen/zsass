@@ -3875,8 +3875,11 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
                     // A division the list keeps as written warns, at the
                     // list, when it is bound.
                     const saved_span = ctx.cb.current_span;
-                    ctx.cb.setSourceSpan(exprAt(ctx.resolved, e.list_expr).span);
-                    try ctx.cb.emit(.each_bind, meta_idx, 0);
+                    const list_ex = exprAt(ctx.resolved, e.list_expr);
+                    ctx.cb.setSourceSpan(list_ex.span);
+                    // A variable's list warns where it was written.
+                    const from_variable: u32 = @intFromBool(list_ex.kind == .var_ref or list_ex.kind == .cross_var_ref);
+                    try ctx.cb.emit(.each_bind, meta_idx, from_variable);
                     ctx.cb.current_span = saved_span;
                 } else {
                     try ctx.cb.emit(.load_local, 0, list_slot);
