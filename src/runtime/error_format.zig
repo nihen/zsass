@@ -720,7 +720,7 @@ fn writeSourceFrameWithLabel(
     eprint("  {s} {d}:{d}  {s}\n", .{
         displayPath(path),
         start_pos.line + 1,
-        start_pos.col + 1,
+        (if (count > 0) displayCol(lines[0], start_pos.col) else start_pos.col) + 1,
         label,
     });
 }
@@ -794,8 +794,9 @@ fn writeSnippet(w: *std.Io.Writer, style: SnippetStyle, line_no: u32, start_col:
         try w.writeByte('\n');
         try writeSnippetGutter(w, style, width, null);
         if (style.ansi) try w.writeAll(ansi_red);
-        try w.splatByteAll(' ', start_col);
-        try w.splatByteAll('^', @max(caret_end - start_col, 1));
+        const shown_start = displayCol(first, start_col);
+        try w.splatByteAll(' ', shown_start);
+        try w.splatByteAll('^', @max(displayCol(first, caret_end) -| shown_start, 1));
         if (style.ansi) try w.writeAll(ansi_reset);
         try w.writeByte('\n');
     } else {
@@ -823,7 +824,7 @@ fn writeSnippet(w: *std.Io.Writer, style: SnippetStyle, line_no: u32, start_col:
             try writeSnippetGutter(w, style, width, null);
             try writeColored(w, style.ansi, ansi_red, corner_start);
             if (style.ansi) try w.writeAll(ansi_red);
-            for (0..start_col + 1) |_| try w.writeAll(dash);
+            for (0..displayCol(first_text, start_col) + 1) |_| try w.writeAll(dash);
             try w.writeByte('^');
             if (style.ansi) try w.writeAll(ansi_reset);
             try w.writeByte('\n');
@@ -846,7 +847,7 @@ fn writeSnippet(w: *std.Io.Writer, style: SnippetStyle, line_no: u32, start_col:
         try writeSnippetGutter(w, style, width, null);
         try writeColored(w, style.ansi, ansi_red, if (style.unicode) "\u{2514}" else "'");
         if (style.ansi) try w.writeAll(ansi_red);
-        for (0..end_col) |_| try w.writeAll(dash);
+        for (0..displayCol(last, end_col)) |_| try w.writeAll(dash);
         try w.writeByte('^');
         if (style.ansi) try w.writeAll(ansi_reset);
         try w.writeByte('\n');
@@ -869,6 +870,7 @@ threadlocal var snippet_entry_source: []u8 = &.{};
 
 /// Keeps a copy of the entry's path, as traces show it, and source.
 pub fn setSnippetEntrySource(path: []const u8, source: []const u8) void {
+    clearColumnSources();
     std.heap.c_allocator.free(snippet_entry_path);
     std.heap.c_allocator.free(snippet_entry_source);
     snippet_entry_path = std.heap.c_allocator.dupe(u8, displayPath(path)) catch &.{};
@@ -880,6 +882,80 @@ pub fn snippetEntrySourceFor(path: []const u8) ?[]const u8 {
     if (snippet_entry_source.len == 0) return null;
     if (!std.mem.eql(u8, withoutDotSlash(displayPath(path)), withoutDotSlash(snippet_entry_path))) return null;
     return snippet_entry_source;
+}
+
+/// Columns are counted as Sass counts them, in UTF-16 code units: the
+/// width of `text` so counted.
+pub fn utf16Width(text: []const u8) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        if (len == 1 or i + len > text.len) {
+            n += 1;
+            i += 1;
+            continue;
+        }
+        n += if (len == 4) 2 else 1;
+        i += len;
+    }
+    return n;
+}
+
+/// The column, from 0, that byte column `col` (from 0) of `line` is at.
+fn displayCol(line: []const u8, col: usize) usize {
+    const within = @min(col, line.len);
+    return utf16Width(line[0..within]) + (col - within);
+}
+
+/// Sources read again to count the columns of a trace's outer frames,
+/// by path; cleared for each compile.
+threadlocal var column_sources: std.StringHashMapUnmanaged([]u8) = .empty;
+
+fn clearColumnSources() void {
+    var it = column_sources.iterator();
+    while (it.next()) |entry| {
+        std.heap.c_allocator.free(entry.key_ptr.*);
+        std.heap.c_allocator.free(entry.value_ptr.*);
+    }
+    column_sources.clearRetainingCapacity();
+}
+
+/// Line `line_no` (from 1) of the file at `path`, as diagnostics name it.
+fn sourceLine(path: []const u8, line_no: u32) ?[]const u8 {
+    const src = snippetEntrySourceFor(path) orelse blk: {
+        if (column_sources.get(path)) |s| break :blk s;
+        if (path.len == 0 or std.mem.eql(u8, path, "-")) return null;
+        const read = std.Io.Dir.cwd().readFileAlloc(zsass_io.io, path, std.heap.c_allocator, .limited(64 << 20)) catch return null;
+        const key = std.heap.c_allocator.dupe(u8, path) catch {
+            std.heap.c_allocator.free(read);
+            return null;
+        };
+        column_sources.put(std.heap.c_allocator, key, read) catch {
+            std.heap.c_allocator.free(key);
+            std.heap.c_allocator.free(read);
+            return null;
+        };
+        break :blk read;
+    };
+    var line: u32 = 1;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < src.len and line < line_no) : (i += 1) {
+        if (endsLineAt(src, i)) {
+            line += 1;
+            start = i + 1;
+        }
+    }
+    if (line != line_no) return null;
+    return src[start..lineTextEnd(src, start)];
+}
+
+/// The column, from 1, a trace shows for `f`.
+fn frameDisplayCol(f: *const ErrorTraceFrame) u32 {
+    if (f.col_no <= 1) return f.col_no;
+    const line = if (f.line_text_len != 0) f.line_text_buf[0..f.line_text_len] else sourceLine(f.path_buf[0..f.path_len], f.line_no) orelse return f.col_no;
+    return @intCast(displayCol(line, f.col_no - 1) + 1);
 }
 
 /// A path as diagnostics show it: standard input is `-`.
@@ -992,7 +1068,7 @@ pub fn writeTraceFrames(allocator: std.mem.Allocator, frames: []const ErrorTrace
 
     var max_width: usize = 0;
     for (frames, 0..) |f, idx| {
-        pieces[idx] = try allocator.print("{s} {d}:{d}", .{ displayPath(f.path_buf[0..f.path_len]), f.line_no, f.col_no });
+        pieces[idx] = try allocator.print("{s} {d}:{d}", .{ displayPath(f.path_buf[0..f.path_len]), f.line_no, frameDisplayCol(&f) });
         filled += 1;
         if (pieces[idx].len > max_width) max_width = pieces[idx].len;
     }
@@ -1063,8 +1139,10 @@ fn writeLabeledCaret(w: *std.Io.Writer, style: SnippetStyle, span: LabeledSpan) 
     const end = if (f.end_line_no == f.line_no) @min(@max(f.end_col_no -| 1, start), line_len) else line_len;
     const color = if (span.primary) ansi_red else ansi_blue;
     if (style.ansi) try w.writeAll(color);
-    try w.splatByteAll(' ', start);
-    const n = @max(end -| start, 1);
+    const text = f.line_text_buf[0..f.line_text_len];
+    const shown_start = displayCol(text, start);
+    try w.splatByteAll(' ', shown_start);
+    const n = @max(displayCol(text, end) -| shown_start, 1);
     if (span.primary) {
         try w.splatByteAll('^', n);
     } else {
@@ -1233,7 +1311,7 @@ fn formatDiagnosticToWriter(w: *std.Io.Writer, err: anyerror) !void {
         pieces[i] = std.fmt.bufPrint(&piece_bufs[i], "{s} {d}:{d}", .{
             displayPath(f.path_buf[0..f.path_len]),
             f.line_no,
-            f.col_no,
+            frameDisplayCol(f),
         }) catch "?";
         if (pieces[i].len > max_width) max_width = pieces[i].len;
     }
@@ -1502,8 +1580,8 @@ const AsciiGlyph = struct { ascii: []const u8, len: usize };
 
 fn asciiGlyph(s: []const u8) ?AsciiGlyph {
     const pairs = [_]struct { []const u8, []const u8 }{
-        .{ "\u{2577}", "," },  .{ "\u{2575}", "'" }, .{ "\u{2502}", "|" }, .{ "\u{250C}", "," },
-        .{ "\u{2514}", "'" },  .{ "\u{2500}", "-" }, .{ "\u{2501}", "=" },
+        .{ "\u{2577}", "," }, .{ "\u{2575}", "'" }, .{ "\u{2502}", "|" }, .{ "\u{250C}", "," },
+        .{ "\u{2514}", "'" }, .{ "\u{2500}", "-" }, .{ "\u{2501}", "=" },
     };
     for (pairs) |p| {
         if (std.mem.startsWith(u8, s, p[0])) return .{ .ascii = p[1], .len = p[0].len };
@@ -1529,12 +1607,12 @@ pub fn computeLineStarts(allocator: std.mem.Allocator, source: []const u8) ![]u3
 }
 
 /// `*/` inside a diagnostic line (e.g. quoted source text) would terminate
-/// the wrapping comment early; break the pair with a space.
+/// the wrapping comment early; Sass writes its slash as U+2215.
 fn writeCommentSafe(writer: *std.Io.Writer, line: []const u8) !void {
     var i: usize = 0;
     while (i < line.len) : (i += 1) {
         if (line[i] == '*' and i + 1 < line.len and line[i + 1] == '/') {
-            try writer.writeAll("* /");
+            try writer.writeAll("*\u{2215}");
             i += 1;
         } else {
             try writer.writeByte(line[i]);
@@ -1546,9 +1624,17 @@ test "formatErrorCssFromDiagnosticAlloc wraps diagnostic as comment and body::be
     const alloc = std.testing.allocator;
     const css = formatErrorCssFromDiagnosticAlloc(alloc, "Error: \"boom\" */\n  a.scss 1:1  root stylesheet\n").?;
     defer alloc.free(css);
-    try std.testing.expect(std.mem.indexOf(u8, css, "/* Error: \"boom\" * /\n *   a.scss 1:1  root stylesheet */\n\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, css, "/* Error: \"boom\" *\u{2215}\n *   a.scss 1:1  root stylesheet */\n\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, css, "body::before {") != null);
     try std.testing.expect(std.mem.indexOf(u8, css, "content: 'Error: \"boom\" */\\a   a.scss 1:1  root stylesheet';\n}\n") != null);
+}
+
+test "columns are counted in UTF-16 code units" {
+    try std.testing.expectEqual(@as(usize, 3), utf16Width("a\u{e9}b"));
+    try std.testing.expectEqual(@as(usize, 2), utf16Width("\u{1F600}"));
+    try std.testing.expectEqual(@as(usize, 1), utf16Width("\u{65E5}"));
+    // A byte column past the line keeps its distance past the end.
+    try std.testing.expectEqual(@as(usize, 4), displayCol("\u{1F600}", 6));
 }
 
 test "error CSS shows the report in ASCII and escapes its content" {

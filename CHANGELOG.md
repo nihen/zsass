@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   module runs is reported where it is in that module, with the module's
   frame in the trace, rather than at the rule that loaded it.
 - A namespace taken twice shows the original `@use` beside the new one.
+- Diagnostics count columns in UTF-16 code units, as Sass does, so a line
+  with non-ASCII text before the error has the right column and caret.
 - The error CSS written for a failed compilation holds the error report as
   the official CLI writes it: its message, snippet and trace, in ASCII in
   the comment and escaped in the `content` string.

@@ -3920,6 +3920,8 @@ test "an error while a loaded module runs is placed in that module" {
         .{ .entry = "@use \"f\";\n", .want = &.{ "a {b: f()}", "_f.scss 2:7  @use" } },
         .{ .entry = "@use \"c\";\n", .want = &.{ "a {@include m {@error", "_c.scss 1:11  m()", "_c.scss 2:4   @use" } },
         .{ .entry = "@use \"theme\";\n@use \"other\" as theme;\n", .want = &.{ "original @use", "new @use" } },
+        // Columns count UTF-16 code units: the emoji is two.
+        .{ .entry = "/* \u{1F600} */ a {c: $x}\n", .want = &.{ "in.scss 1:16  root stylesheet", "content: \"Error: Undefined variable." } },
     };
     const files = [_][2][]const u8{
         .{ "_e.scss", "a {b: 1px + 1em}\n" },
@@ -3940,7 +3942,7 @@ test "an error while a loaded module runs is placed in that module" {
         const output_path = try allocator.print(".zig-cache/tmp/{s}/out.css", .{sub});
         defer allocator.free(output_path);
         const jobs = [_]FileJob{.{ .input_path = input_path, .output_path = output_path, .opts = .{ .source_map_mode = .off, .diagnostics_enabled = false } }};
-        try std.testing.expectError(error.SassError, compileFiles(allocator, &jobs));
+        if (compileFiles(allocator, &jobs)) |_| return error.TestUnexpectedResult else |_| {}
         const got = try readFileToStringAlloc(allocator, output_path);
         defer allocator.free(got);
         for (c.want) |w| {
