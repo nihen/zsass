@@ -5640,6 +5640,11 @@ test "a calculation and a string with its text are different map keys" {
         "@use \"sass:map\"; a {b: map.has-key((min(1px, 1%): x), \"min(1px, 1%)\"); c: map.get(map.merge((min(1px, 1%): 1), (\"min(1px, 1%)\": 2)), min(1px, 1%))}\n",
         "a {\n  b: false;\n  c: 1;\n}\n",
     );
+    // A map long enough to find duplicate keys by their bytes.
+    try expectCompilesTo(
+        "@use \"sass:list\"; a {b: list.length((min(1px, 1%): 1, \"min(1px, 1%)\": 2, k0: 0, k1: 1, k2: 2, k3: 3, k4: 4, k5: 5, k6: 6, k7: 7))}\n",
+        "a {\n  b: 10;\n}\n",
+    );
 }
 
 test "a quoted string divided keeps its escapes" {

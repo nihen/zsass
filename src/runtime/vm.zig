@@ -11199,6 +11199,8 @@ fn valueEq(
 fn plainMapKeyBytes(pool: *const InternPool, v: Value) ?[]const u8 {
     if (v.kind() != .string) return null;
     if (v.stringNamedColorLiteral(value_mod.empty_string_flags_pool)) return null;
+    // A calculation is no string with the same text.
+    if (v.stringIsCalculation()) return null;
     const raw = pool.get(v.stringIntern());
     if (std.mem.startsWith(u8, raw, calc_arg_marker)) return null;
     if (v.stringQuoted(value_mod.empty_string_flags_pool) and pool.hasBackslash(v.stringIntern())) return null;
