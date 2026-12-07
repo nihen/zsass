@@ -2697,90 +2697,10 @@ pub const VM = struct {
     /// indexes); stepInner handlers pass their cached pointer to avoid a
     /// per-arithmetic-op getChunk lookup.
     fn pendingCssMathCallPreserveContext(self: *VM, chunk: *const Chunk) bool {
-        // Arithmetic written as an argument of a calculation says so itself.
-        if (self.pc > 0 and self.pc <= chunk.code.len and
-            (chunk.code[self.pc - 1].flags & opcode_mod.instruction_flag_in_calculation) != 0) return true;
-        if (self.pc >= chunk.code.len) return self.stackContainsCssMathCallable();
-
-        const next = chunk.code[self.pc];
-        if (next.opcode() == .call_builtin) {
-            return switch (next.arg_a) {
-                0, // math.abs / global abs()
-                4, // math.min / global min()
-                5, // math.max / global max()
-                11, // sqrt()
-                12, // pow()
-                13, // log()
-                14, // sin()
-                15, // cos()
-                16, // tan()
-                17, // asin()
-                18, // acos()
-                19, // atan()
-                20, // atan2()
-                21, // hypot()
-                105, // exp()
-                106, // sign()
-                107, // mod()
-                108, // rem()
-                110, // clamp()
-                113, // math.round / global round()
-                => true,
-                else => false,
-            };
-        }
-
-        if (next.opcode() != .call_indirect or next.arg_a != 0) return self.stackContainsCssMathCallable();
-
-        const meta_idx: usize = @intCast(next.arg_b);
-        if (meta_idx >= chunk.builtin_call_meta.len) return self.stackContainsCssMathCallable();
-        const argc: usize = @intCast(chunk.builtin_call_meta[meta_idx].argc);
-        if (argc == 0 or self.stack.items.len < argc) return self.stackContainsCssMathCallable();
-
-        const callable = self.stack.items[self.stack.items.len - argc];
-        if (callable.kind() != .callable or !callable.callableIsCss(&self.callable_payload_pool)) return self.stackContainsCssMathCallable();
-        if (callable.callableNameIntern(&self.callable_payload_pool) == .none) return self.stackContainsCssMathCallable();
-
-        const name = self.intern_pool.get(callable.callableNameIntern(&self.callable_payload_pool));
-        return identifierEq(name, "calc") or
-            identifierEq(name, "calc-size") or
-            identifierEq(name, "min") or
-            identifierEq(name, "max") or
-            identifierEq(name, "clamp") or
-            identifierEq(name, "round") or
-            identifierEq(name, "hypot") or
-            self.stackContainsCssMathCallable();
-    }
-
-    /// Whether the call an operand on the stack is an argument of is a
-    /// calculation. The arguments of another function are ordinary
-    /// expressions even inside a calculation, and so is the body of a
-    /// function called there: only the call nearest to the operand, in the
-    /// frame that runs, counts.
-    fn stackContainsCssMathCallable(self: *VM) bool {
-        const base: usize = if (self.frame_stack.items.len == 0)
-            0
-        else
-            @min(self.frame_stack.items[self.frame_stack.items.len - 1].save_sp, self.stack.items.len);
-        var i = self.stack.items.len;
-        while (i > base) {
-            i -= 1;
-            const value = self.stack.items[i];
-            if (value.kind() != .callable) continue;
-            // The arguments of a Sass function are ordinary expressions.
-            if (!value.callableIsCss(&self.callable_payload_pool)) return false;
-            const name_id = value.callableNameIntern(&self.callable_payload_pool);
-            if (name_id == .none) continue;
-            const name = self.intern_pool.get(name_id);
-            return identifierEq(name, "calc") or
-                identifierEq(name, "calc-size") or
-                identifierEq(name, "min") or
-                identifierEq(name, "max") or
-                identifierEq(name, "clamp") or
-                identifierEq(name, "round") or
-                identifierEq(name, "hypot");
-        }
-        return false;
+        // Arithmetic says itself whether it is written as an argument of a
+        // calculation: what is around it on the stack does not.
+        if (self.pc == 0 or self.pc > chunk.code.len) return false;
+        return (chunk.code[self.pc - 1].flags & opcode_mod.instruction_flag_in_calculation) != 0;
     }
 
     fn stepUnpack(self: *VM, expect: u32) VMError!void {

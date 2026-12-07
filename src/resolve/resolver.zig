@@ -1658,10 +1658,11 @@ fn nodeIsCalcLikeFunctionCall(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeInd
             const ns_id: InternId = @fromBackingInt(@intCast(ast.getExtraU32(off + 1)));
             if (ns_id != .none) break :blk false;
             const raw_name = ctx.pool.get(name_id);
-            break :blk identifierEq(raw_name, "calc") or
+            // A function of that name is called, not written.
+            break :blk (identifierEq(raw_name, "calc") or
                 identifierEq(raw_name, "min") or
                 identifierEq(raw_name, "max") or
-                identifierEq(raw_name, "clamp");
+                identifierEq(raw_name, "clamp")) and isCalculationCallName(ctx, raw_name);
         },
         else => false,
     };
@@ -3757,7 +3758,7 @@ fn resolveExprSlashExpr(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: S
     const lhs_written_slash = outside_parens and nodeIsLiteralNumberSlashRun(ast, lhs) and isSlashListExpr(ctx.prog, li) and
         ctx.prog.list_exprs.items[ctx.prog.exprs.items[li].payload].slash_coercible;
     const bidx: u32 = @intCast(ctx.prog.binary_exprs.items.len);
-    try ctx.prog.binary_exprs.append(ctx.a, .{ .lhs = li, .rhs = ri, .op = .div, .lhs_written_slash = lhs_written_slash });
+    try ctx.prog.binary_exprs.append(ctx.a, .{ .lhs = li, .rhs = ri, .op = .div, .lhs_written_slash = lhs_written_slash, .in_calculation = ctx.in_calculation_args });
     return try appendExpr(ctx.prog, ctx.a, .{ .kind = .binary, .payload = bidx, .span = span });
 }
 
@@ -3920,13 +3921,17 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
     const raw_name_for_if = ctx.pool.get(name_id);
     const unescaped_name = try css_utils.unescapeSassIdentifier(ctx.a, raw_name_for_if);
     defer if (unescaped_name.ptr != raw_name_for_if.ptr) ctx.a.free(unescaped_name);
-    const name_slice = unescaped_name;
+    // A calculation is one however its name is written (`CALC()`,
+    // `Min()`), and is checked as one; a function is looked up by the
+    // name as written.
+    const name_slice = if (ns_id == .none) canonicalCalculationFunctionName(unescaped_name) orelse unescaped_name else unescaped_name;
+    const lookup_name = unescaped_name;
     const has_custom_function_binding = ns_id == .none and
-        (lookupIdentifierIdInsensitive(&ctx.prog.function_names, name_slice) != null or
-            ctx.lookupStarFunction(name_slice) != null);
+        (lookupIdentifierIdInsensitive(&ctx.prog.function_names, lookup_name) != null or
+            ctx.lookupStarFunction(lookup_name) != null);
     // A module's function brought in by `@use ... as *` is no calculation.
     const is_calculation_call = ns_id == .none and !has_custom_function_binding and !raw_name_is_interpolated and
-        lookupIdentifierIdInsensitive(&ctx.star_builtin_fns, name_slice) == null;
+        lookupIdentifierIdInsensitive(&ctx.star_builtin_fns, lookup_name) == null;
 
     // The values a calculation is given are checked when they are known;
     // min(), max(), round(), and abs() are calculations unless their
@@ -4315,7 +4320,7 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         try warnLegacyIfFunction(ast, ctx, off, arg_count, span);
         return resolveLegacyIfBuiltinExpr(ctx, arg_buf.items, arg_name_buf.items, span);
     }
-    const local_fid = lookupIdentifierIdInsensitive(&ctx.prog.function_names, name_slice);
+    const local_fid = lookupIdentifierIdInsensitive(&ctx.prog.function_names, lookup_name);
     const astart = try appendCallArgsWithNames(ctx.prog, ctx.a, arg_buf.items, arg_name_buf.items);
     if (local_fid) |fid| {
         const cidx: u32 = @intCast(ctx.prog.call_exprs.items.len);
@@ -4329,11 +4334,11 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         });
         return try appendExpr(ctx.prog, ctx.a, .{ .kind = .call, .payload = cidx, .span = span });
     }
-    if (lookupVoidFlagInsensitive(&ctx.ambiguous_star_functions, name_slice)) {
+    if (lookupVoidFlagInsensitive(&ctx.ambiguous_star_functions, lookup_name)) {
         error_format.setContextMessage(ambiguous_star_function_message);
         return error.SassError;
     }
-    if (ctx.lookupStarFunction(name_slice)) |target| {
+    if (ctx.lookupStarFunction(lookup_name)) |target| {
         const cidx: u32 = @intCast(ctx.prog.call_exprs.items.len);
         try ctx.prog.call_exprs.append(ctx.a, .{
             .callee_module = target.module_id,
@@ -4343,7 +4348,7 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         });
         return try appendExpr(ctx.prog, ctx.a, .{ .kind = .call, .payload = cidx, .span = span });
     }
-    if (lookupIdentifierIdInsensitive(&ctx.star_builtin_fns, name_slice)) |bid| {
+    if (lookupIdentifierIdInsensitive(&ctx.star_builtin_fns, lookup_name)) |bid| {
         const bidx: u32 = @intCast(ctx.prog.builtin_calls.items.len);
         const prebound = tryResolvePreboundMetaCallable(ctx, bid, astart, @intCast(arg_buf.items.len));
         try ctx.prog.builtin_calls.append(ctx.a, .{
@@ -4406,7 +4411,8 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         // A plain CSS call prints its name with every escape decoded.
         const printed_name = try css_utils.decodeSassIdentifierOutsideInterpolation(ctx.a, raw_name_for_if);
         defer if (printed_name.ptr != raw_name_for_if.ptr) ctx.a.free(printed_name);
-        const css_name_id = try ctx.pool.intern(printed_name);
+        // A calculation left to the browser is written in lower case.
+        const css_name_id = try ctx.pool.intern(if (calc_passthrough) name_slice else printed_name);
         const cidx: u32 = @intCast(ctx.prog.call_exprs.items.len);
         try ctx.prog.call_exprs.append(ctx.a, .{
             .callee_module = 0,
@@ -4458,13 +4464,13 @@ fn resolveExpr(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) ResolveErro
         error_format.recordErrorTag(err);
         return err;
     };
-    if (ctx.in_strict_calculation_args and calcValueNeedsCheck(ast, n)) return wrapCalcValueCheck(ctx, resolved, span);
+    if (ctx.in_strict_calculation_args and calcValueNeedsCheck(ast, ctx, n)) return wrapCalcValueCheck(ctx, resolved, span);
     return resolved;
 }
 
 /// A variable's or a function's value, whose type a calculation knows only
 /// when it runs. A calculation's own calls give one.
-fn calcValueNeedsCheck(ast: *const ast_flat.Ast, n: ast_flat.AstNode) bool {
+fn calcValueNeedsCheck(ast: *const ast_flat.Ast, ctx: *Ctx, n: ast_flat.AstNode) bool {
     return switch (n.tag) {
         .expr_variable, .expr_namespaced_var => true,
         .expr_func_call => blk: {
@@ -4473,7 +4479,7 @@ fn calcValueNeedsCheck(ast: *const ast_flat.Ast, n: ast_flat.AstNode) bool {
             const text = if (n.span_end <= ast.source.len and n.span_start < n.span_end) ast.source[n.span_start..n.span_end] else "";
             const paren = std.mem.indexOfScalar(u8, text, '(') orelse text.len;
             const fname = text[0..paren];
-            break :blk !isCssCalculationFunctionName(fname) and !identifierEq(fname, "calc-size") and
+            break :blk !isCalculationCallName(ctx, fname) and
                 !std.ascii.eqlIgnoreCase(fname, "var") and !std.ascii.eqlIgnoreCase(fname, "env") and !std.ascii.eqlIgnoreCase(fname, "attr");
         },
         else => false,
@@ -4857,9 +4863,33 @@ fn isCssCalculationFunctionName(name: []const u8) bool {
         "cos",  "tan",   "asin",  "acos", "atan", "atan2", "mod", "rem",  "exp",  "log",
     };
     for (calculation_names) |candidate| {
-        if (identifierEq(name, candidate)) return true;
+        if (calculationNameEq(name, candidate)) return true;
     }
     return false;
+}
+
+/// Calculation names are matched in any case, with `-` and `_` alike.
+fn calculationNameEq(name: []const u8, candidate: []const u8) bool {
+    if (name.len != candidate.len) return false;
+    for (name, candidate) |n, c| {
+        const lower = std.ascii.toLower(n);
+        if (lower == c) continue;
+        if ((lower == '-' and c == '_') or (lower == '_' and c == '-')) continue;
+        return false;
+    }
+    return true;
+}
+
+/// The name of the calculation function `name` spells, in lower case.
+fn canonicalCalculationFunctionName(name: []const u8) ?[]const u8 {
+    const calculation_names = [_][]const u8{
+        "calc", "clamp", "hypot", "max",  "min",   "round", "abs", "sign", "sqrt", "pow",       "sin", "cos",
+        "tan",  "asin",  "acos",  "atan", "atan2", "mod",   "rem", "exp",  "log",  "calc-size",
+    };
+    for (calculation_names) |candidate| {
+        if (calculationNameEq(name, candidate)) return candidate;
+    }
+    return null;
 }
 
 /// The calculation functions whose arguments must be a calculation; min(),
@@ -4870,7 +4900,7 @@ fn isStrictCalculationFunctionName(name: []const u8) bool {
         "acos", "atan",  "atan2", "mod",  "rem",  "exp", "log", "calc-size",
     };
     for (strict_names) |candidate| {
-        if (identifierEq(name, candidate)) return true;
+        if (calculationNameEq(name, candidate)) return true;
     }
     return false;
 }
@@ -4932,7 +4962,7 @@ fn calculationArgsProblem(ast: *const ast_flat.Ast, ctx: *Ctx, name: []const u8,
     }
     // A var() or interpolation may stand for several arguments, and too
     // few are checked once a variable's or function's value is known.
-    const too_few = arg_count < arity.min and (arg_count == 0 or !calculationArgsMayExpand(ast, call_extra, arg_count) and !calculationArgsDeferred(ast, call_extra, arg_count));
+    const too_few = arg_count < arity.min and (arg_count == 0 or !calculationArgsMayExpand(ast, call_extra, arg_count) and !calculationArgsDeferred(ast, ctx, call_extra, arg_count));
     if (too_few) {
         const first: Span = if (arg_count > 0) nodeSpan(ast, @fromBackingInt(@intCast(ast.getExtraU32(arg_nodes_start)))) else .{ .start = 0, .end = 0 };
         return .{ .msg = calculationArityMessage(buf, arg_count, arity.min, arity.max), .span = first };
@@ -4944,12 +4974,12 @@ const CalcIssueAt = struct { issue: CalcIssue, node: NodeIndex };
 
 /// A number, parenthesized calculation, or calculation call: what two of
 /// side by side lack an operator between.
-fn isCalcMathOperand(ast: *const ast_flat.Ast, n: ast_flat.AstNode) bool {
+fn isCalcMathOperand(ast: *const ast_flat.Ast, ctx: *Ctx, n: ast_flat.AstNode) bool {
     return switch (n.tag) {
         .expr_number_literal, .expr_number_immediate, .expr_binary_op, .expr_slash_expr => true,
         // Parentheses are what they hold: (var(--y)) is text.
-        .expr_paren => isCalcMathOperand(ast, ast.getNode(@fromBackingInt(@intCast(n.payload)))),
-        .expr_func_call => isCalculationCallNode(ast, n),
+        .expr_paren => isCalcMathOperand(ast, ctx, ast.getNode(@fromBackingInt(@intCast(n.payload)))),
+        .expr_func_call => isCalculationCallNode(ast, ctx, n),
         else => false,
     };
 }
@@ -4980,21 +5010,21 @@ fn calculationArityMessage(buf: []u8, arg_count: u32, min: u32, max: u32) []cons
 
 /// Whether an argument's value is only known when it runs: a variable or a
 /// call of a function that is no calculation.
-fn calculationArgsDeferred(ast: *const ast_flat.Ast, call_extra: ExtraIndex, arg_count: u32) bool {
+fn calculationArgsDeferred(ast: *const ast_flat.Ast, ctx: *Ctx, call_extra: ExtraIndex, arg_count: u32) bool {
     const arg_nodes_start: ExtraIndex = call_extra + 3;
     for (0..arg_count) |i| {
         const node: NodeIndex = @fromBackingInt(@intCast(ast.getExtraU32(arg_nodes_start + @as(u32, @intCast(i)))));
-        if (calcArgDeferred(ast, node)) return true;
+        if (calcArgDeferred(ast, ctx, node)) return true;
     }
     return false;
 }
 
-fn calcArgDeferred(ast: *const ast_flat.Ast, node: NodeIndex) bool {
+fn calcArgDeferred(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) bool {
     const n = ast.getNode(node);
     return switch (n.tag) {
         .expr_variable, .expr_namespaced_var => true,
-        .expr_paren => calcArgDeferred(ast, @fromBackingInt(@intCast(n.payload))),
-        .expr_func_call => !isCalculationCallNode(ast, n),
+        .expr_paren => calcArgDeferred(ast, ctx, @fromBackingInt(@intCast(n.payload))),
+        .expr_func_call => !isCalculationCallNode(ast, ctx, n),
         else => false,
     };
 }
@@ -5003,10 +5033,19 @@ fn nodeText(ast: *const ast_flat.Ast, n: ast_flat.AstNode) []const u8 {
     return if (n.span_end <= ast.source.len and n.span_start < n.span_end) ast.source[n.span_start..n.span_end] else "";
 }
 
-fn isCalculationCallNode(ast: *const ast_flat.Ast, n: ast_flat.AstNode) bool {
+fn isCalculationCallNode(ast: *const ast_flat.Ast, ctx: *Ctx, n: ast_flat.AstNode) bool {
     const text = nodeText(ast, n);
     const fname = text[0 .. std.mem.indexOfScalar(u8, text, '(') orelse text.len];
-    return isCssCalculationFunctionName(fname) or identifierEq(fname, "calc-size");
+    return isCalculationCallName(ctx, fname);
+}
+
+/// Whether a call written with `name` and no namespace is a calculation:
+/// its name is one in any case, and no function has the name as written.
+fn isCalculationCallName(ctx: *Ctx, name: []const u8) bool {
+    if (canonicalCalculationFunctionName(name) == null) return false;
+    return lookupIdentifierIdInsensitive(&ctx.prog.function_names, name) == null and
+        ctx.lookupStarFunction(name) == null and
+        lookupIdentifierIdInsensitive(&ctx.star_builtin_fns, name) == null;
 }
 
 fn calculationArgsHaveSplat(ast: *const ast_flat.Ast, call_extra: ExtraIndex, arg_count: u32) bool {
@@ -5157,7 +5196,7 @@ fn calculationIssue(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) ?CalcI
                         else => false,
                     };
                     if (signed and math_prev) return .{ .issue = .whitespace, .node = child };
-                    if (isCalcMathOperand(ast, prev) and isCalcMathOperand(ast, c)) return .{ .issue = .missing_operator, .node = node };
+                    if (isCalcMathOperand(ast, ctx, prev) and isCalcMathOperand(ast, ctx, c)) return .{ .issue = .missing_operator, .node = node };
                 }
                 if (calculationIssue(ast, ctx, child)) |found| return found;
             }
@@ -5189,7 +5228,7 @@ fn isCssMathLegacyCalcFunctionName(name: []const u8) bool {
         "round",
     };
     for (calc_names) |candidate| {
-        if (identifierEq(name, candidate)) return true;
+        if (calculationNameEq(name, candidate)) return true;
     }
     return false;
 }
@@ -9161,7 +9200,7 @@ fn appendNullLiteralExpr(ctx: *Ctx, span: Span) ResolveError!ExprIndex {
 
 fn appendBinaryResolvedExpr(ctx: *Ctx, lhs: ExprIndex, rhs: ExprIndex, op: BinOp, span: Span) ResolveError!ExprIndex {
     const bidx: u32 = @intCast(ctx.prog.binary_exprs.items.len);
-    try ctx.prog.binary_exprs.append(ctx.a, .{ .lhs = lhs, .rhs = rhs, .op = op });
+    try ctx.prog.binary_exprs.append(ctx.a, .{ .lhs = lhs, .rhs = rhs, .op = op, .in_calculation = ctx.in_calculation_args });
     return try appendExpr(ctx.prog, ctx.a, .{ .kind = .binary, .payload = bidx, .span = span });
 }
 

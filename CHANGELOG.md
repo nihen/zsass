@@ -60,6 +60,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `min(1px + 1%, $list...)` is an error instead of text.
 - A variable in `calc()` is to exist: `calc($undefined)` was written as
   text. `CALC()` is evaluated as `calc()` is.
+- A calculation function is one in any case of its name, and is checked
+  as one: `CALC(5 % 2)` is an error, and `MAX(1px, var(--x) + 1px)` keeps
+  its arithmetic. A function of the stylesheet with such a name is that
+  function, also inside a calculation: with `@function min` returning
+  `42px`, `max(min(1px) + 1px, 3px)` is `43px`, and a value of it that is
+  no number is an error there.
 - An error in a media feature is reported where the source has it.
 - The flag of `@extend` follows its `!` at once and is read in any case;
   another flag is an error (`Expected "optional".`), and so is anything
