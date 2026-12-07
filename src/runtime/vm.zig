@@ -630,6 +630,8 @@ pub const VM = struct {
     /// Per open at-rule: whether it holds its declarations itself, not in
     /// a copy of the style rule around it (@font-face).
     at_rule_own_decls_stack: std.ArrayListUnmanaged(bool) = .empty,
+    /// Where the error being reported is, when not at the current span.
+    failure_span: ?Span = null,
     /// Per open at-rule that holds its own declarations: the depth of the
     /// selector stack when it opened.
     at_rule_own_decls_selector_depth: std.ArrayListUnmanaged(usize) = .empty,
@@ -2690,11 +2692,9 @@ pub const VM = struct {
     fn recordStepFailure(self: *VM, err: VMError, chunk: *const Chunk, inst: Instruction) VMError {
         // CLI-FIX-E Step 2: To build source frame in driver's catch path,
         // Record the span where the most recent error occurred in the thread-local context.
-        error_format.recordErrorSpan(
-            self.current_source_span.start,
-            self.current_source_span.end,
-            self.current_source_span.file_id,
-        );
+        const span = self.failure_span orelse self.current_source_span;
+        self.failure_span = null;
+        error_format.recordErrorSpan(span.start, span.end, span.file_id);
         error_format.recordErrorTag(err);
         if (error_format.verboseErrorsEnabled()) {
             if (err == error.SassError) {
@@ -7151,8 +7151,12 @@ pub const VM = struct {
                     return error.SassError;
                 }
                 error_format.setContextMessage("expected \"{\".");
-                const end = self.current_source_span.end;
-                error_format.recordErrorSpan(end, end + 1, self.current_source_span.file_id);
+                // The `{` it lacks is looked for where it ends.
+                var at_end = self.current_source_span;
+                at_end.start = at_end.end;
+                at_end.end += 1;
+                self.failure_span = at_end;
+                error_format.recordErrorSpan(at_end.start, at_end.end, at_end.file_id);
                 return error.SassError;
             }
             error_format.setContextMessage("Declarations may only be used within style rules.");

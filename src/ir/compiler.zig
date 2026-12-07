@@ -3072,7 +3072,25 @@ fn tryCompileMergedMediaBody(
             );
         } else {
             changed = true;
-            // Empty intersection: drop only the child branch.
+            // Empty intersection: drop only the child branch. A
+            // declaration written directly in it outside every style rule
+            // is still an error of the source.
+            if (!ctx.has_selector_context) {
+                for (child_ar.body_direct) |grand_si| {
+                    if (grand_si >= ctx.resolved.stmts.items.len) continue;
+                    const grand = ctx.resolved.stmts.items[grand_si];
+                    if (grand.kind != .declaration) continue;
+                    const prev_span = ctx.cb.current_span;
+                    defer ctx.cb.current_span = prev_span;
+                    // The `{` it lacks is looked for where it ends.
+                    var at_end = grand.span;
+                    at_end.start = grand.span.end;
+                    at_end.end = grand.span.end + 1;
+                    ctx.cb.setSourceSpan(at_end);
+                    try emitSassErrorMessage(ctx, "expected \"{\".");
+                    break;
+                }
+            }
         }
     }
 

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- A declaration written outside every style rule in an `@media` whose
+  query cannot hold with the outer one is `expected "{".` as well
+  (`@media m {@media n {x: y}}`), and that error points where the
+  declaration ends.
 - A calculation keeps the parentheses around a space-separated list
   that is not all numbers (`calc((foo bar))`, `calc(1px (foo bar))`).
 - In `min()`, `max()` and `clamp()`, a calculation that an operation

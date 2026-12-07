@@ -5318,6 +5318,16 @@ test "api: a calculation keeps parentheses around text and writes one an operati
     try expectCompilesTo("$c: calc(1px + 1%); a {b: min(1px, $c * 2, $c)}\n", "a {\n  b: min(1px, (1px + 1%) * 2, 1px + 1%);\n}\n");
 }
 
+test "api: a declaration in an @media that cannot hold with the outer one is still an error" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("@media m {@media n {x: y}}\n", "/tmp/in.scss", "expected \"{\".");
+    try expectCompileErrorMessage("@media m {@media n {x: y; a {b: c}}}\n", "/tmp/in.scss", "expected \"{\".");
+    try expectCompilesTo("a {@media m {@media n {x: y}}}\n", "");
+    try expectCompilesTo("@media m {@media n {a {b: c}}}\n", "");
+    try expectCompilesTo("@media m {a {b: c} @media n {a {b: c}} d {e: f}}\n", "@media m {\n  a {\n    b: c;\n  }\n  d {\n    e: f;\n  }\n}\n");
+    try expectCompilesTo("@media print {@media screen {a {b: c}}}\n", "");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");
