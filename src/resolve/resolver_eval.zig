@@ -329,6 +329,14 @@ fn calcParenValue(env: anytype, value: Value) Error!Value {
     if (value.kind() != .string or value.stringQuoted(value_mod.empty_string_flags_pool)) return value;
     const raw = env.pool().get(value.stringIntern());
     if (raw.len == 0 or std.mem.startsWith(u8, raw, calc_arg_marker)) return value;
+    // An operation kept as text is no single term.
+    // It is marked as one, so that an operator around it gives it the
+    // parentheses it needs.
+    if (hasTopLevelOperator(raw, "+-*/")) {
+        const marked = try env.allocator().print("{s}{s}", .{ calc_arg_marker, raw });
+        defer env.allocator().free(marked);
+        return Value.string(try env.pool().intern(marked), false);
+    }
     // A call is left to the VM, which knows the calculation functions.
     if (std.mem.indexOfScalar(u8, raw, '(') != null) return error.NonStaticExpr;
     const text = try env.allocator().print("({s})", .{raw});

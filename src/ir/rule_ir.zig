@@ -1007,6 +1007,9 @@ pub const RuleIR = struct {
     /// entered, whatever was written since.
     rule_entries: std.ArrayListUnmanaged(u32) = .empty,
     rule_entry_of: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// The at-rule a copy that goes on from it was made of, by the
+    /// payloads of their begin nodes.
+    bubble_segment_origin: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     /// What declarations and comments written directly in an `@at-root`
     /// leave, by payload: they have no flags to say so.
     at_root_loose_masks: std.AutoHashMapUnmanaged(u32, u32) = .empty,
@@ -1088,6 +1091,7 @@ pub const RuleIR = struct {
         self.at_root_loose_masks.deinit(allocator);
         self.rule_entries.deinit(allocator);
         self.rule_entry_of.deinit(allocator);
+        self.bubble_segment_origin.deinit(allocator);
         self.strings.deinit(allocator);
         self.extra.deinit(allocator);
         self.node_source_files.deinit(allocator);
@@ -2508,6 +2512,10 @@ pub const RuleIR = struct {
         // of its entry: its later declarations are still in that rule.
         var entry_segments: std.AutoHashMapUnmanaged(u32, usize) = .empty;
         defer entry_segments.deinit(allocator);
+        // Where each at-rule written here was put: a copy that goes on
+        // from one is put where that one is, whatever followed since.
+        var at_rule_segments: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+        defer at_rule_segments.deinit(allocator);
         // What left last, from a rule that is around this at-rule: the
         // rule ends after what is written here next, if anything is.
         var last_outside: ?Node = null;
@@ -2583,13 +2591,20 @@ pub const RuleIR = struct {
                         (if (entry < start_idx) 0 else entry_segments.get(entry))
                     else
                         null;
-                    const segment = entered orelse blk: {
+                    const continued: ?usize = if (start_node.kind != .at_rule_begin)
+                        null
+                    else if (self.bubble_segment_origin.get(start_node.payload)) |origin|
+                        at_rule_segments.get(origin)
+                    else
+                        null;
+                    const segment = entered orelse continued orelse blk: {
                         if (followed and bubbleItemIsVisible(item_nodes)) {
                             try self.openBubbleSegment(allocator, p, &out, &segment_ends, &current_segment, &last_outside);
                             followed = false;
                         }
                         break :blk current_segment;
                     };
+                    if (start_node.kind == .at_rule_begin) try at_rule_segments.put(allocator, start_node.payload, segment);
                     if (segment == 0) {
                         try out.kept.appendSlice(allocator, item_nodes, item_files);
                     } else {
@@ -2631,6 +2646,7 @@ pub const RuleIR = struct {
         const parent_own = nodeFlagsToBubbleMask(self.getNodeFlagsForNode(p.begin));
         const group = self.at_root_groups.get(p.begin.payload) orelse 0;
         const copy = try self.copyAtRuleBeginForBubble(allocator, p.begin, parent_own, group);
+        try self.bubble_segment_origin.put(allocator, copy.payload, p.begin.payload);
         if (last_outside.*) |left| {
             // The rule around ends after this copy, not after what left.
             self.setNoBlankAfterForNode(left);

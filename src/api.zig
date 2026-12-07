@@ -4501,6 +4501,73 @@ test "api: a slash in parentheses stays a slash once a list nested in its item e
     try expectCompilesTo("a {v: (3/4 \"#{a b}\"); w: (3/4 #{a b}); x: (3/4 -[a b]); y: (3/4 f([a b])); z: ((3/4 [a b]))}\n", "a {\n  v: 3/4 \"a b\";\n  w: 3/4 a b;\n  x: 0.75-[a b];\n  y: 3/4 f([a b]);\n  z: 3/4 [a b];\n}\n");
 }
 
+test "api: a declaration in an @at-root needs a style rule or an at-rule written anew around it" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("@media x { @at-root (without: media) { c: d; } }\n", "/tmp/in.scss", "expected \"{\".");
+    try expectCompileErrorMessage("@media x { @at-root (with: rule) { c: d; } }\n", "/tmp/in.scss", "expected \"{\".");
+    try expectCompileErrorMessage("@media x { @at-root (without: all) { --c: d; } }\n", "/tmp/in.scss", "expected \"{\".");
+    try expectCompileErrorMessage("@supports (a: b) { @at-root (without: supports) { c: d; } }\n", "/tmp/in.scss", "expected \"{\".");
+    try expectCompileErrorMessage("@foo { @at-root (without: foo) { x: y } }\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompilesTo("@foo { @at-root (with: foo) { x: y } }\n", "@foo {\n  x: y;\n}\n");
+    try expectCompilesTo("@foo { @at-root (without: zzz) { x: y } }\n", "@foo {\n  x: y;\n}\n");
+    try expectCompilesTo("@foo { @at-root { x: y } }\n", "@foo {\n  x: y;\n}\n");
+    try expectCompilesTo("@foo { @bar { a { @at-root (with: bar) { x: y } } } }\n", "@foo {\n  @bar {}\n}\n@bar {\n  x: y;\n}\n");
+    try expectCompileErrorMessage("@foo { @bar { a { @at-root (with: foo) { x: y } } } }\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("@foo { a { @at-root (with: foo) { x: y } } }\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("@foo { a { @at-root (without: rule) { x: y } } }\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("@foo { a { @at-root (without: all) { x: y } } }\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("@media x { a { @at-root (with: media) { x: y } } }\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("@media x { a { @at-root (without: rule) { x: y } } }\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("@supports (a: b) { a { @at-root (with: supports) { x: y } } }\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompilesTo("@media x { @foo { a { @at-root (with: foo) { x: y } } } }\n", "@media x {\n  @foo {}\n}\n@foo {\n  x: y;\n}\n");
+    try expectCompileErrorMessage("@foo { @media x { a { @at-root (with: foo) { x: y } } } }\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("@foo { @media x { a { @at-root (with: media) { x: y } } } }\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("@foo { @media x { a { @at-root (with: media foo) { x: y } } } }\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("@foo { @at-root (without: foo) { @at-root (without: zzz) { x: y } } }\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("@foo { @at-root (without: zzz) { @at-root (without: foo) { x: y } } }\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("@foo { @at-root (without: foo) { @at-root (with: foo) { x: y } } }\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompilesTo("@foo { @at-root (without: foo) { @bar { x: y } } }\n", "@foo {}\n@bar {\n  x: y;\n}\n");
+    try expectCompilesTo("@foo { @at-root (without: foo) { a { x: y } } }\n", "@foo {}\na {\n  x: y;\n}\n");
+    try expectCompileErrorMessage("@foo { a { @at-root (without: rule) { @at-root (with: rule) { x: y } } } }\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("@foo { a { @at-root (without: rule) { @at-root (without: zzz) { x: y } } } }\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("@foo { a { @at-root (without: all) { @at-root (with: all) { x: y } } } }\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("@foo { a { @at-root (without: all) { @at-root (without: zzz) { x: y } } } }\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("@foo { a { @at-root (without: all) { @at-root (with: foo) { x: y } } } }\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("a { @at-root (without: rule) { x: y } }\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("a { @at-root (without: all) { x: y } }\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("a { @at-root (with: foo) { x: y } }\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("a { @at-root (without: rule) { @at-root (without: zzz) { x: y } } }\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("@font-face { @at-root (without: font-face) { x: y } }\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompileErrorMessage("@keyframes k { a { @at-root (with: keyframes) { x: y } } }\n", "/tmp/in.scss", "Expected \"to\" or \"from\".");
+    try expectCompilesTo("@foo { @bar { a { @at-root (with: bar) { x: y; b { c: d } } } } }\n", "@foo {\n  @bar {}\n}\n@bar {\n  x: y;\n  b {\n    c: d;\n  }\n}\n");
+    try expectCompilesTo("@foo { @bar { a { @at-root (with: bar rule) { x: y } } } }\n", "@foo {\n  @bar {}\n}\n@bar {\n  a {\n    x: y;\n  }\n}\n");
+}
+
+test "api: a copy that goes on from an at-rule is put where that at-rule is" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@media screen { @supports (display: grid) { @at-root (without: supports) { a { color: red } } @at-root (without: all) { a { color: blue } } a { color: green } } }\n", "@media screen {\n  a {\n    color: red;\n  }\n  @supports (display: grid) {\n    a {\n      color: green;\n    }\n  }\n}\na {\n  color: blue;\n}\n");
+    try expectCompilesTo("@media screen { @supports (display: grid) { @at-root (without: supports) { a { color: red } } a { color: green } @at-root (without: all) { a { color: blue } } } }\n", "@media screen {\n  a {\n    color: red;\n  }\n  @supports (display: grid) {\n    a {\n      color: green;\n    }\n  }\n}\na {\n  color: blue;\n}\n");
+    try expectCompilesTo("@media screen { @supports (display: grid) { @at-root (without: all) { a { color: blue } } a { color: green } } }\n", "@media screen {\n  @supports (display: grid) {\n    a {\n      color: green;\n    }\n  }\n}\na {\n  color: blue;\n}\n");
+    try expectCompilesTo("@media screen { @supports (display: grid) { b {c: d} @at-root (without: supports) { a { color: red } } b {e: f} } }\n", "@media screen {\n  @supports (display: grid) {\n    b {\n      c: d;\n    }\n  }\n  a {\n    color: red;\n  }\n  @supports (display: grid) {\n    b {\n      e: f;\n    }\n  }\n}\n");
+    try expectCompilesTo("@media screen { @supports (display: grid) { @at-root (without: supports) { a { color: red } } @at-root (without: media) { a { color: blue } } a { color: green } } }\n", "@media screen {\n  a {\n    color: red;\n  }\n  @supports (display: grid) {\n    a {\n      color: green;\n    }\n  }\n}\n@supports (display: grid) {\n  a {\n    color: blue;\n  }\n}\n");
+    try expectCompilesTo("@a { @b { @at-root (without: b) { x {y: z} } @at-root (without: a) { x {y: w} } x {y: v} } }\n", "@a {\n  @b {}\n  x {\n    y: z;\n  }\n  @b {\n    x {\n      y: v;\n    }\n  }\n}\n@b {\n  x {\n    y: w;\n  }\n}\n");
+    try expectCompilesTo("@a { @b { @c { @at-root (without: c) { x {y: z} } @at-root (without: all) { x {y: w} } x {y: v} } } }\n", "@a {\n  @b {\n    @c {}\n    x {\n      y: z;\n    }\n    @c {\n      x {\n        y: v;\n      }\n    }\n  }\n}\nx {\n  y: w;\n}\n");
+}
+
+test "api: a sum in parentheses that a calculation keeps is not added up again" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {b: calc(1px + (2px + 1%))}\n", "a {\n  b: calc(1px + 2px + 1%);\n}\n");
+    try expectCompilesTo("@mixin m($v) {a {b: $v}} @include m(calc(1px + (2px + 1%)));\n", "a {\n  b: calc(1px + 2px + 1%);\n}\n");
+    try expectCompilesTo("$v: calc(1px + (2px + 1%)); a {b: $v}\n", "a {\n  b: calc(1px + 2px + 1%);\n}\n");
+    try expectCompilesTo("a {b: calc(1px + 2px + 1%)}\n", "a {\n  b: calc(3px + 1%);\n}\n");
+    try expectCompilesTo("a {b: calc(1px + (2px + 1%) + 3px)}\n", "a {\n  b: calc(1px + 2px + 1% + 3px);\n}\n");
+    try expectCompilesTo("a {b: calc(1px + (2px + 1%) - (3px + 2%))}\n", "a {\n  b: calc(1px + 2px + 1% - (3px + 2%));\n}\n");
+    try expectCompilesTo("a {b: calc(1% + (1px + 2px))}\n", "a {\n  b: calc(1% + 3px);\n}\n");
+    try expectCompilesTo("a {b: calc((1px + 1%) * 2 + 2px)}\n", "a {\n  b: calc((1px + 1%) * 2 + 2px);\n}\n");
+    try expectCompilesTo("@mixin m($v) {a {b: $v}} @include m(min(1px + (2px + 1%), 3px));\n", "a {\n  b: min(1px + 2px + 1%, 3px);\n}\n");
+    try expectCompileErrorMessage("a {b: calc(var(--c) + infinity / 1px)}\n", "/tmp/in.scss", "Number calc(infinity / 1px) isn't compatible with CSS calculations.");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

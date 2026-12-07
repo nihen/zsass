@@ -364,6 +364,14 @@ const AtRootQueryFrame = struct {
     /// A declaration written directly in the block has no place: the
     /// query left the style rule, or with none the at-rule it was in.
     decl_forbidden: bool,
+    /// An at-rule that holds declarations is around the block's own
+    /// declarations.
+    decl_holder: bool,
+    /// The block is written in a style rule or such an at-rule, so that a
+    /// declaration in it is read as one.
+    decl_lexical: bool,
+    /// The kinds of at-rules the query leaves.
+    mask: u32,
     /// How deep the selectors and the open at-rules are in the block
     /// itself.
     selector_len: usize,
@@ -411,6 +419,16 @@ const KeyframeNestedAtRuleFrame = struct {
     /// True if this at-rule is @keyframes body (decrement in_keyframes_block_depth at end).
     is_keyframes: bool = false,
 };
+
+/// Whether a declaration can be written directly in the at-rule: one
+/// whose name Sass does not know, and not a conditional one.
+fn atRuleHoldsDeclarations(raw_name: []const u8) bool {
+    const conditional = [_][]const u8{ "media", "supports", "layer", "container", "scope", "starting-style" };
+    for (conditional) |name| {
+        if (std.ascii.eqlIgnoreCase(raw_name, name)) return false;
+    }
+    return !std.ascii.endsWithIgnoreCase(raw_name, "keyframes");
+}
 
 fn atRuleAllowsDirectDeclarations(raw_name: []const u8) bool {
     return std.mem.eql(u8, raw_name, "page") or
@@ -5681,13 +5699,41 @@ pub const VM = struct {
         else if (query.include) all & ~named else named;
         const keeps_rule = if (query.all) query.include else query.include == query.rule;
 
-        const decl_forbidden = if (self.selector_stack.items.len > 0)
-            !keeps_rule
-        else if (self.open_at_rule_bubble_stack.getLastOrNull()) |entry| blk: {
+        // A declaration written directly in the block needs a style rule
+        // around it, or an at-rule that holds declarations and is written
+        // anew: one the query keeps under something it leaves. A query
+        // that leaves nothing changes neither.
+        const prev = self.at_root_query_stack.getLastOrNull();
+        const selector_len = self.selector_stack.items.len;
+        var any_excluded = selector_len > 0 and !keeps_rule;
+        var excluded_above = false;
+        var kept_holder = false;
+        var holder_before = if (prev) |p| p.decl_holder else false;
+        var decl_lexical = selector_len > 0 or self.atRootInsideStyleRule();
+        for (self.open_at_rule_bubble_stack.items, 0..) |entry, k| {
             const full_name = self.intern_pool.get(entry.name_id);
             const raw_name = if (full_name.len > 0 and full_name[0] == '@') full_name[1..] else full_name;
-            break :blk (self.rule_ir.atRootBubbleMaskForName(self.intern_pool, raw_name) & mask) != 0;
-        } else false;
+            const entry_mask = self.rule_ir.atRootBubbleMaskForName(self.intern_pool, raw_name);
+            const holds = atRuleHoldsDeclarations(raw_name);
+            if (holds) decl_lexical = true;
+            var hidden = false;
+            for (self.at_root_query_stack.items) |outer| {
+                if (k < outer.at_rule_len and (entry_mask & outer.mask) != 0) hidden = true;
+            }
+            if (hidden) continue;
+            if (holds and (prev == null or k >= prev.?.at_rule_len)) holder_before = true;
+            if ((entry_mask & mask) != 0) {
+                any_excluded = true;
+                excluded_above = true;
+                continue;
+            }
+            // A style rule is written inside the at-rules around it, so
+            // only an at-rule can be above this one.
+            if (holds and excluded_above) kept_holder = true;
+        }
+        const decl_holder = if (any_excluded) kept_holder else holder_before;
+        const decl_in_rule = selector_len > 0 and (keeps_rule or !any_excluded);
+        const decl_forbidden = if (!any_excluded and prev == null) false else !(decl_in_rule or decl_holder);
 
         if (!keeps_rule) try self.pushAtRootScope(false);
         try self.pushAtRootBubble(mask);
@@ -5695,6 +5741,9 @@ pub const VM = struct {
             .scoped = !keeps_rule,
             .bubbled = mask != 0,
             .decl_forbidden = decl_forbidden,
+            .decl_holder = decl_holder,
+            .decl_lexical = decl_lexical,
+            .mask = mask,
             .selector_len = self.selector_stack.items.len,
             .at_rule_len = self.open_at_rule_bubble_stack.items.len,
         });
@@ -6880,15 +6929,23 @@ pub const VM = struct {
     }
 
     fn ensureDeclarationInStyleRule(self: *VM) VMError!void {
+        var unread = false;
         if (self.at_root_query_stack.getLastOrNull()) |frame| {
-            if (frame.decl_forbidden and self.selector_stack.items.len == frame.selector_len and
+            if (self.selector_stack.items.len == frame.selector_len and
                 self.open_at_rule_bubble_stack.items.len == frame.at_rule_len)
             {
-                error_format.setContextMessage("Declarations may only be used within style rules.");
-                return error.SassError;
+                if (frame.decl_forbidden and frame.decl_lexical) {
+                    error_format.setContextMessage("Declarations may only be used within style rules.");
+                    return error.SassError;
+                }
+                // Written outside every style rule, it is no declaration
+                // to begin with.
+                unread = frame.decl_forbidden;
+                // The at-rule the query kept holds it.
+                if (!frame.decl_forbidden and frame.decl_holder) return;
             }
         }
-        if (self.open_block_depth == 0 or (self.load_css_strict_top_level and self.open_rule_depth == 0) or
+        if (unread or self.open_block_depth == 0 or (self.load_css_strict_top_level and self.open_rule_depth == 0) or
             (self.mediaQueryActive() and self.open_rule_depth == 0 and !self.declarationAtRuleActive()))
         {
             // Written there, it reads as a selector missing its block. The
@@ -6896,7 +6953,7 @@ pub const VM = struct {
             // checked here.
             // Inside an @at-root in a style rule it is written in that rule
             // all the same.
-            if (self.innerMostChunkRef() == .top and !self.atRootInsideStyleRule()) {
+            if (unread or (self.innerMostChunkRef() == .top and !self.atRootInsideStyleRule())) {
                 const fid: usize = self.diagnosticModuleIndex();
                 if (fid < self.program.modules.len and std.ascii.endsWithIgnoreCase(self.program.modules[fid].module_path, ".sass")) {
                     return error.SassError;
@@ -8741,6 +8798,15 @@ pub const VM = struct {
             return try self.preserveUnparsedCalcText(trimmed);
         }
 
+        // What the arithmetic kept is written as it is: adding its
+        // numbers up again would join those of a sum in parentheses
+        // (`1px + (2px + 1%)` is `1px + 2px + 1%`).
+        if (source_marked and std.mem.indexOf(u8, trimmed, "calc(") == null) {
+            const kept = try self.allocator.print("calc({s})", .{trimmed});
+            defer self.allocator.free(kept);
+            return Value.string(try self.intern_pool.intern(kept), false);
+        }
+
         const flattened_calc_arg = try calc_utils.flattenNestedCalc(self.allocator, trimmed);
         defer if (!calc_utils.sameSliceStorage(flattened_calc_arg, trimmed)) self.allocator.free(flattened_calc_arg);
         const parsed = calculation_mod.parseCalc(self.allocator, flattened_calc_arg) catch |parse_err| {
@@ -9854,7 +9920,7 @@ fn degenerateNumberInCalculation(text: []const u8) []const u8 {
         const inner = text[5 .. text.len - 1];
         // One with a compound unit is no value of a calculation, and is
         // refused as it is.
-        if (std.mem.count(u8, inner, " * ") + std.mem.count(u8, inner, " / ") > 1) return text;
+        if (std.mem.count(u8, inner, " * ") > 1 or std.mem.indexOf(u8, inner, " / ") != null) return text;
         return inner;
     }
     return text;

@@ -97,6 +97,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `At least one argument must be passed.` The numbers are checked
   first (`min("a", $b: 2)` is `"a" is not a number.`), and a name is
   shown with hyphens.
+- A sum in parentheses that a calculation keeps is not added up again
+  with what is beside it: `calc(1px + (2px + 1%))` is
+  `calc(1px + 2px + 1%)`.
+- A declaration written directly in an `@at-root` needs a style rule
+  around it, or an at-rule that the query keeps under one it leaves:
+  `@foo {@bar {a {@at-root (with: bar) {x: y}}}}` writes
+  `@bar {x: y}`, and a nested query does not allow what the one around
+  it refused. Outside every style rule it is the syntax error
+  `expected "{".`
+- A copy that goes on from an at-rule after `@at-root` put something
+  after it is placed where that at-rule is, also when something left
+  the at-rule around it in between.
 - The query of `@at-root` is evaluated and then read, as the official
   CLI does: `(with: $names)`, `(#{$kind}: rule)`, and `(with: "media")`
   work, the keyword and the names are read in any case, and a query that
