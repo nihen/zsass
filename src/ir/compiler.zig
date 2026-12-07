@@ -2572,7 +2572,17 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
             }
         },
         .var_ref => {
-            try ctx.cb.emit(.load_local, 0, remapLocalSlot(ctx, ex.payload));
+            // A variable that may never be set fails where it is written.
+            const saved_span = ctx.cb.current_span;
+            var flags: u16 = 0;
+            for (resolved.unknown_global_slots.items) |unknown| {
+                if (unknown == ex.payload and ex.span.end > ex.span.start) {
+                    ctx.cb.setSourceSpan(ex.span);
+                    flags = opcode_mod.load_local_flag_own_span;
+                }
+            }
+            defer ctx.cb.current_span = saved_span;
+            try ctx.cb.emit(.load_local, flags, remapLocalSlot(ctx, ex.payload));
         },
         .binary => {
             const b = resolved.binary_exprs.items[ex.payload];
@@ -5282,7 +5292,14 @@ fn compileChunkIntoArena(
                 // else may call a function of the stylesheet that assigns a
                 // global variable a later default or the body reads, and
                 // which slashes of a list divide follows how it is written.
-                .value, .local_slot, .cross_slot => {},
+                .value, .cross_slot => {},
+                // One that may never be set fails where it is written, in
+                // the callee.
+                .local_slot => |slot| {
+                    for (resolved.unknown_global_slots.items) |unknown| {
+                        if (unknown == slot) any_deferred_default = true;
+                    }
+                },
                 else => any_deferred_default = true,
             }
         }

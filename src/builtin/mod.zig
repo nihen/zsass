@@ -419,7 +419,29 @@ pub fn signatureFits(pool: anytype, id: Id, args_len: usize, arg_names: []const 
         }
         if (!named) return false;
     }
+    // A keyword the declaration has no parameter for does not fit.
+    if (declarationFor(id, args_len, false)) |decl| {
+        if (std.mem.indexOf(u8, decl.text, "...") == null) {
+            for (arg_names) |name_id| {
+                if (name_id == .none) continue;
+                const raw = pool.get(name_id);
+                const bare = if (raw.len > 0 and raw[0] == '$') raw[1..] else raw;
+                if (!declarationHasParam(decl.text, bare)) return false;
+            }
+        }
+    }
     return true;
+}
+
+fn declarationHasParam(text: []const u8, name: []const u8) bool {
+    var i: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, text, i, '$')) |at| {
+        var end = at + 1;
+        while (end < text.len and (std.ascii.isAlphanumeric(text[end]) or text[end] == '-' or text[end] == '_')) end += 1;
+        if (shared.identifierEq(text[at + 1 .. end], name)) return true;
+        i = end;
+    }
+    return false;
 }
 
 /// One way to call an overloaded function: its parameters, of which the
@@ -641,12 +663,46 @@ const declaration_by_id: [512]u16 = blk: {
 /// before the function runs.
 pub fn unknownKeywordMessage(pool: anytype, id: Id, arg_names: []const InternId, buf: []u8) ?[]const u8 {
     if (id >= declaration_by_id.len or declaration_by_id[id] == no_signature) return null;
-    const text = declarations.rows[declaration_by_id[id]].text;
+    return unknownKeywordsIn(pool, declarations.rows[declaration_by_id[id]].text, arg_names, buf, true);
+}
+
+/// "Missing argument $x." or "No parameter named $x." for a call with
+/// keywords whose positional arguments fit a built-in without a rest
+/// parameter: the arguments are bound, and that checked, before the
+/// function runs.
+pub fn boundUnknownKeywordMessage(pool: anytype, id: Id, args_len: usize, arg_names: []const InternId, buf: []u8) ?[]const u8 {
+    if (hasSpreadArgument(arg_names)) return null;
+    var positional: usize = 0;
+    var named = false;
+    for (0..args_len) |i| {
+        if (i >= arg_names.len or arg_names[i] == .none) positional += 1 else named = true;
+    }
+    if (!named) return null;
+    const row = signatureFor(id) orelse return null;
+    // One that takes any number of arguments binds them itself.
+    if (overloadsFor(row) != null or row.max < 0) return null;
+    if (positional > @as(usize, @intCast(row.max))) return null;
+    // Overloads are told apart by how many arguments there are.
+    const decl = declarationFor(id, args_len, false) orelse return null;
+    if (std.mem.indexOf(u8, decl.text, "...") != null) return null;
+    // A required parameter left out is reported first.
+    for (row.required, 0..) |param, idx| {
+        if (idx < positional) continue;
+        var found = false;
+        for (arg_names) |name_id| {
+            if (name_id != .none and shared.identifierEq(bareName(pool, name_id), param)) found = true;
+        }
+        if (!found) return std.fmt.bufPrint(buf, "Missing argument ${s}.", .{param}) catch null;
+    }
+    return unknownKeywordsIn(pool, decl.text, arg_names, buf, false);
+}
+
+fn unknownKeywordsIn(pool: anytype, text: []const u8, arg_names: []const InternId, buf: []u8, rest_only: bool) ?[]const u8 {
     const open = std.mem.indexOfScalar(u8, text, '(') orelse return null;
     const close = std.mem.lastIndexOfScalar(u8, text, ')') orelse return null;
     if (close <= open) return null;
     const params_text = text[open + 1 .. close];
-    if (!std.mem.endsWith(u8, params_text, "...")) return null;
+    if (rest_only and !std.mem.endsWith(u8, params_text, "...")) return null;
     var unknown: [8][]const u8 = undefined;
     var n_unknown: usize = 0;
     for (arg_names) |name_id| {

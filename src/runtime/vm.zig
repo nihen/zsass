@@ -10118,6 +10118,26 @@ pub const VM = struct {
             try coerceCalcStringToNumberish(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, v);
         const text = try valueToArithmeticOperandText(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, coerced);
         defer self.allocator.free(text);
+        if (coerced.kind() == .number) {
+            const x = coerced.asF64(&self.number_pool);
+            const mag = @abs(x);
+            const digits = std.mem.indexOfNone(u8, text, "-0123456789") orelse text.len;
+            // An integer as large as 2^63 is the largest 64-bit one, and
+            // one larger but short of 1e21 is written with ".0", as Sass
+            // writes these numbers here.
+            if (mag == 9223372036854775808.0) {
+                if (x < 0) w.writeByte('-') catch return error.OutOfMemory;
+                w.writeAll("9223372036854775807") catch return error.OutOfMemory;
+                w.writeAll(text[digits..]) catch return error.OutOfMemory;
+                return;
+            }
+            if (mag > 9223372036854775808.0 and mag < 1e21 and @floor(x) == x and digits > 0) {
+                w.writeAll(text[0..digits]) catch return error.OutOfMemory;
+                w.writeAll(".0") catch return error.OutOfMemory;
+                w.writeAll(text[digits..]) catch return error.OutOfMemory;
+                return;
+            }
+        }
         w.writeAll(text) catch return error.OutOfMemory;
     }
 

@@ -10,6 +10,9 @@
 /// `load_local` arg_a: reading a variable no assignment has reached is
 /// fine (the check `!default` makes).
 pub const load_local_flag_unset_ok: u16 = 1;
+/// `load_local` arg_a: the read reports its own span, not fused into the
+/// operation that follows it.
+pub const load_local_flag_own_span: u16 = 2;
 
 pub const Opcode = enum(u8) {
     //-- stack / local ------------------------------

@@ -182,6 +182,12 @@ pub fn dispatchBuiltinArgs(self: anytype, builtin_id: u32, args: []const Value, 
     const saved_site = deprecation_mod.builtin_call_site;
     deprecation_mod.builtin_call_site = builtinCallSite(self);
     defer deprecation_mod.builtin_call_site = saved_site;
+    var bound_buf: [256]u8 = undefined;
+    if (builtin_mod.boundUnknownKeywordMessage(self.intern_pool, builtin_id, args.len, arg_names, &bound_buf)) |msg| {
+        error_format.setContextMessage(msg);
+        noteBuiltinDeclaration(self, builtin_id, args.len, arg_names);
+        return reportBuiltinDispatchFailure(self, builtin_id, error.BuiltinArity);
+    }
     error_format.calc_error_values = null;
     const out = builtin_mod.dispatch(&bctx, builtin_id, args, arg_names) catch |e| {
         noteCalcValueSpans(self, args);

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- Keyword arguments of built-in functions are bound before the function
+  runs, as Sass does: one the function has no parameter for, or a required
+  one left out, is reported then, and `abs()` and `round()` with keywords
+  are the Sass functions.
+- A division before a statement that fails to resolve still warns, as the
+  compile reaches it first.
+- A `math.div()` recommendation writes an integer of 2^63 or more as Sass
+  does.
+- A list in parentheses in a calculation, and a variable that is never set,
+  are pointed at as Sass does, including in a parameter's default.
 - An error of `min()`, `max()` or `clamp()` about values that cannot be a
   calculation is pointed at the argument the value is, and one about two
   values that are incompatible shows both arguments labeled with their

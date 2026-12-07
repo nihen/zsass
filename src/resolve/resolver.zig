@@ -3792,6 +3792,8 @@ fn resolveBoundExpr(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) Resolv
 }
 
 fn resolveExprSlashExpr(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex, n: AstNode, span: Span) ResolveError!ExprIndex {
+    // A division may warn when it runs, before a later error.
+    ctx.has_runtime_diagnostics = true;
     const off: ExtraIndex = n.payload;
     const lhs: NodeIndex = @fromBackingInt(@intCast(ast.getExtraU32(off)));
     const rhs: NodeIndex = @fromBackingInt(@intCast(ast.getExtraU32(off + 1)));
@@ -4113,6 +4115,11 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
             // arguments neither takes.
             // A rest argument is counted once it is expanded.
             const max: u32 = if (identifierEq(name_slice, "round")) 3 else 1;
+            // Keywords make it the Sass function, which binds them.
+            for (0..arg_count) |i| {
+                const arg_name: InternId = @fromBackingInt(@intCast(ast.getExtraU32(off + 3 + arg_count + @as(u32, @intCast(i)))));
+                if (arg_name != .none) break :blk null;
+            }
             if (arg_count == 0 or (arg_count > max and !calculationArgsHaveSplat(ast, off, arg_count))) {
                 break :blk .{ .msg = calculationArityMessage(&arity_buf, arg_count, 1, max), .span = span };
             }
@@ -5181,6 +5188,19 @@ fn calculationArgsHaveIssue(ast: *const ast_flat.Ast, ctx: *Ctx, call_extra: Ext
 fn calcIssueSpan(ast: *const ast_flat.Ast, found: CalcIssueAt) Span {
     if (found.at) |at| return at;
     const whole = nodeSpan(ast, found.node);
+    if (found.issue == .expression) {
+        // A list in parentheses is the list: from its first item up to the
+        // closing parenthesis.
+        const source = ast.source;
+        if (whole.end > whole.start + 1 and whole.end <= source.len and source[whole.start] == '(' and source[whole.end - 1] == ')' and
+            std.mem.indexOfScalar(u8, source[whole.start..whole.end], ',') != null)
+        {
+            var pos: usize = whole.start + 1;
+            while (pos < whole.end - 1 and std.ascii.isWhitespace(source[pos])) pos += 1;
+            return .{ .start = @intCast(pos), .end = whole.end - 1 };
+        }
+        return whole;
+    }
     if (found.issue != .operation and found.issue != .whitespace) return whole;
     const n = ast.getNode(found.node);
     if (n.tag != .expr_binary_op and n.tag != .expr_slash_expr) return whole;
