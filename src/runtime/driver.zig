@@ -666,7 +666,6 @@ fn extractLineInline(source: []const u8, line: u32) []const u8 {
     }
     var line_end: usize = line_start;
     while (line_end < source.len and source[line_end] != '\n') : (line_end += 1) {}
-    if (line_end > line_start and source[line_end - 1] == '\r') line_end -= 1;
     return source[line_start..line_end];
 }
 
@@ -2622,7 +2621,7 @@ fn runInteractive(allocator: std.mem.Allocator, load_paths: []const []const u8) 
             else => |e| return e,
         };
         const line_inclusive = line_raw orelse break;
-        const line = std.mem.trimEnd(u8, line_inclusive, "\r");
+        const line = line_inclusive;
         if (line.len == 0) continue;
 
         wrapped.clearRetainingCapacity();

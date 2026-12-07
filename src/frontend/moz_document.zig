@@ -72,7 +72,7 @@ fn escapeEnd(src: []const u8, start: u32) u32 {
     if (!std.ascii.isHex(src[i])) return i + 1;
     const hex_start = i;
     while (i < src.len and i - hex_start < 6 and std.ascii.isHex(src[i])) i += 1;
-    if (i < src.len and (src[i] == ' ' or src[i] == '\t' or src[i] == '\n')) i += 1;
+    if (i < src.len and (src[i] == ' ' or src[i] == '\t' or src[i] == '\n' or src[i] == '\r' or src[i] == '\x0c')) i += 1;
     return i;
 }
 
@@ -81,7 +81,7 @@ fn unescapeName(name: []const u8, buf: []u8) []const u8 {
     var len: usize = 0;
     var i: u32 = 0;
     while (i < name.len) {
-        var c: u21 = name[i];
+        var c: u32 = name[i];
         var next = i + 1;
         if (name[i] == '\\') {
             next = escapeEnd(name, i);
@@ -89,7 +89,7 @@ fn unescapeName(name: []const u8, buf: []u8) []const u8 {
             if (std.ascii.isHex(name[i + 1])) {
                 var j = i + 1;
                 c = 0;
-                while (j < next and std.ascii.isHex(name[j])) : (j += 1) c = c *% 16 + @as(u21, std.fmt.charToDigit(name[j], 16) catch 0);
+                while (j < next and std.ascii.isHex(name[j])) : (j += 1) c = c * 16 + @as(u32, std.fmt.charToDigit(name[j], 16) catch 0);
             } else c = name[i + 1];
         }
         if (c > 0x7f or len >= buf.len) return "";
@@ -118,6 +118,10 @@ fn interpolationEnd(src: []const u8, start: u32) ?u32 {
             '/' => if (i + 1 < src.len and src[i + 1] == '*') {
                 const close = std.mem.indexOfPos(u8, src, i + 2, "*/") orelse return null;
                 i = @intCast(close + 1);
+            } else if (i + 1 < src.len and src[i + 1] == '/') {
+                // A line comment runs to the end of its line.
+                const nl = std.mem.indexOfAnyPos(u8, src, i + 2, "\n\r\x0c") orelse return null;
+                i = @intCast(nl);
             },
             '{' => depth += 1,
             '}' => {

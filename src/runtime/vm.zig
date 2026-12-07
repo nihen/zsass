@@ -10265,7 +10265,7 @@ pub const VM = struct {
         const line_no: u32 = @intCast(std.mem.count(u8, source[0..line_start], "\n") + 1);
         const col_no: u32 = @intCast(span_start - line_start + 1);
         const end_pos = sourceLineCol(source, @intCast(span_end));
-        const line_text = std.mem.trimEnd(u8, source[line_start..line_end], "\r");
+        const line_text = source[line_start..line_end];
         error_format.fillTraceFrame(&out[n], path, inner_label, line_no, col_no, end_pos.line, end_pos.col, line_text);
         n += 1;
         return n;

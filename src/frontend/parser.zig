@@ -3771,6 +3771,7 @@ pub const Parser = struct {
     /// and whether a named one after it was noted.
     const IncludeArgState = struct {
         seen_keyword: bool = false,
+        bracket_depth: u32 = 0,
         first_rest: ?[2]u32 = null,
         misplaced_noted: bool = false,
     };
@@ -3787,7 +3788,10 @@ pub const Parser = struct {
     /// the error noted, when it ends a positional argument after a keyword one.
     fn checkIncludeArgOrder(self: *Parser, ast: *Ast, tok: Token, depth: u32, slot: *IncludeArgSlot, state: *IncludeArgState) ParseError!bool {
         const blank = tok.tag == .whitespace or tok.tag == .newline or tok.tag == .comment;
-        const ends = depth == 1 and (tok.tag == .comma or tok.tag == .rparen);
+        if (depth >= 1 and tok.tag == .lbracket) state.bracket_depth += 1;
+        if (depth >= 1 and tok.tag == .rbracket) state.bracket_depth -|= 1;
+        // A comma in brackets is in an argument's list.
+        const ends = depth == 1 and state.bracket_depth == 0 and (tok.tag == .comma or tok.tag == .rparen);
         if (depth >= 1 and !blank and !ends) {
             if (!slot.any) {
                 slot.* = .{ .start = tok.span.start, .any = true };
@@ -3797,7 +3801,11 @@ pub const Parser = struct {
                     slot.keyword = k < self.tokens.len and self.tokens[k].tag == .colon;
                 }
             }
-            if (depth == 1 and tok.tag == .dot) slot.splat = true else slot.end = tok.span.end;
+            // A rest argument ends in `...`, not a namespace's `.`.
+            const ellipsis = depth == 1 and state.bracket_depth == 0 and tok.tag == .dot and self.pos + 2 < self.tokens.len and
+                self.tokens[self.pos + 1].tag == .dot and self.tokens[self.pos + 2].tag == .dot;
+            if (ellipsis) slot.splat = true;
+            if (!slot.splat) slot.end = tok.span.end;
         }
         if (ends and slot.any) {
             defer slot.* = .{};
@@ -4747,9 +4755,20 @@ pub const Parser = struct {
                 try self.flushPendingTextLiteral(&parts, &lit_buf);
 
                 const expr_start = tok.span.end;
+                // The close is found in the source, past strings and
+                // comments, which may hold a `}`.
+                const close_at = css_utils.interpolationEnd(self.source, expr_start, 0);
                 var depth: u32 = 1;
                 i += 1;
                 while (i < stop) : (i += 1) {
+                    if (close_at) |at| {
+                        if (self.tokens[i].span.start == at and self.tokens[i].tag == .rbrace) break;
+                        if (self.tokens[i].span.start > at) {
+                            i = stop;
+                            break;
+                        }
+                        continue;
+                    }
                     const t = self.tokens[i].tag;
                     if (t == .hash_lbrace) {
                         depth += 1;
@@ -4758,7 +4777,7 @@ pub const Parser = struct {
                         if (depth == 0) break;
                     }
                 }
-                if (depth != 0 or i >= stop) return error.SyntaxError;
+                if (i >= stop) return error.SyntaxError;
 
                 const close_tok = self.tokens[i];
                 span_end = close_tok.span.end;

@@ -9758,7 +9758,7 @@ fn warnOnParse(ctx: *Ctx) ResolveError!void {
             const rest_end = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, w.rest[1]);
             const line_start = ctx.warning_line_starts[rest_pos.line - 1];
             const line_end = std.mem.indexOfScalarPos(u8, file_source, line_start, '\n') orelse file_source.len;
-            error_format.fillTraceFrame(&error_format.error_state.secondary, ctx.module_path, "", rest_pos.line, rest_pos.col, rest_end.line, rest_end.col, std.mem.trimEnd(u8, file_source[line_start..line_end], "\r"));
+            error_format.fillTraceFrame(&error_format.error_state.secondary, ctx.module_path, "", rest_pos.line, rest_pos.col, rest_end.line, rest_end.col, file_source[line_start..line_end]);
             error_format.error_state.has_secondary = true;
             error_format.setSpanLabelsSharedBox("named argument", "rest argument");
         }
@@ -13372,6 +13372,7 @@ fn isParseTimeError() bool {
     return std.ascii.startsWithIgnoreCase(msg, "expected ") or
         std.mem.eql(u8, msg, not_allowed_here_message) or
         std.mem.eql(u8, msg, "@function rules may not contain declarations.") or
+        std.mem.eql(u8, msg, "@function rules may not contain style rules.") or
         std.mem.eql(u8, msg, "Invalid function name.") or
         std.mem.startsWith(u8, msg, "Mixins may not contain ") or
         std.mem.endsWith(u8, msg, " may not be declared in control directives.");
@@ -13381,6 +13382,94 @@ fn isParseTimeError() bool {
 /// the file, with the error state left as that error's; null, with the
 /// state as it was, when there is none. Rules that load other files are
 /// passed over.
+/// The first rule from `start` to `end` that is where it may not be, which
+/// Sass reports as it parses the file: a mixin or function declared in
+/// another callable or a control directive, or what a function's body may
+/// not hold. Its error is made current.
+fn structuralParseTimeError(ctx: *Ctx, start: u32, end: u32) ?ResolveError {
+    const ast = ctx.ast;
+    const tags = ast.nodes.items(.tag);
+    // The rules others may be within.
+    var containers: std.ArrayListUnmanaged(NodeIndex) = .empty;
+    defer containers.deinit(ctx.a);
+    for (tags, 0..) |tag, idx| switch (tag) {
+        .stmt_mixin_decl, .stmt_function_decl, .stmt_if, .stmt_for, .stmt_each, .stmt_while => {
+            const node: NodeIndex = @fromBackingInt(@intCast(idx));
+            const n = ast.getNode(node);
+            if (n.span_end <= start or n.span_start >= end) continue;
+            containers.append(ctx.a, node) catch return error.OutOfMemory;
+        },
+        else => {},
+    };
+    if (containers.items.len == 0) return null;
+    var best: ?NodeIndex = null;
+    var best_start: u32 = std.math.maxInt(u32);
+    var best_callable: CallableDeclContext = .none;
+    var best_in_control = false;
+    for (tags, 0..) |tag, idx| {
+        switch (tag) {
+            .stmt_mixin_decl, .stmt_function_decl, .stmt_style_rule, .stmt_include_rule, .stmt_content, .stmt_extend, .stmt_at_root, .stmt_at_rule, .stmt_declaration => {},
+            else => continue,
+        }
+        const node: NodeIndex = @fromBackingInt(@intCast(idx));
+        const n = ast.getNode(node);
+        if (n.span_start < start or n.span_end > end or n.span_start >= best_start) continue;
+        // The innermost callable it is in, and whether a control directive
+        // is between.
+        var callable: CallableDeclContext = .none;
+        var callable_start: u32 = 0;
+        var in_control = false;
+        for (containers.items) |c| {
+            if (c == node) continue;
+            const cn = ast.getNode(c);
+            if (!(cn.span_start <= n.span_start and n.span_end <= cn.span_end) or (cn.span_start == n.span_start and cn.span_end == n.span_end)) continue;
+            switch (cn.tag) {
+                .stmt_mixin_decl, .stmt_function_decl => if (callable == .none or cn.span_start >= callable_start) {
+                    callable = if (cn.tag == .stmt_mixin_decl) .mixin else .function;
+                    callable_start = cn.span_start;
+                },
+                else => in_control = true,
+            }
+        }
+        const misplaced = switch (tag) {
+            .stmt_mixin_decl, .stmt_function_decl => callable != .none or in_control,
+            else => callable == .function,
+        };
+        if (!misplaced) continue;
+        best = node;
+        best_start = n.span_start;
+        best_callable = callable;
+        best_in_control = in_control;
+    }
+    const node = best orelse return null;
+    const n = ast.getNode(node);
+    const span: Span = .{ .start = n.span_start, .end = n.span_end };
+    error_format.clearErrorContext();
+    const saved_context = ctx.callable_decl_context;
+    const saved_in_callable = ctx.in_callable;
+    defer {
+        ctx.callable_decl_context = saved_context;
+        ctx.in_callable = saved_in_callable;
+    }
+    ctx.callable_decl_context = best_callable;
+    ctx.in_callable = best_callable != .none;
+    return switch (n.tag) {
+        .stmt_mixin_decl => misplacedCallableDecl(ctx, span, "Mixins", "mixin"),
+        .stmt_function_decl => misplacedCallableDecl(ctx, span, "Functions", "function"),
+        .stmt_declaration => blk: {
+            // Its span, as the resolver reports it.
+            var scratch: std.ArrayListUnmanaged(StmtIndex) = .empty;
+            defer scratch.deinit(ctx.a);
+            _ = resolveStmt(ctx, node) catch |err| break :blk err;
+            break :blk error.SassError;
+        },
+        else => blk: {
+            checkFunctionBodyStmt(ctx, n.tag, span) catch |err| break :blk err;
+            break :blk null;
+        },
+    };
+}
+
 fn laterParseTimeError(ctx: *Ctx, rest: []const u32) ?ResolveError {
     if (rest.len == 0) return null;
     const saved_state = error_format.error_state;
@@ -13414,6 +13503,12 @@ fn appendResolvedRootStmtOrDeferError(
     appendResolvedRootStmt(ctx, out, node, merge_import_forwards) catch |err| {
         if (err == error.OutOfMemory or isParseTimeError()) return err;
         // Sass parses the whole file before it runs any of it.
+        {
+            const saved_state = error_format.error_state;
+            const n = ctx.ast.getNode(node);
+            if (structuralParseTimeError(ctx, n.span_start, n.span_end)) |inner| return inner;
+            error_format.error_state = saved_state;
+        }
         if (laterParseTimeError(ctx, rest)) |later| return later;
         if (!ctx.has_runtime_diagnostics or !error_format.deferCurrentError(err)) return err;
         ctx.root_halted = true;

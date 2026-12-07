@@ -635,7 +635,6 @@ fn extractLineFromSource(source: []const u8, line: u32) []const u8 {
     if (current_line < line) return "";
     var line_end: usize = line_start;
     while (line_end < source.len and source[line_end] != '\n') : (line_end += 1) {}
-    if (line_end > line_start and source[line_end - 1] == '\r') line_end -= 1;
     return source[line_start..line_end];
 }
 
@@ -766,26 +765,47 @@ fn writeSnippet(w: *std.Io.Writer, style: SnippetStyle, line_no: u32, start_col:
     } else {
         const dash = if (style.unicode) "\u{2500}" else "-";
         const bar = if (style.unicode) "\u{2502}" else "|";
+        const corner_start = if (style.unicode) "\u{250C}" else ",";
+        const corner_end = if (style.unicode) "\u{2514}" else "'";
+        // A span from the start of its first line's text is marked on that
+        // line, and one to the end of its last line's text, on that line.
+        const from_line_start = std.mem.trim(u8, first[0..s], " \t").len == 0;
+        // Lines of a span over several are shown without a carriage return.
+        const last = std.mem.trimEnd(u8, lines[lines.len - 1], "\r");
+        const last_end: usize = @min(end_col, last.len);
+        const to_line_end = last_end >= std.mem.trimEnd(u8, last, " \t\r").len;
+        const first_text = std.mem.trimEnd(u8, first, "\r");
         try writeSnippetGutter(w, style, width, line_no);
-        try w.writeAll("  ");
-        try w.writeAll(first[0..s]);
-        try writeColored(w, style.ansi, ansi_red, first[s..]);
+        if (from_line_start) {
+            try writeColored(w, style.ansi, ansi_red, corner_start);
+            try w.writeByte(' ');
+        } else try w.writeAll("  ");
+        try w.writeAll(first_text[0..@min(s, first_text.len)]);
+        try writeColored(w, style.ansi, ansi_red, first_text[@min(s, first_text.len)..]);
         try w.writeByte('\n');
-        try writeSnippetGutter(w, style, width, null);
-        try writeColored(w, style.ansi, ansi_red, if (style.unicode) "\u{250C}" else ",");
-        if (style.ansi) try w.writeAll(ansi_red);
-        for (0..start_col + 1) |_| try w.writeAll(dash);
-        try w.writeByte('^');
-        if (style.ansi) try w.writeAll(ansi_reset);
-        try w.writeByte('\n');
-        for (lines[1..], 1..) |text, k| {
-            const e: usize = if (k == lines.len - 1) @min(end_col, text.len) else text.len;
+        if (!from_line_start) {
+            try writeSnippetGutter(w, style, width, null);
+            try writeColored(w, style.ansi, ansi_red, corner_start);
+            if (style.ansi) try w.writeAll(ansi_red);
+            for (0..start_col + 1) |_| try w.writeAll(dash);
+            try w.writeByte('^');
+            if (style.ansi) try w.writeAll(ansi_reset);
+            try w.writeByte('\n');
+        }
+        for (lines[1..], 1..) |raw_text, k| {
+            const text = std.mem.trimEnd(u8, raw_text, "\r");
+            const is_last = k == lines.len - 1;
+            const e: usize = if (is_last) last_end else text.len;
             try writeSnippetGutter(w, style, width, line_no + @as(u32, @intCast(k)));
-            try writeColored(w, style.ansi, ansi_red, bar);
+            try writeColored(w, style.ansi, ansi_red, if (is_last and to_line_end) corner_end else bar);
             try w.writeByte(' ');
             try writeColored(w, style.ansi, ansi_red, text[0..e]);
             try w.writeAll(text[e..]);
             try w.writeByte('\n');
+        }
+        if (to_line_end) {
+            try writeSnippetBar(w, style, width, if (style.unicode) "\u{2575}" else "'");
+            return;
         }
         try writeSnippetGutter(w, style, width, null);
         try writeColored(w, style.ansi, ansi_red, if (style.unicode) "\u{2514}" else "'");
@@ -859,7 +879,7 @@ fn writeFrameSnippet(w: *std.Io.Writer, style: SnippetStyle, frame: *const Error
             while (it.next()) |text| : (current += 1) {
                 if (current < frame.line_no) continue;
                 if (current > frame.end_line_no) break;
-                lines[count] = std.mem.trimEnd(u8, text, "\r");
+                lines[count] = text;
                 count += 1;
             }
             if (count == frame.end_line_no - frame.line_no + 1) {
@@ -1202,7 +1222,6 @@ fn extractLine(source: []const u8, line_starts: []const u32, line: u32) []const 
     var line_end = end;
     if (line_end > 0 and line_end <= source.len and line_end > start) {
         if (source[line_end - 1] == '\n') line_end -= 1;
-        if (line_end > start and source[line_end - 1] == '\r') line_end -= 1;
     }
     if (start > source.len) return "";
     if (line_end > source.len) line_end = source.len;

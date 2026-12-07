@@ -5579,3 +5579,21 @@ test "api: arguments are bound positionally first, and a rest parameter's keywor
     try expectCompileErrorMessage("@mixin m($a...) {} a {@include m($x: 1, $y: 2)}\n", "/tmp/in.scss", "No parameters named $x or $y.");
     try expectCompilesTo("@use \"sass:meta\";\n@function f($a...) {$k: meta.keywords($a); @return 1}\na {b: f($x: 1)}\n", "a {\n  b: 1;\n}\n");
 }
+
+test "api: a rule where it may not be inside a statement that fails as it runs is reported" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("a { b: $u; @if true { @function f() { @return 1 } } }\n", "/tmp/in.scss", "Functions may not be declared in control directives.");
+    try expectCompileErrorMessage("@mixin m {b: $u; @mixin n {}}\n", "/tmp/in.scss", "Mixins may not contain mixin declarations.");
+}
+
+test "api: @include arguments in brackets or behind a namespace are no rest arguments" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@mixin m($a) { a { x: $a } }\n@include m($a: [1,2]);\n", "a {\n  x: [1, 2];\n}\n");
+    try expectCompilesTo("@use \"sass:math\";\n@mixin m($a, $b) { a { y: $b } }\n@include m(math.$pi, $b: 2);\n", "a {\n  y: 2;\n}\n");
+}
+
+test "api: @-moz-document reads line comments in interpolation and rejects escapes past Unicode" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@-moz-document url-prefix(#{1 // }\n}) { a { x: y } }\n", "@-moz-document url-prefix(1) {\n  a {\n    x: y;\n  }\n}\n");
+    try expectCompileErrorMessage("@-moz-document \\200075rl(x) { a { x: y } }\n", "/tmp/in.scss", "Invalid function name.");
+}

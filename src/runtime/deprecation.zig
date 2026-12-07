@@ -628,7 +628,7 @@ fn writeWarningLocation(path: []const u8, line: u32, col: u32, end_line_in: u32,
         var current: u32 = 1;
         while (it.next()) |text| : (current += 1) {
             if (current == line) {
-                line_text = std.mem.trimEnd(u8, text, "\r");
+                line_text = text;
                 break;
             }
         }

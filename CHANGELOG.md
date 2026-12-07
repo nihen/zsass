@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- A span over several lines that starts or ends its lines' text is drawn
+  with its corner on those lines, as in Sass, and an excerpt of a file with
+  CRLF line endings keeps the carriage return Sass shows.
+- A `}` in a comment inside an interpolation of an at-rule's prelude no
+  longer ends the interpolation.
 - An error Sass reports as it parses the file (a rule where it may not be,
   a positional argument after a keyword one) is reported before any that
   comes from running an earlier statement, and before `@debug` and `@warn`
