@@ -553,7 +553,7 @@ fn reportArity(comptime msg: []const u8) BuiltinError {
 }
 
 /// `No parameter named $a.`, or `No parameters named $a, $b or $c.`
-fn reportUnknownArgumentNames(ctx: *BuiltinContext, arg_names: []const InternId, comptime names: []const []const u8) BuiltinError!void {
+pub fn reportUnknownArgumentNames(ctx: *BuiltinContext, arg_names: []const InternId, comptime names: []const []const u8) BuiltinError!void {
     var unknown: [8][]const u8 = undefined;
     var n_unknown: usize = 0;
     for (arg_names) |name_id| {

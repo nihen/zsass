@@ -3598,6 +3598,12 @@ fn resolveExprUnquotedIdent(ctx: *Ctx, n: AstNode, span: Span) ResolveError!Expr
     if (std.mem.indexOf(u8, text, "#{") != null) {
         return resolveInterpolatedTextExpr(ctx, text, span, false);
     }
+    if (ctx.calc_arg_allow_numberish_ident_literals or ctx.in_calculation_args) {
+        // A constant written in a calculation is its number.
+        if (calculationConstantValue(text)) |value| {
+            return try appendNumberLiteral(ctx.prog, ctx.a, value, .none, span);
+        }
+    }
     if (ctx.calc_arg_mode and
         !(ctx.calc_arg_allow_numberish_ident_literals and isCalcArgNumberishIdentifier(text)))
     {
@@ -3645,6 +3651,12 @@ fn resolveExprTextTemplate(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex,
     }
     if (astTextNodeHasInterpolation(ast, node) or std.mem.indexOf(u8, text, "#{") != null) {
         return resolveInterpolatedTextExpr(ctx, text, span, false);
+    }
+    if (ctx.calc_arg_allow_numberish_ident_literals or ctx.in_calculation_args) {
+        // A constant written in a calculation is its number.
+        if (calculationConstantValue(text)) |value| {
+            return try appendNumberLiteral(ctx.prog, ctx.a, value, .none, span);
+        }
     }
     if (ctx.calc_arg_mode and
         !(ctx.calc_arg_allow_numberish_ident_literals and isCalcArgNumberishIdentifier(text)))
@@ -4698,6 +4710,9 @@ fn resolveExprRecorded(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex, n: 
             const saved_strict_sums = ctx.strict_calculation_sums;
             ctx.strict_calculation_sums = false;
             defer ctx.strict_calculation_sums = saved_strict_sums;
+            const saved_numberish = ctx.calc_arg_allow_numberish_ident_literals;
+            ctx.calc_arg_allow_numberish_ident_literals = false;
+            defer ctx.calc_arg_allow_numberish_ident_literals = saved_numberish;
             const inner_e = try resolveExpr(ast, ctx, inner);
             const part = [_]ExprIndex{inner_e};
             return try appendInterpExprResolved(ctx, &part, span, false);
@@ -5230,6 +5245,16 @@ fn isCssMathLegacyCalcFunctionName(name: []const u8) bool {
         if (calculationNameEq(name, candidate)) return true;
     }
     return false;
+}
+
+/// The number a calculation constant names, in any case.
+fn calculationConstantValue(text: []const u8) ?f64 {
+    if (std.ascii.eqlIgnoreCase(text, "pi")) return std.math.pi;
+    if (std.ascii.eqlIgnoreCase(text, "e")) return std.math.e;
+    if (std.ascii.eqlIgnoreCase(text, "infinity")) return std.math.inf(f64);
+    if (std.ascii.eqlIgnoreCase(text, "-infinity")) return -std.math.inf(f64);
+    if (std.ascii.eqlIgnoreCase(text, "nan")) return std.math.nan(f64);
+    return null;
 }
 
 fn isCalcArgNumberishIdentifier(text: []const u8) bool {

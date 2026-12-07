@@ -6677,6 +6677,8 @@ pub const VM = struct {
                 self.ensureCssDeclarationValue(operand, false) catch |css_err| return css_err;
             }
         }
+        const message_numbers = value_format.MessageNumbers.begin();
+        defer message_numbers.end();
         const lhs = self.inspectForMessage(operands[0]) catch return err;
         const rhs = self.inspectForMessage(operands[1]) catch return err;
         var buf: [512]u8 = undefined;
@@ -8665,7 +8667,13 @@ pub const VM = struct {
             while (j < text.len and (text[j] == ' ' or text[j] == '\t' or text[j] == '\n' or text[j] == '\r')) : (j += 1) {}
             if (j + 5 <= text.len and std.ascii.eqlIgnoreCase(text[j .. j + 5], "calc(")) {
                 const end = findMatchingParenText(text, j + 4) orelse return text[j..];
-                if (calcInnerLooksComplexUnit(text[j + 5 .. end])) return text[j .. end + 1];
+                const inner = text[j + 5 .. end];
+                // A degenerate number with a unit is written the same way
+                // (`calc(infinity * 1%)`) and is a calculation's own.
+                const degenerate = std.ascii.startsWithIgnoreCase(inner, "infinity") or
+                    std.ascii.startsWithIgnoreCase(inner, "-infinity") or std.ascii.startsWithIgnoreCase(inner, "nan");
+                const one_unit = std.mem.count(u8, inner, " * ") == 1 and std.mem.indexOf(u8, inner, " / ") == null;
+                if (!(degenerate and one_unit) and calcInnerLooksComplexUnit(inner)) return text[j .. end + 1];
             }
         }
         return null;
@@ -9935,6 +9943,8 @@ fn recordIncompatibleUnitsMessage(
     lhs: Value,
     rhs: Value,
 ) void {
+    const message_numbers = value_format.MessageNumbers.begin();
+    defer message_numbers.end();
     const sa = formatNumberValue(pool, number_pool, alloc, lhs) catch return;
     defer alloc.free(sa);
     const sb = formatNumberValue(pool, number_pool, alloc, rhs) catch return;
@@ -9965,6 +9975,8 @@ fn recordCalculationIncompatibleMessage(
     lhs: Value,
     rhs: Value,
 ) void {
+    const message_numbers = value_format.MessageNumbers.begin();
+    defer message_numbers.end();
     const sa = formatNumberValue(pool, number_pool, alloc, lhs) catch return;
     defer alloc.free(sa);
     const sb = formatNumberValue(pool, number_pool, alloc, rhs) catch return;
@@ -10251,14 +10263,8 @@ fn parseSimpleNumberish(pool: *InternPool, number_pool: *NumberPool, alloc: std.
     const t = std.mem.trim(u8, text, " \t\r\n");
     if (t.len == 0) return null;
 
-    if (std.ascii.eqlIgnoreCase(t, "pi") or std.ascii.eqlIgnoreCase(t, "+pi")) return try Value.number(std.math.pi, .none, number_pool, alloc);
-    if (std.ascii.eqlIgnoreCase(t, "-pi")) return try Value.number(-std.math.pi, .none, number_pool, alloc);
-    if (std.ascii.eqlIgnoreCase(t, "e") or std.ascii.eqlIgnoreCase(t, "+e")) return try Value.number(std.math.e, .none, number_pool, alloc);
-    if (std.ascii.eqlIgnoreCase(t, "-e")) return try Value.number(-std.math.e, .none, number_pool, alloc);
-    if (std.ascii.eqlIgnoreCase(t, "infinity")) return try Value.number(std.math.inf(f64), .none, number_pool, alloc);
-    if (std.ascii.eqlIgnoreCase(t, "+infinity")) return try Value.number(std.math.inf(f64), .none, number_pool, alloc);
-    if (std.ascii.eqlIgnoreCase(t, "-infinity")) return try Value.number(-std.math.inf(f64), .none, number_pool, alloc);
-    if (std.ascii.eqlIgnoreCase(t, "nan") or std.ascii.eqlIgnoreCase(t, "-nan")) return try Value.number(std.math.nan(f64), .none, number_pool, alloc);
+    // A constant is a number only where it is written in a calculation,
+    // which the resolver reads; the text of a string is not one.
 
     var idx: usize = 0;
     if (t[idx] == '+' or t[idx] == '-') idx += 1;

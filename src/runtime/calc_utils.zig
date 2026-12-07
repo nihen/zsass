@@ -792,6 +792,37 @@ fn preserveMarkersOnlyWrapCalcFunctions(expr: []const u8) bool {
     return saw_marker;
 }
 
+/// Whether `text`, what follows a minus sign, begins with a number that is
+/// a whole term of a sum: one that is a factor of a product keeps its
+/// sign (`a - -1 * var(--b)`). Infinity with its unit (`infinity * 1px`)
+/// is one number.
+fn negativeNumberIsWholeTerm(text: []const u8) bool {
+    var i: usize = 0;
+    if (std.ascii.startsWithIgnoreCase(text, "infinity")) {
+        i = "infinity".len;
+        if (i < text.len and (isIdentChar(text[i]) or text[i] == '%')) return false;
+        var j = i;
+        while (j < text.len and text[j] == ' ') : (j += 1) {}
+        if (j + 2 < text.len and text[j] == '*' and text[j + 1] == ' ' and text[j + 2] == '1') {
+            var k = j + 3;
+            const unit_start = k;
+            while (k < text.len and (isIdentChar(text[k]) or text[k] == '%')) : (k += 1) {}
+            if (k > unit_start and !isDigit(text[unit_start])) i = k;
+        }
+    } else {
+        var saw_digit = false;
+        while (i < text.len and isDigit(text[i])) : (i += 1) saw_digit = true;
+        if (i < text.len and text[i] == '.') {
+            i += 1;
+            while (i < text.len and isDigit(text[i])) : (i += 1) saw_digit = true;
+        }
+        if (!saw_digit) return false;
+        while (i < text.len and (isIdentChar(text[i]) or text[i] == '%')) : (i += 1) {}
+    }
+    while (i < text.len and std.ascii.isWhitespace(text[i])) : (i += 1) {}
+    return i >= text.len or (text[i] != '*' and text[i] != '/');
+}
+
 fn isSignedNumberLikeToken(expr: []const u8) bool {
     const t = std.mem.trim(u8, expr, " \t\n\r");
     if (t.len < 2 or (t[0] != '-' and t[0] != '+')) return false;
@@ -1137,8 +1168,10 @@ fn normalizeCalcOperatorSpacing(allocator: std.mem.Allocator, expr: []const u8) 
                     i += 1;
                     continue;
                 }
+                // A negative number that is added is subtracted: `a + -1px`
+                // is `a - 1px`.
                 if (c == '+' and peek + 1 < expr.len and expr[peek] == '-' and
-                    (std.ascii.isDigit(expr[peek + 1]) or expr[peek + 1] == '.'))
+                    negativeNumberIsWholeTerm(expr[peek + 1 ..]))
                 {
                     while (out.items.len > 0 and std.ascii.isWhitespace(out.items[out.items.len - 1])) {
                         _ = out.pop();

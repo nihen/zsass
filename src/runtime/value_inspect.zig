@@ -59,6 +59,8 @@ pub fn formatValueForArgMismatch(ctx: *const Context, value: Value) std.mem.Allo
     }
     inspection_depth += 1;
     defer inspection_depth -= 1;
+    const message_numbers = value_format.MessageNumbers.begin();
+    defer message_numbers.end();
     return switch (value.kind()) {
         .nil => ctx.allocator.dupe(u8, "null"),
         .boolean => ctx.allocator.dupe(u8, if (value.p64Of() != 0) "true" else "false"),

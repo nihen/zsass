@@ -479,11 +479,19 @@ fn randomUnitless(state: *u64) f64 {
     return mantissa / denominator;
 }
 
-fn ensureNoNamedArgs(args: []const Value, arg_names: []const InternId) BuiltinError!void {
+/// min() and max() take numbers only by position: a name is none of
+/// their parameters, and names alone pass no number.
+fn ensureNoNamedArgs(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!void {
     const named_len = @min(args.len, arg_names.len);
+    var positional = args.len - named_len;
+    var named = false;
     for (arg_names[0..named_len]) |name_id| {
-        if (name_id != .none) return error.BuiltinArity;
+        if (name_id != .none) named = true else positional += 1;
     }
+    if (!named) return;
+    if (positional == 0) return atLeastOneArgument();
+    shared.reportUnknownArgumentNames(ctx, arg_names[0..named_len], &.{}) catch {};
+    return error.SassError;
 }
 
 fn roundStrategyMayBeVar(ctx: *BuiltinContext, value: Value) BuiltinError!bool {
@@ -1180,10 +1188,6 @@ fn coerceMathNumberStringValue(ctx: *BuiltinContext, value: Value) BuiltinError!
     if (trimmed.len == 0) return null;
     const token = std.mem.trim(u8, stripMatchingQuotes(trimmed), " \t\n\r");
     if (token.len == 0) return null;
-
-    if (parseCssMathConstantIdent(token)) |constant| {
-        return Value.numberUnitless(constant);
-    }
 
     const number_end = consumeNumberPrefix(token) orelse return null;
     const number_text = token[0..number_end];
@@ -1904,6 +1908,8 @@ fn reportIncompatibleUnits(ctx: *BuiltinContext, a: Value, b: Value) BuiltinErro
 /// A number as Sass shows it in a message: a compound unit as a calculation,
 /// `calc(1px * 1px)`.
 fn numberTextForMessage(ctx: *BuiltinContext, v: Value) BuiltinError![]const u8 {
+    const message_numbers = value_format.MessageNumbers.begin();
+    defer message_numbers.end();
     const unit = unitSlice(ctx, v.unitId(ctx.number_pool)) orelse return valueToCssString(ctx, v);
     if (!isGeneratedUnitDescription(unit)) return valueToCssString(ctx, v);
     var num: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -2384,7 +2390,7 @@ pub fn math_round_namespaced(ctx: *BuiltinContext, args: []const Value, arg_name
 }
 
 pub fn math_min(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
-    ensureNoNamedArgs(args, arg_names) catch return error.SassError;
+    try ensureNoNamedArgs(ctx, args, arg_names);
     if (anyCssMathPassthrough(ctx, args)) {
         // The numbers among them must still be compatible.
         try checkCalcArgsKnownCompatible(ctx, args);
@@ -2398,7 +2404,7 @@ pub fn math_min(ctx: *BuiltinContext, args: []const Value, arg_names: []const In
 }
 
 pub fn math_max(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
-    ensureNoNamedArgs(args, arg_names) catch return error.SassError;
+    try ensureNoNamedArgs(ctx, args, arg_names);
     if (anyCssMathPassthrough(ctx, args)) {
         // The numbers among them must still be compatible.
         try checkCalcArgsKnownCompatible(ctx, args);
@@ -2412,7 +2418,7 @@ pub fn math_max(ctx: *BuiltinContext, args: []const Value, arg_names: []const In
 }
 
 pub fn math_min_module(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
-    ensureNoNamedArgs(args, arg_names) catch return error.SassError;
+    try ensureNoNamedArgs(ctx, args, arg_names);
     return minmaxVariadicMode(ctx, args, true, "min", .module) catch |err| switch (err) {
         error.BuiltinArity => error.SassError,
         else => err,
@@ -2420,7 +2426,7 @@ pub fn math_min_module(ctx: *BuiltinContext, args: []const Value, arg_names: []c
 }
 
 pub fn math_max_module(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
-    ensureNoNamedArgs(args, arg_names) catch return error.SassError;
+    try ensureNoNamedArgs(ctx, args, arg_names);
     return minmaxVariadicMode(ctx, args, false, "max", .module) catch |err| switch (err) {
         error.BuiltinArity => error.SassError,
         else => err,
@@ -3298,7 +3304,7 @@ pub fn math_atan2(ctx: *BuiltinContext, args: []const Value, arg_names: []const 
 }
 
 pub fn math_hypot(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
-    ensureNoNamedArgs(args, arg_names) catch return error.SassError;
+    try ensureNoNamedArgs(ctx, args, arg_names);
     if (args.len == 0) return atLeastOneArgument();
 
     var preserve_css = shouldPreserveCssMathCall(ctx, args);
@@ -3499,15 +3505,14 @@ test "math.round up strategy keeps negative-zero sign with infinite step" {
     try testing.expect(std.math.signbit(result.asF64(ctx.number_pool)));
 }
 
-test "math.mod parses infinity identifier" {
+test "math.mod takes infinity as the number the calculation read" {
     var harness = try MathTestHarness.init(testing.allocator);
     defer harness.deinit();
 
     var ctx = harness.context();
-    const infinity_id = try internString(&ctx, "infinity");
     const args = [_]Value{
         Value.numberUnitless(-10),
-        Value.string(infinity_id, false),
+        Value.numberUnitless(std.math.inf(f64)),
     };
     const names = [_]InternId{ .none, .none };
     const result = try math_mod(&ctx, &args, &names);
@@ -3515,15 +3520,14 @@ test "math.mod parses infinity identifier" {
     try testing.expect(std.math.isNan(result.asF64(ctx.number_pool)));
 }
 
-test "math.rem parses negative infinity identifier" {
+test "math.rem takes negative infinity as the number the calculation read" {
     var harness = try MathTestHarness.init(testing.allocator);
     defer harness.deinit();
 
     var ctx = harness.context();
-    const neg_infinity_id = try internString(&ctx, "-infinity");
     const args = [_]Value{
         Value.numberUnitless(10),
-        Value.string(neg_infinity_id, false),
+        Value.numberUnitless(-std.math.inf(f64)),
     };
     const names = [_]InternId{ .none, .none };
     const result = try math_rem(&ctx, &args, &names);
@@ -3705,13 +3709,12 @@ test "math.abs keeps named-argument type errors for css-like values" {
     try testing.expectError(error.BuiltinType, math_abs(&ctx, &args, &names));
 }
 
-test "math.sign supports NaN identifier and preserves units" {
+test "math.sign takes NaN and preserves units" {
     var harness = try MathTestHarness.init(testing.allocator);
     defer harness.deinit();
 
     var ctx = harness.context();
-    const nan_id = try internString(&ctx, "NaN");
-    const nan_args = [_]Value{Value.string(nan_id, false)};
+    const nan_args = [_]Value{Value.numberUnitless(std.math.nan(f64))};
     const nan_result = try math_sign(&ctx, &nan_args);
     try testing.expectEqual(.number, nan_result.kind());
     try testing.expect(std.math.isNan(nan_result.asF64(ctx.number_pool)));

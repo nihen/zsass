@@ -209,6 +209,8 @@ fn evalBinary(env: anytype, prog: anytype, payload: u32, expr_idx: anytype) Erro
         {
             // Only an evaluation that is the value's own reports why.
             if (@hasField(@TypeOf(env.*), "keep_failure_message") and env.keep_failure_message) {
+                const message_numbers = value_format.MessageNumbers.begin();
+                defer message_numbers.end();
                 const sa = try formatNumberValue(env.pool(), env.numberPool(), env.allocator(), l);
                 defer env.allocator().free(sa);
                 const sb = try formatNumberValue(env.pool(), env.numberPool(), env.allocator(), r);
@@ -651,6 +653,8 @@ fn addValues(env: anytype, a: Value, b: Value) Error!Value {
                 }
                 // Only an evaluation that is the value's own reports why.
                 if (@hasField(@TypeOf(env.*), "keep_failure_message") and env.keep_failure_message) {
+                    const message_numbers = value_format.MessageNumbers.begin();
+                    defer message_numbers.end();
                     const sa = try formatNumberValue(env.pool(), env.numberPool(), env.allocator(), lhs);
                     defer env.allocator().free(sa);
                     const sb = try formatNumberValue(env.pool(), env.numberPool(), env.allocator(), rhs);
@@ -1149,14 +1153,8 @@ fn parseSimpleNumberish(pool: *InternPool, number_pool: *value_mod.NumberPool, a
     const t = std.mem.trim(u8, text, " \t\r\n");
     if (t.len == 0) return null;
 
-    if (std.ascii.eqlIgnoreCase(t, "pi") or std.ascii.eqlIgnoreCase(t, "+pi")) return try Value.number(std.math.pi, .none, number_pool, alloc);
-    if (std.ascii.eqlIgnoreCase(t, "-pi")) return try Value.number(-std.math.pi, .none, number_pool, alloc);
-    if (std.ascii.eqlIgnoreCase(t, "e") or std.ascii.eqlIgnoreCase(t, "+e")) return try Value.number(std.math.e, .none, number_pool, alloc);
-    if (std.ascii.eqlIgnoreCase(t, "-e")) return try Value.number(-std.math.e, .none, number_pool, alloc);
-    if (std.ascii.eqlIgnoreCase(t, "infinity")) return try Value.number(std.math.inf(f64), .none, number_pool, alloc);
-    if (std.ascii.eqlIgnoreCase(t, "+infinity")) return try Value.number(std.math.inf(f64), .none, number_pool, alloc);
-    if (std.ascii.eqlIgnoreCase(t, "-infinity")) return try Value.number(-std.math.inf(f64), .none, number_pool, alloc);
-    if (std.ascii.eqlIgnoreCase(t, "nan") or std.ascii.eqlIgnoreCase(t, "-nan")) return try Value.number(std.math.nan(f64), .none, number_pool, alloc);
+    // A constant is a number only where it is written in a calculation,
+    // which the resolver reads; the text of a string is not one.
 
     var idx: usize = 0;
     if (t[idx] == '+' or t[idx] == '-') idx += 1;

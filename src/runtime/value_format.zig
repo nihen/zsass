@@ -138,6 +138,25 @@ pub fn formatCompoundUnitNumber(alloc: std.mem.Allocator, value: f64, unit: []co
     return try out.toOwnedSlice(alloc);
 }
 
+/// Set while a message is written: an error shows a number with all of
+/// its digits (`0.3333333333333333px`), where CSS has ten decimals.
+pub threadlocal var message_numbers: bool = false;
+
+/// Writes numbers with all of their digits until `end()`.
+pub const MessageNumbers = struct {
+    saved: bool,
+
+    pub fn begin() MessageNumbers {
+        const saved = message_numbers;
+        message_numbers = true;
+        return .{ .saved = saved };
+    }
+
+    pub fn end(self: MessageNumbers) void {
+        message_numbers = self.saved;
+    }
+};
+
 /// Return value comes from `alloc`, caller is `alloc.free`.
 pub fn formatNumberCore(alloc: std.mem.Allocator, v: f64) std.mem.Allocator.Error![]u8 {
     perf.note(.format_number);
@@ -151,6 +170,8 @@ pub fn formatNumberCore(alloc: std.mem.Allocator, v: f64) std.mem.Allocator.Erro
     if (v == t and @abs(v) < 1e20) {
         if (float_int.toI64(t)) |int_value| return try alloc.print("{d}", .{int_value});
     }
+
+    if (message_numbers) return try alloc.print("{d}", .{v});
 
     var fixed_buf: [128]u8 = undefined;
     const s = std.fmt.bufPrint(&fixed_buf, "{d:.10}", .{v}) catch blk: {

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- A calculation constant is a number only where a calculation writes
+  it: `min(pi, 2)` is `2`, `max(pi, e)` is `3.1415926536`, and
+  `min(pi * 1px, 2px)` is `2px`, in any case (`min(PI, 2)`). The text
+  `pi` from a variable, a function or an interpolation is not the
+  number (`$x: pi; min($x, 2)` is `min(pi, 2)`), and `math.min(pi, 2)`
+  is an error (`pi is not a number.`).
+- A degenerate number with a unit stays in a calculation that is kept:
+  `calc(var(--c) + infinity * 1%)`. A negative factor of a product keeps
+  its sign: `calc(var(--c) + -1 * var(--d))`.
+- An error shows a number with all of its digits:
+  `0.3333333333333333px and 1s have incompatible units.`
+- `min()` and `max()` given named arguments report them:
+  `min(1, $b: 2)` is `No parameter named $b.`, and `min($a: 1)` is
+  `At least one argument must be passed.`
 - A `%` with no value before it or after it is a value of its own, not
   part of a name: `%b` is `% b`, `a%` is `a %`, and `foo(%b)` is
   `foo(% b)`. A later value of a comma-separated list that starts with

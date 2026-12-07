@@ -213,12 +213,9 @@ fn isIdentChar(c: u8) bool {
 }
 
 fn parseCalcConstantIdent(name: []const u8) ?f64 {
-    if (std.ascii.eqlIgnoreCase(name, "pi")) return std.math.pi;
-    if (std.ascii.eqlIgnoreCase(name, "+pi")) return std.math.pi;
-    if (std.ascii.eqlIgnoreCase(name, "-pi")) return -std.math.pi;
-    if (std.ascii.eqlIgnoreCase(name, "e")) return std.math.e;
-    if (std.ascii.eqlIgnoreCase(name, "+e")) return std.math.e;
-    if (std.ascii.eqlIgnoreCase(name, "-e")) return -std.math.e;
+    // `pi` and `e` are numbers where a calculation of the stylesheet
+    // writes them, which is read before any text is; in text they are
+    // names. The degenerate numbers are written by their names.
     if (std.ascii.eqlIgnoreCase(name, "infinity")) return std.math.inf(f64);
     if (std.ascii.eqlIgnoreCase(name, "+infinity")) return std.math.inf(f64);
     if (std.ascii.eqlIgnoreCase(name, "-infinity")) return -std.math.inf(f64);

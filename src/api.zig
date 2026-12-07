@@ -3995,6 +3995,47 @@ test "api: a default is not yet inside the mixin and a unary operator divides a 
     try expectCompilesTo("@use \"sass:string\";\na {$u: string.unquote(\"2\"); x: /$u; y: -$u; z: +$u}\n", "a {\n  x: /2;\n  y: -2;\n  z: +2;\n}\n");
 }
 
+test "api: a calculation constant is a number only where a calculation writes it" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {b: min(pi, 2); c: max(pi, e); d: min(infinity, 2); e: min(pi * 1px, 2px)}\n", "a {\n  b: 2;\n  c: 3.1415926536;\n  d: 2;\n  e: 2px;\n}\n");
+    try expectCompilesTo("a {b: min(Pi, 2); c: max(E, 1); d: min(INFINITY, 1); e: min(-infinity, 2)}\n", "a {\n  b: 2;\n  c: 2.7182818285;\n  d: 1;\n  e: calc(-infinity);\n}\n");
+    try expectCompilesTo("a {b: min(pi * 2, 7); c: min(pi + 1, 7); d: max(2 * e, 1); e: min(1, 2, pi, e)}\n", "a {\n  b: 6.2831853072;\n  c: 4.1415926536;\n  d: 5.4365636569;\n  e: 1;\n}\n");
+    try expectCompilesTo("a {b: min(-pi, 2); c: min(-NaN, 2); d: abs(-pi); e: abs(-1 * pi); f: sign(-pi)}\n", "a {\n  b: min(-pi, 2);\n  c: min(-NaN, 2);\n  d: abs(-pi);\n  e: 3.1415926536;\n  f: sign(-pi);\n}\n");
+    try expectCompilesTo("$x: pi; a {b: min($x, 2); c: clamp(1, $x, 5)}\n", "a {\n  b: min(pi, 2);\n  c: clamp(1, pi, 5);\n}\n");
+    try expectCompilesTo("@function f() {@return pi} a {b: min(f(), 2)}\n", "a {\n  b: min(pi, 2);\n}\n");
+    try expectCompilesTo("a {b: min(#{pi}, 2); c: max(#{e}, 2); d: calc(#{pi} * 2)}\n", "a {\n  b: min(pi, 2);\n  c: max(e, 2);\n  d: calc(pi * 2);\n}\n");
+    try expectCompilesTo("$x: pi; a {b: calc($x * 2)}\n", "a {\n  b: calc(pi * 2);\n}\n");
+    try expectCompilesTo("a {b: mod(-10, infinity); c: rem(10, -infinity); d: sign(NaN)}\n", "a {\n  b: calc(NaN);\n  c: 10;\n  d: calc(NaN);\n}\n");
+    try expectCompilesTo("a {b: calc(var(--c) + infinity * 1%); c: calc(var(--c) + 1% * infinity); d: calc(var(--c) + -infinity * 1%)}\n", "a {\n  b: calc(var(--c) + infinity * 1%);\n  c: calc(var(--c) + infinity * 1%);\n  d: calc(var(--c) - infinity * 1%);\n}\n");
+    try expectCompilesTo("a {b: calc(var(--c) + -1 * var(--d)); c: calc(var(--c) + -1px)}\n", "a {\n  b: calc(var(--c) + -1 * var(--d));\n  c: calc(var(--c) - 1px);\n}\n");
+    try expectCompilesTo("a {b: pi; c: e; d: infinity; e: -infinity; f: NaN}\n", "a {\n  b: pi;\n  c: e;\n  d: infinity;\n  e: -infinity;\n  f: NaN;\n}\n");
+    try expectCompileErrorMessage("@use \"sass:math\"; a {b: math.min(pi, 2)}\n", "/tmp/in.scss", "pi is not a number.");
+    try expectCompileErrorMessage("a {b: max(+pi, 1)}\n", "/tmp/in.scss", "+pi is not a number.");
+    try expectCompileErrorMessage("$i: \"infinity\"; a {b: mod(10, $i)}\n", "/tmp/in.scss", "Value \"infinity\" can't be used in a calculation.");
+    try expectCompileErrorMessage("a {b: calc(var(--c) + infinity * 1px * 1px)}\n", "/tmp/in.scss", "Number calc(infinity * 1px * 1px) isn't compatible with CSS calculations.");
+}
+
+test "api: min() and max() name none of their parameters" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("a {b: min($a: 1, $b: 2)}\n", "/tmp/in.scss", "At least one argument must be passed.");
+    try expectCompileErrorMessage("a {b: max($numbers: 1)}\n", "/tmp/in.scss", "At least one argument must be passed.");
+    try expectCompileErrorMessage("a {b: min(1, $b: 2)}\n", "/tmp/in.scss", "No parameter named $b.");
+    try expectCompileErrorMessage("a {b: min(1, $b: 2, $c: 3, $d: 4)}\n", "/tmp/in.scss", "No parameters named $b, $c or $d.");
+    try expectCompileErrorMessage("@use \"sass:math\"; a {b: math.min($a: 1)}\n", "/tmp/in.scss", "At least one argument must be passed.");
+    try expectCompileErrorMessage("@use \"sass:math\"; a {b: math.max(1, $a: 1)}\n", "/tmp/in.scss", "No parameter named $a.");
+}
+
+test "api: an error shows a number with all of its digits" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("a {b: min(1 / 3 / 1px, 2px)}\n", "/tmp/in.scss", "Number calc(0.3333333333333333 / 1px) isn't compatible with CSS calculations.");
+    try expectCompileErrorMessage("a {b: 1px + (1/3 * 1s)}\n", "/tmp/in.scss", "1px and 0.3333333333333333s have incompatible units.");
+    try expectCompileErrorMessage("a {b: 1/3 * 1px + red}\n", "/tmp/in.scss", "Undefined operation \"0.3333333333333333px + red\".");
+    try expectCompileErrorMessage("a {b: (1/3 * 1px) < 1s}\n", "/tmp/in.scss", "0.3333333333333333px and 1s have incompatible units.");
+    try expectCompileErrorMessage("a {b: min(1/3 * 1px, 1s)}\n", "/tmp/in.scss", "0.3333333333333333px and 1s are incompatible.");
+    try expectCompileErrorMessage("@use \"sass:map\"; $a: 1/3; a {b: map.get($a, a)}\n", "/tmp/in.scss", "$map: 0.3333333333333333 is not a map.");
+    try expectCompileErrorMessage("$a: 1/3; a {b: darken($a, 1)}\n", "/tmp/in.scss", "$color: 0.3333333333333333 is not a color.");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");
