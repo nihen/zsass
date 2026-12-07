@@ -1880,7 +1880,8 @@ pub fn interpolationEnd(text: []const u8, from: usize, nesting: usize) ?usize {
                 const close = std.mem.indexOfPos(u8, text, i + 2, "*/") orelse return null;
                 i = close + 1;
             } else if (i + 1 < text.len and text[i + 1] == '/') {
-                i = std.mem.indexOfScalarPos(u8, text, i + 2, '\n') orelse return null;
+                // A line comment runs to the end of its line.
+                i = std.mem.indexOfAnyPos(u8, text, i + 2, "\n\r\x0c") orelse return null;
             },
             '{' => braces += 1,
             '}' => {

@@ -13485,6 +13485,9 @@ fn laterParseTimeError(ctx: *Ctx, rest: []const u32) ?ResolveError {
         appendResolvedRootStmt(ctx, &scratch, node, false) catch |err| {
             if (err == error.OutOfMemory) return err;
             if (isParseTimeError()) return err;
+            // What is where it may not be after where this one failed.
+            const n = ctx.ast.getNode(node);
+            if (structuralParseTimeError(ctx, n.span_start, n.span_end)) |inner| return inner;
         };
     }
     error_format.error_state = saved_state;
