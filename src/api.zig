@@ -5513,3 +5513,18 @@ test "api: a comment after a block that holds only a comment stays on its line" 
 test "api: an error found before the run comes after what runs before it" {
     try expectCompileErrorMessage("@debug 0;\nc {d: $nope}\n", "/tmp/in.scss", "Undefined variable.");
 }
+
+test "api: a selector an interpolation writes that is none points at the interpolation" {
+    // Verified with the official CLI (1:6, 1:3).
+    try expectCompileErrorStart(".x #{\"a)\"} {b: c}\n", 5);
+    try expectCompileErrorStart("#{\"a{\"} {b: c}\n", 2);
+    try expectCompileErrorMessage("#{\"a;\"} {b: c}\n", "/tmp/in.scss", "expected selector.");
+}
+
+test "api: if() in another case is the CSS if(), whose conditions are checked" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {b: IF(sass(true): 1; else: 2)}\n", "a {\n  b: 1;\n}\n");
+    try expectCompileErrorMessage("a {b: IF(true, 1, 2)}\n", "/tmp/in.scss", "expected \"(\".");
+    try expectCompileErrorMessage("a {b: if(foo: 1)}\n", "/tmp/in.scss", "expected \"(\".");
+    try expectCompileErrorMessage("a {b: If(1 2)}\n", "/tmp/in.scss", "Expected identifier.");
+}
