@@ -222,6 +222,9 @@ pub const Opcode = enum(u8) {
     /// whose default the callee evaluates is left unassigned by the call.
     /// argB: slot index
     load_local_declared,
+    /// Mark the frame as evaluating its parameter defaults (argA: 1) or as
+    /// done with them (argA: 0).
+    set_evaluating_defaults,
 
     //-- sentinel (opcode count) --------------------
     _op_count,

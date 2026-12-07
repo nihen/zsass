@@ -1011,7 +1011,7 @@ fn meta_content_exists(ctx: *BuiltinContext, args: []const Value, _: []const Int
     try expectArity(args, 0);
     const vm = getVM(ctx);
     const outside_mixin = switch (vm.current_chunk) {
-        .mixin => vm.frame_stack.items.len == 0,
+        .mixin => vm.frame_stack.items.len == 0 or vm.frame_stack.items[vm.frame_stack.items.len - 1].evaluating_defaults,
         else => true,
     };
     if (outside_mixin) {

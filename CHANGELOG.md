@@ -96,6 +96,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a global variable), and a list default divides only the slashes its
   form divides: `$b: 1/2 3/4` and `$b: [1/2, 3/4]` keep them, `$b: (1/2,
   3/4)` is `0.5, 0.75`.
+- A unary `-` or `+` on a variable holding a division written with a
+  slash works on the quotient: `$a: 1/2; x: -$a` is `-0.5`.
 - `math.clamp()` takes numbers only: `math.clamp(1px, var(--x), 3px)` is
   "$number: var(--x) is not a number." where it was written as CSS.
 - A written slash run keeps a calculation after it (`1/2/sqrt(4)` is

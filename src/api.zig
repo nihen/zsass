@@ -3964,6 +3964,33 @@ test "api: a slash default after a default the callee evaluates is its quotient"
     try expectCompilesTo("@function f($x: (1px + 1px) * 2, $y: 3px/2px) {@return $y 1}\na {d: f(1px)}\n", "a {\n  d: 1.5 1;\n}\n");
 }
 
+test "api: a function called anywhere in a default is seen by the defaults after it" {
+    // Verified with the official CLI.
+    const tick = "$g: 0;\n@function tick() {$g: $g + 1 !global; @return $g}\n";
+    try expectCompilesTo(tick ++ "@function f($a: if(true, tick(), 0), $d: $g) {@return $a $d $g}\na {x: f()}\n", "a {\n  x: 1 1 1;\n}\n");
+    try expectCompilesTo(tick ++ "@function f($a: abs(tick()), $d: $g) {@return $a $d $g}\na {x: f()}\n", "a {\n  x: 1 1 1;\n}\n");
+    try expectCompilesTo(tick ++ "@function f($a: \"#{tick()}\", $d: $g) {@return $a $d $g}\na {x: f()}\n", "a {\n  x: \"1\" 1 1;\n}\n");
+    try expectCompilesTo(tick ++ "@mixin m($a: tick() + 1, $d: $g) {x: $a $d $g}\na {@include m}\n", "a {\n  x: 2 1 1;\n}\n");
+    try expectCompilesTo("@function f($a: 2px, $x: $a * 2) {@return $x}\na {b: f() f(3px) f($x: 1)}\n", "a {\n  b: 4px 6px 1;\n}\n");
+    try expectCompilesTo("@function f($y: 1, $x: (& + 1)) {@return $x}\na {b: f()}\n", "a {\n  b: a1;\n}\n");
+}
+
+test "api: a default is not yet inside the mixin and a unary operator divides a slash value" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("@mixin m($a: content-exists()) {x: $a}\na {@include m}\n", "/tmp/in.scss", "content-exists() may only be called within a mixin.");
+    try expectCompileErrorMessage("@mixin m($a: if(content-exists(), 1, 2)) {x: $a; @content}\na {@include m {y: z}}\n", "/tmp/in.scss", "content-exists() may only be called within a mixin.");
+    try expectCompileErrorMessage("@mixin m($a: (1 + 2) * 3, $b: content-exists()) {x: $b; @content}\na {@include m(0) {y: yes}}\n", "/tmp/in.scss", "content-exists() may only be called within a mixin.");
+    try expectCompilesTo("@mixin m($a: 1 + 1) {x: content-exists(); @content}\na {@include m {y: z}}\n", "a {\n  x: true;\n  y: z;\n}\n");
+    try expectCompilesTo("@mixin m($a: content-exists()) {x: $a}\na {@include m(1)}\n", "a {\n  x: 1;\n}\n");
+    try expectCompilesTo("$a: 1/2;\n@function f($x: -$a) {@return $x}\na {x: f()}\n", "a {\n  x: -0.5;\n}\n");
+    try expectCompilesTo("$a: 1/2;\na {x: -$a; y: +$a}\n", "a {\n  x: -0.5;\n  y: 0.5;\n}\n");
+    try expectCompilesTo("a {$a: 3px/2px; x: -$a}\n", "a {\n  x: -1.5;\n}\n");
+    try expectCompilesTo("a {$a: 1/2; x: -$a/2; y: -$a + 1}\n", "a {\n  x: -0.25;\n  y: 0.5;\n}\n");
+    try expectCompilesTo("a {$a: a/b; x: -$a}\n", "a {\n  x: -a/b;\n}\n");
+    try expectCompilesTo("$v: 1/2;\n@function f($x: /$v) {@return $x}\na {x: f()}\n", "a {\n  x: /0.5;\n}\n");
+    try expectCompilesTo("$v: 1/2;\na {x: /$v}\n", "a {\n  x: /0.5;\n}\n");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

@@ -144,6 +144,7 @@ fn disassembleInstruction(
 
     var arg_buf: [96]u8 = undefined;
     const arg_part = switch (op) {
+        .set_evaluating_defaults => try std.fmt.bufPrint(&arg_buf, "{d}", .{inst.arg_a}),
         .load_const => try std.fmt.bufPrint(&arg_buf, "{d}", .{inst.arg_b}),
         .load_local, .load_local_strict, .load_local_declared, .store_local, .store_local_writeback, .clear_local => try std.fmt.bufPrint(&arg_buf, "{d}", .{inst.arg_b}),
         .unpack => try std.fmt.bufPrint(&arg_buf, "{d}", .{inst.arg_a}),

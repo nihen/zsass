@@ -5232,18 +5232,16 @@ fn compileChunkIntoArena(
             };
             default_vals[di] = try compileParamDefault(ctx, e);
             switch (default_vals[di]) {
-                .none => any_deferred_default = true,
-                // A function of the stylesheet may assign a global variable
-                // a later default or the body reads.
-                .call => |call| if (!call.callee_is_css) {
-                    any_deferred_default = true;
-                },
-                // Which slashes of a list divide follows how it is written.
-                .list => any_deferred_default = true,
-                else => {},
+                // A value or a variable has nothing to evaluate. Anything
+                // else may call a function of the stylesheet that assigns a
+                // global variable a later default or the body reads, and
+                // which slashes of a list divide follows how it is written.
+                .value, .local_slot, .cross_slot => {},
+                else => any_deferred_default = true,
             }
         }
         di = 0;
+        if (any_deferred_default) try cb.emit(.set_evaluating_defaults, 1, 0);
         while (any_deferred_default and di < argc) : (di += 1) {
             const e = (if (di < defaults.len) defaults[di] else null) orelse continue;
             default_vals[di] = .deferred;
@@ -5261,6 +5259,7 @@ fn compileChunkIntoArena(
             try cb.emit(.store_local, 0, slot);
             cb.patchJmp(skip_pc, cb.code.items.len);
         }
+        if (any_deferred_default) try cb.emit(.set_evaluating_defaults, 0, 0);
     }
     if (mixin_close_parent) {
         const effective_first_pass = try parent_alloc.alloc(bool, body_roots.len);
