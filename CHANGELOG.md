@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- An error of `min()`, `max()` or `clamp()` about values that cannot be a
+  calculation is pointed at the argument the value is, and one about two
+  values that are incompatible shows both arguments labeled with their
+  values, as Sass does.
 - A keyframe selector that is not `from`, `to` or a percentage is pointed
   at where it goes wrong, and one with text after its `%` reports
   "expected no more input.", as Sass does.

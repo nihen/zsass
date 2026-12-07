@@ -745,6 +745,8 @@ pub const VM = struct {
     pending_content_capture: []const Value = &.{},
     pending_content_capture_declared: []const bool = &.{},
     current_builtin_local_slot_hint: u32 = no_local_slot_hint,
+    /// Where the arguments of the built-in call running are written.
+    current_builtin_arg_spans: []const [2]u32 = &.{},
     next_extend_relation_id: u32 = 0,
     rerun_shadow_owner_module: ?u32 = null,
     rerun_shadow_source_file: ?u32 = null,
@@ -4431,6 +4433,9 @@ pub const VM = struct {
         const prev_slot_hint = self.current_builtin_local_slot_hint;
         self.current_builtin_local_slot_hint = meta.local_slot_hint;
         defer self.current_builtin_local_slot_hint = prev_slot_hint;
+        const prev_arg_spans = self.current_builtin_arg_spans;
+        self.current_builtin_arg_spans = if (names_end <= chunk.builtin_call_arg_spans.len and !names_seen.splat) chunk.builtin_call_arg_spans[names_start..names_end] else &.{};
+        defer self.current_builtin_arg_spans = prev_arg_spans;
         if (!names_seen.splat) {
             const out = try self.dispatchBuiltinArgs(builtin_id, args, arg_names);
             try self.push(if (meta.calculation_call) self.markCalculationCall(out) else out);

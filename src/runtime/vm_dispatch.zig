@@ -135,6 +135,29 @@ fn builtinCallSite(self: anytype) ?deprecation_mod.CallSite {
     return .{ .path = mod.module_path, .line_starts = mod.line_starts, .offset = self.current_source_span.start };
 }
 
+/// A calculation error about values of the call is at the arguments they
+/// are, each labeled with its value when there are two.
+fn noteCalcValueSpans(self: anytype, args: []const Value) void {
+    const v = error_format.calc_error_values orelse return;
+    error_format.calc_error_values = null;
+    const spans = self.current_builtin_arg_spans;
+    if (spans.len != args.len) return;
+    const ia = for (args, 0..) |arg, i| {
+        if (arg.bits == v.a) break i;
+    } else return;
+    if (spans[ia][1] <= spans[ia][0]) return;
+    const fid = self.diagnosticModuleIndex();
+    self.failure_span = .{ .start = spans[ia][0], .end = spans[ia][1], .file_id = self.current_source_span.file_id };
+    error_format.recordErrorSpan(spans[ia][0], spans[ia][1], self.current_source_span.file_id);
+    const b = v.b orelse return;
+    const ib = for (args, 0..) |arg, i| {
+        if (i != ia and arg.bits == b) break i;
+    } else return;
+    if (spans[ib][1] <= spans[ib][0]) return;
+    self.callable_decl_error = .{ .module_id = @intCast(fid), .start = spans[ib][0], .end = spans[ib][1], .name = "", .callee_frame = false };
+    error_format.setSpanLabels(v.a_text[0..v.a_len], v.b_text[0..v.b_len]);
+}
+
 /// An error in the arguments of a built-in call shows the function's
 /// declaration beside the call.
 fn noteBuiltinDeclaration(self: anytype, builtin_id: u32, argc: usize, arg_names: []const InternId) void {
@@ -159,7 +182,9 @@ pub fn dispatchBuiltinArgs(self: anytype, builtin_id: u32, args: []const Value, 
     const saved_site = deprecation_mod.builtin_call_site;
     deprecation_mod.builtin_call_site = builtinCallSite(self);
     defer deprecation_mod.builtin_call_site = saved_site;
+    error_format.calc_error_values = null;
     const out = builtin_mod.dispatch(&bctx, builtin_id, args, arg_names) catch |e| {
+        noteCalcValueSpans(self, args);
         // No message, or one that does not name the argument: the
         // signature's, when the arguments do not fit it.
         const unnamed = if (error_format.currentContextMessage()) |msg| std.mem.eql(u8, msg, error_format.missingArgumentMessage()) else true;

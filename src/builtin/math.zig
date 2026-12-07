@@ -1955,6 +1955,7 @@ fn reportNotCalcCompatible(ctx: *BuiltinContext, number: Value) BuiltinError {
     var buf: [256]u8 = undefined;
     const msg = std.fmt.bufPrint(&buf, "Number {s} isn't compatible with CSS calculations.", .{text}) catch return error.SassError;
     error_format.setContextMessage(msg);
+    error_format.setCalcErrorValues(number.bits, null, "", "");
     return error.SassError;
 }
 
@@ -1967,6 +1968,7 @@ fn reportCalcIncompatible(ctx: *BuiltinContext, a: Value, b: Value) BuiltinError
     var buf: [256]u8 = undefined;
     const msg = std.fmt.bufPrint(&buf, "{s} and {s} are incompatible.", .{ sa, sb }) catch return error.SassError;
     error_format.setContextMessage(msg);
+    error_format.setCalcErrorValues(a.bits, b.bits, sa, sb);
     return error.SassError;
 }
 

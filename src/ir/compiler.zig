@@ -266,6 +266,9 @@ pub const Chunk = struct {
     string_pool: []InternId,
     builtin_call_meta: []BuiltinCallMeta,
     builtin_call_arg_names: []InternId,
+    /// Where each argument of a built-in call is written, by the same index
+    /// as its name.
+    builtin_call_arg_spans: []const [2]u32 = &.{},
     for_loop_meta: []ForLoopMeta = &.{},
     each_loop_meta: []EachLoopMeta = &.{},
     fused_cmp_meta: []FusedCmpMeta = &.{},
@@ -443,6 +446,7 @@ const ChunkBuilder = struct {
     string_pool: std.ArrayListUnmanaged(InternId) = .empty,
     builtin_call_meta: std.ArrayListUnmanaged(Chunk.BuiltinCallMeta) = .empty,
     builtin_call_arg_names: std.ArrayListUnmanaged(InternId) = .empty,
+    builtin_call_arg_spans: std.ArrayListUnmanaged([2]u32) = .empty,
     for_loop_meta: std.ArrayListUnmanaged(Chunk.ForLoopMeta) = .empty,
     each_loop_meta: std.ArrayListUnmanaged(Chunk.EachLoopMeta) = .empty,
     source_locs: std.ArrayListUnmanaged(Chunk.SourceLoc) = .empty,
@@ -454,6 +458,7 @@ const ChunkBuilder = struct {
         self.string_pool.deinit(alloc);
         self.builtin_call_meta.deinit(alloc);
         self.builtin_call_arg_names.deinit(alloc);
+        self.builtin_call_arg_spans.deinit(alloc);
         self.for_loop_meta.deinit(alloc);
         self.each_loop_meta.deinit(alloc);
         self.source_locs.deinit(alloc);
@@ -470,6 +475,7 @@ const ChunkBuilder = struct {
         self.string_pool.clearRetainingCapacity();
         self.builtin_call_meta.clearRetainingCapacity();
         self.builtin_call_arg_names.clearRetainingCapacity();
+        self.builtin_call_arg_spans.clearRetainingCapacity();
         self.for_loop_meta.clearRetainingCapacity();
         self.each_loop_meta.clearRetainingCapacity();
         self.source_locs.clearRetainingCapacity();
@@ -522,6 +528,7 @@ const ChunkBuilder = struct {
         const string_pool = try arena.dupe(InternId, cb.string_pool.items);
         const builtin_call_meta = try arena.dupe(Chunk.BuiltinCallMeta, cb.builtin_call_meta.items);
         const builtin_call_arg_names = try arena.dupe(InternId, cb.builtin_call_arg_names.items);
+        const builtin_call_arg_spans = try arena.dupe([2]u32, cb.builtin_call_arg_spans.items);
         const for_loop_meta = try arena.dupe(Chunk.ForLoopMeta, cb.for_loop_meta.items);
         const each_loop_meta = try arena.dupe(Chunk.EachLoopMeta, cb.each_loop_meta.items);
         const source_locs = try arena.dupe(Chunk.SourceLoc, cb.source_locs.items);
@@ -534,6 +541,7 @@ const ChunkBuilder = struct {
             .string_pool = string_pool,
             .builtin_call_meta = builtin_call_meta,
             .builtin_call_arg_names = builtin_call_arg_names,
+            .builtin_call_arg_spans = builtin_call_arg_spans,
             .for_loop_meta = for_loop_meta,
             .each_loop_meta = each_loop_meta,
             .source_locs = source_locs,
@@ -2413,13 +2421,22 @@ fn mapUnaryOpcode(op: UnaryOp) Opcode {
     };
 }
 
+fn argSpan(ctx: CompileCtx, expr: anytype) [2]u32 {
+    const idx: usize = if (@typeInfo(@TypeOf(expr)) == .@"enum") @intCast(@backingInt(expr)) else @intCast(expr);
+    if (idx >= ctx.resolved.exprs.items.len) return .{ 0, 0 };
+    const span = ctx.resolved.exprs.items[idx].span;
+    return .{ span.start, span.end };
+}
+
 fn addBuiltinCallMeta(ctx: CompileCtx, arg_start: u32, arg_count: u32, local_slot_hint: u32) CompileError!u32 {
     const meta_idx: u32 = std.math.cast(u32, ctx.cb.builtin_call_meta.items.len) orelse return error.ProgramTooLarge;
     const names_start: u32 = std.math.cast(u32, ctx.cb.builtin_call_arg_names.items.len) orelse return error.ProgramTooLarge;
     try ctx.cb.builtin_call_arg_names.ensureUnusedCapacity(ctx.cb.alloc, @intCast(arg_count));
     var i: u32 = 0;
+    try ctx.cb.builtin_call_arg_spans.ensureUnusedCapacity(ctx.cb.alloc, @intCast(arg_count));
     while (i < arg_count) : (i += 1) {
         ctx.cb.builtin_call_arg_names.appendAssumeCapacity(ctx.resolved.call_arg_names.items[arg_start + i]);
+        ctx.cb.builtin_call_arg_spans.appendAssumeCapacity(argSpan(ctx, ctx.resolved.call_args.items[arg_start + i]));
     }
     try ctx.cb.builtin_call_meta.append(ctx.cb.alloc, .{
         .argc = arg_count,
@@ -2433,8 +2450,10 @@ fn addBuiltinCallMetaFromIndices(ctx: CompileCtx, indices: []const u32, local_sl
     const meta_idx: u32 = std.math.cast(u32, ctx.cb.builtin_call_meta.items.len) orelse return error.ProgramTooLarge;
     const names_start: u32 = std.math.cast(u32, ctx.cb.builtin_call_arg_names.items.len) orelse return error.ProgramTooLarge;
     try ctx.cb.builtin_call_arg_names.ensureUnusedCapacity(ctx.cb.alloc, indices.len);
+    try ctx.cb.builtin_call_arg_spans.ensureUnusedCapacity(ctx.cb.alloc, indices.len);
     for (indices) |idx| {
         ctx.cb.builtin_call_arg_names.appendAssumeCapacity(ctx.resolved.call_arg_names.items[idx]);
+        ctx.cb.builtin_call_arg_spans.appendAssumeCapacity(argSpan(ctx, ctx.resolved.call_args.items[idx]));
     }
     try ctx.cb.builtin_call_meta.append(ctx.cb.alloc, .{
         .argc = @intCast(indices.len),

@@ -455,7 +455,42 @@ pub const ErrorState = struct {
     /// A frame the trace has for the callable, at its call.
     callee_label_buf: [64]u8 = @splat(0),
     callee_label_len: usize = 0,
+    /// Labels of the two spans in place of "invocation" and "declaration",
+    /// each span then in a box of its own.
+    primary_label_buf: [128]u8 = @splat(0),
+    primary_label_len: usize = 0,
+    secondary_label_buf: [128]u8 = @splat(0),
+    secondary_label_len: usize = 0,
 };
+
+/// The values a calculation error is about, and how its message writes
+/// them, for the caller to find where they were written.
+pub const CalcErrorValues = struct {
+    a: u64,
+    b: ?u64,
+    a_text: [128]u8 = @splat(0),
+    a_len: usize = 0,
+    b_text: [128]u8 = @splat(0),
+    b_len: usize = 0,
+};
+pub threadlocal var calc_error_values: ?CalcErrorValues = null;
+
+pub fn setCalcErrorValues(a: u64, b: ?u64, a_text: []const u8, b_text: []const u8) void {
+    var v: CalcErrorValues = .{ .a = a, .b = b };
+    v.a_len = @min(a_text.len, v.a_text.len);
+    @memcpy(v.a_text[0..v.a_len], a_text[0..v.a_len]);
+    v.b_len = @min(b_text.len, v.b_text.len);
+    @memcpy(v.b_text[0..v.b_len], b_text[0..v.b_len]);
+    calc_error_values = v;
+}
+
+pub fn setSpanLabels(primary: []const u8, secondary: []const u8) void {
+    const st = &error_state;
+    st.primary_label_len = @min(primary.len, st.primary_label_buf.len);
+    @memcpy(st.primary_label_buf[0..st.primary_label_len], primary[0..st.primary_label_len]);
+    st.secondary_label_len = @min(secondary.len, st.secondary_label_buf.len);
+    @memcpy(st.secondary_label_buf[0..st.secondary_label_len], secondary[0..st.secondary_label_len]);
+}
 
 pub threadlocal var error_state: ErrorState = std.mem.zeroes(ErrorState);
 
@@ -864,6 +899,8 @@ pub fn writeTraceFrames(allocator: std.mem.Allocator, frames: []const ErrorTrace
     defer if (labeled) {
         error_state.has_secondary = false;
         error_state.callee_label_len = 0;
+        error_state.primary_label_len = 0;
+        error_state.secondary_label_len = 0;
     };
     if (with_snippet) {
         const from_end = if (error_state.snippet_frame_from_end < slen) error_state.snippet_frame_from_end else 0;
@@ -923,7 +960,16 @@ fn writeLabeledCaret(w: *std.Io.Writer, style: SnippetStyle, span: LabeledSpan) 
         for (0..n) |_| try w.writeAll(if (style.unicode) "\u{2501}" else "=");
     }
     if (style.ansi) try w.writeAll(ansi_reset);
-    try writeColored(w, style.ansi, color, if (span.primary) " invocation" else " declaration");
+    const st = &error_state;
+    const custom = if (span.primary) st.primary_label_buf[0..st.primary_label_len] else st.secondary_label_buf[0..st.secondary_label_len];
+    if (st.primary_label_len != 0) {
+        if (style.ansi) try w.writeAll(color);
+        try w.writeByte(' ');
+        try w.writeAll(custom);
+        if (style.ansi) try w.writeAll(ansi_reset);
+    } else {
+        try writeColored(w, style.ansi, color, if (span.primary) " invocation" else " declaration");
+    }
     try w.writeByte('\n');
 }
 
@@ -967,11 +1013,13 @@ fn writeLabeledSnippets(w: *std.Io.Writer, style: SnippetStyle, primary: *const 
     const s_url = displayPath(s_path);
     const p_none = std.mem.eql(u8, p_url, "-") or p_url.len == 0;
     const s_none = std.mem.eql(u8, s_url, "-") or s_url.len == 0;
-    if (p_none or s_none or !std.mem.eql(u8, p_url, s_url)) {
+    // Spans labeled by their values are a box each.
+    const separate = error_state.primary_label_len != 0;
+    if (separate or p_none or s_none or !std.mem.eql(u8, p_url, s_url)) {
         for ([_]LabeledSpan{ p, s }) |span| {
             const width = decimalWidth(span.line());
             const none = if (span.primary) p_none else s_none;
-            if (none) {
+            if (none or (separate and std.mem.eql(u8, p_url, s_url))) {
                 try writeSnippetBar(w, style, width, if (style.unicode) "\u{2577}" else ",");
             } else {
                 try writeFileHeader(w, style, width, if (span.primary) p_url else s_url);
