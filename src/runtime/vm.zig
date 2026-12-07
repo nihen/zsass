@@ -3615,6 +3615,12 @@ pub const VM = struct {
         }
         try self.stepListItem();
         const item = try self.pop();
+        {
+            const list = self.frame_stack.items[self.frame_stack.items.len - 1].locals[meta.list_slot];
+            if (list.kind() == .list and !list.listComma(self.list_meta_pool.items) and self.isWrittenDivision(item)) {
+                try self.warnBoundDivision(item);
+            }
+        }
         const fr = &self.frame_stack.items[self.frame_stack.items.len - 1];
         const slot: usize = @intCast(meta.var_slot);
         try self.snapshotFlowScopeSlot(slot, fr);
@@ -4314,6 +4320,9 @@ pub const VM = struct {
                 const arg_names = chunk.builtin_call_arg_names[names_start..names_end];
                 const names_seen = scanCallArgNames(arg_names);
                 if (names_seen.named) try self.validateCallArgOrdering(arg_names);
+                const prev_arg_spans = self.current_builtin_arg_spans;
+                self.current_builtin_arg_spans = if (names_end <= chunk.builtin_call_arg_spans.len and !names_seen.splat) chunk.builtin_call_arg_spans[names_start..names_end] else &.{};
+                defer self.current_builtin_arg_spans = prev_arg_spans;
                 var args_buf: [64]Value = undefined;
                 const args = if (argc <= args_buf.len)
                     args_buf[0..argc]
@@ -9655,6 +9664,19 @@ pub const VM = struct {
         return self.markCalculationCall(Value.string(id, false).withPreserveLiteralText());
     }
 
+    /// A value of a plain CSS function's argument that is not CSS is shown
+    /// at the argument, beside the call.
+    fn noteCssCallArgument(self: *VM, arg_span: [2]u32) void {
+        if (arg_span[1] <= arg_span[0]) return;
+        const call = self.current_source_span;
+        if (call.end <= call.start) return;
+        const fid = self.diagnosticModuleIndex();
+        self.failure_span = .{ .start = arg_span[0], .end = arg_span[1], .file_id = call.file_id };
+        error_format.recordErrorSpan(arg_span[0], arg_span[1], call.file_id);
+        self.callable_decl_error = .{ .module_id = @intCast(fid), .start = call.start, .end = call.end, .name = "", .callee_frame = false };
+        error_format.setSpanLabels("value", "unknown function treated as plain CSS");
+    }
+
     fn appendCssCallArgument(self: *VM, acc: *std.ArrayListUnmanaged(u8), arg: Value, written: *usize) VMError!void {
         if (written.* != 0) try acc.appendSlice(self.allocator, ", ");
         written.* += 1;
@@ -9697,7 +9719,10 @@ pub const VM = struct {
                 try acc.appendSlice(self.allocator, raw);
                 try acc.appendSlice(self.allocator, ": ");
             }
-            try self.ensureCssDeclarationValue(arg, false);
+            self.ensureCssDeclarationValue(arg, false) catch |err| {
+                if (err == error.SassError and self.current_builtin_arg_spans.len == args.len) self.noteCssCallArgument(self.current_builtin_arg_spans[i]);
+                return err;
+            };
             const arg_id = try valueToInternIdDecl(
                 self.intern_pool,
                 &self.number_pool,
@@ -10091,6 +10116,36 @@ pub const VM = struct {
         try self.writeMathDivOfValues(w, a, b);
         w.writeAll("\n\nMore info and automated migrator: https://sass-lang.com/d/slash-div") catch return error.OutOfMemory;
         return aw.toOwnedSlice() catch error.OutOfMemory;
+    }
+
+    /// Numbers with slashes between them as written, not `list.slash()`.
+    fn isWrittenDivision(self: *VM, item: Value) bool {
+        const meta = self.list_meta_pool.items;
+        if (item.kind() != .list or !item.listSlash(meta) or item.listBracketed(meta) or item.listIsMap(meta) or item.listFromBuiltinSlash()) return false;
+        if (self.isSlashListPreserved(item)) return false;
+        const items = self.list_pool.items[item.listHandle()];
+        if (items.len < 2) return false;
+        for (items) |v| if (v.kind() != .number) return false;
+        return true;
+    }
+
+    /// The slash-div warning for such a division taken out of a list, at
+    /// the current span.
+    fn warnBoundDivision(self: *VM, item: Value) VMError!void {
+        if (!deprecation_mod.mayReport(&self.deprecation_opts, .slash_div)) return;
+        const fid: usize = self.diagnosticModuleIndex();
+        if (fid >= self.program.modules.len) return;
+        const mod = &self.program.modules[fid];
+        if (mod.module_path.len == 0) return;
+        const pos = self.diagnosticLineCol(@intCast(fid), mod, self.current_source_span.start) orelse return;
+        const items = self.list_pool.items[item.listHandle()];
+        var aw = std.Io.Writer.Allocating.init(self.allocator);
+        defer aw.deinit();
+        const w = &aw.writer;
+        w.writeAll("Using / for division is deprecated and will be removed in Dart Sass 2.0.0.\n\nRecommendation: ") catch return error.OutOfMemory;
+        try self.writeMathDivOfSlashItems(w, items);
+        w.writeAll("\n\nMore info and automated migrator: https://sass-lang.com/d/slash-div") catch return error.OutOfMemory;
+        deprecation_mod.emitDeprecation(&self.deprecation_opts, .slash_div, aw.written(), mod.module_path, pos.line, pos.col) catch return error.SassError;
     }
 
     fn writeMathDivOfValues(self: *VM, w: *std.Io.Writer, a: Value, b: Value) VMError!void {

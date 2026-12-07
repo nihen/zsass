@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- A value of a plain CSS function's argument that is not CSS is shown at
+  the argument, beside the call, as Sass does.
+- A division a list without commas keeps as written warns when `nth()` or
+  `@each` takes it out, and one `list.slash()` made stays a list.
 - The Sass `if()` is warned about as the file is parsed, before any error
   in what is evaluated, with an `if()` in its arguments warned about first.
   It requires `$if-false`, and an error in its arguments shows its

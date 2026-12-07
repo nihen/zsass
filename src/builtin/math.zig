@@ -1985,7 +1985,7 @@ fn reportIncompatibleUnits(ctx: *BuiltinContext, a: Value, b: Value) BuiltinErro
 
 /// A number as Sass shows it in a message: a compound unit as a calculation,
 /// `calc(1px * 1px)`.
-fn numberTextForMessage(ctx: *BuiltinContext, v: Value) BuiltinError![]const u8 {
+pub fn numberTextForMessage(ctx: *BuiltinContext, v: Value) BuiltinError![]const u8 {
     const message_numbers = value_format.MessageNumbers.begin();
     defer message_numbers.end();
     const unit = unitSlice(ctx, v.unitId(ctx.number_pool)) orelse return valueToCssString(ctx, v);

@@ -3864,7 +3864,12 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
                 j_end = ctx.cb.code.items.len;
                 try ctx.cb.emit(.each_test, meta_idx, 0);
                 if (e.slot_count == 1) {
+                    // A division the list keeps as written warns, at the
+                    // list, when it is bound.
+                    const saved_span = ctx.cb.current_span;
+                    ctx.cb.setSourceSpan(exprAt(ctx.resolved, e.list_expr).span);
                     try ctx.cb.emit(.each_bind, meta_idx, 0);
+                    ctx.cb.current_span = saved_span;
                 } else {
                     try ctx.cb.emit(.load_local, 0, list_slot);
                     try ctx.cb.emit(.load_local, 0, index_slot);
