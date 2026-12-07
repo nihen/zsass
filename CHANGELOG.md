@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- `-` before a number with more than one unit, or one below the line,
+  writes `-` before its text and gives a string: `-$a` with
+  `$a: math.div(1, 2px)` is `-calc(0.5 / 1px)`, where it was
+  `calc(-0.5 / 1px)`.
+- A function of `sass:math` called by its namespace refuses a string
+  that reads like a number: `math.unit(0.5 + a)` is `$number: 0.5a is
+  not a number.`
+- A calculation divided gives a string: `meta.type-of(calc(1px + 2%)/2)`
+  is `string`, where it was `list`.
+- In a calculation, the arguments of `var()`, `env()` and any other
+  function that is no calculation keep a `calc()` in them
+  (`calc(var(--x, calc(1px + 1%)))`), and an empty last argument keeps
+  its space (`calc(var(--x, ))`).
 - A message writes a number in full: `@error`, `@debug`,
   `meta.inspect()`, color argument errors and calculation errors show
   `0.3333333333333333` where they showed `0.3333333333`. An integer past

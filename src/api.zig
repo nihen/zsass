@@ -5067,6 +5067,94 @@ test "api: a number with more than one unit is no CSS number in a kept calculati
     try expectCompilesTo("a {b: calc-size(auto, 10px)}\n", "a {\n  b: calc-size(auto, 10px);\n}\n");
 }
 
+test "api: a number with compound units negated is text" {
+    // Verified with the official CLI.
+    try expectCompilesTo("$a: 1px*1px; a {b: -$a}\n", "a {\n  b: -calc(1px * 1px);\n}\n");
+    try expectCompilesTo("@use \"sass:math\"; $a: 1px*2px; a {b: -$a}\n", "a {\n  b: -calc(2px * 1px);\n}\n");
+    try expectCompileErrorMessage("@use \"sass:math\"; $a: math.div(1, 2px); a {b: -$a * 2px}\n", "/tmp/in.scss", "Undefined operation \"-calc(0.5 / 1px) * 2px\".");
+    try expectCompilesTo("@use \"sass:math\"; $a: math.div(1, 2px); a {b: -$a}\n", "a {\n  b: -calc(0.5 / 1px);\n}\n");
+    try expectCompileErrorMessage("@use \"sass:math\"; $a: math.div(1, 2px); a {b: math.abs(-$a)}\n", "/tmp/in.scss", "$number: -calc(0.5 / 1px) is not a number.");
+    try expectCompilesTo("@use \"sass:math\"; @use \"sass:meta\"; $a: math.div(1, 2px); a {b: meta.type-of(-$a); c: -$a + 1}\n", "a {\n  b: string;\n  c: -calc(0.5 / 1px)1;\n}\n");
+    try expectCompilesTo("$a: 1px*1px; a {b: +$a}\n", "a {\n  b: calc(1px * 1px);\n}\n");
+    try expectCompilesTo("$a: 1px*1px; a {b: -$a + 1px}\n", "a {\n  b: -calc(1px * 1px)1px;\n}\n");
+    try expectCompilesTo("@use \"sass:math\"; $a: math.div(1, 2px); a {b: -(-$a)}\n", "a {\n  b: --calc(0.5 / 1px);\n}\n");
+    try expectCompilesTo("@use \"sass:math\"; $a: math.div(1, 2px); a {b: -$a == -$a}\n", "a {\n  b: true;\n}\n");
+    try expectCompileErrorMessage("$a: 1px*1px; @error -$a;\n", "/tmp/in.scss", "-calc(1px * 1px)");
+    try expectCompilesTo("$a: 1px; a {b: -$a}\n", "a {\n  b: -1px;\n}\n");
+    try expectCompileErrorMessage("@use \"sass:math\"; a {b: -math.div(1, 2px)}\n", "/tmp/in.scss", "There is no module with namespace \"-math\".");
+}
+
+test "api: a function of sass:math called by its namespace takes no string" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("@use \"sass:math\"; $x: 0.5; $s: $x + a; a {b: math.unit($s)}\n", "/tmp/in.scss", "$number: 0.5a is not a number.");
+    try expectCompileErrorMessage("@use \"sass:math\"; $x: 0.5; $s: $x + a; a {b: math.is-unitless($s)}\n", "/tmp/in.scss", "$number: 0.5a is not a number.");
+    try expectCompileErrorMessage("@use \"sass:math\"; $x: 0.5; $s: $x + a; a {b: math.round($s)}\n", "/tmp/in.scss", "$number: 0.5a is not a number.");
+    try expectCompileErrorMessage("@use \"sass:math\"; $x: 0.5; $s: $x + a; a {b: math.abs($s)}\n", "/tmp/in.scss", "$number: 0.5a is not a number.");
+    try expectCompileErrorMessage("@use \"sass:math\"; $x: 0.5; $s: $x + a; a {b: math.hypot($s)}\n", "/tmp/in.scss", "0.5a is not a number.");
+    try expectCompileErrorMessage("@use \"sass:math\"; $x: 0.5; $s: $x + a; a {b: math.compatible($s, 1)}\n", "/tmp/in.scss", "$number1: 0.5a is not a number.");
+    try expectCompileErrorMessage("@use \"sass:math\"; a {b: math.unit(math.div(1,3) + a)}\n", "/tmp/in.scss", "$number: 0.3333333333a is not a number.");
+}
+
+test "api: a calculation divided is a string" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@use \"sass:meta\"; $a: calc(1px + 2%)/2; a {b: meta.type-of($a); c: length($a); d: $a}\n", "a {\n  b: string;\n  c: 1;\n  d: calc(1px + 2%)/2;\n}\n");
+    try expectCompilesTo("@use \"sass:meta\"; $a: 2/calc(1px + 2%); a {b: meta.type-of($a); c: length($a); d: $a}\n", "a {\n  b: string;\n  c: 1;\n  d: 2/calc(1px + 2%);\n}\n");
+    try expectCompilesTo("@use \"sass:meta\"; $a: calc(1px + 2%)/calc(1px + 2%); a {b: meta.type-of($a); d: $a}\n", "a {\n  b: string;\n  d: calc(1px + 2%)/calc(1px + 2%);\n}\n");
+    try expectCompilesTo("@use \"sass:meta\"; a {b: meta.type-of(calc(1px + 2%)/2); d: calc(1px + 2%)/2}\n", "a {\n  b: string;\n  d: calc(1px + 2%)/2;\n}\n");
+    try expectCompilesTo("@use \"sass:meta\"; $a: min(1px, 2%)/2; a {b: meta.type-of($a); d: $a}\n", "a {\n  b: string;\n  d: min(1px, 2%)/2;\n}\n");
+    try expectCompilesTo("@use \"sass:meta\"; $a: calc(1px + 2%) / 2; a {b: meta.type-of($a); d: $a}\n", "a {\n  b: string;\n  d: calc(1px + 2%)/2;\n}\n");
+    try expectCompilesTo("@use \"sass:meta\"; $c: calc(1px + 2%); $a: $c/2; a {b: meta.type-of($a); d: $a}\n", "a {\n  b: string;\n  d: calc(1px + 2%)/2;\n}\n");
+    try expectCompilesTo("a {b: calc(1)/2; c: calc(1px)/2px}\n", "a {\n  b: 1/2;\n  c: 1px/2px;\n}\n");
+    try expectCompilesTo("@use \"sass:meta\"; a {b: meta.type-of(calc(1)/2)}\n", "a {\n  b: number;\n}\n");
+    try expectCompilesTo("a {font: calc(1px + 2%)/2 x}\n", "a {\n  font: calc(1px + 2%)/2 x;\n}\n");
+    try expectCompilesTo("$a: 1/calc(2px + 2%); a {b: -$a}\n", "a {\n  b: -1/calc(2px + 2%);\n}\n");
+    try expectCompilesTo("$a: calc(1px + 2%)/2 + 1; a {b: $a}\n", "a {\n  b: calc(1px + 2%)/21;\n}\n");
+    try expectCompilesTo("a {b: calc(1px + 1%)/2 + 1}\n", "a {\n  b: calc(1px + 1%)/21;\n}\n");
+    try expectCompileErrorMessage("$c: calc(1px + 1%); a {b: $c + 1}\n", "/tmp/in.scss", "Undefined operation \"calc(1px + 1%) + 1\".");
+    try expectCompileErrorMessage("a {b: calc(1px + 1%) - 1}\n", "/tmp/in.scss", "Undefined operation \"calc(1px + 1%) - 1\".");
+    try expectCompilesTo("@use \"sass:string\"; a {b: string.unquote(\"calc(1px + 1%)\") + 1}\n", "a {\n  b: calc(1px + 1%)1;\n}\n");
+    try expectCompilesTo("a {b: #{calc(1px + 1%)} + 1}\n", "a {\n  b: calc(1px + 1%)1;\n}\n");
+    try expectCompileErrorMessage("a {b: -calc(1px + 1%)}\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+    try expectCompileErrorMessage("$c: calc(1px + 1%); a {b: -$c}\n", "/tmp/in.scss", "Undefined operation \"-calc(1px + 1%)\".");
+    try expectCompileErrorMessage("@use \"sass:string\"; a {b: -string.unquote(\"calc(1px + 1%)\")}\n", "/tmp/in.scss", "There is no module with namespace \"-string\".");
+    try expectCompilesTo("a {b: -min(1px, var(--x))}\n", "a {\n  b: -min(1px, var(--x));\n}\n");
+    try expectCompilesTo("a {b: -#{calc(1px + 1%)}}\n", "a {\n  b: -calc(1px + 1%);\n}\n");
+}
+
+test "api: a calculation keeps the calc() in the arguments of a function it does not know" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {b: calc(var(--x,))}\n", "a {\n  b: calc(var(--x, ));\n}\n");
+    try expectCompilesTo("a {b: calc(var(--x, ))}\n", "a {\n  b: calc(var(--x, ));\n}\n");
+    try expectCompilesTo("a {b: calc(var(--x,  ) + 1)}\n", "a {\n  b: calc(var(--x, ) + 1);\n}\n");
+    try expectCompilesTo("a {b: calc(var(--x, calc(1px + 1%)))}\n", "a {\n  b: calc(var(--x, calc(1px + 1%)));\n}\n");
+    try expectCompilesTo("a {b: var(--x,)}\n", "a {\n  b: var(--x, );\n}\n");
+    try expectCompilesTo("a {b: var(--x, )}\n", "a {\n  b: var(--x, );\n}\n");
+    try expectCompilesTo("a {b: min(var(--x,), 1px)}\n", "a {\n  b: min(var(--x, ), 1px);\n}\n");
+    try expectCompilesTo("a {b: calc(var(--x,1px))}\n", "a {\n  b: calc(var(--x, 1px));\n}\n");
+    try expectCompilesTo("a {b: calc(var(--x, 1px + 2px))}\n", "a {\n  b: calc(var(--x, 3px));\n}\n");
+    try expectCompilesTo("a {b: calc(var(--x, calc(1px)))}\n", "a {\n  b: calc(var(--x, 1px));\n}\n");
+    try expectCompilesTo("a {b: calc(1px + var(--x, calc(2px * 3)))}\n", "a {\n  b: calc(1px + var(--x, 6px));\n}\n");
+    try expectCompilesTo("a {b: calc(env(x, ))}\n", "a {\n  b: calc(env(x));\n}\n");
+    try expectCompilesTo("a {b: min(var(--x, calc(1px + 1%)), 1px)}\n", "a {\n  b: min(var(--x, calc(1px + 1%)), 1px);\n}\n");
+    try expectCompilesTo("a {b: calc(var(--x, calc(1px + var(--y))))}\n", "a {\n  b: calc(var(--x, calc(1px + var(--y))));\n}\n");
+    try expectCompilesTo("a {b: calc(var(--x, min(1px, 1%)))}\n", "a {\n  b: calc(var(--x, min(1px, 1%)));\n}\n");
+    try expectCompilesTo("a {b: calc(2 * var(--x, calc(1px + 1%)))}\n", "a {\n  b: calc(2 * var(--x, calc(1px + 1%)));\n}\n");
+    try expectCompilesTo("a {b: calc(var(--x,) * 2)}\n", "a {\n  b: calc(var(--x, ) * 2);\n}\n");
+    try expectCompilesTo("a {$e: null; b: calc(var(--x, $e))}\n", "a {\n  b: calc(var(--x, ));\n}\n");
+    try expectCompilesTo("a {b: calc(foo(calc(1px + 1%)))}\n", "a {\n  b: calc(foo(calc(1px + 1%)));\n}\n");
+    try expectCompilesTo("a {b: calc(1px + foo(calc(1px + 1%)))}\n", "a {\n  b: calc(1px + foo(calc(1px + 1%)));\n}\n");
+    try expectCompilesTo("a {b: calc(var(--x) + calc(1px + 1%))}\n", "a {\n  b: calc(var(--x) + 1px + 1%);\n}\n");
+    try expectCompilesTo("a {b: calc(var(--x, calc(1px + 1%)) + 1px)}\n", "a {\n  b: calc(var(--x, calc(1px + 1%)) + 1px);\n}\n");
+    try expectCompilesTo("a {b: calc(env(x, calc(1px + 1%)))}\n", "a {\n  b: calc(env(x, calc(1px + 1%)));\n}\n");
+    try expectCompilesTo("a {b: clamp(1px, var(--x, calc(1px + 1%)), 2px)}\n", "a {\n  b: clamp(1px, var(--x, calc(1px + 1%)), 2px);\n}\n");
+    try expectCompilesTo("a {b: calc(foo(calc(1px + 1%)))}\n", "a {\n  b: calc(foo(calc(1px + 1%)));\n}\n");
+    try expectCompilesTo("a {b: calc(foo(calc(1px)))}\n", "a {\n  b: calc(foo(1px));\n}\n");
+    try expectCompilesTo("a {b: calc(foo(calc(1px * 2)))}\n", "a {\n  b: calc(foo(2px));\n}\n");
+    try expectCompilesTo("a {b: calc(foo(1px, calc(1px + 1%)))}\n", "a {\n  b: calc(foo(1px, calc(1px + 1%)));\n}\n");
+    try expectCompilesTo("a {b: foo(calc(1px + 1%))}\n", "a {\n  b: foo(calc(1px + 1%));\n}\n");
+    try expectCompilesTo("a {b: calc(foo(min(1px, 1%)))}\n", "a {\n  b: calc(foo(min(1px, 1%)));\n}\n");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

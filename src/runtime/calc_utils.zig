@@ -945,6 +945,21 @@ fn cssVarOrEnvCallEnd(expr: []const u8, i: usize) ?usize {
 
 /// Where the call of a function no calculation knows ends, when one
 /// starts at `i`: its arguments are its own, written as they are.
+/// Whether `expr` has a `calc(` that is not inside the arguments of a
+/// function a calculation does not know.
+pub fn hasCalcOutsideUnknownCalls(expr: []const u8) bool {
+    var i: usize = 0;
+    while (i < expr.len) {
+        if (unknownFunctionCallEnd(expr, i)) |end| {
+            i = end;
+            continue;
+        }
+        if (std.ascii.startsWithIgnoreCase(expr[i..], "calc(")) return true;
+        i += 1;
+    }
+    return false;
+}
+
 fn unknownFunctionCallEnd(expr: []const u8, i: usize) ?usize {
     if (i >= expr.len or !isCssIdentStartByte(expr[i])) return null;
     if (i > 0 and (isCssIdentCharByte(expr[i - 1]) or expr[i - 1] == '.')) return null;
@@ -1372,7 +1387,9 @@ pub fn trimParenEdgeWhitespace(allocator: std.mem.Allocator, expr: []const u8) !
         if (std.ascii.isWhitespace(c)) {
             const ws_start = i;
             while (i < expr.len and std.ascii.isWhitespace(expr[i])) : (i += 1) {}
-            if (i < expr.len and expr[i] == ')') {
+            // An empty last argument, `var(--x, )`, keeps its space.
+            const after_comma = out.items.len > 0 and out.items[out.items.len - 1] == ',';
+            if (i < expr.len and expr[i] == ')' and !after_comma) {
                 changed = true;
                 continue;
             }
@@ -1528,6 +1545,13 @@ pub fn flattenNestedCalc(allocator: std.mem.Allocator, expr: []const u8) ![]cons
                 i = end;
                 continue;
             }
+        }
+        // The arguments of a function that is no calculation are its own:
+        // `var(--x, calc(1px + 1%))` keeps its calc().
+        if (unknownFunctionCallEnd(expr, i)) |end| {
+            try result.appendSlice(allocator, expr[i..end]);
+            i = end;
+            continue;
         }
         // Check for "calc(" at current position
         if (i + 5 <= expr.len and std.mem.eql(u8, expr[i .. i + 5], "calc(")) {

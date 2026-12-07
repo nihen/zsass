@@ -1246,6 +1246,10 @@ fn coerceMathNumberStringValue(ctx: *BuiltinContext, value: Value) BuiltinError!
     if (value.kind() != .string or value.stringQuoted(ctx.string_flags_pool.items)) return null;
 
     const raw = ctx.intern_pool.get(value.stringIntern());
+    // A function of sass:math called by its namespace takes numbers: a
+    // string that reads like one is a string. Text a calculation carries
+    // is marked as such.
+    if (!ctx.global_call and (raw.len == 0 or raw[0] != 0x01)) return null;
     const trimmed = std.mem.trim(u8, raw, " \t\n\r");
     if (trimmed.len == 0) return null;
     const token = std.mem.trim(u8, stripMatchingQuotes(trimmed), " \t\n\r");
@@ -2623,8 +2627,17 @@ pub fn math_percentage(ctx: *BuiltinContext, args: []const Value) BuiltinError!V
     return try Value.number(n * 100.0, pct, ctx.number_pool, ctx.allocator);
 }
 
+/// A function of sass:math called by its namespace takes a number, not a
+/// string that reads like one.
+fn isNumberForModuleCall(ctx: *BuiltinContext, value: Value) bool {
+    if (ctx.global_call or value.kind() != .string) return true;
+    const raw = ctx.intern_pool.get(value.stringIntern());
+    return raw.len != 0 and raw[0] == 0x01;
+}
+
 pub fn math_unit(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
     try expectArity(args, 1);
+    if (!isNumberForModuleCall(ctx, args[0])) return reportArgumentTypeMismatch(ctx, "number", args[0], "number");
     const desc = unitDescriptionFromValue(ctx, args[0]) catch |err| switch (err) {
         error.BuiltinType => return reportArgumentTypeMismatch(ctx, "number", args[0], "number"),
         else => return err,
@@ -2636,6 +2649,7 @@ pub fn math_unit(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
 
 pub fn math_is_unitless(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
     try expectArity(args, 1);
+    if (!isNumberForModuleCall(ctx, args[0])) return reportArgumentTypeMismatch(ctx, "number", args[0], "number");
     const desc = unitDescriptionFromValue(ctx, args[0]) catch |err| switch (err) {
         error.BuiltinType => return reportArgumentTypeMismatch(ctx, "number", args[0], "number"),
         else => return err,
@@ -3449,9 +3463,10 @@ fn mathHypotPositional(ctx: *BuiltinContext, args: []const Value, arg_names: []c
 
         const number = coerceMathNumberValue(ctx, arg) catch |err| switch (err) {
             error.BuiltinType => {
-                if (preserve_css or valueLooksLikeCssMathArg(ctx, arg) or
+                // Only the global hypot() is a CSS function too.
+                if (ctx.global_call and (preserve_css or valueLooksLikeCssMathArg(ctx, arg) or
                     arg.kind() == .list or
-                    (arg.kind() == .string and !arg.stringQuoted(ctx.string_flags_pool.items)))
+                    (arg.kind() == .string and !arg.stringQuoted(ctx.string_flags_pool.items))))
                 {
                     return buildCssMathCall(ctx, "hypot", args);
                 }

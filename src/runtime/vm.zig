@@ -2970,7 +2970,7 @@ pub const VM = struct {
                 // A division written with a slash is its quotient here.
                 const a = try self.coerceInterpolatedSlashListValue(try self.maybeResolveParentSelectorValue(try self.pop()));
                 if (a.kind() == .number) {
-                    try self.push(try Value.number(-a.asF64(&self.number_pool), a.unitId(&self.number_pool), &self.number_pool, self.allocator));
+                    try self.push(try self.negateNumber(a));
                 } else {
                     const result = unaryPrefixValue(self, "-", a, .require_non_calc) catch |e| return self.undefinedUnaryOperation(e, a, "-");
                     try self.push(result);
@@ -3793,6 +3793,15 @@ pub const VM = struct {
                     Value.unpackListSlashCoerce(flags),
                 );
                 if (list_parent_selector_none) list_value = list_value.withListParentSelectorNone();
+                // A calculation divided is no number: the slash and its
+                // operands are text.
+                if (Value.unpackListSeparator(flags) == .slash and Value.unpackListSlashCoerce(flags) and
+                    !Value.unpackListBracketed(flags) and slashOperandIsCalculation(items))
+                {
+                    const id = try valueToInternIdDecl(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, list_value, false);
+                    try self.push(Value.string(id, false));
+                    return .continue_exec;
+                }
                 try self.push(list_value);
             },
             .make_bool => {
@@ -7254,6 +7263,20 @@ pub const VM = struct {
         return self.slash_list_preserve.contains(value.listHandle());
     }
 
+    /// `-` before a number. One with more than one unit, or one below the
+    /// line, has no CSS form to negate: `-` is written before its text.
+    fn negateNumber(self: *VM, a: Value) VMError!Value {
+        const unit = a.unitId(&self.number_pool);
+        if (unit == .none or !unitTextLooksComposite(self.intern_pool.get(unit))) {
+            return Value.number(-a.asF64(&self.number_pool), unit, &self.number_pool, self.allocator);
+        }
+        const text = try formatNumberValue(self.intern_pool, &self.number_pool, self.allocator, a);
+        defer self.allocator.free(text);
+        const joined = try std.fmt.allocPrint(self.allocator, "-{s}", .{text});
+        defer self.allocator.free(joined);
+        return Value.string(try internGeneratedString(self.intern_pool, joined), false);
+    }
+
     /// What a calculation function gives as its CSS call is a calculation.
     fn markCalculationCall(self: *VM, v: Value) Value {
         if (v.kind() != .string or v.stringQuoted(self.string_flags_pool.items)) return v;
@@ -7724,7 +7747,7 @@ pub const VM = struct {
                 const value = try self.coerceSlashFreeValue(raw);
                 break :blk switch (unary.op) {
                     .neg => if (value.kind() == .number)
-                        try Value.number(-value.asF64(&self.number_pool), value.unitId(&self.number_pool), &self.number_pool, self.allocator)
+                        try self.negateNumber(value)
                     else
                         try unaryPrefixValue(self, "-", value, .require_non_calc),
                     .pos => if (value.kind() == .number)
@@ -8914,7 +8937,7 @@ pub const VM = struct {
         // (`1px + (2px + 1%)` is `1px + 2px + 1%`).
         // So is a function the calculation does not know: its arguments
         // are its own, not the calculation's.
-        if ((source_marked or calcTextContainsUnknownFunctionLike(trimmed)) and std.mem.indexOf(u8, trimmed, "calc(") == null) {
+        if ((source_marked or calcTextContainsUnknownFunctionLike(trimmed)) and !calc_utils.hasCalcOutsideUnknownCalls(trimmed)) {
             const kept = try self.allocator.print("calc({s})", .{trimmed});
             defer self.allocator.free(kept);
             return Value.string(try self.intern_pool.intern(kept), false);
@@ -10071,6 +10094,8 @@ fn stripLiteralDeclMarkersVm(alloc: std.mem.Allocator, text: []const u8) VMError
 
 fn isUnquotedCalcLikeString(pool: *InternPool, v: Value) bool {
     if (v.kind() != .string or v.stringQuoted(value_mod.empty_string_flags_pool)) return false;
+    // A string that only reads like a calculation is text.
+    if (!v.stringIsCalculation()) return false;
     const raw = calc_utils.stripCalcArgMarker(pool.get(v.stringIntern()));
     return css_utils.containsCalcFunction(raw);
 }
@@ -10187,8 +10212,7 @@ fn unaryPrefixValue(self: *VM, prefix: []const u8, v: Value, calc_policy: UnaryC
     // A calculation has no sign to take; text that spells one, and a list
     // that holds one, are written after the operator.
     if (calc_policy == .require_non_calc and v.kind() == .string and
-        !v.stringPreserveLiteralText(self.string_flags_pool.items) and
-        textIsOneCalculationCall(raw))
+        v.stringIsCalculation() and textIsOneCalculationCall(raw))
     {
         return error.SassError;
     }
@@ -10226,6 +10250,13 @@ fn textIsOneCalculationCall(text: []const u8) bool {
 
 /// The text an operator wrote is kept as it is: `-!important` gets no space
 /// before its `!`, which text read from a source would.
+fn slashOperandIsCalculation(items: []const Value) bool {
+    for (items) |item| {
+        if (item.kind() == .string and item.stringIsCalculation()) return true;
+    }
+    return false;
+}
+
 fn operatorJoinedString(id: InternId, text: []const u8) Value {
     const out = Value.string(id, false);
     return if (std.mem.indexOfScalar(u8, text, '!') != null) out.withPreserveLiteralText() else out;
