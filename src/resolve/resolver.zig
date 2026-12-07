@@ -9532,7 +9532,7 @@ fn warnOnParse(ctx: *Ctx) ResolveError!void {
     try checkImportPlacement(ctx);
     const loader = ctx.loader orelse return;
     const opts = loader.deprecation_opts orelse return;
-    const Warning = struct { start: u32, end: u32, kind: deprecation_mod.DeprecationKind };
+    const Warning = struct { start: u32, end: u32, kind: deprecation_mod.DeprecationKind, node: NodeIndex = .none };
     var warnings: std.ArrayListUnmanaged(Warning) = .empty;
     defer warnings.deinit(ctx.a);
     for (ctx.ast.moz_document_rules.items) |rule| try warnings.append(ctx.a, .{ .start = rule[0], .end = rule[1], .kind = .moz_document });
@@ -9545,11 +9545,19 @@ fn warnOnParse(ctx: *Ctx) ResolveError!void {
             const url_ast = ctx.ast.getNode(url_node);
             try warnings.append(ctx.a, .{ .start = url_ast.span_start, .end = url_ast.span_end, .kind = .import });
         }
+        for (ctx.ast.nodes.items(.tag), 0..) |tag, idx| {
+            if (tag != .expr_binary_op) continue;
+            const node: NodeIndex = @fromBackingInt(@intCast(idx));
+            if (strictUnaryOperator(ctx.ast, node) == null) continue;
+            const n = ctx.ast.getNode(node);
+            try warnings.append(ctx.a, .{ .start = n.span_start, .end = n.span_end, .kind = .strict_unary, .node = node });
+        }
     }
     if (warnings.items.len == 0) return;
+    // An operation is warned about before one it is the left side of.
     std.mem.sort(Warning, warnings.items, {}, struct {
         fn lessThan(_: void, a: Warning, b: Warning) bool {
-            return a.start < b.start;
+            return a.start < b.start or (a.start == b.start and a.end < b.end);
         }
     }.lessThan);
     const file_source = if (ctx.file_source.len > 0) ctx.file_source else ctx.ast.source;
@@ -9560,8 +9568,14 @@ fn warnOnParse(ctx: *Ctx) ResolveError!void {
     for (warnings.items) |w| {
         const pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, w.start);
         const end_pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, w.end);
+        var unary_buf: std.Io.Writer.Allocating = .init(ctx.a);
+        defer unary_buf.deinit();
         const msg = switch (w.kind) {
             .moz_document => "@-moz-document is deprecated and support will be removed in Dart Sass 2.0.0.\n\nFor details, see https://sass-lang.com/d/moz-document.",
+            .strict_unary => blk: {
+                writeStrictUnaryMessage(ctx.ast, ctx.pool, w.node, &unary_buf.writer) catch return error.OutOfMemory;
+                break :blk unary_buf.written();
+            },
             else => "Sass @import rules are deprecated and will be removed in Dart Sass 3.0.0.\n\nMore info and automated migrator: https://sass-lang.com/d/import",
         };
         deprecation_mod.emitDeprecationSpan(opts, w.kind, msg, ctx.module_path, pos.line, pos.col, end_pos.line, end_pos.col) catch |err| switch (err) {
@@ -9572,6 +9586,70 @@ fn warnOnParse(ctx: *Ctx) ResolveError!void {
             else => return error.SassError,
         };
     }
+}
+
+/// The `+` or `-` of an operation written with whitespace before it and
+/// none after, which reads as the sign of the right operand.
+fn strictUnaryOperator(ast: *const ast_flat.Ast, node: NodeIndex) ?u8 {
+    const n = ast.getNode(node);
+    const off: ExtraIndex = n.payload;
+    const op: AstBinOp = @fromBackingInt(@intCast(@as(u8, @truncate(ast.getExtraU32(off + 2)))));
+    if (op != .add and op != .sub) return null;
+    const lhs: NodeIndex = @fromBackingInt(@intCast(ast.getExtraU32(off)));
+    const source = ast.source;
+    var i: usize = ast.getNode(lhs).span_end;
+    if (i == 0 or i >= source.len) return null;
+    while (i < source.len and std.ascii.isWhitespace(source[i])) i += 1;
+    if (i == ast.getNode(lhs).span_end) return null;
+    if (i + 1 >= source.len or (source[i] != '+' and source[i] != '-')) return null;
+    if (std.ascii.isWhitespace(source[i + 1])) return null;
+    return source[i];
+}
+
+fn writeStrictUnaryOperand(ast: *const ast_flat.Ast, pool: anytype, node: NodeIndex, w: *std.Io.Writer) !void {
+    const n = ast.getNode(node);
+    if ((n.tag == .expr_number_literal or n.tag == .expr_number_immediate) and n.span_start < n.span_end and n.span_end <= ast.source.len) {
+        var text = ast.source[n.span_start..n.span_end];
+        if (text[0] == '+') text = text[1..];
+        if (text.len > 0 and text[0] == '.') try w.writeByte('0');
+        if (text.len > 1 and text[0] == '-' and text[1] == '.') {
+            try w.writeAll("-0");
+            text = text[1..];
+        }
+        return w.writeAll(text);
+    }
+    try writeExprAsSass(ast, pool, node, w);
+}
+
+fn writeStrictUnaryMessage(ast: *const ast_flat.Ast, pool: anytype, node: NodeIndex, w: *std.Io.Writer) !void {
+    const op = strictUnaryOperator(ast, node) orelse return;
+    const n = ast.getNode(node);
+    const lhs: NodeIndex = @fromBackingInt(@intCast(ast.getExtraU32(n.payload)));
+    const rhs: NodeIndex = @fromBackingInt(@intCast(ast.getExtraU32(n.payload + 1)));
+    var left: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
+    defer left.deinit();
+    try writeStrictUnaryOperand(ast, pool, lhs, &left.writer);
+    var right: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
+    defer right.deinit();
+    // A number read with the operator as its sign is shown without it.
+    const rn = ast.getNode(rhs);
+    if ((rn.tag == .expr_number_literal or rn.tag == .expr_number_immediate) and rn.span_start < ast.source.len and
+        (ast.source[rn.span_start] == '+' or ast.source[rn.span_start] == '-'))
+    {
+        var text = ast.source[rn.span_start + 1 .. rn.span_end];
+        if (text.len > 0 and text[0] == '.') try right.writer.writeByte('0');
+        try right.writer.writeAll(text);
+        text = "";
+    } else {
+        try writeStrictUnaryOperand(ast, pool, rhs, &right.writer);
+    }
+    try w.print(
+        "This operation is parsed as:\n\n    {s} {c} {s}\n\nbut you may have intended it to mean:\n\n    {s} ({c}{s})\n\n" ++
+            "Add a space after {c} to clarify that it's meant to be a binary operation, or wrap\n" ++
+            "it in parentheses to make it a unary operation. This will be an error in future\n" ++
+            "versions of Sass.\n\nMore info and automated migrator: https://sass-lang.com/d/strict-unary",
+        .{ left.written(), op, right.written(), left.written(), op, right.written(), op },
+    );
 }
 
 /// A Sass `@import` in control flow or a callable fails the parse, before
@@ -9636,8 +9714,9 @@ fn writeExprAsSass(ast: *const ast_flat.Ast, pool: anytype, node: NodeIndex, w: 
             try w.print(" {s} ", .{op_text});
             // `1+2` is read with the operator as the sign of the number.
             const rn = ast.getNode(rhs);
-            const lhs_end = ast.getNode(lhs).span_end;
-            if ((rn.tag == .expr_number_literal or rn.tag == .expr_number_immediate) and rn.span_start == lhs_end and
+            var op_at: usize = ast.getNode(lhs).span_end;
+            while (op_at < source.len and std.ascii.isWhitespace(source[op_at])) op_at += 1;
+            if ((rn.tag == .expr_number_literal or rn.tag == .expr_number_immediate) and rn.span_start == op_at and
                 rn.span_start < rn.span_end and rn.span_end <= source.len and
                 (source[rn.span_start] == '+' or source[rn.span_start] == '-'))
             {

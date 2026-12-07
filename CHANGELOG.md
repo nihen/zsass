@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- A `+` or `-` with whitespace before it and none after, between two
+  operands, gives the strict-unary deprecation warning when the file is
+  parsed, as Sass does.
 - `calc()` accepts a comma after its argument, as Sass does.
 - A declaration where none may be is pointed at up to its `;` or the `}`
   after it; a missing `{` at the end of the file where the last line with
