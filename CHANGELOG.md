@@ -47,12 +47,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `@return` (`expected ";".`), and in a media feature (`expected ")".`).
   This holds for `@else if` and for an interpolation in text (`foo#{a ? b}`)
   too, and an error in such an interpolation is reported where the source
-  has it.
+  has it, also when it lies inside another interpolation.
 - The arguments of a function that is no calculation are ordinary
   expressions inside a calculation too, and so is the body of a function
   called there: `calc(foo(a + b))` is `calc(foo(ab))`, `calc(foo(a=b))`
   keeps its argument, and `1px + 1%` in such a place is an error instead of
-  text.
+  text. Arithmetic written as an argument of a calculation is the
+  calculation's whatever its operands are: `min(f() + g(), 2px)` with
+  functions that return `1px` and `1%` is `min(1px + 1%, 2px)`, where it
+  was an error. `min()`, `max()`, `round()`, and `abs()` whose arguments
+  are no calculation are the Sass functions, with ordinary arguments:
+  `min(1px + 1%, $list...)` is an error instead of text.
 - A variable in `calc()` is to exist: `calc($undefined)` was written as
   text. `CALC()` is evaluated as `calc()` is.
 - An error in a media feature is reported where the source has it.

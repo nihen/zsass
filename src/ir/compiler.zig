@@ -1049,7 +1049,11 @@ fn peepholeFuseSuperinstructions(
                     old_to_new[i + 1] = new_pc;
                     old_to_new[i + 2] = new_pc;
                     old_to_new[i + 3] = new_pc;
-                    try out.append(temp_alloc, Instruction.make(.local_binop_local_store, meta_idx, 0));
+                    {
+                        var fused = Instruction.make(.local_binop_local_store, meta_idx, 0);
+                        fused.flags = c.flags;
+                        try out.append(temp_alloc, fused);
+                    }
                     try new_to_old.append(temp_alloc, @intCast(i));
                     i += 4;
                     continue;
@@ -1077,7 +1081,11 @@ fn peepholeFuseSuperinstructions(
                 old_to_new[i] = new_pc;
                 old_to_new[i + 1] = new_pc;
                 old_to_new[i + 2] = new_pc;
-                try out.append(temp_alloc, Instruction.make(.load_local_add_const, slot, ci));
+                {
+                    var fused = Instruction.make(.load_local_add_const, slot, ci);
+                    fused.flags = c.flags;
+                    try out.append(temp_alloc, fused);
+                }
                 // An error comes from the operation, so the fused
                 // instruction reports the operation's span.
                 try new_to_old.append(temp_alloc, @intCast(i + 2));
@@ -1097,7 +1105,11 @@ fn peepholeFuseSuperinstructions(
                 old_to_new[i] = new_pc;
                 old_to_new[i + 1] = new_pc;
                 old_to_new[i + 2] = new_pc;
-                try out.append(temp_alloc, Instruction.make(.load_local_mul_const, slot, ci));
+                {
+                    var fused = Instruction.make(.load_local_mul_const, slot, ci);
+                    fused.flags = c.flags;
+                    try out.append(temp_alloc, fused);
+                }
                 // An error comes from the operation, so the fused
                 // instruction reports the operation's span.
                 try new_to_old.append(temp_alloc, @intCast(i + 2));
@@ -1137,7 +1149,11 @@ fn peepholeFuseSuperinstructions(
                 old_to_new[i] = new_pc;
                 old_to_new[i + 1] = new_pc;
                 old_to_new[i + 2] = new_pc;
-                try out.append(temp_alloc, Instruction.make(.load_const_add_local, slot, ci));
+                {
+                    var fused = Instruction.make(.load_const_add_local, slot, ci);
+                    fused.flags = c.flags;
+                    try out.append(temp_alloc, fused);
+                }
                 // An error comes from the operation, so the fused
                 // instruction reports the operation's span.
                 try new_to_old.append(temp_alloc, @intCast(i + 2));
@@ -2556,6 +2572,7 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
             const div_flags: u32 = @as(u32, @intFromBool(direct_value)) |
                 (@as(u32, @intFromBool(b.op == .div and b.in_calculation)) << 1);
             try ctx.cb.emit(mapBinOpcode(b.op), @intFromBool(b.op == .div and b.lhs_written_slash), div_flags);
+            if (b.in_calculation) ctx.cb.code.items[ctx.cb.code.items.len - 1].flags |= opcode_mod.instruction_flag_in_calculation;
         },
         .unary => {
             const u = resolved.unary_exprs.items[ex.payload];

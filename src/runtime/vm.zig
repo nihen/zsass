@@ -2697,6 +2697,9 @@ pub const VM = struct {
     /// indexes); stepInner handlers pass their cached pointer to avoid a
     /// per-arithmetic-op getChunk lookup.
     fn pendingCssMathCallPreserveContext(self: *VM, chunk: *const Chunk) bool {
+        // Arithmetic written as an argument of a calculation says so itself.
+        if (self.pc > 0 and self.pc <= chunk.code.len and
+            (chunk.code[self.pc - 1].flags & opcode_mod.instruction_flag_in_calculation) != 0) return true;
         if (self.pc >= chunk.code.len) return self.stackContainsCssMathCallable();
 
         const next = chunk.code[self.pc];
@@ -2763,7 +2766,9 @@ pub const VM = struct {
         while (i > base) {
             i -= 1;
             const value = self.stack.items[i];
-            if (value.kind() != .callable or !value.callableIsCss(&self.callable_payload_pool)) continue;
+            if (value.kind() != .callable) continue;
+            // The arguments of a Sass function are ordinary expressions.
+            if (!value.callableIsCss(&self.callable_payload_pool)) return false;
             const name_id = value.callableNameIntern(&self.callable_payload_pool);
             if (name_id == .none) continue;
             const name = self.intern_pool.get(name_id);

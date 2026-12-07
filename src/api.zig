@@ -3648,6 +3648,44 @@ test "api: the arguments of an ordinary function inside a calculation are ordina
     try expectCompileErrorMessage("a {b: calc(1px + foo(100% - 10px))}\n", "/tmp/in.scss", "100% and 10px have incompatible units.");
 }
 
+fn expectCompileErrorStart(source: []const u8, want_start: u32) !void {
+    // The innermost span is kept, so one left by another compile would stay.
+    error_format_mod.clearErrorContext();
+    try expectCompileFails(source, "/tmp/in.scss");
+    const recorded = error_format_mod.error_state.last_error_ctx;
+    try std.testing.expect(recorded.has_value);
+    try std.testing.expectEqual(want_start, recorded.span_start);
+}
+
+test "api: an error in an interpolation inside another is placed in the source" {
+    // Verified with the official CLI (1:13, 1:15, 1:18).
+    try expectCompileErrorStart("a {b: f#{g#{$u}}}\n", 12);
+    try expectCompileErrorStart("a {b: \"x#{\"y#{$u}\"}\"}\n", 14);
+    try expectCompileErrorStart("a {b: f#{g#{h#{1 ? 2}}}}\n", 17);
+}
+
+test "api: arithmetic keeps the context of the call it is written in" {
+    // Verified with the official CLI.
+    const fns = "@function px() {@return 1px}\n@function pct() {@return 1%}\n@function f($v) {@return $v}\n";
+    try expectCompilesTo(fns ++ "a {b: min(px() + pct(), 2px); c: calc(foo(min(px() + pct(), 2px))); d: clamp(px(), px() - pct(), 2px)}\n", "a {\n  b: min(1px + 1%, 2px);\n  c: calc(foo(min(1px + 1%, 2px)));\n  d: clamp(1px, 1px - 1%, 2px);\n}\n");
+    try expectCompileErrorMessage(fns ++ "$a: 1px;\n$b: 1%;\na {x: calc(f($a + $b))}\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+    try expectCompileErrorMessage(fns ++ "a {x: calc(foo(px() + pct()))}\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+    try expectCompileErrorMessage("@use \"sass:math\";\n" ++ fns ++ "a {x: math.min(px() + pct(), 2px)}\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+    // min(), max(), round(), and abs() whose arguments are no calculation
+    // are the Sass functions.
+    try expectCompileErrorMessage(fns ++ "a {x: min(px() + pct(), 2px % 3px)}\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+    try expectCompileErrorMessage(fns ++ "a {x: min(px() + pct(), \"x\")}\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+    try expectCompileErrorMessage(fns ++ "a {x: round(px() + pct(), 2px % 3px)}\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+    try expectCompileErrorMessage(fns ++ "$l: 2px;\na {x: min(px() + pct(), $l...)}\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+    // So is one whose name is interpolated, or that a module brought in.
+    try expectCompileErrorMessage(fns ++ "a {x: #{min}(px() + pct())}\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+    try expectCompileErrorMessage("@use \"sass:math\" as *;\n" ++ fns ++ "a {x: min(px() + pct(), 2px)}\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+    try expectCompilesTo("@function g($x) {@return $x}\na {b: #{min}(g(a) + g(b))}\n", "a {\n  b: min(ab);\n}\n");
+    try expectCompileErrorMessage(fns ++ "a {x: min(px() + pct(), (2px,)...)}\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+    try expectCompileErrorMessage("a {x: min(1px + 1%, (2px,)...)}\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+    try expectCompileErrorMessage("a {x: max((1px + 1%, 2px)...)}\n", "/tmp/in.scss", "1px and 1% have incompatible units.");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

@@ -4047,15 +4047,21 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
     // of `calc()` itself are expressions, whose variables are to exist.
     const unknown_var_is_text = is_vendor_calc_special and !std.ascii.eqlIgnoreCase(name_slice, "calc");
     const is_calc_size_call = ns_id == .none and cssIdentEquals(name_slice, "calc-size");
-    const is_css_math_legacy_call = ns_id == .none and
-        !has_custom_function_binding and
+    // min(), max(), round(), and abs() whose arguments are no calculation
+    // (a rest argument, a keyword, `%`, a quoted string) are the Sass
+    // functions, and their arguments are ordinary expressions.
+    const args_are_no_calculation = ns_id == .none and !has_custom_function_binding and
+        isCssCalculationFunctionName(name_slice) and !isStrictCalculationFunctionName(name_slice) and
+        calculationArgsHaveIssue(ast, ctx, off, arg_count);
+    const is_css_math_legacy_call = is_calculation_call and
+        !args_are_no_calculation and
         isCssMathLegacyCalcFunctionName(name_slice);
     const calc_arg_mode = is_vendor_calc_special or is_calc_size_call or is_css_math_legacy_call;
     // The arguments of a CSS calculation function are a calculation's,
     // where `/` divides without a deprecation; those of any other call are
     // not, even inside one.
     const args_in_calculation = ns_id == .none and !has_custom_function_binding and
-        (calc_arg_mode or isCssCalculationFunctionName(name_slice));
+        (calc_arg_mode or (is_calculation_call and !args_are_no_calculation and isCssCalculationFunctionName(name_slice)));
     const calc_arg_allow_numberish_ident_literals = is_css_math_legacy_call;
     const preserve_unquote_calc_first_arg =
         ns_id == .none and (identifierEq(name_slice, "invert") or identifierEq(name_slice, "saturate"));
@@ -5947,9 +5953,10 @@ fn parseSubExprAt(ctx: *Ctx, inner: []const u8, outer_span: Span, base: ?u32) Re
 
 /// How far the source a sub-parse of `inner` (after `prefix_len` bytes of
 /// its own) reads is from the one spans refer to: `base` when it is a copy
-/// of the text there, else from where `inner` lies in the current source.
+/// of the text there in the current source, else from where `inner` lies in
+/// the current source. The current source may itself be a sub-parse's.
 fn subSourceDelta(ctx: *const Ctx, inner: []const u8, prefix_len: u32, base: ?u32) i64 {
-    if (base) |b| return @as(i64, b) - @as(i64, prefix_len);
+    if (base) |b| return ctx.sub_source_delta + @as(i64, b) - @as(i64, prefix_len);
     const source = ctx.ast.source;
     const src_start = @intFromPtr(source.ptr);
     const inner_start = @intFromPtr(inner.ptr);
