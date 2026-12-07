@@ -145,6 +145,9 @@ pub const Chunk = struct {
         op: BinOp,
         lhs: ParamDefaultBinaryOperand,
         rhs: ParamDefaultBinaryOperand,
+        /// The sum refuses a unitless number beside one with a unit, as
+        /// the instruction flag says for compiled arithmetic.
+        strict_sum: bool = false,
     };
 
     pub const ParamDefaultUnary = struct {
@@ -2008,6 +2011,7 @@ fn compileParamDefaultAtomExpr(ctx: CompileCtx, expr_idx: ExprIndex) CompileErro
                     .op = b.op,
                     .lhs = lhs,
                     .rhs = rhs,
+                    .strict_sum = b.strict_sum,
                 },
             };
         },

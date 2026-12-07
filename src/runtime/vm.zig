@@ -2701,6 +2701,10 @@ pub const VM = struct {
     fn checkStrictCalculationSum(self: *VM, chunk: *const Chunk, a: Value, b: Value) VMError!void {
         if (self.pc == 0 or self.pc > chunk.code.len) return;
         if ((chunk.code[self.pc - 1].flags & opcode_mod.instruction_flag_strict_calculation_sum) == 0) return;
+        try self.checkStrictSumValues(a, b);
+    }
+
+    fn checkStrictSumValues(self: *VM, a: Value, b: Value) VMError!void {
         // Numbers written with a slash between them are their quotient here.
         const lhs = if (a.kind() == .list) try coerceCalcStringToNumberish(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, a) else a;
         const rhs = if (b.kind() == .list) try coerceCalcStringToNumberish(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, b) else b;
@@ -7379,6 +7383,7 @@ pub const VM = struct {
             .binary => |binary| blk: {
                 const raw_lhs = try self.resolveParamDefaultOperand(binary.lhs, locals);
                 const raw_rhs = try self.resolveParamDefaultOperand(binary.rhs, locals);
+                if (binary.strict_sum) try self.checkStrictSumValues(raw_lhs, raw_rhs);
                 break :blk switch (binary.op) {
                     .add => try addValues(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.callable_payload_pool, raw_lhs, raw_rhs, false),
                     .sub => try subValues(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, raw_lhs, raw_rhs, false),

@@ -189,6 +189,14 @@ fn evalBinary(env: anytype, prog: anytype, payload: u32, expr_idx: anytype) Erro
     if (b.op == .or_op and lhs.isTruthy()) return lhs;
     if (b.op == .and_op and !lhs.isTruthy()) return lhs;
     const rhs = try eval(env, prog, b.rhs);
+    if (b.strict_sum) {
+        // A unitless number beside one with a unit is refused when the
+        // sum runs, where the error is reported.
+        const l = try coerceCalcStringToNumberish(env, lhs);
+        const r = try coerceCalcStringToNumberish(env, rhs);
+        if (l.kind() == .number and r.kind() == .number and
+            (l.unitId(env.numberPool()) == .none) != (r.unitId(env.numberPool()) == .none)) return error.NonStaticExpr;
+    }
     return switch (b.op) {
         .add => try addValues(env, lhs, rhs),
         .sub => try subValues(env, lhs, rhs),

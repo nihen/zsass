@@ -3835,6 +3835,43 @@ test "api: a calculation in a written slash run stays in it for what follows" {
     try expectCompilesTo("@use \"sass:list\";\n$v: list.slash(a, b);\na {b: $v/c}\n", "a {\n  b: a / b/c;\n}\n");
 }
 
+test "api: a strict sum is checked in arguments and parameter defaults too" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@mixin m($v) {a {b: $v}}\n@include m(calc(1px + 1%));\n", "a {\n  b: calc(1px + 1%);\n}\n");
+    try expectCompilesTo("@function f($a: 1px, $x: $a + 1) {@return $x}\na {b: f()}\n", "a {\n  b: 2px;\n}\n");
+    try expectCompileErrorMessage("@mixin m($v) {a {b: $v}}\n@include m(calc(min(2px, 3px) + 2));\n", "/tmp/in.scss", "2px and 2 are incompatible.");
+    try expectCompileErrorMessage("@mixin m($v) {a {b: $v}}\n@include m(clamp(1px + 1, 2px, 3px));\n", "/tmp/in.scss", "1px and 1 are incompatible.");
+    try expectCompileErrorMessage("$v: calc(min(2px, 3px) + 2);\na {b: $v}\n", "/tmp/in.scss", "2px and 2 are incompatible.");
+    try expectCompileErrorMessage("@function f($x: CALC(1px + 1)) {@return $x}\na {b: f()}\n", "/tmp/in.scss", "1px and 1 are incompatible.");
+    try expectCompileErrorMessage("@function f($x: clamp(1px + 1, 2px, 3px)) {@return $x}\na {b: f()}\n", "/tmp/in.scss", "1px and 1 are incompatible.");
+}
+
+test "api: a module is configured with a sum written in a calculation" {
+    const alloc = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try writeApiTmpFileAll(&tmp_dir, "_lib.scss",
+        \\$v: 0 !default;
+        \\a { b: $v; }
+    );
+    const tmp_path = try zsass_io.realPathAlloc(tmp_dir.dir, ".", alloc);
+    defer alloc.free(tmp_path);
+    const entry_path = try std.fs.path.join(alloc, &.{ tmp_path, "entry.scss" });
+    defer alloc.free(entry_path);
+
+    // Verified with the official CLI.
+    inline for (.{
+        .{ "@use \"lib\" with ($v: calc(1px + 2px));\n", "a {\n  b: 3px;\n}\n" },
+        .{ "@use \"lib\" with ($v: clamp(1px, 1px + 2px, 5px));\n", "a {\n  b: 3px;\n}\n" },
+        .{ "@use \"lib\" with ($v: calc(1px + 1%));\n", "a {\n  b: calc(1px + 1%);\n}\n" },
+    }) |case| {
+        const css = try compileSourceToCss(alloc, case[0], entry_path, &.{}, .{});
+        defer alloc.free(css);
+        try std.testing.expectEqualStrings(case[1], css);
+    }
+    try std.testing.expectError(error.SassError, compileSourceToCss(alloc, "@use \"lib\" with ($v: calc(1px + 2));\n", entry_path, &.{}, .{}));
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");
