@@ -2571,7 +2571,18 @@ fn slashOperandText(ctx: *BuiltinContext, v: Value) BuiltinError![]const u8 {
     const text = try valueToCssString(ctx, v);
     if (v.kind() != .string or !v.stringQuoted(ctx.string_flags_pool.items)) return text;
     defer ctx.allocator.free(text);
-    return ctx.allocator.print("\"{s}\"", .{text});
+    // Double quotes unless only single ones are free; the quote and
+    // backslashes inside are escaped.
+    const q: u8 = if (std.mem.indexOfScalar(u8, text, '"') != null and std.mem.indexOfScalar(u8, text, '\'') == null) '\'' else '"';
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(ctx.allocator);
+    try out.append(ctx.allocator, q);
+    for (text) |c| {
+        if (c == q or c == '\\') try out.append(ctx.allocator, '\\');
+        try out.append(ctx.allocator, c);
+    }
+    try out.append(ctx.allocator, q);
+    return out.toOwnedSlice(ctx.allocator);
 }
 
 pub fn math_div(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
@@ -2653,6 +2664,10 @@ pub fn math_div(ctx: *BuiltinContext, args: []const Value, arg_names: []const In
     const text = try ctx.allocator.print("{s}/{s}", .{ sa, sb });
     defer ctx.allocator.free(text);
     const id = try internString(ctx, text);
+    // A quoted operand is written already: its escapes are not escaped again.
+    const quoted = (lhs.kind() == .string and lhs.stringQuoted(ctx.string_flags_pool.items)) or
+        (rhs.kind() == .string and rhs.stringQuoted(ctx.string_flags_pool.items));
+    if (quoted) return Value.string(id, false).withPreserveLiteralText();
     return Value.string(id, false);
 }
 

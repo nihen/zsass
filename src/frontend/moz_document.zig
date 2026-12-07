@@ -51,7 +51,7 @@ fn skipSpace(src: []const u8, start: u32) u32 {
             const close = std.mem.indexOfPos(u8, src, i + 2, "*/") orelse return @intCast(src.len);
             i = @intCast(close + 2);
         } else if (c == '/' and i + 1 < src.len and src[i + 1] == '/') {
-            const nl = std.mem.indexOfScalarPos(u8, src, i, '\n') orelse return @intCast(src.len);
+            const nl = std.mem.indexOfAnyPos(u8, src, i, "\n\r\x0c") orelse return @intCast(src.len);
             i = @intCast(nl);
         } else break;
     }

@@ -1020,7 +1020,7 @@ fn mapIdentifierOutsideInterpolation(
                 j = @min(close + 1, text.len - 1);
             } else if (c == '/' and j + 1 < text.len and text[j + 1] == '/') {
                 // A line comment runs to the end of the line.
-                const eol = std.mem.findScalarPos(u8, text, j, '\n') orelse text.len;
+                const eol = std.mem.findAnyPos(u8, text, j, "\n\r\x0c") orelse text.len;
                 j = @min(eol, text.len - 1);
             } else if (c == '{') {
                 depth += 1;
@@ -2510,7 +2510,7 @@ fn atRootQuerySkipSpace(text: []const u8, start: usize) ?usize {
             const end = std.mem.indexOfPos(u8, text, p + 2, "*/") orelse return null;
             p = end + 2;
         } else if (c == '/' and p + 1 < text.len and text[p + 1] == '/') {
-            p = std.mem.indexOfScalarPos(u8, text, p, '\n') orelse text.len;
+            p = std.mem.indexOfAnyPos(u8, text, p, "\n\r\x0c") orelse text.len;
         } else break;
     }
     return p;

@@ -1172,7 +1172,7 @@ pub fn selectorBlockStart(source: []const u8, start: usize, end: usize) ?usize {
                 const close = std.mem.indexOfPos(u8, source[0..end], i + 2, "*/") orelse return null;
                 i = close + 1;
             } else if (i + 1 < end and source[i + 1] == '/') {
-                while (i < end and source[i] != '\n') : (i += 1) {}
+                while (i < end and std.mem.indexOfScalar(u8, "\n\r\x0c", source[i]) == null) : (i += 1) {}
             },
             '{' => return i,
             else => {},
@@ -1251,9 +1251,9 @@ pub fn selectorErrorOffset(selector: []const u8) ?usize {
     var j = offset;
     while (j > 0 and std.ascii.isWhitespace(selector[j - 1])) j -= 1;
     if (j == offset) return offset;
-    const nl = std.mem.indexOfScalarPos(u8, selector, j, '\n') orelse return offset;
+    const nl = std.mem.indexOfAnyPos(u8, selector, j, "\n\r\x0c") orelse return offset;
     if (nl >= offset) return offset;
-    const line_start = if (std.mem.lastIndexOfScalar(u8, selector[0..j], '\n')) |p| p + 1 else 0;
+    const line_start = if (std.mem.lastIndexOfAny(u8, selector[0..j], "\n\r\x0c")) |p| p + 1 else 0;
     if (std.mem.indexOf(u8, selector[line_start..j], "//") == null) return offset;
     return nl;
 }
@@ -1278,7 +1278,7 @@ pub fn selectorErrorOffsetRaw(selector: []const u8) ?usize {
                 i = close + 1;
             } else if (i + 1 < selector.len and selector[i + 1] == '/') {
                 // A silent comment runs to the end of its line.
-                i = (std.mem.indexOfScalarPos(u8, selector, i, '\n') orelse return null) - 1;
+                i = (std.mem.indexOfAnyPos(u8, selector, i, "\n\r\x0c") orelse return null) - 1;
             },
             '[' => bracket_depth += 1,
             ']' => bracket_depth -|= 1,

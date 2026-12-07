@@ -5635,6 +5635,23 @@ test "a long calculation sum compiles without hitting the nesting limit" {
     try expectCompilesTo("$l: 1px; @for $i from 1 through 3000 { $l: calc($l + 1%); } a { x: $l; }\n", want.items);
 }
 
+test "a calculation and a string with its text are different map keys" {
+    try expectCompilesTo(
+        "@use \"sass:map\"; a {b: map.has-key((min(1px, 1%): x), \"min(1px, 1%)\"); c: map.get(map.merge((min(1px, 1%): 1), (\"min(1px, 1%)\": 2)), min(1px, 1%))}\n",
+        "a {\n  b: false;\n  c: 1;\n}\n",
+    );
+}
+
+test "a quoted string divided keeps its escapes" {
+    try expectCompilesTo("@function f($a) {@return $a / \"c\"}\na {b: f(\"a\\\\b\")}\n", "a {\n  b: \"a\\\\b\"/\"c\";\n}\n");
+    try expectCompilesTo("@use \"sass:math\"; a {b: math.div(\"a\\\"b\", \"c\")}\n", "a {\n  b: 'a\"b'/\"c\";\n}\n");
+}
+
+test "a silent comment ends at a carriage return or form feed" {
+    try expectCompilesTo("@-moz-document url-prefix() // x\r{a {b: c}}\n", "@-moz-document url-prefix() {\n  a {\n    b: c;\n  }\n}\n");
+    try expectCompilesTo("a {@at-root (with: media// x\rrule) {b: c}}\n", "a {\n  b: c;\n}\n");
+}
+
 test "an interpolated selector reads silent comments" {
     try expectCompilesTo("#{\"a// x\\\\a  ;\"} {b: c}\n", "a {\n  b: c;\n}\n");
     // A brace in a comment is not where the block starts.

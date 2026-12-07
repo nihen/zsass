@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- A silent comment ends at a carriage return or form feed in an
+  `@-moz-document` prelude, an `@at-root` query and an interpolated
+  selector; dividing a quoted string keeps its escapes, in the quotes Sass
+  chooses; and a calculation and a string with its text are different map
+  keys in every map function.
 - Standard input that loads a file from the working directory warns of the
   `fs-importer-cwd` deprecation; a module loaded by `@forward` is shown as
   such in traces; both spans of a calculation error share one excerpt, in

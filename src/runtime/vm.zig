@@ -7746,11 +7746,15 @@ pub const VM = struct {
         // The text is shown by the line the error is on.
         var line_no: u32 = 1;
         var line_start: usize = 0;
-        for (text[0..offset], 0..) |c, i| if (c == '\n') {
+        for (text[0..offset], 0..) |_, i| if (error_format.endsLineAt(text, i)) {
             line_no += 1;
             line_start = i + 1;
         };
-        const line_end = std.mem.indexOfScalarPos(u8, text, offset, '\n') orelse text.len;
+        // A line ended by a carriage return or form feed shows it.
+        const line_end = if (std.mem.indexOfAnyPos(u8, text, offset, "\n\r\x0c")) |e|
+            (if (text[e] == '\n') e else e + 1)
+        else
+            text.len;
         self.callable_decl_error = .{ .module_id = 0, .start = 0, .end = 0, .name = "", .callee_frame = false, .builtin_text = text[line_start..line_end], .text_line = line_no, .text_col = @intCast(offset - line_start + 1), .text_width = 1 };
         error_format.setSpanLabels("", "error in interpolated output");
     }
@@ -12665,7 +12669,14 @@ fn divValues(
     const merged = try alloc.print("{s}/{s}", .{ sa, sb });
     defer alloc.free(merged);
     const id = try internGeneratedString(pool, merged);
+    // A quoted operand is written already: its escapes are not escaped again.
+    if (std.mem.indexOfScalar(u8, merged, '\\') != null and (stringIsQuoted(lhs) or stringIsQuoted(rhs)))
+        return Value.string(id, false).withPreserveLiteralText();
     return operatorJoinedString(id, merged);
+}
+
+fn stringIsQuoted(v: Value) bool {
+    return v.kind() == .string and v.stringQuoted(value_mod.empty_string_flags_pool);
 }
 
 fn modValues(

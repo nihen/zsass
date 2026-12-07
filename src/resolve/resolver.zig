@@ -6359,7 +6359,7 @@ fn scanToCloserOrByte(text: []const u8, start: usize, stop: ?u8) ?usize {
             continue;
         }
         if (c == '/' and p + 1 < text.len and text[p + 1] == '/') {
-            p = std.mem.indexOfScalarPos(u8, text, p + 2, '\n') orelse return null;
+            p = std.mem.indexOfAnyPos(u8, text, p + 2, "\n\r\x0c") orelse return null;
             continue;
         }
         if (c == '#' and p + 1 < text.len and text[p + 1] == '{') {
