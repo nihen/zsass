@@ -1033,8 +1033,31 @@ fn buildCssMathCall(ctx: *BuiltinContext, name: []const u8, args: []const Value)
 
     try text.appendSlice(ctx.allocator, name);
     try text.append(ctx.allocator, '(');
+    // These compare or combine their arguments as one kind of value, which
+    // a number with more than one unit, or one below the line, is not.
+    const same_kind_args = for ([_][]const u8{ "min", "max", "clamp", "mod", "rem", "hypot", "atan2" }) |n| {
+        if (std.ascii.eqlIgnoreCase(name, n)) break true;
+    } else false;
     for (args, 0..) |arg, i| {
         if (i != 0) try text.appendSlice(ctx.allocator, ", ");
+        if (arg.kind() == .number and arg.unitId(ctx.number_pool) != .none and
+            isGeneratedUnitDescription(ctx.intern_pool.get(arg.unitId(ctx.number_pool))))
+        {
+            const number_text = try numberTextForMessage(ctx, arg);
+            defer ctx.allocator.free(number_text);
+            if (same_kind_args) {
+                var buf: [256]u8 = undefined;
+                const msg = std.fmt.bufPrint(&buf, "Number {s} isn't compatible with CSS calculations.", .{number_text}) catch return error.SassError;
+                error_format.setContextMessage(msg);
+                return error.SassError;
+            }
+            const inner = if (std.mem.startsWith(u8, number_text, "calc(") and number_text[number_text.len - 1] == ')')
+                number_text[5 .. number_text.len - 1]
+            else
+                number_text;
+            try text.appendSlice(ctx.allocator, inner);
+            continue;
+        }
         const rendered = try renderCssMathArg(ctx, arg);
         defer ctx.allocator.free(rendered);
         // A string an interpolation made, not a calculation kept as one.

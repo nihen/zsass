@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- A message writes a number in full: `@error`, `@debug`,
+  `meta.inspect()`, color argument errors and calculation errors show
+  `0.3333333333333333` where they showed `0.3333333333`. An integer past
+  the 64-bit range and below 1e21 is written with `.0`
+  (`10000000000000000000.0`).
+- `@error` writes a value that is no string as an argument in an error
+  is written: `@error 1 2` is `(1 2)`.
+- A variable holds what a division gives, not how it was written:
+  `$a: 1/3; @error $a` is `0.3333333333333333`, where it was `1/3`.
+  A division written in a list is still `1/3` in `meta.inspect()` and in
+  messages, where it was `(1 / 3)` or `1 / 3`.
+- A map or an empty list divided, or divided by, is not CSS:
+  `1/f()` where `f()` returns a map is `(a: b) isn't a valid CSS
+  value.`, where it was written out.
+- A number with more than one unit, or one below the line, in a sum a
+  calculation keeps, or as an argument of `min()`, `max()`, `clamp()`,
+  `mod()`, `rem()`, `hypot()` or `atan2()` kept for the browser, is
+  `Number calc(1px * 1px) isn't compatible with CSS calculations.`;
+  `round()`, `pow()` and `calc-size()` write it as `1px * 1px`, where it
+  was `1px*px` or `calc(1px * 1px)`.
 - A calculation is no string, whatever its text reads: the
   `sass:string` functions refuse one (`$string: calc(1px + 1%) is not a
   string.`), a calculation never equals a string with the same text, and

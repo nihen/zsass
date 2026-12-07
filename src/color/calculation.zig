@@ -3,6 +3,7 @@ const stack_guard = @import("../runtime/stack_guard.zig");
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 const units = @import("../runtime/units.zig");
+const value_format = @import("../runtime/value_format.zig");
 
 const toCanonicalUnit = units.toCanonical;
 const fromCanonicalUnit = units.fromCanonical;
@@ -1143,6 +1144,13 @@ fn writeNumber(buf: *std.ArrayList(u8), allocator: Allocator, value: f64) !void 
         return;
     }
 
+    // A message writes a number in full.
+    if (value_format.message_numbers) {
+        const text = try value_format.formatNumberCore(allocator, value);
+        defer allocator.free(text);
+        try buf.appendSlice(allocator, text);
+        return;
+    }
     // Format the number: avoid unnecessary decimal places for integers.
     if (value == @floor(value) and @abs(value) < 1e15) {
         const ival: i64 = @trunc(value);

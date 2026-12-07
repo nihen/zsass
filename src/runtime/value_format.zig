@@ -164,6 +164,14 @@ pub fn formatNumberCore(alloc: std.mem.Allocator, v: f64) std.mem.Allocator.Erro
     if (std.math.isInf(v)) return alloc.dupe(u8, if (v < 0) "calc(-infinity)" else "calc(infinity)");
     if (v == 0) return alloc.dupe(u8, if (std.math.signbit(v)) "-0" else "0");
 
+    // A message writes an integer below 1e21 as a 64-bit integer, the
+    // largest one for 2^63; past that, as a double with its fraction.
+    if (message_numbers and v == @trunc(v) and @abs(v) < 1e21) {
+        const two_63: f64 = 9223372036854775808.0;
+        if (v == two_63) return try alloc.dupe(u8, "9223372036854775807");
+        if (v >= -two_63 and v < two_63) return try alloc.print("{d}", .{@as(i64, @intFromFloat(v))});
+        return try alloc.print("{d}.0", .{v});
+    }
     if (try formatNormalizedLargeInteger(alloc, v)) |normalized| return normalized;
 
     const t = @trunc(v);

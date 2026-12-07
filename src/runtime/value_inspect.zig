@@ -21,7 +21,15 @@ pub const Context = struct {
     list_meta_pool: *const ListMetaPool,
     color_pool: *const ColorPool,
     callable_payload_pool: *const CallablePayloadPool,
+    /// Slash lists list.slash() made; any other is a division as written.
+    slash_list_preserve: ?*const std.AutoHashMapUnmanaged(u32, void) = null,
 };
+
+fn isWrittenDivision(ctx: *const Context, value: Value) bool {
+    if (value.kind() != .list or !value.listSlash(ctx.list_meta_pool.items)) return false;
+    const preserved = ctx.slash_list_preserve orelse return false;
+    return !preserved.contains(value.listHandle());
+}
 
 pub fn indefiniteArticle(expected_kind: []const u8) []const u8 {
     if (expected_kind.len == 0) return "a";
@@ -136,7 +144,7 @@ fn formatListValue(ctx: *const Context, value: Value) std.mem.Allocator.Error![]
     // of one with a trailing separator are the list's own.
     const view = value_mod.inspectLogicalListView(ctx.list_pool.items, value);
     const own = if (view) |v|
-        v.bracketed or (v.is_map and v.items.len % 2 == 0) or v.items.len == 0 or
+        isWrittenDivision(ctx, value) or v.bracketed or (v.is_map and v.items.len % 2 == 0) or v.items.len == 0 or
             (v.items.len == 1 and (v.separator == .comma or v.separator == .slash))
     else
         true;
@@ -182,12 +190,13 @@ fn formatListInspect(ctx: *const Context, value: Value) std.mem.Allocator.Error!
     }
 
     if (view.bracketed) try out.append(ctx.allocator, '[');
-    const sep = value_mod.listSeparatorCssFrom(view.separator);
+    const sep = if (isWrittenDivision(ctx, value)) "/" else value_mod.listSeparatorCssFrom(view.separator);
     for (items, 0..) |item, i| {
         if (i > 0) try out.appendSlice(ctx.allocator, sep);
         const part = try formatInspectItem(ctx, item);
         defer ctx.allocator.free(part);
-        const needs_parens = value_mod.inspectNestedListNeedsParens(ctx.list_pool.items, item, view.separator);
+        const needs_parens = !isWrittenDivision(ctx, item) and
+            value_mod.inspectNestedListNeedsParens(ctx.list_pool.items, item, view.separator);
         if (needs_parens) try out.append(ctx.allocator, '(');
         try out.appendSlice(ctx.allocator, part);
         if (needs_parens) try out.append(ctx.allocator, ')');

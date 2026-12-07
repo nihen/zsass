@@ -4970,6 +4970,103 @@ test "api: an operation a variable takes part in names its operands when it is u
     try expectCompileErrorMessage("a {$i: 1px; $j: 1s; $k: $i + $j; b: $k}\n", "/tmp/in.scss", "1px and 1s have incompatible units.");
 }
 
+test "api: a message writes a number in full and a division as it was written" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("$a: 1/3; $m: (a: $a); a {b: $m}\n", "/tmp/in.scss", "(a: 0.3333333333333333) isn't a valid CSS value.");
+    try expectCompileErrorMessage("$a: 1/3; @error $a;\n", "/tmp/in.scss", "0.3333333333333333");
+    try expectCompileErrorMessage("$a: 1/3; a {b: $a * 1px == red; c: $a + red}\n", "/tmp/in.scss", "Undefined operation \"0.3333333333333333 + red\".");
+    try expectCompileErrorMessage("$a: 1/3; a {b: -(1: $a)}\n", "/tmp/in.scss", "(1: 0.3333333333333333) isn't a valid CSS value.");
+    try expectCompileErrorMessage("$a: 1/3; a {b: if($a, red, blue) + $a + blue}\n", "/tmp/in.scss", "Undefined operation \"red + 0.3333333333333333\".");
+    try expectCompileErrorMessage("$a: 1/3; a {b: rgb($a * 1px, 0, 0)}\n", "/tmp/in.scss", "$red: Expected 0.3333333333333333px to have unit \"%\" or no units.");
+    try expectCompileErrorMessage("$a: 100000000000000000000 / 3; a {b: $a + red}\n", "/tmp/in.scss", "Undefined operation \"33333333333333330000.0 + red\".");
+    try expectCompileErrorMessage("@function f() {@return (a: b)} a {b: 1/2/f()}\n", "/tmp/in.scss", "(a: b) isn't a valid CSS value.");
+    try expectCompileErrorMessage("a {b: (x: [1/2, 3], y: 4/5)}\n", "/tmp/in.scss", "(x: [1/2, 3], y: 0.8) isn't a valid CSS value.");
+    try expectCompileErrorMessage("a {b: calc(1% + 1 / 3 * 1px * 1px)}\n", "/tmp/in.scss", "Number calc(0.3333333333333333px * 1px) isn't compatible with CSS calculations.");
+    try expectCompileErrorMessage("a {b: calc(1/3 * 1px + 1s)}\n", "/tmp/in.scss", "0.3333333333333333px and 1s are incompatible.");
+    try expectCompileErrorMessage("a {b: calc(1/3 + 1px)}\n", "/tmp/in.scss", "0.3333333333333333 and 1px are incompatible.");
+    try expectCompileErrorMessage("$a: 1/3; $b: $a; @error $b;\n", "/tmp/in.scss", "0.3333333333333333");
+    try expectCompilesTo("a {$a: 1/3; @warn $a;}\n", "");
+    try expectCompileErrorMessage("$a: 1/3 2; @error $a;\n", "/tmp/in.scss", "(1/3 2)");
+    try expectCompilesTo("$a: 1/3; a {b: $a}\n", "a {\n  b: 0.3333333333;\n}\n");
+    try expectCompilesTo("$a: 1/2; a {font: $a}\n", "a {\n  font: 0.5;\n}\n");
+    try expectCompilesTo("$a: 1px/2px; a {font: $a; b: $a * 2}\n", "a {\n  font: 0.5;\n  b: 1;\n}\n");
+    try expectCompileErrorMessage("@error 1 2;\n", "/tmp/in.scss", "(1 2)");
+    try expectCompileErrorMessage("@error (1 2);\n", "/tmp/in.scss", "(1 2)");
+    try expectCompileErrorMessage("$a: 1 2; @error $a;\n", "/tmp/in.scss", "(1 2)");
+    try expectCompileErrorMessage("@error 1, 2;\n", "/tmp/in.scss", "(1, 2)");
+    try expectCompileErrorMessage("$a: 1/3 2; @error $a;\n", "/tmp/in.scss", "(1/3 2)");
+    try expectCompileErrorMessage("@error 1/3 2;\n", "/tmp/in.scss", "(1/3 2)");
+    try expectCompileErrorMessage("@error 0.123456789012;\n", "/tmp/in.scss", "0.123456789012");
+    try expectCompileErrorMessage("$a: 0.123456789012; @error $a;\n", "/tmp/in.scss", "0.123456789012");
+    try expectCompileErrorMessage("@error (a: 0.123456789012);\n", "/tmp/in.scss", "(a: 0.123456789012)");
+    try expectCompileErrorMessage("@error [1/3];\n", "/tmp/in.scss", "[1/3]");
+    try expectCompileErrorMessage("@error \"a\" 1;\n", "/tmp/in.scss", "(\"a\" 1)");
+    try expectCompileErrorMessage("@error 1px/3px;\n", "/tmp/in.scss", "1px/3px");
+    try expectCompileErrorMessage("@error [1/3];\n", "/tmp/in.scss", "[1/3]");
+    try expectCompileErrorMessage("@error (a: b);\n", "/tmp/in.scss", "(a: b)");
+    try expectCompileErrorMessage("@error red;\n", "/tmp/in.scss", "red");
+    try expectCompileErrorMessage("@error 1px*1px;\n", "/tmp/in.scss", "calc(1px * 1px)");
+    try expectCompileErrorMessage("@error calc(1px + 1%);\n", "/tmp/in.scss", "calc(1px + 1%)");
+    try expectCompileErrorMessage("@error true;\n", "/tmp/in.scss", "true");
+    try expectCompileErrorMessage("@error get-function(abs);\n", "/tmp/in.scss", "get-function(\"abs\")");
+    try expectCompileErrorMessage("@error 1 (2 3);\n", "/tmp/in.scss", "(1 (2 3))");
+    try expectCompileErrorMessage("@error 1px/3px 2;\n", "/tmp/in.scss", "(1px/3px 2)");
+    try expectCompileErrorMessage("@error #{1 2};\n", "/tmp/in.scss", "1 2");
+    try expectCompileErrorMessage("@error 1e30;\n", "/tmp/in.scss", "1000000000000000000000000000000");
+    try expectCompileErrorMessage("@error -0.0;\n", "/tmp/in.scss", "-0");
+    try expectCompileErrorMessage("$a: 1/3; a {b: rgb($a * 1px, 0, 0)}\n", "/tmp/in.scss", "$red: Expected 0.3333333333333333px to have unit \"%\" or no units.");
+    try expectCompileErrorMessage("a {b: rgb(0.123456789012px, 0, 0)}\n", "/tmp/in.scss", "$red: Expected 0.123456789012px to have unit \"%\" or no units.");
+    try expectCompileErrorMessage("@function f() {@return (a: b)} a {b: 1/2/f()}\n", "/tmp/in.scss", "(a: b) isn't a valid CSS value.");
+    try expectCompileErrorMessage("@function f() {@return (a: b)} a {b: 1/f()}\n", "/tmp/in.scss", "(a: b) isn't a valid CSS value.");
+    try expectCompileErrorMessage("@function f() {@return (a: b)} a {b: f()/1}\n", "/tmp/in.scss", "(a: b) isn't a valid CSS value.");
+    try expectCompileErrorMessage("@function f() {@return ()} a {b: 1/f()}\n", "/tmp/in.scss", "() isn't a valid CSS value.");
+    try expectCompileErrorMessage("@function f() {@return (a: b)} $x: 1/f(); a {b: 1}\n", "/tmp/in.scss", "(a: b) isn't a valid CSS value.");
+    try expectCompileErrorMessage("@function f() {@return (a: b)} a {b: x/f()}\n", "/tmp/in.scss", "(a: b) isn't a valid CSS value.");
+    try expectCompileErrorMessage("@function f() {@return (a: b)} a {b: (1/f()) 2}\n", "/tmp/in.scss", "(a: b) isn't a valid CSS value.");
+    try expectCompileErrorMessage("@use \"sass:meta\"; @function f() {@return (a: b)} a {b: meta.inspect(1/f())}\n", "/tmp/in.scss", "(a: b) isn't a valid CSS value.");
+}
+
+test "api: a number with more than one unit is no CSS number in a kept calculation" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("a {b: calc(1% + 1 / 3 * 1px * 1px)}\n", "/tmp/in.scss", "Number calc(0.3333333333333333px * 1px) isn't compatible with CSS calculations.");
+    try expectCompileErrorMessage("a {b: calc(1px*1px + 1%)}\n", "/tmp/in.scss", "Number calc(1px * 1px) isn't compatible with CSS calculations.");
+    try expectCompilesTo("a {b: calc(1px*1px)}\n", "a {\n  b: calc(1px * 1px);\n}\n");
+    try expectCompilesTo("a {b: calc(1px*1px + 1px*1px)}\n", "a {\n  b: calc(2px * 1px);\n}\n");
+    try expectCompileErrorMessage("a {b: calc(1% + 1px*1px)}\n", "/tmp/in.scss", "Number calc(1px * 1px) isn't compatible with CSS calculations.");
+    try expectCompileErrorMessage("a {b: calc(1px*1px + 1s)}\n", "/tmp/in.scss", "Number calc(1px * 1px) isn't compatible with CSS calculations.");
+    try expectCompileErrorMessage("a {b: calc(var(--x) + 1px*1px)}\n", "/tmp/in.scss", "Number calc(1px * 1px) isn't compatible with CSS calculations.");
+    try expectCompileErrorMessage("a {b: calc(1px/1s + 1%)}\n", "/tmp/in.scss", "Number calc(1px / 1s) isn't compatible with CSS calculations.");
+    try expectCompileErrorMessage("a {b: calc((1px*1px) + 1%)}\n", "/tmp/in.scss", "Number calc(1px * 1px) isn't compatible with CSS calculations.");
+    try expectCompileErrorMessage("a {b: calc(var(--x) - 1px/1s)}\n", "/tmp/in.scss", "Number calc(1px / 1s) isn't compatible with CSS calculations.");
+    try expectCompileErrorMessage("a {b: calc(1px*1px - var(--x))}\n", "/tmp/in.scss", "Number calc(1px * 1px) isn't compatible with CSS calculations.");
+    try expectCompilesTo("a {b: calc(var(--x) * 1px*1px)}\n", "a {\n  b: calc(var(--x) * 1px * 1px);\n}\n");
+    try expectCompileErrorMessage("a {$v: 1px; b: calc(var(--x) + $v*$v)}\n", "/tmp/in.scss", "Number calc(1px * 1px) isn't compatible with CSS calculations.");
+    try expectCompileErrorMessage("a {b: min(var(--x), 1px*1px)}\n", "/tmp/in.scss", "Number calc(1px * 1px) isn't compatible with CSS calculations.");
+    try expectCompileErrorMessage("a {b: calc(#{x} + 1px*1px)}\n", "/tmp/in.scss", "Number calc(1px * 1px) isn't compatible with CSS calculations.");
+    try expectCompileErrorMessage("a {b: min(var(--x), 1px*1px)}\n", "/tmp/in.scss", "Number calc(1px * 1px) isn't compatible with CSS calculations.");
+    try expectCompilesTo("a {b: min(1px*1px, 2px*1px)}\n", "a {\n  b: calc(1px * 1px);\n}\n");
+    try expectCompileErrorMessage("a {b: max(1%, 1px*1px)}\n", "/tmp/in.scss", "Number calc(1px * 1px) isn't compatible with CSS calculations.");
+    try expectCompileErrorMessage("a {b: clamp(var(--x), 1px*1px, 2px)}\n", "/tmp/in.scss", "Number calc(1px * 1px) isn't compatible with CSS calculations.");
+    try expectCompilesTo("a {b: round(var(--x), 1px*1px)}\n", "a {\n  b: round(var(--x), 1px * 1px);\n}\n");
+    try expectCompilesTo("a {b: abs(1px*1px)}\n", "a {\n  b: calc(1px * 1px);\n}\n");
+    try expectCompileErrorMessage("a {b: min(var(--x), 1px/1s)}\n", "/tmp/in.scss", "Number calc(1px / 1s) isn't compatible with CSS calculations.");
+    try expectCompileErrorMessage("a {$v: 1px*1px; b: min(var(--x), $v)}\n", "/tmp/in.scss", "Number calc(1px * 1px) isn't compatible with CSS calculations.");
+    try expectCompileErrorMessage("a {b: mod(var(--x), 1px*1px)}\n", "/tmp/in.scss", "Number calc(1px * 1px) isn't compatible with CSS calculations.");
+    try expectCompileErrorMessage("a {b: rem(var(--x), 1px*1px)}\n", "/tmp/in.scss", "Number calc(1px * 1px) isn't compatible with CSS calculations.");
+    try expectCompileErrorMessage("a {b: hypot(var(--x), 1px*1px)}\n", "/tmp/in.scss", "Number calc(1px * 1px) isn't compatible with CSS calculations.");
+    try expectCompileErrorMessage("a {b: atan2(var(--x), 1px*1px)}\n", "/tmp/in.scss", "Number calc(1px * 1px) isn't compatible with CSS calculations.");
+    try expectCompilesTo("a {b: pow(var(--x), 1px*1px)}\n", "a {\n  b: pow(var(--x), 1px * 1px);\n}\n");
+    try expectCompileErrorMessage("a {b: sqrt(1px*1px)}\n", "/tmp/in.scss", "Expected calc(1px * 1px) to have no units.");
+    try expectCompilesTo("a {b: sign(1px*1px)}\n", "a {\n  b: calc(1px * 1px);\n}\n");
+    try expectCompileErrorMessage("a {b: sin(1px*1px)}\n", "/tmp/in.scss", "$number: Expected calc(1px * 1px) to have an angle unit (deg, grad, rad, turn).");
+    try expectCompilesTo("a {b: round(up, var(--x), 1px*1px)}\n", "a {\n  b: round(up, var(--x), 1px * 1px);\n}\n");
+    try expectCompilesTo("a {b: calc-size(auto, 1px*1px)}\n", "a {\n  b: calc-size(auto, 1px * 1px);\n}\n");
+    try expectCompilesTo("a {b: calc-size(auto, 1px*1px)}\n", "a {\n  b: calc-size(auto, 1px * 1px);\n}\n");
+    try expectCompilesTo("a {b: calc-size(auto, size * 2)}\n", "a {\n  b: calc-size(auto, size * 2);\n}\n");
+    try expectCompilesTo("a {b: calc-size(auto, 1px/1s)}\n", "a {\n  b: calc-size(auto, 1px / 1s);\n}\n");
+    try expectCompilesTo("a {b: calc-size(auto, 10px)}\n", "a {\n  b: calc-size(auto, 10px);\n}\n");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

@@ -309,6 +309,9 @@ fn listText(ctx: *BuiltinContext, v: Value) shared.BuiltinError![]const u8 {
 fn numberText(ctx: *BuiltinContext, v: Value) shared.BuiltinError![]const u8 {
     const unit_id = v.unitId(ctx.number_pool);
     const unit: ?[]const u8 = if (unit_id == .none) null else ctx.intern_pool.get(unit_id);
+    // A message writes a number in full.
+    const message_numbers = value_format.MessageNumbers.begin();
+    defer message_numbers.end();
     return value_format.formatNumberWithUnit(ctx.allocator, v.asF64(ctx.number_pool), unit) catch error.OutOfMemory;
 }
 

@@ -2919,6 +2919,10 @@ pub const VM = struct {
             .div => {
                 const b = try self.maybeResolveParentSelectorValue(try self.pop());
                 const a = try self.maybeResolveParentSelectorValue(try self.pop());
+                // `/` joins what it cannot divide as text: a map or an empty
+                // list there is not CSS.
+                try self.ensureCssDeclarationValue(a, false);
+                try self.ensureCssDeclarationValue(b, false);
                 const slash_dep: ?deprecation_mod.SlashDivDeprecationSite = blk: {
                     // A calculation's `/` is not deprecated.
                     if ((inst.arg_b & 2) != 0) break :blk null;
@@ -3199,7 +3203,7 @@ pub const VM = struct {
             const row = self.mod_globals_bufs[target.module_id];
             const target_slot: usize = @intCast(target.slot);
             if (target_slot >= row.len) return error.BadJump;
-            row[target_slot] = try self.pop();
+            row[target_slot] = try self.coerceInterpolatedSlashListValue(try self.pop());
             self.markGlobalDeclared(target.module_id, target.slot);
             if (self.trace_slot == target.slot and self.trace_slot != std.math.maxInt(u32)) {
                 vmStderrPrint(
@@ -3214,7 +3218,8 @@ pub const VM = struct {
         if (slot >= fr.locals.len) return error.BadJump;
         if (slot >= fr.declared.len) return error.BadJump;
         if (!writeback) try self.snapshotFlowScopeSlot(slot, fr);
-        const stored_value = try self.pop();
+        // A variable holds what a division gives, not how it was written.
+        const stored_value = try self.coerceInterpolatedSlashListValue(try self.pop());
         fr.locals[slot] = stored_value;
         fr.declared[slot] = true;
         if (writeback) {
@@ -3238,7 +3243,7 @@ pub const VM = struct {
         const fr = &self.frame_stack.items[self.frame_stack.items.len - 1];
         if (slot >= fr.locals.len or slot >= fr.declared.len) return error.BadJump;
         try self.snapshotFlowScopeSlot(slot, fr);
-        fr.locals[slot] = chunk.const_pool[idx];
+        fr.locals[slot] = try self.coerceInterpolatedSlashListValue(chunk.const_pool[idx]);
         fr.declared[slot] = true;
         self.markGlobalDeclared(self.current_module, inst.arg_a);
         if (self.trace_slot == @as(u32, inst.arg_a)) {
@@ -5078,7 +5083,15 @@ pub const VM = struct {
                     error_format.setContextMessage(self.intern_pool.get(val.stringIntern()));
                     return error.SassError;
                 }
-                const rendered_msg = try self.valueToDiagnosticMessage(val, true);
+                // A value that is no string is written as an argument in a
+                // message is: a number in full, a list in parentheses.
+                const rendered_msg = if (val.isString()) try self.valueToDiagnosticMessage(val, true) else blk: {
+                    const message_numbers = value_format.MessageNumbers.begin();
+                    defer message_numbers.end();
+                    const text = try formatInspectionValueForArgMessage(self, val);
+                    defer self.allocator.free(text);
+                    break :blk self.intern_pool.get(try self.intern_pool.intern(text));
+                };
                 const msg = try css_utils.escapePrivateUseCodePoints(self.allocator, rendered_msg);
                 defer if (msg.ptr != rendered_msg.ptr) self.allocator.free(msg);
                 // Reported with the rule's span and trace, as any error is.
@@ -9192,7 +9205,12 @@ pub const VM = struct {
         const restore_plain = try calc_utils.replaceAllLiteral(self.allocator, restore_var, "__zsass_calc_size__", "size");
         defer self.allocator.free(restore_plain);
 
-        const out = try self.allocator.print("calc-size({s}, {s})", .{ arg0_text, restore_plain });
+        // A number with more than one unit is written as its product.
+        const second = if (simplified.* == .number and std.mem.startsWith(u8, restore_plain, "calc(") and restore_plain[restore_plain.len - 1] == ')')
+            restore_plain[5 .. restore_plain.len - 1]
+        else
+            restore_plain;
+        const out = try self.allocator.print("calc-size({s}, {s})", .{ arg0_text, second });
         defer self.allocator.free(out);
         const id_two = try self.intern_pool.intern(out);
         return Value.string(id_two, false);
@@ -10414,7 +10432,16 @@ fn checkCalculationSumOperands(
     lhs: Value,
     rhs: Value,
 ) VMError!void {
-    if (lhs.kind() != .number or rhs.kind() != .number) return;
+    if (lhs.kind() != .number or rhs.kind() != .number) {
+        // A sum kept for the browser holds no number CSS cannot write.
+        for ([_]Value{ lhs, rhs }) |operand| {
+            if (operand.kind() != .number or operand.unitId(number_pool) == .none) continue;
+            if (!unitTextLooksComposite(pool.get(operand.unitId(number_pool)))) continue;
+            recordCalculationIncompatibleMessage(pool, number_pool, alloc, operand, operand);
+            return error.SassError;
+        }
+        return;
+    }
     if ((lhs.unitId(number_pool) == .none) == (rhs.unitId(number_pool) == .none)) return;
     recordCalculationIncompatibleMessage(pool, number_pool, alloc, lhs, rhs);
     return error.SassError;
@@ -10433,6 +10460,16 @@ fn recordCalculationIncompatibleMessage(
     defer alloc.free(sa);
     const sb = formatNumberValue(pool, number_pool, alloc, rhs) catch return;
     defer alloc.free(sb);
+    // A number with more than one unit, or one below the line, is no CSS
+    // number at all.
+    for ([_][]const u8{ sa, sb }) |text| {
+        if (std.mem.startsWith(u8, text, "calc(")) {
+            const number_msg = alloc.print("Number {s} isn't compatible with CSS calculations.", .{text}) catch return;
+            defer alloc.free(number_msg);
+            error_format.setContextMessage(number_msg);
+            return;
+        }
+    }
     const msg = alloc.print("{s} and {s} are incompatible.", .{ sa, sb }) catch return;
     defer alloc.free(msg);
     error_format.setContextMessage(msg);
@@ -11948,6 +11985,7 @@ fn formatInspectionValueForArgMessage(self: *VM, v: Value) VMError![]const u8 {
         .list_meta_pool = &self.list_meta_pool,
         .color_pool = self.color_pool,
         .callable_payload_pool = &self.callable_payload_pool,
+        .slash_list_preserve = &self.slash_list_preserve,
     };
     return value_inspect.formatValueForArgMismatch(&inspect_ctx, v) catch error.OutOfMemory;
 }

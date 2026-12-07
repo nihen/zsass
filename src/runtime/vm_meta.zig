@@ -850,6 +850,13 @@ fn inspectColorValue(ctx: *BuiltinContext, value: Value) BuiltinError![]const u8
     return css;
 }
 
+fn inspectWrittenDivision(ctx: *BuiltinContext, value: Value) bool {
+    if (value.kind() != .list or !value.listSlash(ctx.list_meta_pool.items)) return false;
+    // A slash list list.slash() made is kept; one a division wrote is not.
+    const preserved = ctx.slash_list_preserve orelse return false;
+    return !preserved.contains(value.listHandle());
+}
+
 fn valueToInspectCssString(ctx: *BuiltinContext, value: Value) BuiltinError![]const u8 {
     try stack_guard.check();
     if (value.isString()) {
@@ -948,13 +955,15 @@ fn valueToInspectCssString(ctx: *BuiltinContext, value: Value) BuiltinError![]co
 
         if (view.bracketed) try acc.append(ctx.allocator, '[');
 
-        const sep = value_mod.listSeparatorCssFrom(view.separator);
+        // A division written with a slash is inspected as it was written.
+        const sep = if (inspectWrittenDivision(ctx, value)) "/" else value_mod.listSeparatorCssFrom(view.separator);
         try acc.ensureUnusedCapacity(ctx.allocator, items.len * (sep.len + 2) + 1);
         for (items, 0..) |item, i| {
             if (i > 0) try acc.appendSlice(ctx.allocator, sep);
             const part = try valueToInspectCssString(ctx, item);
             defer ctx.allocator.free(part);
-            const needs_parens = value_mod.inspectNestedListNeedsParens(ctx.list_pool.items, item, view.separator);
+            const needs_parens = !inspectWrittenDivision(ctx, item) and
+                value_mod.inspectNestedListNeedsParens(ctx.list_pool.items, item, view.separator);
             if (needs_parens) try acc.append(ctx.allocator, '(');
             try acc.appendSlice(ctx.allocator, part);
             if (needs_parens) try acc.append(ctx.allocator, ')');
@@ -976,6 +985,9 @@ fn valueToInspectCssString(ctx: *BuiltinContext, value: Value) BuiltinError![]co
 
 fn meta_inspect(ctx: *BuiltinContext, args: []const Value, _: []const InternId) BuiltinError!Value {
     try expectArity(args, 1);
+    // inspect() writes a number in full, as a message does.
+    const message_numbers = value_format.MessageNumbers.begin();
+    defer message_numbers.end();
     const s = try valueToInspectCssString(ctx, args[0]);
     defer ctx.allocator.free(s);
     const plain = try calc_utils.textWithoutCalculationMarks(ctx.allocator, s);

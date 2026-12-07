@@ -6,6 +6,7 @@ const calculation = @import("../color/calculation.zig");
 const expr_scan = @import("expr_scan.zig");
 const css_utils = @import("css_utils.zig");
 const error_format = @import("error_format.zig");
+const value_format = @import("value_format.zig");
 
 pub const calc_arg_marker = "\x01zsass-calc-arg:";
 pub const calc_interp_marker = "\x01zsass-calc-interp:";
@@ -1820,6 +1821,14 @@ pub const IncompatibleTerms = struct { a: []const u8, b: []const u8 };
 pub fn recordCalcIncompatibleTermsMessage(allocator: std.mem.Allocator, expr: []const u8) bool {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
+    const message_numbers = value_format.MessageNumbers.begin();
+    defer message_numbers.end();
+    if (calcCompoundTermInKeptSum(arena.allocator(), expr) catch return false) |number| {
+        var number_buf: [256]u8 = undefined;
+        const number_msg = std.fmt.bufPrint(&number_buf, "Number {s} isn't compatible with CSS calculations.", .{number}) catch return true;
+        error_format.setContextMessage(number_msg);
+        return true;
+    }
     const terms = (calcKnownIncompatibleTerms(arena.allocator(), expr) catch return false) orelse return false;
     var buf: [256]u8 = undefined;
     const msg = std.fmt.bufPrint(&buf, "{s} and {s} are incompatible.", .{ terms.a, terms.b }) catch return true;
@@ -1846,6 +1855,67 @@ fn calcTermNumber(a: std.mem.Allocator, term: []const u8) ?CalcTermNumber {
 /// are numbers: `calc(1px + 1in + 1s)` fails on `97px and 1s`, while
 /// `calc(1px + 1em + 1s)` stays as written. A parenthesized term is checked
 /// on its own.
+/// A number with more than one unit, or a unit below the line, in a sum
+/// the calculation keeps rather than adds up: CSS has no such number.
+fn calcCompoundTermInKeptSum(a: std.mem.Allocator, expr: []const u8) error{OutOfMemory}!?[]const u8 {
+    if (stack_guard.overflowed()) return null;
+    var terms: std.ArrayListUnmanaged([]const u8) = .empty;
+    var ops: std.ArrayListUnmanaged(u8) = .empty;
+    var depth: u32 = 0;
+    var in_string: u8 = 0;
+    var term_start: usize = 0;
+    var i: usize = 0;
+    while (i < expr.len) : (i += 1) {
+        const c = expr[i];
+        if (in_string != 0) {
+            if (c == '\\' and i + 1 < expr.len) {
+                i += 1;
+                continue;
+            }
+            if (c == in_string) in_string = 0;
+            continue;
+        }
+        switch (c) {
+            '"', '\'' => in_string = c,
+            '(' => depth += 1,
+            ')' => depth -|= 1,
+            '+', '-' => if (depth == 0 and i > 0 and i + 1 < expr.len and expr[i - 1] == ' ' and expr[i + 1] == ' ') {
+                try terms.append(a, std.mem.trim(u8, expr[term_start..i], " \t\n\r"));
+                try ops.append(a, c);
+                term_start = i + 1;
+            },
+            else => {},
+        }
+    }
+    try terms.append(a, std.mem.trim(u8, expr[term_start..], " \t\n\r"));
+    if (terms.items.len < 2) return null;
+
+    var left = calcTermNumber(a, terms.items[0]);
+    var left_text: ?[]const u8 = if (left) |l| l.text else null;
+    for (terms.items[1..], ops.items) |term, op| {
+        const right = calcTermNumber(a, term);
+        if (left != null and right != null) {
+            const joined = try std.fmt.allocPrint(a, "{s} {c} {s}", .{ left.?.text, op, right.?.text });
+            if (calcTermNumber(a, joined)) |sum| {
+                if (!isCompoundNumberText(sum.text) or !areCategoriesKnownIncompatible(left.?.category, right.?.category)) {
+                    left = sum;
+                    left_text = sum.text;
+                    continue;
+                }
+            }
+        }
+        if (left_text) |t| if (isCompoundNumberText(t)) return t;
+        if (right) |r| if (isCompoundNumberText(r.text)) return r.text;
+        left = null;
+        left_text = null;
+    }
+    return null;
+}
+
+fn isCompoundNumberText(text: []const u8) bool {
+    return std.mem.startsWith(u8, text, "calc(");
+}
+
 pub fn calcKnownIncompatibleTerms(a: std.mem.Allocator, expr: []const u8) error{OutOfMemory}!?IncompatibleTerms {
     if (stack_guard.overflowed()) return null;
     var terms: std.ArrayListUnmanaged([]const u8) = .empty;
