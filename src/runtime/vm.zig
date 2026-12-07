@@ -2793,6 +2793,7 @@ pub const VM = struct {
             .load_const => try self.opLoadConst(inst, chunk),
             .load_local => try self.opLoadLocal(inst),
             .load_local_strict => try self.opLoadLocalStrict(inst),
+            .load_local_declared => try self.opLoadLocalDeclared(inst),
             .store_local, .store_local_writeback => try self.opStoreLocal(inst),
             .store_const_local => try self.opStoreConstLocal(inst, chunk),
             .clear_local => try self.opClearLocal(inst),
@@ -3091,6 +3092,13 @@ pub const VM = struct {
         const slot: usize = @intCast(inst.arg_b);
         const fr = self.frame_stack.items[self.frame_stack.items.len - 1];
         try self.push(try self.requireDeclaredFrameSlot(&fr, slot));
+    }
+
+    inline fn opLoadLocalDeclared(self: *VM, inst: Instruction) VMError!void {
+        const slot: usize = @intCast(inst.arg_b);
+        const fr = self.frame_stack.items[self.frame_stack.items.len - 1];
+        if (slot >= fr.declared.len) return error.BadJump;
+        try self.push(if (fr.declared[slot]) Value.true_v else Value.false_v);
     }
 
     inline fn opStoreLocal(self: *VM, inst: Instruction) VMError!void {
@@ -7571,6 +7579,7 @@ pub const VM = struct {
     fn evalParamDefault(self: *VM, spec: Chunk.ParamDefault, locals: []const Value) VMError!?Value {
         return switch (spec) {
             .none => null,
+            .deferred => error.InternalError,
             .value => |v| v,
             .local_slot => |slot| try self.paramDefaultLocal(locals, slot),
             .cross_slot => |target| blk: {
@@ -7786,6 +7795,12 @@ pub const VM = struct {
         while (pi < fixed_argc) : (pi += 1) {
             if (bound[pi]) continue;
             if (callee.param_defaults.len == callee.argc) {
+                // The callee evaluates this default when it starts.
+                if (callee.param_defaults[pi] == .deferred) {
+                    locals[arg_base + pi] = Value.nil_v;
+                    declared[arg_base + pi] = false;
+                    continue;
+                }
                 if (try self.evalParamDefault(callee.param_defaults[pi], locals)) |dv| {
                     locals[arg_base + pi] = dv;
                     declared[arg_base + pi] = true;

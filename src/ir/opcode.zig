@@ -218,6 +218,11 @@ pub const Opcode = enum(u8) {
     /// (matching official Sass CLI), rather than deferring until the stored value is used.
     load_parent_selector,
 
+    /// Push whether the slot has been assigned in this frame: a parameter
+    /// whose default the callee evaluates is left unassigned by the call.
+    /// argB: slot index
+    load_local_declared,
+
     //-- sentinel (opcode count) --------------------
     _op_count,
 };

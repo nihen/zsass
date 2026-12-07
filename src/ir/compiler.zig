@@ -243,6 +243,9 @@ pub const Chunk = struct {
 
     pub const ParamDefault = union(enum) {
         none,
+        /// The callee's own code evaluates the default when the call left
+        /// the parameter unassigned.
+        deferred,
         value: Value,
         local_slot: resolver.SlotId,
         cross_slot: resolver.VarTarget,
@@ -793,6 +796,7 @@ fn analyzeChunkGlobalBandUse(
             .set_content => return, // stays true (frame is captured for @content)
             .load_local,
             .load_local_strict,
+            .load_local_declared,
             .store_local,
             .store_local_writeback,
             .clear_local,
@@ -855,6 +859,18 @@ fn trimCallableLocalCount(resolved: *const ResolvedProgram, chunk: *Chunk, allow
         }
     }
 
+    const used = callableLocalSlotUse(resolved, chunk);
+    if (used.max_exclusive == 0 and !allow_zero) return;
+    if (used.max_exclusive >= chunk.local_count) return;
+    const trimmed: u16 = @intCast(used.max_exclusive);
+    chunk.local_count = trimmed;
+    if (chunk.code.len > 0 and chunk.code[0].opcode() == .enter_frame) {
+        chunk.code[0].arg_a = trimmed;
+    }
+}
+
+/// The frame slots the chunk's code, defaults and metadata name.
+fn callableLocalSlotUse(resolved: *const ResolvedProgram, chunk: *const Chunk) LocalSlotUse {
     var used: LocalSlotUse = .{};
     if (chunk.argc != 0) used.note(@as(u32, chunk.arg_base) + @as(u32, chunk.argc) - 1);
 
@@ -869,6 +885,7 @@ fn trimCallableLocalCount(resolved: *const ResolvedProgram, chunk: *Chunk, allow
         switch (inst.opcode()) {
             .load_local,
             .load_local_strict,
+            .load_local_declared,
             .store_local,
             .store_local_writeback,
             .clear_local,
@@ -907,14 +924,7 @@ fn trimCallableLocalCount(resolved: *const ResolvedProgram, chunk: *Chunk, allow
             else => {},
         }
     }
-
-    if (used.max_exclusive == 0 and !allow_zero) return;
-    if (used.max_exclusive >= chunk.local_count) return;
-    const trimmed: u16 = @intCast(used.max_exclusive);
-    chunk.local_count = trimmed;
-    if (chunk.code.len > 0 and chunk.code[0].opcode() == .enter_frame) {
-        chunk.code[0].arg_a = trimmed;
-    }
+    return used;
 }
 
 fn peepholeFuseSuperinstructions(
@@ -1319,6 +1329,9 @@ const CompileCtx = struct {
     /// declarations keep their normal whitespace collapse.
     in_loud_comment_text_outer: bool = false,
     skip_decimal_normalize: bool = false,
+    /// The expression is a parameter default: a comma list or a map in
+    /// it is written in parentheses, where a slash divides its numbers.
+    divide_comma_list_items: bool = false,
     /// Set while compiling the prelude of a non-`@media` at-rule: that text is
     /// emitted as written, so its escapes stay untouched.
     keep_escapes: bool = false,
@@ -2715,6 +2728,9 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
             while (i < l.elem_count) : (i += 1) {
                 const ei = resolved.list_elems.items[l.elem_start + i];
                 try compileExpr(ctx, ei);
+                if (ctx.divide_comma_list_items and !l.bracketed and (l.is_map or l.separator == .comma)) {
+                    try ctx.cb.emit(.coerce_slash_free, 0, 0);
+                }
             }
             const flags: u32 = Value.packListFlagsMetaEx(l.separator, l.bracketed, l.is_map, l.slash_coercible);
             try ctx.cb.emit(.make_list, try checkedU16(l.elem_count, "list element count"), flags);
@@ -5201,6 +5217,51 @@ fn compileChunkIntoArena(
         .callable_local_slot_bias = slot_bias,
         .in_function_body = ret == .value_ret,
     };
+    var default_vals = try parent_alloc.alloc(Chunk.ParamDefault, argc);
+    defer parent_alloc.free(default_vals);
+    var any_deferred_default = false;
+    {
+        // A default the dedicated form cannot express is evaluated by the
+        // callee as an ordinary expression, and then so is every default:
+        // they are evaluated in order, each seeing what the ones before did.
+        var di: usize = 0;
+        while (di < argc) : (di += 1) {
+            const e = (if (di < defaults.len) defaults[di] else null) orelse {
+                default_vals[di] = .none;
+                continue;
+            };
+            default_vals[di] = try compileParamDefault(ctx, e);
+            switch (default_vals[di]) {
+                .none => any_deferred_default = true,
+                // A function of the stylesheet may assign a global variable
+                // a later default or the body reads.
+                .call => |call| if (!call.callee_is_css) {
+                    any_deferred_default = true;
+                },
+                // Which slashes of a list divide follows how it is written.
+                .list => any_deferred_default = true,
+                else => {},
+            }
+        }
+        di = 0;
+        while (any_deferred_default and di < argc) : (di += 1) {
+            const e = (if (di < defaults.len) defaults[di] else null) orelse continue;
+            default_vals[di] = .deferred;
+            const slot: u32 = @as(u32, adjusted_arg_base) + @as(u32, @intCast(di));
+            cb.setSourceSpan(exprAt(resolved, e).span);
+            try cb.emit(.load_local_declared, 0, slot);
+            const skip_pc = cb.code.items.len;
+            try cb.emit(.jmp_if_true, 0, 0);
+            var default_ctx = ctx;
+            default_ctx.divide_comma_list_items = true;
+            try compileExpr(default_ctx, e);
+            // A division written with a slash is its quotient once it is
+            // the value of a variable.
+            try cb.emit(.coerce_slash_free, 0, 0);
+            try cb.emit(.store_local, 0, slot);
+            cb.patchJmp(skip_pc, cb.code.items.len);
+        }
+    }
     if (mixin_close_parent) {
         const effective_first_pass = try parent_alloc.alloc(bool, body_roots.len);
         defer parent_alloc.free(effective_first_pass);
@@ -5377,16 +5438,17 @@ fn compileChunkIntoArena(
             }
         },
     }
-    var default_vals = try parent_alloc.alloc(Chunk.ParamDefault, argc);
-    defer parent_alloc.free(default_vals);
-    var di: usize = 0;
-    while (di < argc) : (di += 1) {
-        default_vals[di] = if (di < defaults.len)
-            try compileParamDefault(ctx, defaults[di])
-        else
-            .none;
+    var chunk = try cb.toChunk(arena, name, adjusted_local_count, argc, adjusted_arg_base, param_names, default_vals, has_rest);
+    if (any_deferred_default) {
+        // A default names slots the resolver did not count for the body.
+        const used = callableLocalSlotUse(resolved, &chunk);
+        if (used.max_exclusive > chunk.local_count) {
+            const widened = try checkedU16(used.max_exclusive, "widened local count");
+            chunk.local_count = widened;
+            if (chunk.code.len > 0 and chunk.code[0].opcode() == .enter_frame) chunk.code[0].arg_a = widened;
+        }
     }
-    return cb.toChunk(arena, name, adjusted_local_count, argc, adjusted_arg_base, param_names, default_vals, has_rest);
+    return chunk;
 }
 
 fn compileTopIntoArena(
