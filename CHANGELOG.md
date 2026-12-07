@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- An error in the arguments of a call to a built-in function shows the
+  function's declaration beside the call, as Sass does.
+- A built-in function whose rest parameter takes no keywords, such as
+  `list.zip()`, `map.get()` or `selector.nest()`, reports an argument
+  passed by name for no parameter once it has run, instead of ignoring
+  it or reading it as a selector.
 - A `+` or `-` with whitespace before it and none after, between two
   operands, gives the strict-unary deprecation warning when the file is
   parsed, as Sass does.

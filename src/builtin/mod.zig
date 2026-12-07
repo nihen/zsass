@@ -9,6 +9,7 @@ const list = @import("list.zig");
 const map = @import("map.zig");
 const meta_dispatch_abi = @import("meta_dispatch_abi.zig");
 const signatures = @import("signatures.zig");
+const declarations = @import("declarations.zig");
 const global_builtins = @import("global_builtins.zig");
 const error_format = @import("../runtime/error_format.zig");
 
@@ -597,6 +598,99 @@ fn hasSpreadArgument(arg_names: []const InternId) bool {
     return false;
 }
 
+/// The declaration the official CLI shows beside an error in the
+/// arguments of a call that passes `positional` arguments by position, or,
+/// when `too_many`, more than the function takes.
+pub fn declarationFor(id: Id, positional: usize, too_many: bool) ?*const declarations.Row {
+    if (id >= declaration_by_id.len or declaration_by_id[id] == no_signature) return null;
+    const want: i8 = if (too_many or positional > 7) -1 else @intCast(positional);
+    const first = &declarations.rows[declaration_by_id[id]];
+    // The row for the count, or else the one for the most arguments short
+    // of it that the CLI was seen to show.
+    var best: *const declarations.Row = first;
+    for (declarations.rows[declaration_by_id[id]..]) |*row| {
+        if (!std.mem.eql(u8, row.module, first.module) or !std.mem.eql(u8, row.name, first.name)) break;
+        if (row.positional == want) return row;
+        if (row.positional >= 0 and (want < 0 or row.positional <= want) and row.positional >= best.positional) best = row;
+    }
+    return best;
+}
+
+/// The first declaration row of each built-in id, a module function's
+/// before a global's.
+const declaration_by_id: [512]u16 = blk: {
+    @setEvalBranchQuota(100_000_000);
+    var table: [512]u16 = @splat(no_signature);
+    for (declarations.rows, 0..) |row, i| {
+        if (row.module.len == 0) continue;
+        if (i > 0 and std.mem.eql(u8, declarations.rows[i - 1].module, row.module) and std.mem.eql(u8, declarations.rows[i - 1].name, row.name)) continue;
+        const id = resolve(row.module, row.name) orelse continue;
+        if (id < table.len and table[id] == no_signature) table[id] = i;
+    }
+    for (declarations.rows, 0..) |row, i| {
+        if (row.module.len != 0) continue;
+        if (i > 0 and declarations.rows[i - 1].module.len == 0 and std.mem.eql(u8, declarations.rows[i - 1].name, row.name)) continue;
+        const id = resolveLegacyGlobal(row.name) orelse continue;
+        if (id < table.len and table[id] == no_signature) table[id] = i;
+    }
+    break :blk table;
+};
+
+/// For a function whose rest parameter takes no keywords, the error for
+/// arguments named for no other parameter, as the official CLI reports it
+/// before the function runs.
+pub fn unknownKeywordMessage(pool: anytype, id: Id, arg_names: []const InternId, buf: []u8) ?[]const u8 {
+    if (id >= declaration_by_id.len or declaration_by_id[id] == no_signature) return null;
+    const text = declarations.rows[declaration_by_id[id]].text;
+    const open = std.mem.indexOfScalar(u8, text, '(') orelse return null;
+    const close = std.mem.lastIndexOfScalar(u8, text, ')') orelse return null;
+    if (close <= open) return null;
+    const params_text = text[open + 1 .. close];
+    if (!std.mem.endsWith(u8, params_text, "...")) return null;
+    var unknown: [8][]const u8 = undefined;
+    var n_unknown: usize = 0;
+    for (arg_names) |name_id| {
+        if (name_id == .none) continue;
+        const bare = bareName(pool, name_id);
+        var known = false;
+        var it = std.mem.splitSequence(u8, params_text, ", ");
+        while (it.next()) |param| {
+            const p = if (param.len > 0 and param[0] == '$') param[1..] else param;
+            // The rest parameter takes no keywords, unless it is for them.
+            if (std.mem.endsWith(u8, p, "...")) {
+                const rest = p[0 .. p.len - 3];
+                if (std.mem.eql(u8, rest, "kwargs") or std.mem.eql(u8, rest, "args")) return null;
+                continue;
+            }
+            const end = std.mem.indexOfScalar(u8, p, ':') orelse p.len;
+            if (shared.identifierEq(bare, p[0..end])) known = true;
+        }
+        if (!known and n_unknown < unknown.len) {
+            unknown[n_unknown] = bare;
+            n_unknown += 1;
+        }
+    }
+    if (n_unknown == 0) return null;
+    if (n_unknown == 1) return std.fmt.bufPrint(buf, "No parameter named ${s}.", .{unknown[0]}) catch null;
+    var w: std.Io.Writer = .fixed(buf);
+    w.writeAll("No parameters named ") catch return null;
+    for (unknown[0..n_unknown], 0..) |u, i| {
+        if (i > 0) w.writeAll(if (i == n_unknown - 1) " or " else ", ") catch return null;
+        w.print("${s}", .{u}) catch return null;
+    }
+    w.writeAll(".") catch return null;
+    return w.buffered();
+}
+
+/// Whether `message` says the arguments of a call do not fit the callable.
+pub fn isArgumentBindingMessage(message: []const u8) bool {
+    return std.mem.startsWith(u8, message, "Missing argument $") or
+        (std.mem.startsWith(u8, message, "Only ") and std.mem.indexOf(u8, message, " allowed, but ") != null) or
+        std.mem.startsWith(u8, message, "No parameter named $") or
+        std.mem.startsWith(u8, message, "No parameters named $") or
+        (std.mem.startsWith(u8, message, "Argument $") and std.mem.endsWith(u8, message, " was passed both by position and by name."));
+}
+
 fn signatureFor(id: Id) ?*const signatures.Row {
     if (id >= signature_by_id.len) return null;
     const row = signature_by_id[id];
@@ -823,6 +917,12 @@ extern fn zsass_builtin_meta_dispatch(
 /// builtins (meta module) trampoline through `zsass_builtin_meta_dispatch`;
 /// the rest fan out to per-module inline tables. `arg_names` carries named
 /// keyword arguments (interned); positional args come through `args`.
+fn positionalCount(argc: usize, arg_names: []const InternId) usize {
+    var n: usize = 0;
+    while (n < argc and (n >= arg_names.len or arg_names[n] == .none)) n += 1;
+    return n;
+}
+
 pub fn dispatch(ctx: *BuiltinContext, id: Id, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
     if (meta_dispatch_abi.isDispatchId(id)) {
         var out: Value = Value.nil_v;
@@ -888,8 +988,10 @@ pub fn dispatch(ctx: *BuiltinContext, id: Id, args: []const Value, arg_names: []
         29 => string.string_quote(ctx, args),
         30 => string.string_unquote(ctx, args),
         31 => string.string_unique_id(ctx, args),
-        32 => selector.selector_append(ctx, args),
-        33 => selector.selector_nest(ctx, args),
+        // Their rest parameter takes the arguments passed by position; one
+        // passed by name is reported once they have run.
+        32 => selector.selector_append(ctx, args[0..positionalCount(args.len, arg_names)]),
+        33 => selector.selector_nest(ctx, args[0..positionalCount(args.len, arg_names)]),
         34 => selector.selector_parse(ctx, args, arg_names),
         35 => selector.selector_unify(ctx, args, arg_names),
         36 => selector.selector_is_super(ctx, args, arg_names),

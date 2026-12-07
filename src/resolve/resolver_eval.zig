@@ -545,6 +545,9 @@ fn evalBuiltinCall(env: anytype, prog: anytype, payload: u32) Error!Value {
         break :blk saved_msg_buf[0..n];
     } else null;
     const keep_failure_message = @hasField(@TypeOf(env.*), "keep_failure_message") and env.keep_failure_message;
+    // Arguments named for no parameter fail when the call runs.
+    var unknown_buf: [256]u8 = undefined;
+    if (builtin_mod.unknownKeywordMessage(env.pool(), call.builtin_id, arg_names, &unknown_buf) != null) return error.NonStaticExpr;
     const result = builtin_mod.dispatch(&bctx, call.builtin_id, args, arg_names) catch |err| {
         // A deprecation made fatal is the compilation's error, at the call.
         if (err == error.FatalDeprecation and bctx.deprecation_opts != null) {

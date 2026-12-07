@@ -960,16 +960,21 @@ fn writeLabeledSnippets(w: *std.Io.Writer, style: SnippetStyle, primary: *const 
     const s: LabeledSpan = .{ .frame = secondary, .primary = false };
     const p_path = primary.path_buf[0..primary.path_len];
     const s_path = secondary.path_buf[0..secondary.path_len];
-    // Standard input has no URL, so each span is a box of its own, with
-    // no file named.
-    const no_url = std.mem.eql(u8, displayPath(p_path), "-");
-    if (no_url or !std.mem.eql(u8, displayPath(p_path), displayPath(s_path))) {
+    // A span with no URL (standard input, or a built-in function with more
+    // than one signature) is a box of its own, with no file named; the
+    // other box names its own.
+    const p_url = displayPath(p_path);
+    const s_url = displayPath(s_path);
+    const p_none = std.mem.eql(u8, p_url, "-") or p_url.len == 0;
+    const s_none = std.mem.eql(u8, s_url, "-") or s_url.len == 0;
+    if (p_none or s_none or !std.mem.eql(u8, p_url, s_url)) {
         for ([_]LabeledSpan{ p, s }) |span| {
             const width = decimalWidth(span.line());
-            if (no_url) {
+            const none = if (span.primary) p_none else s_none;
+            if (none) {
                 try writeSnippetBar(w, style, width, if (style.unicode) "\u{2577}" else ",");
             } else {
-                try writeFileHeader(w, style, width, displayPath(span.frame.path_buf[0..span.frame.path_len]));
+                try writeFileHeader(w, style, width, if (span.primary) p_url else s_url);
             }
             try writeLabeledSourceLine(w, style, width, span.frame, span.primary);
             try writeSnippetGutter(w, style, width, null);

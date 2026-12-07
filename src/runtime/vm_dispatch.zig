@@ -135,6 +135,20 @@ fn builtinCallSite(self: anytype) ?deprecation_mod.CallSite {
     return .{ .path = mod.module_path, .line_starts = mod.line_starts, .offset = self.current_source_span.start };
 }
 
+/// An error in the arguments of a built-in call shows the function's
+/// declaration beside the call.
+fn noteBuiltinDeclaration(self: anytype, builtin_id: u32, argc: usize, arg_names: []const InternId) void {
+    const msg = error_format.currentContextMessage() orelse return;
+    if (!builtin_mod.isArgumentBindingMessage(msg)) return;
+    var positional: usize = 0;
+    for (0..argc) |i| {
+        if (i >= arg_names.len or arg_names[i] == .none) positional += 1;
+    }
+    const too_many = std.mem.startsWith(u8, msg, "Only ");
+    const row = builtin_mod.declarationFor(builtin_id, positional, too_many) orelse return;
+    self.callable_decl_error = .{ .module_id = 0, .start = 0, .end = 0, .name = "", .callee_frame = false, .builtin_url = row.url, .builtin_text = row.text };
+}
+
 pub fn dispatchBuiltinArgs(self: anytype, builtin_id: u32, args: []const Value, arg_names: []const InternId) !Value {
     perf.note(.vm_call_builtin);
     perf.note(.builtin_call);
@@ -158,8 +172,17 @@ pub fn dispatchBuiltinArgs(self: anytype, builtin_id: u32, args: []const Value, 
             // A count that left out the names: the full signature's error.
             _ = builtin_mod.reportFullSignatureMismatch(self.intern_pool, builtin_id, args.len, arg_names);
         }
+        noteBuiltinDeclaration(self, builtin_id, args.len, arg_names);
         return reportBuiltinDispatchFailure(self, builtin_id, e);
     };
+    // Arguments named for no parameter are reported once the function
+    // has run.
+    var unknown_buf: [256]u8 = undefined;
+    if (builtin_mod.unknownKeywordMessage(self.intern_pool, builtin_id, arg_names, &unknown_buf)) |msg| {
+        error_format.setContextMessage(msg);
+        noteBuiltinDeclaration(self, builtin_id, args.len, arg_names);
+        return reportBuiltinDispatchFailure(self, builtin_id, error.BuiltinArity);
+    }
     if (builtinPreservesSlashLists(builtin_id)) {
         try self.markSlashListPreserve(out);
     }

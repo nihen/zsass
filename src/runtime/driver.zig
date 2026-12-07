@@ -389,6 +389,17 @@ fn resolveFrameInfoEx(
 /// Sets the declaration an error at a call shows beside it, and the frame
 /// the trace has for the callable.
 fn noteCallableDecl(program_ptr: *compiler_mod.Program, entry_source: []const u8, entry_path: []const u8, decl: vm_mod.VM.CallableDeclError) void {
+    const state = &error_format.error_state;
+    if (decl.builtin_text.len != 0) {
+        const prefix = "@function ";
+        const close = std.mem.lastIndexOf(u8, decl.builtin_text, " {") orelse return;
+        var frame: error_format.ErrorTraceFrame = .{};
+        error_format.fillTraceFrame(&frame, decl.builtin_url, "", 1, prefix.len + 1, 1, @intCast(close + 1), decl.builtin_text);
+        state.secondary = frame;
+        state.has_secondary = true;
+        state.callee_label_len = 0;
+        return;
+    }
     if (decl.module_id >= program_ptr.modules.len) return;
     const m = &program_ptr.modules[decl.module_id];
     const is_entry = decl.module_id == program_ptr.root_index;
@@ -401,7 +412,6 @@ fn noteCallableDecl(program_ptr: *compiler_mod.Program, entry_source: []const u8
         break :blk owned.?;
     };
     if (decl.end > src.len) return;
-    const state = &error_format.error_state;
     var frame: error_format.ErrorTraceFrame = .{};
     const start = computeLineColInline(src, decl.start);
     const end = computeLineColInline(src, decl.end);

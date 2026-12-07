@@ -8410,6 +8410,10 @@ pub const VM = struct {
         name: []const u8,
         /// The trace has a frame for the callable, at its call.
         callee_frame: bool,
+        /// A built-in function's declaration, as the official CLI shows
+        /// it, and the URL its excerpt is headed by.
+        builtin_url: []const u8 = "",
+        builtin_text: []const u8 = "",
     };
 
     fn noteCallableDeclError(self: *VM, module_id: u32, callee: *const Chunk, callee_frame: bool) void {
