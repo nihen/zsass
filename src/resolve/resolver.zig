@@ -8860,7 +8860,12 @@ fn validateRawCalcCallSyntax(ctx: *Ctx, raw_text: []const u8) ResolveError!void 
     const raw_name = std.mem.trim(u8, trimmed[0..lparen], " \t\r\n");
     if (!identifierEq(raw_name, "calc")) return;
 
-    const inner = trimmed[lparen + 1 .. rparen];
+    // A comma may end the arguments.
+    const inner = blk: {
+        const args = std.mem.trimEnd(u8, trimmed[lparen + 1 .. rparen], " \t\r\n");
+        if (args.len > 0 and args[args.len - 1] == ',') break :blk args[0 .. args.len - 1];
+        break :blk trimmed[lparen + 1 .. rparen];
+    };
     if (std.mem.trim(u8, inner, " \t\r\n").len == 0) return error.SassError;
     if (calcTextHasTopLevelComma(inner)) return error.SassError;
     if (calcHasModuloOperatorResolver(inner)) {

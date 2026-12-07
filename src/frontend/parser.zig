@@ -1685,6 +1685,13 @@ pub const Parser = struct {
             error.SyntaxError => {
                 if (self.saw_incomplete_binary_rhs) {
                     error_format.setContextMessage("Expected expression.");
+                    // Where the operand is missing, when that is known.
+                    if (syntax_hint) |h| {
+                        if (std.mem.eql(u8, h.message, "Expected expression.")) {
+                            const at = self.pointBeforeLineBreak(h.start);
+                            error_format.recordErrorSpanIfUnset(at, at, 0);
+                        }
+                    }
                     return err;
                 }
                 if (!self.is_plain_css and !self.in_css_custom_function) return err;
@@ -7192,6 +7199,11 @@ pub const Parser = struct {
         if (err != error.SyntaxError and err != error.UnexpectedEof) return;
         if (self.infixMissingRightOperandShouldFatal(op_tag, rhs_start_pos)) {
             self.saw_incomplete_binary_rhs = true;
+            // The operand is missing where the next token starts.
+            if (rhs_start_pos < self.tokens.len) {
+                const at = self.tokens[rhs_start_pos].span.start;
+                noteSyntaxHint("Expected expression.", at, at);
+            }
         }
     }
 

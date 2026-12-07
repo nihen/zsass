@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- `calc()` accepts a comma after its argument, as Sass does.
+- A declaration where none may be is pointed at up to its `;` or the `}`
+  after it; a missing `{` at the end of the file where the last line with
+  text ends; and an operand missing after an operator where it is
+  missing, as in Sass.
 - An error in the arguments of a call to a user-defined function or mixin,
   or a content block passed to a mixin that takes none, shows the
   callable's declaration beside the call, as Sass does; a content block

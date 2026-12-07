@@ -7253,6 +7253,7 @@ pub const VM = struct {
             {
                 if (frame.decl_forbidden and frame.decl_lexical) {
                     error_format.setContextMessage("Declarations may only be used within style rules.");
+                    self.recordDeclarationSpan();
                     return error.SassError;
                 }
                 // Written outside every style rule, it is no declaration
@@ -7285,8 +7286,20 @@ pub const VM = struct {
                 return error.SassError;
             }
             error_format.setContextMessage("Declarations may only be used within style rules.");
+            self.recordDeclarationSpan();
             return error.SassError;
         }
+    }
+
+    /// A declaration's error covers it up to its `;` or the `}` after it.
+    fn recordDeclarationSpan(self: *VM) void {
+        const fid: usize = self.diagnosticModuleIndex();
+        if (fid >= self.program.modules.len) return;
+        var span = self.current_source_span;
+        span.end = error_format.declarationEndOffset(self.program.modules[fid].source, span.end);
+        if (span.end <= span.start) return;
+        self.failure_span = span;
+        error_format.recordErrorSpan(span.start, span.end, span.file_id);
     }
 
     fn isColorArgument(self: *const VM, v: Value) bool {

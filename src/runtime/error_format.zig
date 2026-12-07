@@ -300,8 +300,43 @@ pub fn missingBraceOffset(src: []const u8, end: u32) u32 {
     if (end == 0 or end > src.len) return end;
     if (src[end - 1] == ';') return end - 1;
     var i: usize = end;
-    while (i < src.len and (src[i] == ' ' or src[i] == '\t' or src[i] == '\n' or src[i] == '\r' or src[i] == '\x0c')) i += 1;
+    while (i < src.len) {
+        const c = src[i];
+        if (c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == '\x0c') {
+            i += 1;
+        } else if (c == '/' and i + 1 < src.len and src[i + 1] == '*') {
+            const close = std.mem.indexOfPos(u8, src, i + 2, "*/") orelse return @intCast(src.len);
+            i = close + 2;
+        } else if (c == '/' and i + 1 < src.len and src[i + 1] == '/') {
+            while (i < src.len and src[i] != '\n') i += 1;
+        } else break;
+    }
+    // At the end of the file, the end of the line the last thing in it
+    // is on.
+    if (i == src.len) {
+        while (i > end and std.ascii.isWhitespace(src[i - 1])) i -= 1;
+        while (i < src.len and (src[i] == ' ' or src[i] == '\t')) i += 1;
+    }
     return @intCast(i);
+}
+
+/// Where a declaration ends: before its `;`, or, with none, before the
+/// `}` that closes its block, whitespace and comments included.
+pub fn declarationEndOffset(src: []const u8, end: u32) u32 {
+    if (end == 0 or end > src.len) return end;
+    if (src[end - 1] == ';') return end - 1;
+    var i: usize = end;
+    while (i < src.len) {
+        const c = src[i];
+        if (c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == '\x0c') {
+            i += 1;
+        } else if (c == '/' and i + 1 < src.len and src[i + 1] == '*') {
+            const close = std.mem.indexOfPos(u8, src, i + 2, "*/") orelse return end;
+            i = close + 2;
+        } else break;
+    }
+    if (i < src.len and (src[i] == '}' or src[i] == ';')) return @intCast(i);
+    return end;
 }
 
 pub fn recordErrorTag(err: anyerror) void {
