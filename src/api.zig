@@ -5472,3 +5472,10 @@ test "api: an at-rule name's interpolation is an expression" {
 test "api: a missing mixin argument comes before its content block" {
     try expectCompileErrorMessage("@mixin m($a) {@content}\na {@include m {b: $a}}\n", "/tmp/in.scss", "Missing argument $a.");
 }
+
+test "api: a Sass @import in control flow or a callable fails before anything runs" {
+    try expectCompileErrorMessage("@if false {@import \"x\";}\n", "/tmp/in.scss", "This at-rule is not allowed here.");
+    try expectCompileErrorMessage("@mixin m {@import \"x\";}\n", "/tmp/in.scss", "This at-rule is not allowed here.");
+    try expectCompileErrorMessage("@function f() {@import \"x\"; @return 1;}\n", "/tmp/in.scss", "This at-rule is not allowed here.");
+    try expectCompilesTo("@if true {@import \"a.css\";}\n", "@import \"a.css\";\n");
+}

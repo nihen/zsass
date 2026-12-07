@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- The `import` deprecation of every `@import` of a file is given when the
+  file is parsed, in source order with its other parse-time warnings, and
+  a Sass `@import` in control flow or a callable fails the parse even
+  where it is never run.
+- An error of `@use` or `@forward` points at the rule without its `;`, and
+  one of `@import` at its URL.
 - `@-moz-document` takes a comma-separated list of `url()`, `url-prefix()`,
   `domain()` and `regexp()` (or an interpolation) and reports any other
   prelude as the official CLI does; it gives the `moz-document`

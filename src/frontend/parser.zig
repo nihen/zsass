@@ -4977,10 +4977,8 @@ pub const Parser = struct {
         }
         try self.expectModuleRuleEnd();
 
-        if (!self.isAtEnd() and self.current().tag == .semicolon) {
-            end_pos = self.current().span.end;
-            self.advance();
-        }
+        // The rule ends before its `;`, where Sass points at it.
+        if (!self.isAtEnd() and self.current().tag == .semicolon) self.advance();
 
         const outer_off = try ast.appendExtraU32(@backingInt(url_id));
         _ = try ast.appendExtraU32(@backingInt(namespace_id));
@@ -5104,10 +5102,8 @@ pub const Parser = struct {
         }
         try self.expectModuleRuleEnd();
 
-        if (!self.isAtEnd() and self.current().tag == .semicolon) {
-            end_pos = self.current().span.end;
-            self.advance();
-        }
+        // The rule ends before its `;`, where Sass points at it.
+        if (!self.isAtEnd() and self.current().tag == .semicolon) self.advance();
 
         const outer_off = try ast.appendExtraU32(@backingInt(url_id));
         _ = try ast.appendExtraU32(@backingInt(prefix_id));

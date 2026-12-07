@@ -40,25 +40,6 @@ pub fn resolveImportedFile(ctx: anytype, url: []const u8, span: Span, url_span: 
     };
 
     const loader = try deps.requireModuleLoader(ctx);
-    if (loader.deprecation_opts) |dep_opts| {
-        // Located at the URL, as the official CLI reports it.
-        // The rule is in the file being resolved, an imported one too, whose
-        // lines the module's table does not have.
-        const pos = sourceLineCol(ctx.ast.source, url_span.start);
-        const end_pos = sourceLineCol(ctx.ast.source, url_span.end);
-        deprecation_mod.emitDeprecationSpan(
-            dep_opts,
-            .import,
-            "Sass @import rules are deprecated and will be removed in Dart Sass 3.0.0.\n\nMore info and automated migrator: https://sass-lang.com/d/import",
-            ctx.module_path,
-            pos.line,
-            pos.col,
-            if (end_pos.line == pos.line) end_pos.col else 0,
-        ) catch |err| {
-            if (err == error.FatalDeprecation) error_format.recordErrorSpan(url_span.start, url_span.end, 0);
-            return err;
-        };
-    }
 
     // An empty URL resolves to the importing file itself.
     if (url.len == 0 and ctx.module_path.len != 0 and !std.mem.eql(u8, ctx.module_path, "<stdin>")) {
@@ -100,6 +81,7 @@ pub fn resolveImportedFile(ctx: anytype, url: []const u8, span: Span, url_span: 
         }
         // An ambiguous URL has said which files it could mean.
         if (error_format.currentContextMessage() == null) error_format.setContextMessage("Can't find stylesheet to import.");
+        error_format.recordErrorSpan(url_span.start, url_span.end, 0);
         return error.SassError;
     };
     defer ctx.a.free(resolved_path);
@@ -173,7 +155,7 @@ pub fn resolveImportedFile(ctx: anytype, url: []const u8, span: Span, url_span: 
     error_format.setTopFrameSpan(url_span.start, url_span.end);
     error_format.pushFrame(shownPath(resolved_path), child_ast_ptr.source, "@import");
     defer error_format.popFrame();
-    try deps.warnMozDocumentRules(ctx);
+    try deps.warnOnParse(ctx);
     defer {
         ctx.ast = saved_ast;
         ctx.module_path = saved_path;

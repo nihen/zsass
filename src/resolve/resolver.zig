@@ -9349,32 +9349,97 @@ fn clearLegacyIfArgumentMessage() void {
     if (std.mem.eql(u8, msg, legacy_if_missing_condition) or std.mem.eql(u8, msg, legacy_if_missing_if_true)) error_format.clearContextMessage();
 }
 
-/// `@-moz-document` is deprecated, which Sass says as it parses each rule
-/// other than the `url-prefix()` browsers still support.
-fn resolverWarnMozDocumentRules(ctx: *Ctx) ResolveError!void {
-    return warnMozDocumentRules(ctx);
+/// What Sass reports as it parses a file, before anything in it is
+/// evaluated: a misplaced `@import`, then in source order the deprecation
+/// of each `@import` of a Sass file and of each `@-moz-document` other than
+/// the `url-prefix()` browsers still support.
+fn resolverWarnOnParse(ctx: *Ctx) ResolveError!void {
+    return warnOnParse(ctx);
 }
 
-fn warnMozDocumentRules(ctx: *Ctx) ResolveError!void {
-    if (ctx.ast.moz_document_rules.items.len == 0) return;
+fn warnOnParse(ctx: *Ctx) ResolveError!void {
+    try checkImportPlacement(ctx);
     const loader = ctx.loader orelse return;
     const opts = loader.deprecation_opts orelse return;
+    const Warning = struct { start: u32, end: u32, kind: deprecation_mod.DeprecationKind };
+    var warnings: std.ArrayListUnmanaged(Warning) = .empty;
+    defer warnings.deinit(ctx.a);
+    for (ctx.ast.moz_document_rules.items) |rule| try warnings.append(ctx.a, .{ .start = rule[0], .end = rule[1], .kind = .moz_document });
+    if (!isPlainCssStylesheetPath(ctx.module_path)) {
+        for (ctx.ast.nodes.items(.tag), 0..) |tag, idx| {
+            if (tag != .stmt_import) continue;
+            const stmt = ctx.ast.getNode(@fromBackingInt(@intCast(idx)));
+            const url_node: NodeIndex = @fromBackingInt(@intCast(ctx.ast.getExtraU32(stmt.payload)));
+            if (!importUrlIsDeprecated(ctx, stmt, url_node)) continue;
+            const url_ast = ctx.ast.getNode(url_node);
+            try warnings.append(ctx.a, .{ .start = url_ast.span_start, .end = url_ast.span_end, .kind = .import });
+        }
+    }
+    if (warnings.items.len == 0) return;
+    std.mem.sort(Warning, warnings.items, {}, struct {
+        fn lessThan(_: void, a: Warning, b: Warning) bool {
+            return a.start < b.start;
+        }
+    }.lessThan);
     const file_source = if (ctx.file_source.len > 0) ctx.file_source else ctx.ast.source;
     if (ctx.warning_source.ptr != file_source.ptr or ctx.warning_source.len != file_source.len) {
         ctx.warning_line_starts = try buildLineStarts(ctx.a, file_source);
         ctx.warning_source = file_source;
     }
-    for (ctx.ast.moz_document_rules.items) |rule| {
-        const pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, rule[0]);
-        const end_pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, rule[1]);
-        deprecation_mod.emitDeprecationSpan(opts, .moz_document, "@-moz-document is deprecated and support will be removed in Dart Sass 2.0.0.\n\nFor details, see https://sass-lang.com/d/moz-document.", ctx.module_path, pos.line, pos.col, if (end_pos.line == pos.line) end_pos.col else 0) catch |err| switch (err) {
+    for (warnings.items) |w| {
+        const pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, w.start);
+        const end_pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, w.end);
+        const msg = switch (w.kind) {
+            .moz_document => "@-moz-document is deprecated and support will be removed in Dart Sass 2.0.0.\n\nFor details, see https://sass-lang.com/d/moz-document.",
+            else => "Sass @import rules are deprecated and will be removed in Dart Sass 3.0.0.\n\nMore info and automated migrator: https://sass-lang.com/d/import",
+        };
+        deprecation_mod.emitDeprecationSpan(opts, w.kind, msg, ctx.module_path, pos.line, pos.col, if (end_pos.line == pos.line) end_pos.col else 0) catch |err| switch (err) {
             error.FatalDeprecation => {
-                error_format.recordErrorSpan(rule[0], rule[1], 0);
+                error_format.recordErrorSpan(w.start, w.end, 0);
                 return error.SassError;
             },
             else => return error.SassError,
         };
     }
+}
+
+/// A Sass `@import` in control flow or a callable fails the parse, before
+/// anything is evaluated or warned about.
+fn checkImportPlacement(ctx: *Ctx) ResolveError!void {
+    if (isPlainCssStylesheetPath(ctx.module_path)) return;
+    const tags = ctx.ast.nodes.items(.tag);
+    for (tags, 0..) |tag, idx| {
+        if (tag != .stmt_import) continue;
+        const stmt = ctx.ast.getNode(@fromBackingInt(@intCast(idx)));
+        if (importStmtIsCssOnly(ctx, stmt)) continue;
+        for (tags, ctx.ast.nodes.items(.span_start), ctx.ast.nodes.items(.span_end)) |outer, start, end| {
+            switch (outer) {
+                .stmt_if, .stmt_each, .stmt_for, .stmt_while, .stmt_mixin_decl, .stmt_function_decl => {},
+                else => continue,
+            }
+            if (!(start < stmt.span_start and stmt.span_end <= end)) continue;
+            var stmt_end = stmt.span_end;
+            if (stmt_end > stmt.span_start and stmt_end <= ctx.ast.source.len and ctx.ast.source[stmt_end - 1] == ';') stmt_end -= 1;
+            error_format.recordErrorSpan(stmt.span_start, stmt_end, 0);
+            error_format.setContextMessage("This at-rule is not allowed here.");
+            return error.SassError;
+        }
+    }
+}
+
+/// Whether an `@import` URL loads a Sass file, which is deprecated: no
+/// media query follows it, and it is no plain CSS import. An interpolated
+/// quoted URL is one too.
+fn importUrlIsDeprecated(ctx: *Ctx, stmt: AstNode, url_node: NodeIndex) bool {
+    if (ctx.ast.getExtraU32(stmt.payload + 1) != std.math.maxInt(u32)) return false;
+    if (astTextNodeStaticText(ctx.ast, ctx.pool, url_node)) |url_static| {
+        const url_raw = std.mem.trim(u8, url_static, " \t\n\r");
+        return !isPlainCssImport(url_raw, stripOuterQuotes(url_raw));
+    }
+    const url_ast = ctx.ast.getNode(url_node);
+    if (url_ast.span_start >= ctx.ast.source.len) return false;
+    const first = ctx.ast.source[url_ast.span_start];
+    return first == '"' or first == '\'';
 }
 
 fn warnLegacyIfFunction(ast: *const ast_flat.Ast, ctx: *Ctx, call_extra: ExtraIndex, arg_count: u32, span: Span) ResolveError!void {
@@ -11374,7 +11439,7 @@ fn resolveStmtRecorded(ctx: *Ctx, n: ast_flat.AstNode, span: Span) ResolveError!
 }
 
 const ModuleStmtDeps = struct {
-    pub const warnMozDocumentRules = resolverWarnMozDocumentRules;
+    pub const warnOnParse = resolverWarnOnParse;
     pub const parseWithConfigEntries = resolverParseWithConfigEntries;
     pub const requireModuleLoader = resolverRequireModuleLoader;
     pub const requireModuleBasePath = resolverRequireModuleBasePath;
@@ -13631,7 +13696,7 @@ fn resolveSingleAst(
     ctx.next_function_id = @intCast(ctx.prog.function_names.count());
     try predeclareTopLevelCallables(&ctx, raw);
     try checkModuleRulePlacement(&ctx, raw);
-    try warnMozDocumentRules(&ctx);
+    try warnOnParse(&ctx);
     var top_list: std.ArrayListUnmanaged(StmtIndex) = .empty;
     defer top_list.deinit(a2);
     const rest = try resolvePreambleCheckpointPrefix(&ctx, mr, raw, &top_list);
