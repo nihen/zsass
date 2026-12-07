@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- A keyframe selector that is not `from`, `to` or a percentage is pointed
+  at where it goes wrong, and one with text after its `%` reports
+  "expected no more input.", as Sass does.
 - A value that is not CSS is pointed at by the declaration's value, with
   no call in its trace, as Sass does; so is a sign written without
   whitespace in a calculation.

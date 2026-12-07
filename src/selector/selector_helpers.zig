@@ -1154,9 +1154,19 @@ pub fn keyframeKeyword(part: []const u8) ?[]const u8 {
 /// The official CLI's message for a selector of a keyframe block, which is a
 /// list of `from`, `to`, and percentages; null when it is one.
 pub fn keyframeSelectorMessage(selector: []const u8) ?[]const u8 {
+    var part: []const u8 = "";
+    var at: usize = 0;
+    return keyframeSelectorProblem(selector, &part, &at);
+}
+
+/// `keyframeSelectorMessage`, with the part of the selector it is about in
+/// `part_out` and where in that part the error is in `at_out`.
+pub fn keyframeSelectorProblem(selector: []const u8, part_out: *[]const u8, at_out: *usize) ?[]const u8 {
     var parts = std.mem.splitScalar(u8, selector, ',');
     while (parts.next()) |raw| {
         const part = std.mem.trim(u8, raw, " \t\r\n");
+        part_out.* = part;
+        at_out.* = 0;
         if (keyframeKeyword(part) != null) continue;
         var i: usize = 0;
         if (i < part.len and (part[i] == '+' or part[i] == '-')) i += 1;
@@ -1176,7 +1186,16 @@ pub fn keyframeSelectorMessage(selector: []const u8) ?[]const u8 {
                 i = j;
             }
         }
-        if (i >= part.len or part[i] != '%' or i + 1 != part.len) return "expected \"%\".";
+        if (i >= part.len or part[i] != '%') {
+            at_out.* = i;
+            return "expected \"%\".";
+        }
+        if (i + 1 != part.len) {
+            var j = i + 1;
+            while (j < part.len and std.ascii.isWhitespace(part[j])) j += 1;
+            at_out.* = j;
+            return "expected no more input.";
+        }
     }
     return null;
 }

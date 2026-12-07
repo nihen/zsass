@@ -5773,8 +5773,11 @@ pub const VM = struct {
             self.in_keyframe_nested_at_rule_depth == 0 and self.selector_stack.items.len == 0;
         if (in_keyframes_step and !dynamic) {
             const selector = self.intern_pool.get(@fromBackingInt(@intCast(inst.arg_b)));
-            if (selector_helpers_mod.keyframeSelectorMessage(selector)) |message| {
+            var part: []const u8 = "";
+            var part_at: usize = 0;
+            if (selector_helpers_mod.keyframeSelectorProblem(selector, &part, &part_at)) |message| {
                 error_format.setContextMessage(message);
+                self.recordKeyframePart(part, part_at);
                 return error.SassError;
             }
         } else if (!dynamic and (inst.arg_a & rule_flag_selector_validation_failed) != 0) {
@@ -5790,8 +5793,11 @@ pub const VM = struct {
                 const raw = self.intern_pool.get(raw_id);
                 const stripped = try selector_helpers_mod.stripSelectorComments(self.allocator, raw);
                 defer if (stripped.ptr != raw.ptr) self.allocator.free(stripped);
-                if (selector_helpers_mod.keyframeSelectorMessage(stripped)) |message| {
+                var part: []const u8 = "";
+                var part_at: usize = 0;
+                if (selector_helpers_mod.keyframeSelectorProblem(stripped, &part, &part_at)) |message| {
                     error_format.setContextMessage(message);
+                    self.recordKeyframePart(part, part_at);
                     return error.SassError;
                 }
                 break :blk try self.intern_pool.intern(stripped);
@@ -7331,9 +7337,26 @@ pub const VM = struct {
         var buf: [512]u8 = undefined;
         const msg = std.fmt.bufPrint(&buf, "{s} isn't a valid CSS value.", .{text}) catch return error.SassError;
         error_format.setContextMessage(msg);
-        self.recordDeclarationValueSpan();
-        self.error_outside_calls = true;
         return error.SassError;
+    }
+
+    /// What is expected is missing where the part of a keyframe selector
+    /// that is not one starts.
+    fn recordKeyframePart(self: *VM, part: []const u8, offset: usize) void {
+        if (part.len == 0) return;
+        const fid: usize = self.diagnosticModuleIndex();
+        if (fid >= self.program.modules.len) return;
+        const source = self.spanSource(fid);
+        const span = self.current_source_span;
+        if (span.end > source.len or span.start >= span.end) return;
+        var p: usize = span.start;
+        if (source[p] == '@') {
+            p += 1;
+            while (p < span.end and (std.ascii.isAlphanumeric(source[p]) or source[p] == '-')) p += 1;
+        }
+        const at = (std.mem.indexOfPos(u8, source[0..span.end], p, part) orelse return) + offset;
+        self.failure_span = .{ .start = @intCast(at), .end = @intCast(at), .file_id = span.file_id };
+        error_format.recordErrorSpan(@intCast(at), @intCast(at), span.file_id);
     }
 
     /// The text spans in module `fid` are offsets into.
@@ -9738,7 +9761,15 @@ pub const VM = struct {
     /// surface only once the CSS is emitted.
     fn skipInvalidDeferredDeclValue(self: *VM, val: Value, is_custom_property: bool) VMError!bool {
         if (!self.css_output_deferred) {
-            try self.ensureCssDeclarationValue(val, is_custom_property);
+            self.ensureCssDeclarationValue(val, is_custom_property) catch |err| {
+                // Sass finds it once the CSS is written: at the value, with
+                // no call in the trace.
+                if (err == error.SassError) {
+                    self.recordDeclarationValueSpan();
+                    self.error_outside_calls = true;
+                }
+                return err;
+            };
             return false;
         }
         if (is_custom_property) return false;
