@@ -3907,6 +3907,94 @@ test "api: a calculation in an argument keeps the parentheses its operators need
     try expectCompilesTo("@mixin m($v) {a {b: $v}}\n@include m(calc(1px - #{\"a + b\"}));\n", "a {\n  b: calc(1px - a + b);\n}\n");
 }
 
+test "api: a parameter default is any expression" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@function f($a: 1px, $x: ($a + 1px) * 2) {@return $x}\na {b: f() f(3px) f(3px, 9px)}\n", "a {\n  b: 4px 8px 9px;\n}\n");
+    try expectCompilesTo("@function f($a: 1px, $x: -$a + 1px * 2 - 3px) {@return $x}\na {b: f()}\n", "a {\n  b: -2px;\n}\n");
+    try expectCompilesTo("@function f($a: 1px, $x: calc($a + 1px)) {@return $x}\na {b: f()}\n", "a {\n  b: 2px;\n}\n");
+    try expectCompilesTo("@function f($x: calc(4px / 2)) {@return $x}\na {b: f()}\n", "a {\n  b: 2px;\n}\n");
+    try expectCompilesTo("@function f($x: calc(min(1px, 2%) + 1px)) {@return $x}\na {b: f()}\n", "a {\n  b: calc(min(1px, 2%) + 1px);\n}\n");
+    try expectCompilesTo("@function f($x: CALC(1px / 1px)) {@return $x}\na {b: f()}\n", "a {\n  b: 1;\n}\n");
+    try expectCompilesTo("@function f($a: 1px, $x: min($a + 1px, 2px)) {@return $x}\na {b: f()}\n", "a {\n  b: 2px;\n}\n");
+    try expectCompilesTo("@mixin m($a: 1px, $x: calc($a + 1px)) {a {b: $x}}\n@include m;\n", "a {\n  b: 2px;\n}\n");
+    try expectCompilesTo("@function f($a: 1px, $x: ($a + 1px) * 2) {@return $x}\na {b: f($x: null)}\n", "");
+    try expectCompilesTo("@function f($a: 1px, $x: ($a + 1px) * 2, $y: $x) {@return $y}\na {b: f() f($y: 5)}\n", "a {\n  b: 4px 5;\n}\n");
+    try expectCompilesTo("@function f($a, $x: ($a + 1px) * 2, $y...) {@return $x $y}\na {b: f(1px); c: f(1px, 2px, 3px, 4px)}\n", "a {\n  b: 4px;\n  c: 2px 3px, 4px;\n}\n");
+    try expectCompilesTo("@function g($v) {@return $v * 2}\n@function f($a: 1px, $x: g($a + 1px) + 1px) {@return $x}\na {b: f()}\n", "a {\n  b: 5px;\n}\n");
+    try expectCompilesTo("@mixin m($a: 1px, $x: ($a + 1px) * 2) {@content($x)}\na {@include m using ($v) {e: $v}}\n", "a {\n  e: 4px;\n}\n");
+    try expectCompilesTo("@mixin m {@content(1px)}\na {@include m using ($v, $w: ($v + 1px) * 2) {e: $w}}\n", "a {\n  e: 4px;\n}\n");
+    try expectCompilesTo("$g: 3px;\n@function f($x: ($g + 1px) * 2) {@return $x}\na {b: f()}\n", "a {\n  b: 8px;\n}\n");
+    try expectCompilesTo("@use \"sass:meta\";\n@function f($a: 1px, $x: ($a + 1px) * 2) {@return $x}\na {b: meta.call(meta.get-function(\"f\"))}\n", "a {\n  b: 4px;\n}\n");
+    try expectCompilesTo("@use \"sass:meta\";\n@mixin m($a: 1px, $x: ($a + 1px) * 2) {b: $x}\na {@include meta.apply(meta.get-mixin(\"m\"))}\n", "a {\n  b: 4px;\n}\n");
+    try expectCompilesTo("@function f($a: 1px, $x: (($a + 1px) * 2, 3)) {@return $x}\na {b: f()}\n", "a {\n  b: 4px, 3;\n}\n");
+    try expectCompilesTo("@function f($a: 1px, $x: \"#{($a + 1px) * 2}!\") {@return $x}\na {b: f()}\n", "a {\n  b: \"4px!\";\n}\n");
+    try expectCompilesTo("@function f($a: 1px, $x: ($a + 1px) * 2) {$a: 5px; @return $x}\na {b: f()}\n", "a {\n  b: 4px;\n}\n");
+    try expectCompilesTo("@mixin m($a: 1px, $x: ($a + 1px) * 2, $args...) {b: $x $args}\na {@include m($x: 7px, $a: 2px)}\n", "a {\n  b: 7px;\n}\n");
+    try expectCompilesTo("@mixin m($a: 1px, $x: ($a + 1px) * 2) {b: $x}\na {@include m((a: 3px)...)}\n", "a {\n  b: 8px;\n}\n");
+    try expectCompilesTo("@mixin m($args...) {@include n($args...)}\n@mixin n($a: 1px, $x: ($a + 1px) * 2) {b: $x}\na {@include m; @include m(2px); @include m(2px, 3px)}\n", "a {\n  b: 4px;\n  b: 6px;\n  b: 3px;\n}\n");
+    try expectCompilesTo("@function f($x: (1px + 1s) * 2) {@return 1}\na {b: f(2)}\n", "a {\n  b: 1;\n}\n");
+    try expectCompileErrorMessage("@function f($x: (1px + 1s) * 2) {@return 1}\na {b: f()}\n", "/tmp/in.scss", "1px and 1s have incompatible units.");
+}
+
+test "api: a default the callee evaluates reports what is undefined or missing" {
+    // Verified with the official CLI.
+    try expectCompileFails("@function f($a: 1px, $x: ($a + 1) * 2 + $nope) {@return $x}\na {b: f()}\n", "/tmp/in.scss");
+    try expectCompilesTo("@function f($a: 1px, $x: ($a + 1) * 2 + $nope) {@return $x}\na {b: f(1px, 2px)}\n", "a {\n  b: 2px;\n}\n");
+    try expectCompileErrorMessage("@function f($a, $x: ($a + 1px) * 2, $y) {@return $y}\na {b: f(1px)}\n", "/tmp/in.scss", "Missing argument $y.");
+    try expectCompileErrorMessage("@function f($a, $x: ($a + 1px) * 2) {@return $x}\na {b: f()}\n", "/tmp/in.scss", "Missing argument $a.");
+}
+
+test "api: defaults are evaluated in order and see what the ones before did" {
+    // Verified with the official CLI.
+    try expectCompilesTo("$g: 0;\n@function tick() {$g: $g + 1 !global; @return $g}\n@function f($a: tick(), $b: (1 + 2) * 3, $c: tick(), $d: $g) {@return $a $c $d}\na {x: f($b: 0); y: $g}\n", "a {\n  x: 1 2 2;\n  y: 2;\n}\n");
+    try expectCompilesTo("$g: 0;\n@function tick() {$g: $g + 1 !global; @return $g}\n@function f($a: tick(), $c: tick(), $d: $g) {@return $a $c $d $g}\na {x: f(); y: $g}\n", "a {\n  x: 1 2 2 2;\n  y: 2;\n}\n");
+    try expectCompilesTo("@function f($x: (1px + 1px) * 2, $y: (1 2/3)) {@return $y 1}\na {d: f(1px)}\n", "a {\n  d: 1 2/3 1;\n}\n");
+    try expectCompilesTo("@function f($x: (1px + 1px) * 2, $y: a/b) {@return $y 1}\na {d: f(1px)}\n", "a {\n  d: a/b 1;\n}\n");
+}
+
+test "api: a slash default after a default the callee evaluates is its quotient" {
+    // Verified with the official CLI (which also warns about the slash).
+    try expectCompilesTo("@function f($b: (1/2, 3/4)) {@return $b}\na {x: f()}\n", "a {\n  x: 0.5, 0.75;\n}\n");
+    try expectCompilesTo("@function f($b: (1/2, (3/4 1/5))) {@return $b}\na {x: f()}\n", "a {\n  x: 0.5, 3/4 1/5;\n}\n");
+    try expectCompilesTo("@function f($b: ((1/2, 3/4), 5/6)) {@return $b}\na {x: f()}\n", "a {\n  x: 0.5, 0.75, 0.8333333333;\n}\n");
+    try expectCompilesTo("@function f($b: 1/2 3/4) {@return $b}\na {x: f()}\n", "a {\n  x: 1/2 3/4;\n}\n");
+    try expectCompilesTo("@function f($b: [1/2, 3/4]) {@return $b}\na {x: f()}\n", "a {\n  x: [1/2, 3/4];\n}\n");
+    try expectCompilesTo("@function f($b: (a/b, 1/2)) {@return $b}\na {x: f()}\n", "a {\n  x: a/b, 0.5;\n}\n");
+    try expectCompilesTo("@function f($a: (1 + 2) * 3, $b: 1/2) {@return $b 0}\na {x: f(0)}\n", "a {\n  x: 0.5 0;\n}\n");
+    try expectCompilesTo("@function f($x: (1px + 1px) * 2, $y: 3px/2px) {@return $y 1}\na {d: f(1px)}\n", "a {\n  d: 1.5 1;\n}\n");
+}
+
+test "api: a function called anywhere in a default is seen by the defaults after it" {
+    // Verified with the official CLI.
+    const tick = "$g: 0;\n@function tick() {$g: $g + 1 !global; @return $g}\n";
+    try expectCompilesTo(tick ++ "@function f($a: if(true, tick(), 0), $d: $g) {@return $a $d $g}\na {x: f()}\n", "a {\n  x: 1 1 1;\n}\n");
+    try expectCompilesTo(tick ++ "@function f($a: abs(tick()), $d: $g) {@return $a $d $g}\na {x: f()}\n", "a {\n  x: 1 1 1;\n}\n");
+    try expectCompilesTo(tick ++ "@function f($a: \"#{tick()}\", $d: $g) {@return $a $d $g}\na {x: f()}\n", "a {\n  x: \"1\" 1 1;\n}\n");
+    try expectCompilesTo(tick ++ "@mixin m($a: tick() + 1, $d: $g) {x: $a $d $g}\na {@include m}\n", "a {\n  x: 2 1 1;\n}\n");
+    try expectCompilesTo("@function f($a: 2px, $x: $a * 2) {@return $x}\na {b: f() f(3px) f($x: 1)}\n", "a {\n  b: 4px 6px 1;\n}\n");
+    try expectCompilesTo("@function f($y: 1, $x: (& + 1)) {@return $x}\na {b: f()}\n", "a {\n  b: a1;\n}\n");
+}
+
+test "api: a default is not yet inside the mixin and a unary operator divides a slash value" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("@mixin m($a: content-exists()) {x: $a}\na {@include m}\n", "/tmp/in.scss", "content-exists() may only be called within a mixin.");
+    try expectCompileErrorMessage("@mixin m($a: if(content-exists(), 1, 2)) {x: $a; @content}\na {@include m {y: z}}\n", "/tmp/in.scss", "content-exists() may only be called within a mixin.");
+    try expectCompileErrorMessage("@mixin m($a: (1 + 2) * 3, $b: content-exists()) {x: $b; @content}\na {@include m(0) {y: yes}}\n", "/tmp/in.scss", "content-exists() may only be called within a mixin.");
+    try expectCompilesTo("@mixin m($a: 1 + 1) {x: content-exists(); @content}\na {@include m {y: z}}\n", "a {\n  x: true;\n  y: z;\n}\n");
+    try expectCompilesTo("@mixin m($a: content-exists()) {x: $a}\na {@include m(1)}\n", "a {\n  x: 1;\n}\n");
+    try expectCompilesTo("$a: 1/2;\n@function f($x: -$a) {@return $x}\na {x: f()}\n", "a {\n  x: -0.5;\n}\n");
+    try expectCompilesTo("$a: 1/2;\na {x: -$a; y: +$a}\n", "a {\n  x: -0.5;\n  y: 0.5;\n}\n");
+    try expectCompilesTo("a {$a: 3px/2px; x: -$a}\n", "a {\n  x: -1.5;\n}\n");
+    try expectCompilesTo("a {$a: 1/2; x: -$a/2; y: -$a + 1}\n", "a {\n  x: -0.25;\n  y: 0.5;\n}\n");
+    try expectCompilesTo("a {$a: a/b; x: -$a}\n", "a {\n  x: -a/b;\n}\n");
+    try expectCompilesTo("$v: 1/2;\n@function f($x: /$v) {@return $x}\na {x: f()}\n", "a {\n  x: /0.5;\n}\n");
+    try expectCompilesTo("$v: 1/2;\na {x: /$v}\n", "a {\n  x: /0.5;\n}\n");
+    // The text of a string is not read as a number.
+    try expectCompilesTo("@use \"sass:string\";\na {$u: string.unquote(\"calc(2)\"); x: /$u}\n", "a {\n  x: /calc(2);\n}\n");
+    try expectCompilesTo("@use \"sass:string\";\na {$u: string.unquote(\"1/2\"); x: /$u; y: -$u; z: +$u}\n", "a {\n  x: /1/2;\n  y: -1/2;\n  z: +1/2;\n}\n");
+    try expectCompilesTo("@use \"sass:string\";\na {$u: string.unquote(\"2\"); x: /$u; y: -$u; z: +$u}\n", "a {\n  x: /2;\n  y: -2;\n  z: +2;\n}\n");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

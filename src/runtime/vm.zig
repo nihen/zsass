@@ -281,6 +281,9 @@ pub const Frame = struct {
     save_sp: u32,
     /// `doCall` module immediately before; restore on return.
     caller_module_id: u32 = 0,
+    /// The frame is evaluating its parameter defaults, which are not yet
+    /// inside the mixin.
+    evaluating_defaults: bool = false,
     /// Content closure set by `@include ... {}` (only valid for mixin frames).
     content_module_id: u32 = content_none_sentinel,
     content_chunk_id: u32 = content_none_sentinel,
@@ -2793,6 +2796,11 @@ pub const VM = struct {
             .load_const => try self.opLoadConst(inst, chunk),
             .load_local => try self.opLoadLocal(inst),
             .load_local_strict => try self.opLoadLocalStrict(inst),
+            .load_local_declared => try self.opLoadLocalDeclared(inst),
+            .set_evaluating_defaults => {
+                if (self.frame_stack.items.len == 0) return error.InternalError;
+                self.frame_stack.items[self.frame_stack.items.len - 1].evaluating_defaults = inst.arg_a != 0;
+            },
             .store_local, .store_local_writeback => try self.opStoreLocal(inst),
             .store_const_local => try self.opStoreConstLocal(inst, chunk),
             .clear_local => try self.opClearLocal(inst),
@@ -2877,7 +2885,8 @@ pub const VM = struct {
                 try self.push(result);
             },
             .neg => {
-                const a = try self.maybeResolveParentSelectorValue(try self.pop());
+                // A division written with a slash is its quotient here.
+                const a = try self.coerceInterpolatedSlashListValue(try self.maybeResolveParentSelectorValue(try self.pop()));
                 if (a.kind() == .number) {
                     try self.push(try Value.number(-a.asF64(&self.number_pool), a.unitId(&self.number_pool), &self.number_pool, self.allocator));
                 } else {
@@ -2886,7 +2895,7 @@ pub const VM = struct {
                 }
             },
             .pos => {
-                const a = try self.maybeResolveParentSelectorValue(try self.pop());
+                const a = try self.coerceInterpolatedSlashListValue(try self.maybeResolveParentSelectorValue(try self.pop()));
                 if (a.kind() == .number) {
                     try self.push(a);
                 } else {
@@ -2895,7 +2904,7 @@ pub const VM = struct {
                 }
             },
             .slash_prefix => {
-                const a = try self.maybeResolveParentSelectorValue(try self.pop());
+                const a = try self.coerceInterpolatedSlashListValue(try self.maybeResolveParentSelectorValue(try self.pop()));
                 const result = unaryPrefixValue(self, "/", a, .allow_calc) catch |e| return self.undefinedUnaryOperation(e, a, "/");
                 try self.push(result);
             },
@@ -3091,6 +3100,13 @@ pub const VM = struct {
         const slot: usize = @intCast(inst.arg_b);
         const fr = self.frame_stack.items[self.frame_stack.items.len - 1];
         try self.push(try self.requireDeclaredFrameSlot(&fr, slot));
+    }
+
+    inline fn opLoadLocalDeclared(self: *VM, inst: Instruction) VMError!void {
+        const slot: usize = @intCast(inst.arg_b);
+        const fr = self.frame_stack.items[self.frame_stack.items.len - 1];
+        if (slot >= fr.declared.len) return error.BadJump;
+        try self.push(if (fr.declared[slot]) Value.true_v else Value.false_v);
     }
 
     inline fn opStoreLocal(self: *VM, inst: Instruction) VMError!void {
@@ -7571,6 +7587,7 @@ pub const VM = struct {
     fn evalParamDefault(self: *VM, spec: Chunk.ParamDefault, locals: []const Value) VMError!?Value {
         return switch (spec) {
             .none => null,
+            .deferred => error.InternalError,
             .value => |v| v,
             .local_slot => |slot| try self.paramDefaultLocal(locals, slot),
             .cross_slot => |target| blk: {
@@ -7786,6 +7803,12 @@ pub const VM = struct {
         while (pi < fixed_argc) : (pi += 1) {
             if (bound[pi]) continue;
             if (callee.param_defaults.len == callee.argc) {
+                // The callee evaluates this default when it starts.
+                if (callee.param_defaults[pi] == .deferred) {
+                    locals[arg_base + pi] = Value.nil_v;
+                    declared[arg_base + pi] = false;
+                    continue;
+                }
                 if (try self.evalParamDefault(callee.param_defaults[pi], locals)) |dv| {
                     locals[arg_base + pi] = dv;
                     declared[arg_base + pi] = true;

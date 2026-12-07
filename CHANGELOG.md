@@ -89,6 +89,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a unit is an error there and in a parameter default.
 - A plain CSS function passed as an argument keeps the quotes of its
   arguments: `@include m(foo("x"))`.
+- A parameter default is any expression: `@function f($a: 1px, $x: ($a
+  + 1px) * 2)`, `$x: calc($a + 1px)` and `$x: min($a + 1px, 2px)` were
+  "Missing argument $x." when the argument was left out.
+- Defaults see what the ones before them did (a function that assigns
+  a global variable), and a list default divides only the slashes its
+  form divides: `$b: 1/2 3/4` and `$b: [1/2, 3/4]` keep them, `$b: (1/2,
+  3/4)` is `0.5, 0.75`.
+- A unary `-` or `+` on a variable holding a division written with a
+  slash works on the quotient: `$a: 1/2; x: -$a` is `-0.5`.
 - `math.clamp()` takes numbers only: `math.clamp(1px, var(--x), 3px)` is
   "$number: var(--x) is not a number." where it was written as CSS.
 - A written slash run keeps a calculation after it (`1/2/sqrt(4)` is
