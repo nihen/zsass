@@ -5225,6 +5225,31 @@ test "api: an @at-root query that leaves @keyframes writes its block outside it"
     try expectCompilesTo("@keyframes k {50% {@at-root (without: keyframes) {x {y: z}}}}\n", "@keyframes k {}\n50% {\n  x {\n    y: z;\n  }\n}\n");
 }
 
+test "api: a mixin declared in a style rule reads and sets the variables of that rule" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {$x: 1; @mixin m($y: $x) {@content($y)} @include m using ($z) {e: $z}}\n", "a {\n  e: 1;\n}\n");
+    try expectCompilesTo("a {$x: 1; @mixin m {@content($x)} @include m using ($z) {e: $z}}\n", "a {\n  e: 1;\n}\n");
+    try expectCompilesTo("a {$x: 1; @mixin m {$q: $x; @content($q)} @include m using ($z) {e: $z}}\n", "a {\n  e: 1;\n}\n");
+    try expectCompilesTo("a {$x: 1; @mixin m {f: $x; @content(2)} @include m using ($z) {e: $z}}\n", "a {\n  f: 1;\n  e: 2;\n}\n");
+    try expectCompilesTo("a {$x: 1; @mixin m {$x: 5; @content} @include m {e: $x}}\n", "a {\n  e: 5;\n}\n");
+    try expectCompilesTo("a {$x: 1; @mixin m {@content} @include m {$x: 3} f: $x}\n", "a {\n  f: 3;\n}\n");
+    try expectCompilesTo("a {$x: 1; @mixin m {$x: 2 !global; @content} @include m {e: $x}} b {c: $x}\n", "a {\n  e: 1;\n}\n\nb {\n  c: 2;\n}\n");
+    try expectCompilesTo("$g: 0; a {$x: 1; @mixin m {@content($x, $g)} @include m using ($p, $q) {e: $p $q}}\n", "a {\n  e: 1 0;\n}\n");
+    try expectCompilesTo("a {$x: 1; b {$y: 2; @mixin m {@content($x + $y)} @include m using ($z) {e: $z}}}\n", "a b {\n  e: 3;\n}\n");
+    try expectCompilesTo("a {$x: 1; @mixin m {@content($x)} b {$w: 9; @include m using ($z) {e: $z $w}}}\n", "a b {\n  e: 1 9;\n}\n");
+    try expectCompilesTo("a {$x: 1; @mixin m {$x: 5; @content} @include m {e: $x}}\n", "a {\n  e: 5;\n}\n");
+    try expectCompilesTo("a {$x: 1; @mixin m {$x: 5} @include m; e: $x}\n", "a {\n  e: 5;\n}\n");
+    try expectCompilesTo("a {$x: 1; @mixin m {b {$x: 5}} @include m; e: $x}\n", "a {\n  e: 5;\n}\n");
+    try expectCompilesTo("a {$x: 1; @mixin m {@if true {$x: 5}} @include m; e: $x}\n", "a {\n  e: 5;\n}\n");
+    try expectCompilesTo("a {$x: 1; @mixin m($x: 2) {$x: 5} @include m; e: $x}\n", "a {\n  e: 1;\n}\n");
+    try expectCompilesTo("a {$x: 1; @mixin m {$y: 5} @include m; e: $x}\n", "a {\n  e: 1;\n}\n");
+    try expectCompilesTo("a {$x: 1; @mixin m {$x: $x + 1} @include m; @include m; e: $x}\n", "a {\n  e: 3;\n}\n");
+    try expectCompilesTo("a {$x: 1; @mixin m {$x: 5} b {@include m; c: $x} e: $x}\n", "a b {\n  c: 5;\n}\na {\n  e: 5;\n}\n");
+    try expectCompilesTo("a {$x: 1; @mixin m {$x: 5 !default} @include m; e: $x}\n", "a {\n  e: 1;\n}\n");
+    try expectCompilesTo("a {$x: 1; @mixin n {$x: 7} @mixin m {@include n} @include m; e: $x}\n", "a {\n  e: 7;\n}\n");
+    try expectCompilesTo("a {$x: 1; @mixin m {@each $x in 3 4 {} } @include m; e: $x}\n", "a {\n  e: 1;\n}\n");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

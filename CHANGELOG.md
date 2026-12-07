@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- A mixin declared in a style rule reads the variables of that rule
+  when it passes arguments to its content block
+  (`@content($x)`), and setting one of them sets it in the rule.
 - In `@font-face` written in a style rule, a style rule nests under the
   selector around it (`a {@font-face {b {c: d}}}` gives `a b`), the
   declarations and comments stay directly in `@font-face`, and an

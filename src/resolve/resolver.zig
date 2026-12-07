@@ -807,6 +807,20 @@ const Ctx = struct {
         return null;
     }
 
+    /// The innermost scope that has the name is outside the callable being
+    /// resolved.
+    fn scopedSlotIsOutsideCallable(self: *Ctx, name_id: InternId) bool {
+        const name = self.pool.get(name_id);
+        var i: usize = self.scopes.items.len;
+        var crossed = false;
+        while (i > 0) {
+            i -= 1;
+            if (lookupSlotInsensitive(&self.scopes.items[i], name) != null) return crossed;
+            if (self.scope_flags.items[i].is_callable_boundary) crossed = true;
+        }
+        return false;
+    }
+
     fn nearestPersistentScopeIndex(self: *Ctx) ?usize {
         var i: usize = self.scope_flags.items.len;
         while (i > 0) {
@@ -10794,6 +10808,7 @@ fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtI
     // SAFETY: each control-flow path that continues past `handled_flow_local_fallback` assigns `val_e`.
     var val_e: ExprIndex = undefined;
     var handled_flow_local_fallback = false;
+    var writes_outer = false;
 
     // Case where "a new local is created but a var with the same name is visible in outer" in Flow-control:
     // RHS refers to local slot, undeclared first read uses outer slot fallback.
@@ -10851,7 +10866,12 @@ fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtI
             if (ctx.flow_control_depth > 0) {
                 if (ctx.lookupFlowControlAssignSlot(name_id)) |s| break :blk s;
             }
-            if (ctx.lookupScopedSlot(name_id)) |s| break :blk s;
+            if (ctx.lookupScopedSlot(name_id)) |s| {
+                // A callable that sets a variable of the style rule it is
+                // declared in sets it there.
+                if (ctx.in_callable and ctx.scopedSlotIsOutsideCallable(name_id)) writes_outer = true;
+                break :blk s;
+            }
             break :blk try ctx.declareLocal(name_id);
         };
     }
@@ -10902,7 +10922,7 @@ fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtI
         .slot = slot,
         .value_expr = val_e,
         .default = is_default,
-        .global = is_global,
+        .global = is_global or writes_outer,
     });
     try ctx.prog.stmts.append(ctx.a, .{
         .kind = .assign_var,
@@ -12343,8 +12363,13 @@ fn resolveMixinDecl(ctx: *Ctx, n: AstNode, span: Span) !void {
     var default_nodes: std.ArrayListUnmanaged(?NodeIndex) = .empty;
     defer default_nodes.deinit(ctx.a);
     var has_rest = false;
-    const global_slot_base = ctx.prog.next_global_slot;
     const had_outer_scope = ctx.scopes.items.len > 0 or ctx.nested_stmt_depth > 0;
+    // The locals of the style rule a mixin is declared in are in the band
+    // it sees of its caller's frame.
+    const global_slot_base = if (had_outer_scope and !ctx.in_callable)
+        @max(ctx.prog.next_global_slot, saved_next_local_slot)
+    else
+        ctx.prog.next_global_slot;
 
     const saved_in_callable = ctx.in_callable;
     const saved_callable_decl_context = ctx.callable_decl_context;
