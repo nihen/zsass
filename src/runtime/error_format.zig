@@ -310,6 +310,24 @@ pub fn recordErrorTag(err: anyerror) void {
 
 /// If span is already recorded, it will not be overwritten. In the `errdefer` route of resolver/compiler
 /// Used to hold the span of the innermost error frame (upper frames respect recorded ones).
+/// What an "expected" error names is missing, so the error has no width;
+/// a missing expression after `#{` takes that in.
+pub fn collapseExpectedErrorSpan(message: []const u8) void {
+    if (!std.ascii.startsWithIgnoreCase(message, "expected ") or std.mem.eql(u8, message, "Expected expression.")) return;
+    error_state.last_error_ctx.span_end = error_state.last_error_ctx.span_start;
+    const slen = error_state.error_stack_snapshot_len;
+    if (slen == 0) return;
+    const inner = &error_state.error_stack_snapshot[slen - 1];
+    inner.end_line_no = inner.line_no;
+    inner.end_col_no = inner.col_no;
+}
+
+/// Makes the recorded span of the error start and end at its start.
+pub fn collapseErrorSpan() void {
+    if (!error_state.last_error_ctx.has_value) return;
+    recordErrorSpan(error_state.last_error_ctx.span_start, error_state.last_error_ctx.span_start, error_state.last_error_ctx.file_id);
+}
+
 pub fn recordErrorSpanIfUnset(start: u32, end: u32, file_id: u32) void {
     if (error_state.last_error_ctx.has_value) return;
     recordErrorSpan(start, end, file_id);
@@ -863,6 +881,7 @@ fn writeSpaces(w: *std.Io.Writer, n: usize) !void {
 
 fn formatDiagnosticToWriter(w: *std.Io.Writer, err: anyerror) !void {
     try w.print("Error: {s}\n", .{errorToUserMessageWithContext(err)});
+    collapseExpectedErrorSpan(errorToUserMessageWithContext(err));
     const slen = error_state.error_stack_snapshot_len;
     if (slen == 0) return;
 

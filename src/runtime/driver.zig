@@ -251,6 +251,7 @@ fn printUserFacingError(err: anyerror, input_path: []const u8) void {
         return;
     }
     const msg = error_format.errorToUserMessageWithContext(err);
+    error_format.collapseExpectedErrorSpan(msg);
     // The official CLI writes the word uncolored, `--color` or not.
     cliErrPrint("Error: {s}\n", .{msg});
 
@@ -2578,6 +2579,7 @@ fn runInteractive(allocator: std.mem.Allocator, load_paths: []const []const u8) 
         );
 
         const css = api_mod.compileSourceToCss(allocator, wrapped.items, "<repl>", load_paths, .{}) catch |err| {
+            error_format.collapseExpectedErrorSpan(error_format.errorToUserMessageWithContext(err));
             cliErrPrint("Error: {s}\n", .{error_format.errorToUserMessageWithContext(err)});
             continue;
         };
@@ -2885,6 +2887,7 @@ fn runEnd2EndWithBudget(
         if (error_format.verboseErrorsEnabled()) {
             cliErrPrint("zsass: VM error: {}\n", .{err});
         }
+        error_format.collapseExpectedErrorSpan(vm.error_message_full orelse error_format.errorToUserMessageWithContext(err));
         cliErrPrint("Error: {s}\n", .{vm.error_message_full orelse error_format.errorToUserMessageWithContext(err)});
         // CLI-FIX-E Step 2/2c: Output source frame from span recorded by VM step.
         // file_id == root_index uses entry source, != root_index is program.modules[file_id]

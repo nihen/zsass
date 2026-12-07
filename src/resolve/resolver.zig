@@ -4107,7 +4107,7 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
     if (is_calculation_call) {
         var arity_buf: [128]u8 = undefined;
         const problem: ?CalcProblem = if (isStrictCalculationFunctionName(name_slice))
-            calculationArgsProblem(ast, ctx, name_slice, off, arg_count, &arity_buf)
+            calculationArgsProblem(ast, ctx, name_slice, off, arg_count, &arity_buf, span)
         else if (identifierEq(name_slice, "round") or identifierEq(name_slice, "abs")) blk: {
             // These fall back to the Sass functions, but not for a count of
             // arguments neither takes.
@@ -4140,7 +4140,14 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
                     const msg = error_format.currentContextMessage() orelse return err;
                     const msg_id = try ctx.pool.intern(msg);
                     error_format.clearContextMessage();
-                    return try appendExpr(ctx.prog, ctx.a, .{ .kind = .sass_error, .payload = @backingInt(msg_id), .span = span });
+                    // Where in the call the error is, when it is known.
+                    const at = error_format.error_state.last_error_ctx;
+                    const error_span: Span = if (at.has_value and at.span_start >= span.start and at.span_end <= span.end and at.span_end > at.span_start)
+                        .{ .start = at.span_start, .end = at.span_end }
+                    else
+                        span;
+                    error_format.error_state.last_error_ctx.has_value = false;
+                    return try appendExpr(ctx.prog, ctx.a, .{ .kind = .sass_error, .payload = @backingInt(msg_id), .span = error_span });
                 },
                 else => return err,
             };
@@ -5169,6 +5176,29 @@ fn calculationArgsHaveIssue(ast: *const ast_flat.Ast, ctx: *Ctx, call_extra: Ext
     return false;
 }
 
+/// Where a calculation issue is: an operator that cannot be used, or that
+/// lacks whitespace, is the operator alone.
+fn calcIssueSpan(ast: *const ast_flat.Ast, found: CalcIssueAt) Span {
+    const whole = nodeSpan(ast, found.node);
+    if (found.issue != .operation and found.issue != .whitespace) return whole;
+    const n = ast.getNode(found.node);
+    if (n.tag != .expr_binary_op and n.tag != .expr_slash_expr) return whole;
+    const lhs: NodeIndex = @fromBackingInt(@intCast(ast.getExtraU32(n.payload)));
+    const source = ast.source;
+    var pos: usize = ast.getNode(lhs).span_end;
+    while (pos < source.len and std.ascii.isWhitespace(source[pos])) pos += 1;
+    if (pos >= source.len) return whole;
+    var end = pos + 1;
+    if (found.issue == .operation) {
+        if (std.ascii.isAlphabetic(source[pos])) {
+            while (end < source.len and std.ascii.isAlphabetic(source[end])) end += 1;
+        } else if (end < source.len and source[end] == '=' and std.mem.indexOfScalar(u8, "=!<>", source[pos]) != null) {
+            end += 1;
+        }
+    }
+    return .{ .start = @intCast(pos), .end = @intCast(end) };
+}
+
 fn nodeSpan(ast: *const ast_flat.Ast, node: NodeIndex) Span {
     const n = ast.getNode(node);
     return .{ .start = n.span_start, .end = n.span_end };
@@ -5186,13 +5216,13 @@ fn calculationArrangementProblem(ast: *const ast_flat.Ast, ctx: *Ctx, call_extra
             .whitespace => "\"+\" and \"-\" must be surrounded by whitespace in calculations.",
             .operation, .expression => continue,
         };
-        return .{ .msg = msg, .span = nodeSpan(ast, found.node) };
+        return .{ .msg = msg, .span = calcIssueSpan(ast, found) };
     }
     return null;
 }
 
 /// What makes a calculation's arguments no calculation, if anything.
-fn calculationArgsProblem(ast: *const ast_flat.Ast, ctx: *Ctx, name: []const u8, call_extra: ExtraIndex, arg_count: u32, buf: []u8) ?CalcProblem {
+fn calculationArgsProblem(ast: *const ast_flat.Ast, ctx: *Ctx, name: []const u8, call_extra: ExtraIndex, arg_count: u32, buf: []u8, call_span: Span) ?CalcProblem {
     const arg_nodes_start: ExtraIndex = call_extra + 3;
     const arg_names_start: ExtraIndex = arg_nodes_start + arg_count;
     for (0..arg_count) |i| {
@@ -5204,7 +5234,7 @@ fn calculationArgsProblem(ast: *const ast_flat.Ast, ctx: *Ctx, name: []const u8,
     // Too many arguments are reported before what they are; too few after.
     const arity = calculationArity(name);
     if (arg_count > arity.max) {
-        return .{ .msg = calculationArityMessage(buf, arg_count, arity.min, arity.max), .span = nodeSpan(ast, @fromBackingInt(@intCast(ast.getExtraU32(arg_nodes_start)))) };
+        return .{ .msg = calculationArityMessage(buf, arg_count, arity.min, arity.max), .span = call_span };
     }
     for (0..arg_count) |i| {
         const node: NodeIndex = @fromBackingInt(@intCast(ast.getExtraU32(arg_nodes_start + @as(u32, @intCast(i)))));
@@ -5215,15 +5245,14 @@ fn calculationArgsProblem(ast: *const ast_flat.Ast, ctx: *Ctx, name: []const u8,
                 .missing_operator => "Missing math operator.",
                 .whitespace => "\"+\" and \"-\" must be surrounded by whitespace in calculations.",
             };
-            return .{ .msg = msg, .span = nodeSpan(ast, found.node) };
+            return .{ .msg = msg, .span = calcIssueSpan(ast, found) };
         }
     }
     // A var() or interpolation may stand for several arguments, and too
     // few are checked once a variable's or function's value is known.
     const too_few = arg_count < arity.min and (arg_count == 0 or !calculationArgsMayExpand(ast, call_extra, arg_count) and !calculationArgsDeferred(ast, ctx, call_extra, arg_count));
     if (too_few) {
-        const first: Span = if (arg_count > 0) nodeSpan(ast, @fromBackingInt(@intCast(ast.getExtraU32(arg_nodes_start)))) else .{ .start = 0, .end = 0 };
-        return .{ .msg = calculationArityMessage(buf, arg_count, arity.min, arity.max), .span = first };
+        return .{ .msg = calculationArityMessage(buf, arg_count, arity.min, arity.max), .span = call_span };
     }
     return null;
 }
@@ -8842,7 +8871,17 @@ fn validateRawCalcCallSyntax(ctx: *Ctx, raw_text: []const u8) ResolveError!void 
     // Expressions containing variables/interpolation are evaluated on the runtime side.
     // Their terms are not numbers yet: `calc(#{2} * 1px + 1s)` is valid CSS.
     if (std.mem.findScalar(u8, inner, '$') != null or std.mem.indexOf(u8, inner, "#{") != null) return;
-    if (calc_utils.recordCalcIncompatibleTermsMessage(ctx.a, inner)) return error.SassError;
+    calc_utils.last_incompatible_sum = "";
+    if (calc_utils.recordCalcIncompatibleTermsMessage(ctx.a, inner)) {
+        // The sum that fails is where the error is.
+        const sum = calc_utils.last_incompatible_sum;
+        const source = ctx.ast.source;
+        if (sum.len != 0 and @intFromPtr(sum.ptr) >= @intFromPtr(source.ptr) and @intFromPtr(sum.ptr) + sum.len <= @intFromPtr(source.ptr) + source.len) {
+            const start: u32 = @intCast(@intFromPtr(sum.ptr) - @intFromPtr(source.ptr));
+            error_format.recordErrorSpan(start, start + @as(u32, @intCast(sum.len)), 0);
+        }
+        return error.SassError;
+    }
 }
 
 fn resolveCssSpecialCallExprFromSourceText(ctx: *Ctx, raw_text: []const u8, span: Span) ResolveError!?ExprIndex {

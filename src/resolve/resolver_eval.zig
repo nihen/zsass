@@ -218,6 +218,9 @@ fn evalBinary(env: anytype, prog: anytype, payload: u32, expr_idx: anytype) Erro
                 const message = try env.allocator().print("{s} and {s} are incompatible.", .{ sa, sb });
                 defer env.allocator().free(message);
                 error_format.setContextMessage(message);
+                // The sum is where the error is.
+                const span = prog.exprs.items[expr_idx].span;
+                error_format.recordErrorSpanIfUnset(span.start, span.end, 0);
                 return error.SassError;
             }
             return error.NonStaticExpr;

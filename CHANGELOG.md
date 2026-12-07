@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- An error that names what is expected has no width, as in Sass, except
+  a missing expression after `#{`; a missing name after `.` is pointed
+  at past the dot.
+- A calculation's operator that cannot be used, or that lacks whitespace,
+  is pointed at by itself; a wrong count of arguments at the whole call;
+  and a sum of incompatible units at that sum, as in Sass.
 - Numbers written with a slash between them warn that `/` divides them
   where it does: beside another operator, and bound to a variable, an
   argument, a parameter's default, a return value, or an `@each` list,

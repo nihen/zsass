@@ -227,7 +227,12 @@ pub const Parser = struct {
     }
 
     fn failExpecting(self: *const Parser, comptime message: []const u8) ParseError {
-        const span = self.currentTokenSpan();
+        var span = self.currentTokenSpan();
+        // A name is missing after the dot a number begins with: `a.4`.
+        if (comptime std.mem.eql(u8, message, "Expected identifier.")) {
+            if (span.start < span.end and span.end <= self.source.len and self.source[span.start] == '.') span.start += 1;
+            span.end = span.start;
+        }
         noteSyntaxHint(message, span.start, span.end);
         return error.SyntaxError;
     }
@@ -358,10 +363,14 @@ pub const Parser = struct {
             if (syntax_hint) |hint| {
                 if (error_format.currentContextMessage() == null) {
                     error_format.setContextMessage(hint.message);
-                    const expects = std.ascii.startsWithIgnoreCase(hint.message, "expected ");
-                    const at = if (expects) self.pointBeforeLineBreak(hint.start) else hint.start;
-                    if (expects or at != hint.start) {
-                        error_format.recordErrorSpanIfUnset(at, at, 0);
+                    const at = if (std.ascii.startsWithIgnoreCase(hint.message, "expected "))
+                        self.pointBeforeLineBreak(hint.start)
+                    else
+                        hint.start;
+                    // What is missing has no width.
+                    if (std.ascii.startsWithIgnoreCase(hint.message, "expected ") or at != hint.start) {
+                        const end = self.missingExpressionEnd(hint.message, at);
+                        error_format.recordErrorSpanIfUnset(at, end, 0);
                     } else {
                         error_format.recordErrorSpanIfUnset(hint.start, hint.end, 0);
                     }
@@ -372,11 +381,17 @@ pub const Parser = struct {
             const span = self.currentTokenSpan();
             const expected_message = if (error_format.currentContextMessage()) |m| std.ascii.startsWithIgnoreCase(m, "expected ") else false;
             const at = if (expected_message) self.pointBeforeLineBreak(span.start) else span.start;
-            // What was expected is missing: the error has no width.
+            // What is missing has no width.
             if (expected_message or at != span.start) {
-                error_format.recordErrorSpanIfUnset(at, at, 0);
+                const end = self.missingExpressionEnd(error_format.currentContextMessage() orelse "", at);
+                error_format.recordErrorSpanIfUnset(at, end, 0);
             } else {
                 error_format.recordErrorSpanIfUnset(span.start, span.end, 0);
+            }
+            // What an "expected" error names is missing, so the error has
+            // no width; a missing expression after `#{` takes that in.
+            if (error_format.currentContextMessage()) |m| {
+                if (std.ascii.startsWithIgnoreCase(m, "expected ") and !std.mem.eql(u8, m, "Expected expression.")) error_format.collapseErrorSpan();
             }
             error_format.recordErrorTag(err);
             return err;
@@ -396,6 +411,14 @@ pub const Parser = struct {
             i -= 1;
         }
         return if (line_break) |b| @intCast(b) else pos;
+    }
+
+    /// Where the span of a missing-text error at `at` ends: an expression
+    /// missing from an interpolation takes in its `#{`.
+    fn missingExpressionEnd(self: *const Parser, message: []const u8, at: u32) u32 {
+        if (!std.mem.eql(u8, message, "Expected expression.")) return at;
+        if (at + 2 <= self.source.len and std.mem.eql(u8, self.source[at .. at + 2], "#{")) return at + 2;
+        return at;
     }
 
     fn parseUnrecorded(self: *Parser) ParseError!Ast {

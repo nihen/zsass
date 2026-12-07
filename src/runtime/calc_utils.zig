@@ -1838,7 +1838,17 @@ pub fn calcHasKnownIncompatibleUnits(expr: []const u8) bool {
 
 /// Two operands of a sum whose units are known to be incompatible, as Sass
 /// shows them (`2 * 1px` as `2px`).
-pub const IncompatibleTerms = struct { a: []const u8, b: []const u8 };
+pub const IncompatibleTerms = struct {
+    a: []const u8,
+    b: []const u8,
+    /// The sum that fails, from its first term to the second operand, as
+    /// a slice of the text searched.
+    sum: []const u8 = "",
+};
+
+/// The text of the sum the last `recordCalcIncompatibleTermsMessage` found
+/// incompatible, a slice of the text it was given.
+pub threadlocal var last_incompatible_sum: []const u8 = "";
 
 /// Sets "`a` and `b` are incompatible." for the first such pair in `expr`.
 /// True when there is one.
@@ -1854,6 +1864,7 @@ pub fn recordCalcIncompatibleTermsMessage(allocator: std.mem.Allocator, expr: []
         return true;
     }
     const terms = (calcKnownIncompatibleTerms(arena.allocator(), expr) catch return false) orelse return false;
+    last_incompatible_sum = terms.sum;
     var buf: [256]u8 = undefined;
     const msg = std.fmt.bufPrint(&buf, "{s} and {s} are incompatible.", .{ terms.a, terms.b }) catch return true;
     error_format.setContextMessage(msg);
@@ -1994,7 +2005,9 @@ pub fn calcKnownIncompatibleTerms(a: std.mem.Allocator, expr: []const u8) error{
         const right = calcTermNumber(a, term);
         if (left != null and right != null) {
             if (areCategoriesKnownIncompatible(left.?.category, right.?.category)) {
-                return .{ .a = left.?.text, .b = right.?.text };
+                const first = terms.items[0];
+                const sum_len = @intFromPtr(term.ptr) + term.len - @intFromPtr(first.ptr);
+                return .{ .a = left.?.text, .b = right.?.text, .sum = first.ptr[0..sum_len] };
             }
             const joined = try std.fmt.allocPrint(a, "{s} {c} {s}", .{ left.?.text, op, right.?.text });
             left = calcTermNumber(a, joined);
