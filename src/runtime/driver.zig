@@ -395,7 +395,7 @@ fn noteCallableDecl(program_ptr: *compiler_mod.Program, entry_source: []const u8
         const prefix = "@function ";
         var frame: error_format.ErrorTraceFrame = .{};
         if (decl.text_width != 0) {
-            error_format.fillTraceFrame(&frame, decl.builtin_url, "", 1, decl.text_col, 1, decl.text_col + decl.text_width, decl.builtin_text);
+            error_format.fillTraceFrame(&frame, decl.builtin_url, "", decl.text_line, decl.text_col, decl.text_line, decl.text_col + decl.text_width, decl.builtin_text);
         } else {
             const close = std.mem.lastIndexOf(u8, decl.builtin_text, " {") orelse return;
             error_format.fillTraceFrame(&frame, decl.builtin_url, "", 1, prefix.len + 1, 1, @intCast(close + 1), decl.builtin_text);
@@ -412,13 +412,13 @@ fn noteCallableDecl(program_ptr: *compiler_mod.Program, entry_source: []const u8
     }
     if (decl.module_id >= program_ptr.modules.len) return;
     const m = &program_ptr.modules[decl.module_id];
-    const is_entry = decl.module_id == program_ptr.root_index;
-    const path = if (is_entry) entry_path else m.module_path;
+    const is_entry = decl.path.len == 0 and decl.module_id == program_ptr.root_index;
+    const path = if (decl.path.len != 0) decl.path else if (is_entry) entry_path else m.module_path;
     var owned: ?[]u8 = null;
     defer if (owned) |o| std.heap.c_allocator.free(o);
     // A module's own source may be gone by now; it is read again.
     const src: []const u8 = if (is_entry) entry_source else blk: {
-        owned = std.Io.Dir.cwd().readFileAlloc(zsass_io_mod.io, m.module_path, std.heap.c_allocator, .limited(64 << 20)) catch return;
+        owned = std.Io.Dir.cwd().readFileAlloc(zsass_io_mod.io, path, std.heap.c_allocator, .limited(64 << 20)) catch return;
         break :blk owned.?;
     };
     if (decl.end > src.len) return;

@@ -801,6 +801,11 @@ pub const ResolvedBundle = struct {
 
 pub const ModuleResolver = struct {
     alloc: std.mem.Allocator,
+    /// The rule the module being loaded is loaded by, as a trace names it.
+    load_label: []const u8 = "@use",
+    /// The files found in the working directory that Sass has warned
+    /// about, each once for `@import` and once for module rules.
+    cwd_warned: std.StringHashMapUnmanaged(void) = .empty,
     meta: std.mem.Allocator,
     pool: *InternPool,
     color_pool: ?*value_mod.ColorPool = null,

@@ -1,4 +1,5 @@
 //! First-class modules: module reference values, `meta.load()` and `meta.css()`.
+const deprecation_mod = @import("deprecation.zig");
 const std = @import("std");
 const resource_budget = @import("resource_budget.zig");
 const value_mod = @import("value.zig");
@@ -312,6 +313,25 @@ fn runModuleDeferringCss(self: anytype, module_id: u32) !void {
     for (self.executed_modules, 0..) |now, i| {
         if (now and !executed_before[i] and i < self.module_css_deferred.len) self.module_css_deferred[i] = true;
     }
+}
+
+/// Standard input has no URL of its own, so a file it loads relative to it
+/// is found in the working directory, which Sass warns is deprecated.
+pub fn warnCwdLoad(self: anytype, url: []const u8) builtin_shared.BuiltinError!void {
+    if (self.current_module >= self.program.modules.len) return;
+    const from_path = self.program.modules[self.current_module].module_path;
+    if (!std.mem.eql(u8, from_path, "<stdin>")) return;
+    const in_cwd = (resolver_mod.resolveUserModulePath(self.allocator, from_path, url, &.{}, .{}) catch return) orelse return;
+    self.allocator.free(in_cwd);
+    const fid: usize = self.diagnosticModuleIndex();
+    if (fid >= self.program.modules.len) return;
+    const mod = &self.program.modules[fid];
+    const span = self.current_source_span;
+    const start = self.diagnosticLineCol(@intCast(fid), mod, span.start) orelse return;
+    const end = self.diagnosticLineCol(@intCast(fid), mod, span.end) orelse return;
+    deprecation_mod.innermost_label = "load-css()";
+    defer deprecation_mod.innermost_label = null;
+    deprecation_mod.emitDeprecationSpan(&self.deprecation_opts, .fs_importer_cwd, "Using the current working directory as an implicit load path is deprecated. Either add it as an explicit load path or importer, or load this stylesheet from a different URL.", mod.module_path, start.line, start.col, end.line, end.col) catch return error.SassError;
 }
 
 fn mapRunError(err: anyerror) builtin_shared.BuiltinError {

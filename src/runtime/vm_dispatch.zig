@@ -112,6 +112,14 @@ pub fn builtinContext(self: anytype) builtin_mod.BuiltinContext {
     };
 }
 
+/// The file code an `@import` brought into the current module was written
+/// in, where its spans are; empty for the module's own code.
+pub fn importedFilePath(self: anytype) []const u8 {
+    const site = builtinCallSite(self) orelse return "";
+    const fid: usize = self.diagnosticModuleIndex();
+    return if (std.mem.eql(u8, site.path, self.program.modules[fid].module_path)) "" else site.path;
+}
+
 pub fn builtinCallSiteOf(self: anytype) ?deprecation_mod.CallSite {
     return builtinCallSite(self);
 }
@@ -154,8 +162,8 @@ fn noteCalcValueSpans(self: anytype, args: []const Value) void {
         if (i != ia and arg.bits == b) break i;
     } else return;
     if (spans[ib][1] <= spans[ib][0]) return;
-    self.callable_decl_error = .{ .module_id = @intCast(fid), .start = spans[ib][0], .end = spans[ib][1], .name = "", .callee_frame = false };
-    error_format.setSpanLabels(v.a_text[0..v.a_len], v.b_text[0..v.b_len]);
+    self.callable_decl_error = .{ .module_id = @intCast(fid), .start = spans[ib][0], .end = spans[ib][1], .name = "", .callee_frame = false, .path = importedFilePath(self) };
+    error_format.setSpanLabelsSharedBox(v.a_text[0..v.a_len], v.b_text[0..v.b_len]);
 }
 
 /// An error in the arguments of a built-in call shows the function's

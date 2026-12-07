@@ -42,6 +42,7 @@ pub fn deinitAll(self: *ModuleResolver) void {
         self.import_origins_ptr.deinit(self.records_alloc);
     }
     self.visiting.deinit(self.meta);
+    self.cwd_warned.deinit(self.meta);
     self.config_seed_accum.deinit(self.meta);
     self.static_eval_store.deinit();
     if (self.owns_shared_value_pools) {

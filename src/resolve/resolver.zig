@@ -3445,6 +3445,7 @@ fn noteMetaLoadTarget(
     const saved_pending_config = loader.pending_next_config_entries;
     loader.pending_next_config_entries = &.{};
     defer loader.pending_next_config_entries = saved_pending_config;
+    loader.load_label = "@use";
     const mid = try resolveUserModule(loader, ctx.module_path, url);
     for (ctx.prog.meta_load_deps.items) |existing| {
         if (existing == mid) return;
@@ -14654,7 +14655,7 @@ fn resolveParsedModule(self: *ModuleResolver, ast: *const ast_flat.Ast, module_p
     // Scheduled to be distinguished in subsequent phases. Even if the resolve is successful, pop it and return the stack to empty.
     // (stack represents only active resolve chain). In the case of an error, use the catch path of the driver.
     // Flush with clearErrorContext after reading stack.
-    const _label: []const u8 = if (error_format.error_state.error_stack_len == 0) "root stylesheet" else "@use";
+    const _label: []const u8 = if (error_format.error_state.error_stack_len == 0) "root stylesheet" else self.load_label;
     error_format.pushFrame(module_path, ast.source, _label);
     defer error_format.popFrame();
 

@@ -198,6 +198,10 @@ pub threadlocal var trace_provider: ?TraceProvider = null;
 /// reached it, written outside the resolver's own frames, whose top is then
 /// labelled `outer_root_label`.
 pub threadlocal var outer_trace_provider: ?TraceProvider = null;
+
+/// A frame the running VM's trace gains inside its innermost one, at the
+/// same place: what a built-in mixin was loading, such as `load-css()`.
+pub threadlocal var innermost_label: ?[]const u8 = null;
 pub threadlocal var outer_root_label: []const u8 = "root stylesheet";
 
 /// Whether a warning may read its file for the source line it shows. The
@@ -608,8 +612,15 @@ pub fn emitDeprecationSpan(
 fn writeWarningLocation(path: []const u8, line: u32, col: u32, end_line_in: u32, end_col: u32) void {
     var frames: [error_format.max_error_stack]error_format.ErrorTraceFrame = undefined;
     if (trace_provider) |provider| {
-        const n = provider.build(provider.ctx, &frames);
+        var n = provider.build(provider.ctx, &frames);
         if (n > 0) {
+            if (innermost_label) |label| if (n < frames.len) {
+                frames[n] = frames[n - 1];
+                const len = @min(label.len, frames[n].label_buf.len);
+                @memcpy(frames[n].label_buf[0..len], label[0..len]);
+                frames[n].label_len = len;
+                n += 1;
+            };
             error_format.writeTraceFrames(std.heap.c_allocator, frames[0..n], true, "    ") catch {};
             return;
         }

@@ -12,6 +12,7 @@ const import_scan = @import("import_scan.zig");
 const import_preamble = @import("import_preamble.zig");
 const module_resolver_state = @import("module_resolver_state.zig");
 const path_resolution = @import("path_resolution.zig");
+const module_loader = @import("module_loader.zig");
 
 const ExtraIndex = ast_flat.ExtraIndex;
 const Span = data.Span;
@@ -87,6 +88,8 @@ pub fn resolveImportedFile(ctx: anytype, url_text: []const u8, span: Span, url_s
         return error.SassError;
     };
     defer ctx.a.free(resolved_path);
+    error_format.setTopFrameSpan(url_span.start, url_span.end);
+    try module_loader.warnCwdLoad(loader, module_path, url, "@import");
 
     for (ctx.visiting_imports.items) |p| {
         if (std.mem.eql(u8, p, resolved_path)) {

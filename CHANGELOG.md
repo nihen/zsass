@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- Standard input that loads a file from the working directory warns of the
+  `fs-importer-cwd` deprecation; a module loaded by `@forward` is shown as
+  such in traces; both spans of a calculation error share one excerpt, in
+  the file an `@import` brought the code from; and an interpolated selector
+  reads silent comments, finding its block past braces in comments.
 - A calculation built up to a sum of thousands of terms compiles instead
   of failing with "Nesting limit exceeded."
 - `meta.type-of()` calls an unquoted string that only reads like a

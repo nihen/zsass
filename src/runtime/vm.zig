@@ -7723,7 +7723,7 @@ pub const VM = struct {
         const written = source[src_start..brace];
         const trailing = written.len - std.mem.trimEnd(u8, written, " \t\r\n").len;
         var text_buf: [512]u8 = undefined;
-        if (out.len + trailing > text_buf.len or std.mem.indexOfScalar(u8, out, '\n') != null) return;
+        if (out.len + trailing > text_buf.len) return;
         @memcpy(text_buf[0..out.len], out);
         @memcpy(text_buf[out.len..][0..trailing], written[written.len - trailing ..]);
         const text = self.allocator.dupe(u8, text_buf[0 .. out.len + trailing]) catch return;
@@ -7732,7 +7732,8 @@ pub const VM = struct {
             return;
         };
         // The interpolation that wrote what is there.
-        const inner = selector_helpers_mod.interpolationWriting(written, text, offset) orelse {
+        const at = selector_helpers_mod.selectorErrorOffsetRaw(text) orelse offset;
+        const inner = selector_helpers_mod.interpolationWriting(written, text, at) orelse {
             self.allocator.free(text);
             return;
         };
@@ -7742,7 +7743,15 @@ pub const VM = struct {
         error_format.recordErrorSpan(start, end, span.file_id);
         if (self.interpolated_error_text) |old| self.allocator.free(old);
         self.interpolated_error_text = text;
-        self.callable_decl_error = .{ .module_id = 0, .start = 0, .end = 0, .name = "", .callee_frame = false, .builtin_text = text, .text_col = @intCast(offset + 1), .text_width = 1 };
+        // The text is shown by the line the error is on.
+        var line_no: u32 = 1;
+        var line_start: usize = 0;
+        for (text[0..offset], 0..) |c, i| if (c == '\n') {
+            line_no += 1;
+            line_start = i + 1;
+        };
+        const line_end = std.mem.indexOfScalarPos(u8, text, offset, '\n') orelse text.len;
+        self.callable_decl_error = .{ .module_id = 0, .start = 0, .end = 0, .name = "", .callee_frame = false, .builtin_text = text[line_start..line_end], .text_line = line_no, .text_col = @intCast(offset - line_start + 1), .text_width = 1 };
         error_format.setSpanLabels("", "error in interpolated output");
     }
 
@@ -8959,8 +8968,13 @@ pub const VM = struct {
         /// interpolation wrote: its column, from 1, and width.
         text_col: u32 = 0,
         text_width: u32 = 0,
+        /// The line of the text `builtin_text` is, from 1.
+        text_line: u32 = 1,
         /// Only the callable's frame is shown, not its declaration.
         frame_only: bool = false,
+        /// The file the span is in, when an `@import` brought the code
+        /// into the module from another file.
+        path: []const u8 = "",
     };
 
     fn noteCallableDeclError(self: *VM, module_id: u32, callee: *const Chunk, callee_frame: bool) void {
@@ -10165,8 +10179,8 @@ pub const VM = struct {
         const fid = self.diagnosticModuleIndex();
         self.failure_span = .{ .start = arg_span[0], .end = arg_span[1], .file_id = call.file_id };
         error_format.recordErrorSpan(arg_span[0], arg_span[1], call.file_id);
-        self.callable_decl_error = .{ .module_id = @intCast(fid), .start = call.start, .end = call.end, .name = "", .callee_frame = false };
-        error_format.setSpanLabels("value", "unknown function treated as plain CSS");
+        self.callable_decl_error = .{ .module_id = @intCast(fid), .start = call.start, .end = call.end, .name = "", .callee_frame = false, .path = vm_dispatch.importedFilePath(self) };
+        error_format.setSpanLabelsSharedBox("value", "unknown function treated as plain CSS");
     }
 
     fn appendCssCallArgument(self: *VM, acc: *std.ArrayListUnmanaged(u8), arg: Value, written: *usize) VMError!void {
@@ -10763,7 +10777,7 @@ pub const VM = struct {
 
     /// 1-based line and column of `offset` in module `module_id`, from its
     /// line table or, without one, its source.
-    fn diagnosticLineCol(self: *VM, module_id: u32, m: anytype, offset: u32) ?struct { line: u32, col: u32 } {
+    pub fn diagnosticLineCol(self: *VM, module_id: u32, m: anytype, offset: u32) ?struct { line: u32, col: u32 } {
         if (m.line_starts.len != 0) {
             const pos = sourceOffsetToLineColVm(m.line_starts, m.source_len, offset);
             return .{ .line = pos.line + 1, .col = pos.col + 1 };
@@ -13786,7 +13800,7 @@ fn validateLiteralSelectorForScope(selector: []const u8, has_parent_context: boo
 
 /// A brace or semicolon outside a string, which no selector has.
 fn selectorHasBlockDelimiter(selector: []const u8) bool {
-    const offset = selector_helpers_mod.selectorErrorOffset(selector) orelse return false;
+    const offset = selector_helpers_mod.selectorErrorOffsetRaw(selector) orelse return false;
     return std.mem.indexOfScalar(u8, "{};", selector[offset]) != null;
 }
 

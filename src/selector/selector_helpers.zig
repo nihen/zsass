@@ -1168,6 +1168,12 @@ pub fn selectorBlockStart(source: []const u8, start: usize, end: usize) ?usize {
             '#' => if (i + 1 < end and source[i + 1] == '{') {
                 i = css_utils.interpolationEnd(source, i + 2, 1) orelse return null;
             },
+            '/' => if (i + 1 < end and source[i + 1] == '*') {
+                const close = std.mem.indexOfPos(u8, source[0..end], i + 2, "*/") orelse return null;
+                i = close + 1;
+            } else if (i + 1 < end and source[i + 1] == '/') {
+                while (i < end and source[i] != '\n') : (i += 1) {}
+            },
             '{' => return i,
             else => {},
         }
@@ -1239,6 +1245,21 @@ pub fn hasUnterminatedComment(selector: []const u8) bool {
 /// Where a selector stops being one: a parenthesis that is no pseudo
 /// selector's, or a brace or semicolon. Null when there is none.
 pub fn selectorErrorOffset(selector: []const u8) ?usize {
+    const offset = selectorErrorOffsetRaw(selector) orelse return null;
+    // After a silent comment and only whitespace, the error is where the
+    // comment ends.
+    var j = offset;
+    while (j > 0 and std.ascii.isWhitespace(selector[j - 1])) j -= 1;
+    if (j == offset) return offset;
+    const nl = std.mem.indexOfScalarPos(u8, selector, j, '\n') orelse return offset;
+    if (nl >= offset) return offset;
+    const line_start = if (std.mem.lastIndexOfScalar(u8, selector[0..j], '\n')) |p| p + 1 else 0;
+    if (std.mem.indexOf(u8, selector[line_start..j], "//") == null) return offset;
+    return nl;
+}
+
+/// `selectorErrorOffset` at the character that is no selector's.
+pub fn selectorErrorOffsetRaw(selector: []const u8) ?usize {
     var i: usize = 0;
     var bracket_depth: usize = 0;
     while (i < selector.len) : (i += 1) {
@@ -1255,6 +1276,9 @@ pub fn selectorErrorOffset(selector: []const u8) ?usize {
             '/' => if (i + 1 < selector.len and selector[i + 1] == '*') {
                 const close = std.mem.indexOfPos(u8, selector, i + 2, "*/") orelse return null;
                 i = close + 1;
+            } else if (i + 1 < selector.len and selector[i + 1] == '/') {
+                // A silent comment runs to the end of its line.
+                i = (std.mem.indexOfScalarPos(u8, selector, i, '\n') orelse return null) - 1;
             },
             '[' => bracket_depth += 1,
             ']' => bracket_depth -|= 1,

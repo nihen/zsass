@@ -1120,6 +1120,7 @@ pub fn invokeMetaLoadCss(self: anytype, args: []const Value, arg_names: []const 
         return error.SassError;
     };
     defer self.allocator.free(resolved_path);
+    try vm_module_load.warnCwdLoad(self, url);
     if (!config.isEmpty() and self.isLoadCssModulePathLoaded(resolved_path)) {
         reportAlreadyLoaded(self, resolved_path);
         return error.SassError;

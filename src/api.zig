@@ -5635,6 +5635,13 @@ test "a long calculation sum compiles without hitting the nesting limit" {
     try expectCompilesTo("$l: 1px; @for $i from 1 through 3000 { $l: calc($l + 1%); } a { x: $l; }\n", want.items);
 }
 
+test "an interpolated selector reads silent comments" {
+    try expectCompilesTo("#{\"a// x\\\\a  ;\"} {b: c}\n", "a {\n  b: c;\n}\n");
+    // A brace in a comment is not where the block starts.
+    try expectCompileErrorStart("a/* { */#{\";\"} {b: c}\n", 10);
+    try expectCompileErrorStart("a// x {\n#{\";\"} {b: c}\n", 10);
+}
+
 test "an interpolated selector reads comments" {
     try expectCompilesTo("#{\"a/*;*/\"} {b: c}\n", "a {\n  b: c;\n}\n");
     try expectCompileErrorMessage("#{\"a/*\"} {b: c}\n", "/tmp/in.scss", "expected more input.");

@@ -111,6 +111,7 @@ pub fn resolveUseStmt(ctx: anytype, n: AstNode, span: Span, is_top_level_stmt: b
     const saved_pending_config = loader.pending_next_config_entries;
     if (config_entries.len > 0) loader.pending_next_config_entries = config_entries;
     defer loader.pending_next_config_entries = saved_pending_config;
+    loader.load_label = "@use";
     const mid = deps.resolveUserModule(loader, module_path, url) catch |err| return noteModuleLoop(err);
     // A namespace taken is reported once the module is found, before its
     // configuration is checked unless that configures a module already
@@ -320,6 +321,7 @@ pub fn resolveForwardStmt(ctx: anytype, n: AstNode, span: Span, is_top_level_stm
     const forward_initial_entries = try forwardedInitialConfig(ctx, config_entries, prefix, show, hide);
     if (forward_initial_entries.len > 0) loader.pending_next_config_entries = forward_initial_entries;
     defer loader.pending_next_config_entries = saved_pending_config;
+    loader.load_label = "@forward";
     const mid = deps.resolveUserModule(loader, module_path, url) catch |err| return noteModuleLoop(err);
     if (config_entries.len > 0) {
         try deps.applyUseOrForwardConfig(loader, mid, config_entries, known_before_count, false);
