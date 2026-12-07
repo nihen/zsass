@@ -240,6 +240,9 @@ pub const Instruction = extern struct {
 
 /// The arithmetic is an argument of a calculation, written in it.
 pub const instruction_flag_in_calculation: u8 = 1 << 0;
+/// The sum is written in a calculation that takes no unitless number
+/// beside one with a unit.
+pub const instruction_flag_strict_calculation_sum: u8 = 1 << 1;
 
 pub const make_selector_flag_source_name_interp: u32 = 1 << 0;
 pub const make_selector_flag_source_args_interp: u32 = 1 << 1;

@@ -66,6 +66,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   function, also inside a calculation: with `@function min` returning
   `42px`, `max(min(1px) + 1px, 3px)` is `43px`, and a value of it that is
   no number is an error there.
+- Arithmetic on a calculation inside a calculation resolves its
+  arguments: `calc(min($a, 2px) + 1px)` with a `$a` of `1px` is `2px`,
+  and an undefined variable there is an error. A sum in `calc()`,
+  `clamp()`, and the other calculations that are no Sass function takes
+  no unitless number beside one with a unit: `calc(min(2px, 3px) + 2)` is
+  "2px and 2 are incompatible."
+- `calc()` beside a slash is an operand as a written number is, in any
+  case of its name: `CALC(1)/2` stays `1/2`, divides once it is used as
+  a number, and divides inside a calculation
+  (`min(calc(2px) / 2, 3px)` is `1px`). A written slash before a call
+  divides when the call gives a number (`1/2/f()`), and a number over a
+  colour is the two with a slash between them (`1/red`).
+- `clamp()` with a product left to the browser is kept instead of failing:
+  `clamp(1rem, 2vw * var(--s), 3rem)`. Its numbers are still checked.
 - An error in a media feature is reported where the source has it.
 - The flag of `@extend` follows its `!` at once and is read in any case;
   another flag is an error (`Expected "optional".`), and so is anything

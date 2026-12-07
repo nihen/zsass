@@ -518,6 +518,9 @@ const Ctx = struct {
     /// Inside those of one whose arguments must be a calculation, where a
     /// value that is none fails when it is known.
     in_strict_calculation_args: bool = false,
+    /// In the arguments of a calculation that has no Sass function to
+    /// fall back to, where `1px + 1` is an error.
+    strict_calculation_sums: bool = false,
     /// How far `ast.source` is from the source spans refer to, inside a
     /// sub-parse: a position there plus this is one in the module's source.
     sub_source_delta: i64 = 0,
@@ -1648,37 +1651,16 @@ fn shouldPreserveCalcParensNode(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeI
     };
 }
 
-fn nodeIsCalcLikeFunctionCall(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) bool {
-    const n = ast.getNode(node);
-    return switch (n.tag) {
-        .expr_paren => nodeIsCalcLikeFunctionCall(ast, ctx, @fromBackingInt(@intCast(n.payload))),
-        .expr_func_call => blk: {
-            const off: ExtraIndex = n.payload;
-            const name_id: InternId = @fromBackingInt(@intCast(ast.getExtraU32(off)));
-            const ns_id: InternId = @fromBackingInt(@intCast(ast.getExtraU32(off + 1)));
-            if (ns_id != .none) break :blk false;
-            const raw_name = ctx.pool.get(name_id);
-            // A function of that name is called, not written.
-            break :blk (identifierEq(raw_name, "calc") or
-                identifierEq(raw_name, "min") or
-                identifierEq(raw_name, "max") or
-                identifierEq(raw_name, "clamp")) and isCalculationCallName(ctx, raw_name);
-        },
-        else => false,
-    };
-}
-
 fn nodeIsCalcFunctionCall(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) bool {
     const n = ast.getNode(node);
     return switch (n.tag) {
-        .expr_paren => nodeIsCalcFunctionCall(ast, ctx, @fromBackingInt(@intCast(n.payload))),
         .expr_func_call => blk: {
             const off: ExtraIndex = n.payload;
             const name_id: InternId = @fromBackingInt(@intCast(ast.getExtraU32(off)));
             const ns_id: InternId = @fromBackingInt(@intCast(ast.getExtraU32(off + 1)));
             if (ns_id != .none) break :blk false;
             const raw_name = ctx.pool.get(name_id);
-            break :blk identifierEq(raw_name, "calc");
+            break :blk calculationNameEq(raw_name, "calc") and isCalculationCallName(ctx, raw_name);
         },
         else => false,
     };
@@ -3622,6 +3604,9 @@ fn resolveExprTextTemplate(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex,
     const saved_in_strict_calculation = ctx.in_strict_calculation_args;
     ctx.in_strict_calculation_args = false;
     defer ctx.in_strict_calculation_args = saved_in_strict_calculation;
+    const saved_strict_sums = ctx.strict_calculation_sums;
+    ctx.strict_calculation_sums = false;
+    defer ctx.strict_calculation_sums = saved_strict_sums;
     const text_storage = try astTextNodeRawAlloc(ctx.a, ast, ctx.pool, node);
     defer ctx.a.free(text_storage);
     const text = text_storage;
@@ -3669,20 +3654,6 @@ fn resolveExprSlashExpr(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: S
     {
         return try resolveCalcArgBinaryInterp(ast, ctx, lhs, rhs, " / ", span);
     }
-    if (ctx.calc_arg_mode and
-        (nodeIsCalcLikeFunctionCall(ast, ctx, lhs) or nodeIsCalcLikeFunctionCall(ast, ctx, rhs)) and
-        span.start <= span.end and span.end <= ast.source.len)
-    {
-        const raw_expr = std.mem.trim(u8, ast.source[span.start..span.end], " \t\r\n");
-        if (raw_expr.len != 0) {
-            const marked_id = try markCalcArgText(ctx, raw_expr);
-            return try appendExpr(ctx.prog, ctx.a, .{
-                .kind = .literal_string,
-                .payload = packLiteralStringPayload(marked_id, false, false),
-                .span = span,
-            });
-        }
-    }
     // Resolving the operands can change the count.
     const outside_parens = if (ctx.slash_sim) |sim| !sim.divides(lhs) else ctx.slash_paren_depth == 0;
     const li = try resolveExpr(ast, ctx, lhs);
@@ -3690,16 +3661,11 @@ fn resolveExprSlashExpr(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: S
     const lhs_calc_like = nodeIsCalcFunctionCall(ast, ctx, lhs);
     const rhs_calc_like = nodeIsCalcFunctionCall(ast, ctx, rhs);
 
-    // `calc(...)/...` is kept as slash separator.
-    // `calc(1)/2`, `1/calc(2)`, `calc(1)/calc(2)` are declarations
-    // Maintain the `1/2` system even at boundaries and do not fold into numerical division (0.5).
-    if (lhs_calc_like or rhs_calc_like) {
-        var elems = [_]ExprIndex{ li, ri };
-        return try appendListExprFromElems(ctx, elems[0..], .slash, false, false, false, span);
-    }
-
-    const lhs_lit_number = isLiteralNumberNode(ast, lhs);
-    const rhs_lit_number = isLiteralNumberNode(ast, rhs);
+    // Outside a calculation, calc() beside a slash is an operand as a
+    // written number is: `calc(1)/2` stays `1/2` until it is used as a number.
+    const calc_operands = !ctx.in_calculation_args;
+    const lhs_lit_number = isLiteralNumberNode(ast, lhs) or (calc_operands and lhs_calc_like);
+    const rhs_lit_number = isLiteralNumberNode(ast, rhs) or (calc_operands and rhs_calc_like);
     if (lhs_lit_number and rhs_lit_number) {
         var elems = [_]ExprIndex{ li, ri };
         return try appendListExprFromElems(ctx, elems[0..], .slash, false, false, true, span);
@@ -3730,27 +3696,6 @@ fn resolveExprSlashExpr(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: S
         try elems.appendSlice(ctx.a, existing);
         try elems.append(ctx.a, ri);
         return try appendListExprFromElems(ctx, elems.items, .slash, ll.bracketed, false, ll.slash_coercible, span);
-    }
-
-    // A chained slash + css-ish callable like `1/2/foo()` is
-    //Keep slash list without folding into numeric division.
-    // However, namespaced Sass module call (`list.nth(...)`)
-    // Treat it as a normal division and fold it into a number at runtime.
-    if (isSlashListExpr(ctx.prog, li) and ast.getNode(rhs).tag == .expr_func_call) {
-        const rhs_call = ast.getNode(rhs);
-        const rhs_off: ExtraIndex = rhs_call.payload;
-        const rhs_ns: InternId = @fromBackingInt(@intCast(ast.getExtraU32(rhs_off + 1)));
-        if (rhs_ns == .none) {
-            const lex = ctx.prog.exprs.items[li];
-            const ll = ctx.prog.list_exprs.items[lex.payload];
-            const existing = ctx.prog.list_elems.items[ll.elem_start .. ll.elem_start + ll.elem_count];
-            var elems: std.ArrayListUnmanaged(ExprIndex) = .empty;
-            defer elems.deinit(ctx.a);
-            try elems.ensureTotalCapacity(ctx.a, existing.len + 1);
-            try elems.appendSlice(ctx.a, existing);
-            try elems.append(ctx.a, ri);
-            return try appendListExprFromElems(ctx, elems.items, .slash, ll.bracketed, false, false, span);
-        }
     }
 
     // A variable of another module resolves to such a list as well; the
@@ -3833,6 +3778,9 @@ fn resolveExprStringInterp(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span
     const saved_in_strict_calculation = ctx.in_strict_calculation_args;
     ctx.in_strict_calculation_args = false;
     defer ctx.in_strict_calculation_args = saved_in_strict_calculation;
+    const saved_strict_sums = ctx.strict_calculation_sums;
+    ctx.strict_calculation_sums = false;
+    defer ctx.strict_calculation_sums = saved_strict_sums;
     const off: ExtraIndex = n.payload;
     const quoted = (n.flags & 1) != 0;
     const part_count = ast.getExtraU32(off);
@@ -4098,6 +4046,9 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
             const saved_in_strict_calculation = ctx.in_strict_calculation_args;
             ctx.in_strict_calculation_args = false;
             defer ctx.in_strict_calculation_args = saved_in_strict_calculation;
+            const saved_strict_sums = ctx.strict_calculation_sums;
+            ctx.strict_calculation_sums = false;
+            defer ctx.strict_calculation_sums = saved_strict_sums;
             const saved_calc_arg_allow_numberish = ctx.calc_arg_allow_numberish_ident_literals;
             ctx.calc_arg_allow_numberish_ident_literals =
                 saved_calc_arg_allow_numberish or calc_arg_allow_numberish_ident_literals;
@@ -4133,6 +4084,9 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         const saved_in_strict_calculation = ctx.in_strict_calculation_args;
         ctx.in_strict_calculation_args = args_in_calculation and calc_values_checked;
         defer ctx.in_strict_calculation_args = saved_in_strict_calculation;
+        const saved_strict_sums = ctx.strict_calculation_sums;
+        ctx.strict_calculation_sums = args_in_calculation and !isSassFallbackCalculationName(name_slice);
+        defer ctx.strict_calculation_sums = saved_strict_sums;
         const saved_calc_arg_allow_numberish = ctx.calc_arg_allow_numberish_ident_literals;
         ctx.calc_arg_allow_numberish_ident_literals =
             saved_calc_arg_allow_numberish or calc_arg_allow_numberish_ident_literals;
@@ -4580,9 +4534,7 @@ fn resolveExprRecorded(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex, n: 
                 return try resolveCalcArgBinaryInterp(ast, ctx, lhs, rhs, calcArgMathOpText(op).?, span);
             }
             if (ctx.calc_arg_mode and
-                (nodeIsCalcLikeFunctionCall(ast, ctx, lhs) or
-                    nodeIsCalcLikeFunctionCall(ast, ctx, rhs) or
-                    ((op == .add or op == .sub) and calcArgBinaryNeedsLiteralPreserve(ast, ctx, lhs, rhs))) and
+                ((op == .add or op == .sub) and calcArgBinaryNeedsLiteralPreserve(ast, ctx, lhs, rhs)) and
                 span.start <= span.end and span.end <= ast.source.len)
             {
                 const raw_expr = std.mem.trim(u8, ast.source[span.start..span.end], " \t\r\n");
@@ -4605,7 +4557,7 @@ fn resolveExprRecorded(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex, n: 
                 break :ri try resolveExpr(ast, ctx, rhs);
             };
             const bidx: u32 = @intCast(ctx.prog.binary_exprs.items.len);
-            try ctx.prog.binary_exprs.append(ctx.a, .{ .lhs = li, .rhs = ri, .op = mapBinOp(op), .in_calculation = ctx.in_calculation_args });
+            try ctx.prog.binary_exprs.append(ctx.a, .{ .lhs = li, .rhs = ri, .op = mapBinOp(op), .in_calculation = ctx.in_calculation_args, .strict_sum = ctx.strict_calculation_sums and (op == .add or op == .sub) });
             return try appendExpr(ctx.prog, ctx.a, .{ .kind = .binary, .payload = bidx, .span = span });
         },
         .expr_unary_op => {
@@ -4706,6 +4658,9 @@ fn resolveExprRecorded(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex, n: 
             const saved_in_strict_calculation = ctx.in_strict_calculation_args;
             ctx.in_strict_calculation_args = false;
             defer ctx.in_strict_calculation_args = saved_in_strict_calculation;
+            const saved_strict_sums = ctx.strict_calculation_sums;
+            ctx.strict_calculation_sums = false;
+            defer ctx.strict_calculation_sums = saved_strict_sums;
             const inner_e = try resolveExpr(ast, ctx, inner);
             const part = [_]ExprIndex{inner_e};
             return try appendInterpExprResolved(ctx, &part, span, false);
@@ -5217,6 +5172,13 @@ fn calculationIssue(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) ?CalcI
         },
         else => return null,
     }
+}
+
+/// The calculations that are a Sass function when their arguments are
+/// no calculation.
+fn isSassFallbackCalculationName(name: []const u8) bool {
+    return calculationNameEq(name, "min") or calculationNameEq(name, "max") or
+        calculationNameEq(name, "round") or calculationNameEq(name, "abs");
 }
 
 fn isCssMathLegacyCalcFunctionName(name: []const u8) bool {
@@ -12417,6 +12379,7 @@ const preamble_ctx_default_only = [_][]const u8{
     "calc_arg_mode",
     "in_calculation_args",
     "in_strict_calculation_args",
+    "strict_calculation_sums",
     "sub_source_delta",
     "file_source",
     "warning_source",

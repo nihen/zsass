@@ -2573,6 +2573,7 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
                 (@as(u32, @intFromBool(b.op == .div and b.in_calculation)) << 1);
             try ctx.cb.emit(mapBinOpcode(b.op), @intFromBool(b.op == .div and b.lhs_written_slash), div_flags);
             if (b.in_calculation) ctx.cb.code.items[ctx.cb.code.items.len - 1].flags |= opcode_mod.instruction_flag_in_calculation;
+            if (b.strict_sum) ctx.cb.code.items[ctx.cb.code.items.len - 1].flags |= opcode_mod.instruction_flag_strict_calculation_sum;
         },
         .unary => {
             const u = resolved.unary_exprs.items[ex.payload];

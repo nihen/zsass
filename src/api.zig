@@ -3752,6 +3752,71 @@ test "api: arithmetic on a function named like a calculation calls the function"
     try expectCompilesTo("a {b: max(min(1px, 2%) + 1px, 3px); c: calc(min(1px, 2%) / 2)}\n", "a {\n  b: max(min(1px, 2%) + 1px, 3px);\n  c: calc(min(1px, 2%) / 2);\n}\n");
 }
 
+test "api: arithmetic on a calculation inside a calculation resolves its arguments" {
+    // Verified with the official CLI.
+    try expectCompilesTo("$a: 1px;\na {b: calc(min($a, 2px) + 1px)}\n", "a {\n  b: 2px;\n}\n");
+    try expectCompilesTo("$a: 1%;\na {b: calc(min($a, 2px) + 1px)}\n", "a {\n  b: calc(min(1%, 2px) + 1px);\n}\n");
+    try expectCompilesTo("a {b: calc(min(1px, 2%) + 1px); c: calc(max(1px, 2%) / 2); d: calc(clamp(1px, 2%, 3px) * 2)}\n", "a {\n  b: calc(min(1px, 2%) + 1px);\n  c: calc(max(1px, 2%) / 2);\n  d: calc(clamp(1px, 2%, 3px) * 2);\n}\n");
+    try expectCompilesTo("a {b: calc(calc(1px + 2%) * 2); c: calc(1px - min(1px, 2%)); d: calc(1px - calc(1px + 2%))}\n", "a {\n  b: calc((1px + 2%) * 2);\n  c: calc(1px - min(1px, 2%));\n  d: calc(1px - (1px + 2%));\n}\n");
+    try expectCompilesTo("a {b: calc(100% - max(var(--a), 2px)); c: calc(min(var(--a), 2px) * -1)}\n", "a {\n  b: calc(100% - max(var(--a), 2px));\n  c: calc(min(var(--a), 2px) * -1);\n}\n");
+    try expectCompilesTo("a {b: min(max(1px, 2%) + 1px, 3px); c: calc((min(1px, 2%) + 1px) * 2); d: calc(1px + min(#{1px}, 2%))}\n", "a {\n  b: min(max(1px, 2%) + 1px, 3px);\n  c: calc((min(1px, 2%) + 1px) * 2);\n  d: calc(1px + min(1px, 2%));\n}\n");
+    try expectCompileFails("a {b: calc(min($u, 2px) + 1px)}\n", "/tmp/in.scss");
+}
+
+test "api: a calculation beside a slash is one in any case of its name" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {b: CALC(1)/2; c: calc(1)/2; d: 1/CALC(2); e: Calc(1px + 1%)/2}\n", "a {\n  b: 1/2;\n  c: 1/2;\n  d: 1/2;\n  e: calc(1px + 1%)/2;\n}\n");
+    try expectCompilesTo("@function CALC($a) {@return 3}\na {b: CALC(1)/2}\n", "a {\n  b: 1.5;\n}\n");
+}
+
+test "api: a slash beside calc() divides inside a calculation and once the value is a number" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {b: min(calc(2px) / 2, 3px); c: max(CALC(4px) / 2, 1px); d: calc(1px + min(calc(4px) / 2, 3px))}\n", "a {\n  b: 1px;\n  c: 2px;\n  d: 3px;\n}\n");
+    try expectCompilesTo("$g: 20px;\na {b: max(calc($g * 2) / 2, 4px); c: calc(var(--x) + CALC(4px) / 2)}\n", "a {\n  b: 20px;\n  c: calc(var(--x) + 2px);\n}\n");
+    try expectCompilesTo("a {b: (calc(1))/2; c: (CALC(1))/2; d: (calc(1)/2); e: calc(1)/2/3; f: 1/calc(2)/3}\n", "a {\n  b: 0.5;\n  c: 0.5;\n  d: 0.5;\n  e: 1/2/3;\n  f: 1/2/3;\n}\n");
+    try expectCompilesTo("a {b: calc(1px + 1%)/2; c: calc(1)/calc(2); d: calc(var(--x))/2}\n", "a {\n  b: calc(1px + 1%)/2;\n  c: 1/2;\n  d: calc(var(--x))/2;\n}\n");
+}
+
+test "api: a clamp() with a product the browser works out is kept" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {b: clamp(1rem, 2vw * var(--s), 3rem); c: clamp(1rem, var(--a) / 2, 3rem)}\n", "a {\n  b: clamp(1rem, 2vw * var(--s), 3rem);\n  c: clamp(1rem, var(--a) / 2, 3rem);\n}\n");
+    try expectCompilesTo("a {b: clamp(1rem, (100vw - 2rem) * 0.1, 3rem); c: clamp(1px * var(--a), 2px, 3px); d: clamp(1px, 2px, 3px / var(--a))}\n", "a {\n  b: clamp(1rem, (100vw - 2rem) * 0.1, 3rem);\n  c: clamp(1px * var(--a), 2px, 3px);\n  d: clamp(1px, 2px, 3px / var(--a));\n}\n");
+    try expectCompilesTo("a {b: calc(clamp(1rem, var(--a) * 2, 3rem) * -1); c: calc(100% - clamp(1rem, var(--a) / 2, 3rem))}\n", "a {\n  b: calc(clamp(1rem, var(--a) * 2, 3rem) * -1);\n  c: calc(100% - clamp(1rem, var(--a) / 2, 3rem));\n}\n");
+    try expectCompilesTo("a {b: calc(100% - clamp(1rem, (100vw - 2rem) * 0.1, 3rem)); c: clamp(1px, 2px * 2, 3px)}\n", "a {\n  b: calc(100% - clamp(1rem, (100vw - 2rem) * 0.1, 3rem));\n  c: 3px;\n}\n");
+}
+
+test "api: a sum in a calculation takes no unitless number beside a unit" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {b: calc(min(1px, 2px) * 2); c: calc(1 + 1); d: calc(1px + 1 * 1px); e: calc(var(--x) + 1)}\n", "a {\n  b: 2px;\n  c: 2;\n  d: 2px;\n  e: calc(var(--x) + 1);\n}\n");
+    try expectCompilesTo("a {b: 1px + 1}\n@function g($x) {@return $x + 1}\nc {d: calc(g(1px)); e: clamp(g(1px), 2px, 3px)}\n", "a {\n  b: 2px;\n}\n\nc {\n  d: 2px;\n  e: 2px;\n}\n");
+    try expectCompilesTo("$a: 1px;\na {b: calc(#{$a + 1})}\n", "a {\n  b: calc(2px);\n}\n");
+    try expectCompileErrorMessage("a {b: calc(min(2px, 3px) + 2)}\n", "/tmp/in.scss", "2px and 2 are incompatible.");
+    try expectCompileErrorMessage("a {b: calc(min(1px, 2px) - 1)}\n", "/tmp/in.scss", "1px and 1 are incompatible.");
+    try expectCompileErrorMessage("a {b: calc(min(1, 2) + 1px)}\n", "/tmp/in.scss", "1 and 1px are incompatible.");
+    try expectCompileErrorMessage("@function f() {@return 1px}\na {b: calc(f() + 1)}\n", "/tmp/in.scss", "1px and 1 are incompatible.");
+    try expectCompileErrorMessage("@function f() {@return 1px}\na {b: clamp(f() + 1, 2px, 3px)}\n", "/tmp/in.scss", "1px and 1 are incompatible.");
+    try expectCompileErrorMessage("a {b: calc(min(1px, 2px) + 1s)}\n", "/tmp/in.scss", "1px and 1s are incompatible.");
+    try expectCompileErrorMessage("a {b: min(clamp(1px, 1 + 1px, 3px), 2px)}\n", "/tmp/in.scss", "1 and 1px are incompatible.");
+    try expectCompileErrorMessage("a {b: sqrt(1 + 1px)}\n", "/tmp/in.scss", "1 and 1px are incompatible.");
+}
+
+test "api: a written slash before a call divides when the call gives a number" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {b: 1/2/foo(); c: 1/2/var(--x); d: 1/2/rgb(1,2,3); e: 1/2/red; f: 1/2/url(a)}\n", "a {\n  b: 1/2/foo();\n  c: 1/2/var(--x);\n  d: 1/2/rgb(1, 2, 3);\n  e: 1/2/red;\n  f: 1/2/url(a);\n}\n");
+    try expectCompilesTo("$a: 1;\na {b: $a/red; c: 1/rgb(1,2,3)}\n", "a {\n  b: 1/red;\n  c: 1/rgb(1, 2, 3);\n}\n");
+    try expectCompilesTo("a {font: 12px/1.5/var(--x); b: 1/2/max(1px, 2%)}\n", "a {\n  font: 12px/1.5/var(--x);\n  b: 1/2/max(1px, 2%);\n}\n");
+    try expectCompileErrorMessage("$a: red;\na {b: $a/1}\n", "/tmp/in.scss", "Undefined operation \"red / 1\".");
+    try expectCompileErrorMessage("$a: red;\na {b: $a/blue}\n", "/tmp/in.scss", "Undefined operation \"red / blue\".");
+}
+
+test "api: a clamp() kept for its product still checks its numbers" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("a {b: clamp(1px, var(--a) * 2, 1s)}\n", "/tmp/in.scss", "1px and 1s are incompatible.");
+    try expectCompileErrorMessage("a {b: clamp(1px, var(--a) * 2, 1)}\n", "/tmp/in.scss", "1px and 1 are incompatible.");
+    try expectCompileErrorMessage("a {b: clamp(1px*1px, var(--a) * 2, 3px)}\n", "/tmp/in.scss", "Number calc(1px * 1px) isn't compatible with CSS calculations.");
+    try expectCompileErrorMessage("a {b: clamp(1s, 2px * var(--a), 3px)}\n", "/tmp/in.scss", "1s and 3px are incompatible.");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

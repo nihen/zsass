@@ -2788,7 +2788,19 @@ pub fn math_clamp(ctx: *BuiltinContext, args: []const Value, arg_names: []const 
         try valueHasComplexCalculationText(ctx, number_raw) or
         try valueHasComplexCalculationText(ctx, max_raw))
     {
-        return error.SassError;
+        // A product the browser is to work out is left to it, once the
+        // numbers beside it are known to go together.
+        var numbers: [3]Value = undefined;
+        var number_count: usize = 0;
+        for ([_]Value{ min_raw, number_raw, max_raw }) |v| {
+            if (v.kind() != .number) continue;
+            const unit = unitSlice(ctx, v.unitId(ctx.number_pool));
+            if (unit != null and isGeneratedUnitDescription(unit.?)) return reportNotCalcCompatible(ctx, v);
+            numbers[number_count] = v;
+            number_count += 1;
+        }
+        try checkCalcArgsKnownCompatible(ctx, numbers[0..number_count]);
+        return buildCssMathCall(ctx, "clamp", args);
     }
     const preserve_css = shouldPreserveCssMathCall(ctx, args);
 
@@ -3568,7 +3580,7 @@ test "math.hypot zero args returns SassError" {
     try testing.expectError(error.SassError, math_hypot(&ctx, &.{}, &.{}));
 }
 
-test "math.clamp rejects complex calculation text arguments" {
+test "math.clamp rejects a number that does not go with the others beside a product" {
     var harness = try MathTestHarness.init(testing.allocator);
     defer harness.deinit();
 
@@ -3577,7 +3589,7 @@ test "math.clamp rejects complex calculation text arguments" {
     const args = [_]Value{
         Value.string(complex_id, false),
         Value.numberUnitless(2),
-        Value.numberUnitless(3),
+        try Value.number(3, try internString(&ctx, "px"), ctx.number_pool, testing.allocator),
     };
     const names = [_]InternId{ .none, .none, .none };
     try testing.expectError(error.SassError, math_clamp(&ctx, &args, &names));
