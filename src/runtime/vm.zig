@@ -269,8 +269,13 @@ const ParamDefaultCtx = struct {
     declared: []const bool,
 };
 
+const no_rest_arglist = std.math.maxInt(u32);
+
 pub const Frame = struct {
     locals: []Value,
+    /// The handle of the argument list the callable's rest parameter
+    /// holds, whose keywords must be read before it returns.
+    rest_arglist: u32 = no_rest_arglist,
     declared: []bool = &.{},
     /// Global-prefix slots that should be propagated back to module/caller on return.
     global_writeback: []bool = &.{},
@@ -514,6 +519,10 @@ pub const VM = struct {
     list_written_spans: std.AutoHashMapUnmanaged(u32, Span) = .empty,
     /// arglist positional list handle -> keyword map list handle.
     arglist_keyword_lists: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// Argument lists whose keywords were read, by positional handle.
+    arglist_keywords_read: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// The argument list the last bound callable's rest parameter holds.
+    last_bound_rest_arglist: u32 = no_rest_arglist,
     /// A collection of handles to avoid coercion of slash-list to slash-free number.
     slash_list_preserve: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// For a calculation written with interpolation, stored as a string:
@@ -950,6 +959,7 @@ pub const VM = struct {
         self.list_source_shapes.deinit(self.allocator);
         self.list_written_spans.deinit(self.allocator);
         self.arglist_keyword_lists.deinit(self.allocator);
+        self.arglist_keywords_read.deinit(self.allocator);
         self.slash_list_preserve.deinit(self.allocator);
         self.calc_zero_forms.deinit(self.allocator);
         self.list_parent_sel_none.deinit(self.allocator);
@@ -2410,6 +2420,7 @@ pub const VM = struct {
         self.resetOwnedLoadCssSavedStates();
         self.resetOwnedLoadCssVisibleModules();
         self.arglist_keyword_lists.clearRetainingCapacity();
+        self.arglist_keywords_read.clearRetainingCapacity();
         // pre-size hot ArrayLists to avoid repeated realloc during execution
         try self.stack.ensureTotalCapacity(self.allocator, 4096);
         try self.frame_stack.ensureTotalCapacity(self.allocator, 64);
@@ -7545,6 +7556,7 @@ pub const VM = struct {
 
     fn doRetValue(self: *VM, v: Value) VMError!StepResult {
         const callee_module_id = self.current_module;
+        const callee_chunk = self.getChunk(self.current_module, self.current_chunk);
         self.unwindFlowScopesForCurrentFrame();
         const fr = self.frame_stack.pop() orelse return error.InternalError;
         if (fr.auto_close_current_rule_on_return) {
@@ -7562,6 +7574,7 @@ pub const VM = struct {
         self.pc = fr.return_pc;
         self.current_chunk = decodeChunkRef(fr.return_chunk);
         self.current_module = fr.caller_module_id;
+        try self.checkRestKeywordsRead(fr, callee_module_id, callee_chunk);
         self.noteListReturnedAt(v);
         return .continue_exec;
     }
@@ -7580,6 +7593,7 @@ pub const VM = struct {
 
     fn doRetVoid(self: *VM) VMError!StepResult {
         const callee_module_id = self.current_module;
+        const callee_chunk = self.getChunk(self.current_module, self.current_chunk);
         self.unwindFlowScopesForCurrentFrame();
         const fr = self.frame_stack.pop() orelse return error.InternalError;
         if (fr.auto_close_current_rule_on_return) {
@@ -7596,6 +7610,7 @@ pub const VM = struct {
         self.pc = fr.return_pc;
         self.current_chunk = decodeChunkRef(fr.return_chunk);
         self.current_module = fr.caller_module_id;
+        try self.checkRestKeywordsRead(fr, callee_module_id, callee_chunk);
         return .continue_exec;
     }
 
@@ -7821,8 +7836,45 @@ pub const VM = struct {
         }
     }
 
-    pub fn lookupArglistKeywordHandle(self: *const VM, positional_list_handle: u32) ?u32 {
-        return self.arglist_keyword_lists.get(positional_list_handle);
+    /// The keywords of an argument list, which counts as reading them.
+    pub fn lookupArglistKeywordHandle(self: *VM, positional_list_handle: u32) ?u32 {
+        const kw = self.arglist_keyword_lists.get(positional_list_handle) orelse return null;
+        self.arglist_keywords_read.put(self.allocator, positional_list_handle, {}) catch {};
+        return kw;
+    }
+
+    /// A callable returning without reading the keywords its rest
+    /// parameter took: they name no parameter. Called once the caller's
+    /// position is restored, with the callable's chunk.
+    fn checkRestKeywordsRead(self: *VM, fr: Frame, callee_module_id: u32, callee: *const Chunk) VMError!void {
+        if (fr.rest_arglist == no_rest_arglist) return;
+        if (self.arglist_keywords_read.contains(fr.rest_arglist)) return;
+        const kw_handle = self.arglist_keyword_lists.get(fr.rest_arglist) orelse return;
+        if (kw_handle >= self.list_pool.items.len) return;
+        const pairs = self.list_pool.items[kw_handle];
+        if (pairs.len < 2) return;
+        const n = pairs.len / 2;
+        var buf: [512]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        w.writeAll(if (n == 1) "No parameter named " else "No parameters named ") catch {};
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            if (i > 0) w.writeAll(if (i == n - 1) " or " else ", ") catch {};
+            const key = pairs[i * 2];
+            if (key.isString()) w.print("${s}", .{self.intern_pool.get(key.stringIntern())}) catch {};
+        }
+        w.writeAll(".") catch {};
+        error_format.setContextMessage(w.buffered());
+        if (self.pc > 0) {
+            const chunk = self.getChunk(self.current_module, self.current_chunk);
+            if (chunk.source_locs.len == chunk.code.len and self.pc <= chunk.code.len) {
+                const loc = chunk.source_locs[self.pc - 1];
+                self.current_source_span = .{ .start = loc.start, .end = loc.end, .file_id = self.load_css_module_tag_override orelse loc.module_id };
+                self.current_source_module = loc.module_id;
+            }
+        }
+        self.noteCallableDeclError(callee_module_id, callee, true);
+        return error.BuiltinArity;
     }
 
     fn setArglistKeywordHandle(self: *VM, positional_list_handle: u32, keyword_list_handle: u32) VMError!void {
@@ -8474,8 +8526,10 @@ pub const VM = struct {
         var unknown_names: [8]InternId = undefined;
         var unknown_count: usize = 0;
         var next_pos: usize = 0;
-        for (args, 0..) |arg, i| {
+        // Positional arguments are bound before named ones.
+        for (0..2) |pass| for (args, 0..) |arg, i| {
             const name_id = if (arg_names.len == 0) InternId.none else arg_names[i];
+            if ((pass == 0) != (name_id == .none)) continue;
             if (name_id == .none) {
                 while (next_pos < fixed_argc and bound[next_pos]) : (next_pos += 1) {}
                 if (next_pos < fixed_argc) {
@@ -8526,7 +8580,7 @@ pub const VM = struct {
             const norm_name = try self.internNormalizedKeywordName(name_id);
             try rest_keywords.append(self.allocator, Value.string(norm_name, false));
             try rest_keywords.append(self.allocator, arg);
-        }
+        };
 
         // A missing argument, then a name no parameter has, before any
         // default is evaluated.
@@ -8576,6 +8630,7 @@ pub const VM = struct {
             //Always record positional-handle -> map-handle even if keyword is empty.
             const kw_val = try self.buildKeywordMapListValue(rest_keywords.items);
             try self.setArglistKeywordHandle(rest_val.listHandle(), kw_val.listHandle());
+            self.last_bound_rest_arglist = rest_val.listHandle();
         }
     }
 
@@ -8594,6 +8649,8 @@ pub const VM = struct {
         /// interpolation wrote: its column, from 1, and width.
         text_col: u32 = 0,
         text_width: u32 = 0,
+        /// Only the callable's frame is shown, not its declaration.
+        frame_only: bool = false,
     };
 
     fn noteCallableDeclError(self: *VM, module_id: u32, callee: *const Chunk, callee_frame: bool) void {
@@ -8672,8 +8729,16 @@ pub const VM = struct {
             self.noteCallableDeclError(target_module, callee, false);
             return error.SassError;
         }
+        self.last_bound_rest_arglist = no_rest_arglist;
         self.bindCallableArgs(callee, locals, declared, args, arg_names, rest_separator_override) catch |err| {
-            if (err == error.BuiltinArity) self.noteCallableDeclError(target_module, callee, true);
+            if (err == error.BuiltinArity) {
+                self.noteCallableDeclError(target_module, callee, true);
+                // An argument given twice is shown at the call alone.
+                const msg = error_format.currentContextMessage() orelse "";
+                if (std.mem.endsWith(u8, msg, " was passed both by position and by name.")) {
+                    if (self.callable_decl_error) |*d| d.frame_only = true;
+                }
+            }
             return err;
         };
         const attach_content = switch (target) {
@@ -8686,6 +8751,7 @@ pub const VM = struct {
             null;
         try self.frame_stack.append(self.allocator, .{
             .locals = locals,
+            .rest_arglist = self.last_bound_rest_arglist,
             .declared = declared,
             .global_writeback = global_writeback,
             .return_pc = ret_pc,

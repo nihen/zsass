@@ -9691,10 +9691,11 @@ fn warnOnParse(ctx: *Ctx) ResolveError!void {
     try checkImportPlacement(ctx);
     const loader = ctx.loader orelse return;
     const opts = loader.deprecation_opts orelse return;
-    const Warning = struct { start: u32, end: u32, kind: deprecation_mod.DeprecationKind, node: NodeIndex = .none };
+    const Warning = struct { start: u32, end: u32, kind: deprecation_mod.DeprecationKind, node: NodeIndex = .none, rest: [2]u32 = .{ 0, 0 } };
     var warnings: std.ArrayListUnmanaged(Warning) = .empty;
     defer warnings.deinit(ctx.a);
     for (ctx.ast.moz_document_rules.items) |rule| try warnings.append(ctx.a, .{ .start = rule[0], .end = rule[1], .kind = .moz_document });
+    for (ctx.ast.misplaced_rest_args.items) |args| try warnings.append(ctx.a, .{ .start = args[0], .end = args[1], .kind = .misplaced_rest, .rest = .{ args[2], args[3] } });
     if (!isPlainCssStylesheetPath(ctx.module_path)) {
         for (ctx.ast.nodes.items(.tag), 0..) |tag, idx| {
             if (tag != .stmt_import) continue;
@@ -9751,7 +9752,18 @@ fn warnOnParse(ctx: *Ctx) ResolveError!void {
         const end_pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, w.end);
         var unary_buf: std.Io.Writer.Allocating = .init(ctx.a);
         defer unary_buf.deinit();
+        if (w.kind == .misplaced_rest) {
+            // Beside the named argument, the rest argument it follows.
+            const rest_pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, w.rest[0]);
+            const rest_end = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, w.rest[1]);
+            const line_start = ctx.warning_line_starts[rest_pos.line - 1];
+            const line_end = std.mem.indexOfScalarPos(u8, file_source, line_start, '\n') orelse file_source.len;
+            error_format.fillTraceFrame(&error_format.error_state.secondary, ctx.module_path, "", rest_pos.line, rest_pos.col, rest_end.line, rest_end.col, std.mem.trimEnd(u8, file_source[line_start..line_end], "\r"));
+            error_format.error_state.has_secondary = true;
+            error_format.setSpanLabelsSharedBox("named argument", "rest argument");
+        }
         const msg = switch (w.kind) {
+            .misplaced_rest => "Named arguments must come before rest arguments.\nThis will be an error in Dart Sass 2.0.0.",
             .moz_document => "@-moz-document is deprecated and support will be removed in Dart Sass 2.0.0.\n\nFor details, see https://sass-lang.com/d/moz-document.",
             .strict_unary => blk: {
                 writeStrictUnaryMessage(ctx.ast, ctx.pool, w.node, &unary_buf.writer) catch return error.OutOfMemory;
@@ -11947,6 +11959,7 @@ fn resolveStmtRecorded(ctx: *Ctx, n: ast_flat.AstNode, span: Span) ResolveError!
             else => {},
         }
     }
+    if (ctx.callable_decl_context == .function) try checkFunctionBodyStmt(ctx, n.tag, span);
     switch (n.tag) {
         .stmt_comment => return try resolveCommentStmt(ctx, span),
         .stmt_declaration => return try resolveDeclarationStmt(ctx, n, span, in_plain_css_module),
@@ -13319,6 +13332,76 @@ fn appendResolvedRootStmt(
     }
 }
 
+/// A function's body holds no style rule and no at-rule that writes CSS
+/// or takes a block of a mixin. The error spans a style rule whole, and an
+/// at-rule up to its block or its end.
+fn checkFunctionBodyStmt(ctx: *Ctx, tag: ast_flat.AstTag, span: Span) ResolveError!void {
+    const message = switch (tag) {
+        .stmt_style_rule => "@function rules may not contain style rules.",
+        .stmt_include_rule, .stmt_content, .stmt_extend, .stmt_at_root, .stmt_at_rule => not_allowed_here_message,
+        else => return,
+    };
+    const source = ctx.ast.source;
+    if (span.end > source.len or span.start >= span.end) {
+        error_format.setContextMessage(message);
+        return error.SassError;
+    }
+    // An interpolated name is reported as the at-rule is resolved.
+    if (tag == .stmt_at_rule and span.start + 1 < source.len and source[span.start + 1] == '#') return;
+    var end: usize = span.end;
+    if (tag != .stmt_style_rule) {
+        if (selector_helpers.selectorBlockStart(source, span.start, span.end)) |brace| {
+            end = brace;
+        } else {
+            while (end > span.start and (std.ascii.isWhitespace(source[end - 1]) or source[end - 1] == ';')) end -= 1;
+            // A block the span leaves out is still the end.
+            var after = end;
+            while (after < source.len and std.ascii.isWhitespace(source[after])) after += 1;
+            if (after < source.len and source[after] == '{') end = after;
+        }
+    }
+    error_format.recordErrorSpan(span.start, @intCast(end), 0);
+    error_format.setContextMessage(message);
+    return error.SassError;
+}
+
+/// An error Sass reports as it parses the file, before anything runs: one
+/// of syntax, or of a rule where it may not be.
+fn isParseTimeError() bool {
+    const msg = error_format.currentContextMessage() orelse return false;
+    return std.ascii.startsWithIgnoreCase(msg, "expected ") or
+        std.mem.eql(u8, msg, not_allowed_here_message) or
+        std.mem.eql(u8, msg, "@function rules may not contain declarations.") or
+        std.mem.eql(u8, msg, "Invalid function name.") or
+        std.mem.startsWith(u8, msg, "Mixins may not contain ") or
+        std.mem.endsWith(u8, msg, " may not be declared in control directives.");
+}
+
+/// The error of the first of `rest` that Sass would report as it parses
+/// the file, with the error state left as that error's; null, with the
+/// state as it was, when there is none. Rules that load other files are
+/// passed over.
+fn laterParseTimeError(ctx: *Ctx, rest: []const u32) ?ResolveError {
+    if (rest.len == 0) return null;
+    const saved_state = error_format.error_state;
+    var scratch: std.ArrayListUnmanaged(StmtIndex) = .empty;
+    defer scratch.deinit(ctx.a);
+    for (rest) |raw| {
+        const node: NodeIndex = @fromBackingInt(@intCast(raw));
+        switch (ctx.ast.getNode(node).tag) {
+            .stmt_import, .stmt_use, .stmt_forward => continue,
+            else => {},
+        }
+        error_format.clearErrorContext();
+        appendResolvedRootStmt(ctx, &scratch, node, false) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            if (isParseTimeError()) return err;
+        };
+    }
+    error_format.error_state = saved_state;
+    return null;
+}
+
 /// A statement that fails to resolve fails when the compile reaches it, as
 /// Sass evaluates it there: what comes before it is still written.
 fn appendResolvedRootStmtOrDeferError(
@@ -13326,8 +13409,12 @@ fn appendResolvedRootStmtOrDeferError(
     out: *std.ArrayListUnmanaged(StmtIndex),
     node: NodeIndex,
     merge_import_forwards: bool,
+    rest: []const u32,
 ) ResolveError!void {
     appendResolvedRootStmt(ctx, out, node, merge_import_forwards) catch |err| {
+        if (err == error.OutOfMemory or isParseTimeError()) return err;
+        // Sass parses the whole file before it runs any of it.
+        if (laterParseTimeError(ctx, rest)) |later| return later;
         if (!ctx.has_runtime_diagnostics or !error_format.deferCurrentError(err)) return err;
         ctx.root_halted = true;
         const idx: StmtIndex = @intCast(ctx.prog.stmts.items.len);
@@ -13352,7 +13439,7 @@ fn resolveRootStmtSequence(
         const node: NodeIndex = @fromBackingInt(@intCast(raw[i]));
         const n = ctx.ast.getNode(node);
         if (n.tag != .stmt_import) {
-            try appendResolvedRootStmtOrDeferError(ctx, out, node, merge_import_forwards);
+            try appendResolvedRootStmtOrDeferError(ctx, out, node, merge_import_forwards, raw[i + 1 ..]);
             i += 1;
             continue;
         }
@@ -13369,7 +13456,7 @@ fn resolveRootStmtSequence(
         }
 
         if (group_end == i + 1) {
-            try appendResolvedRootStmtOrDeferError(ctx, out, node, merge_import_forwards);
+            try appendResolvedRootStmtOrDeferError(ctx, out, node, merge_import_forwards, raw[group_end..]);
             i = group_end;
             continue;
         }
@@ -13382,7 +13469,7 @@ fn resolveRootStmtSequence(
                 const import_node: NodeIndex = @fromBackingInt(@intCast(raw[j]));
                 const import_stmt = ctx.ast.getNode(import_node);
                 if (importStmtIsCssOnly(ctx, import_stmt) != want_css_only) continue;
-                try appendResolvedRootStmtOrDeferError(ctx, out, import_node, merge_import_forwards);
+                try appendResolvedRootStmtOrDeferError(ctx, out, import_node, merge_import_forwards, raw[group_end..]);
             }
         }
 

@@ -3584,8 +3584,13 @@ pub const Parser = struct {
         if (!self.isAtEnd() and self.current().tag == .lparen) {
             var depth: u32 = 0;
             var expect_value: bool = true;
+            // A positional argument after a keyword one is an error as the
+            // file is parsed: each top-level argument's extent and kind.
+            var arg_state: IncludeArgState = .{};
+            var slot: IncludeArgSlot = .{};
             while (!self.isAtEnd()) {
                 const tok = self.current();
+                if (try self.checkIncludeArgOrder(ast, tok, depth, &slot, &arg_state)) return error.HardSyntaxError;
                 if (tok.tag == .lparen) {
                     depth += 1;
                     self.advance();
@@ -3760,6 +3765,57 @@ pub const Parser = struct {
     ///
     /// Diverges from design Section 2.3 by storing `namespace_id` explicitly
     /// (matching the `expr_func_call` precedent set in R.2c.2c).
+    const IncludeArgSlot = struct { start: u32 = 0, end: u32 = 0, keyword: bool = false, splat: bool = false, any: bool = false };
+
+    /// What the arguments of an `@include` hold so far: a rest argument,
+    /// and whether a named one after it was noted.
+    const IncludeArgState = struct {
+        seen_keyword: bool = false,
+        first_rest: ?[2]u32 = null,
+        misplaced_noted: bool = false,
+    };
+
+    fn noteMisplacedRest(self: *Parser, ast: *Ast, spans: [4]u32) ParseError!void {
+        _ = self;
+        for (ast.misplaced_rest_args.items) |seen| {
+            if (seen[0] == spans[0] and seen[1] == spans[1]) return;
+        }
+        try ast.misplaced_rest_args.append(ast.arena, spans);
+    }
+
+    /// Notes `tok` of an `@include`'s arguments at paren `depth`; true, with
+    /// the error noted, when it ends a positional argument after a keyword one.
+    fn checkIncludeArgOrder(self: *Parser, ast: *Ast, tok: Token, depth: u32, slot: *IncludeArgSlot, state: *IncludeArgState) ParseError!bool {
+        const blank = tok.tag == .whitespace or tok.tag == .newline or tok.tag == .comment;
+        const ends = depth == 1 and (tok.tag == .comma or tok.tag == .rparen);
+        if (depth >= 1 and !blank and !ends) {
+            if (!slot.any) {
+                slot.* = .{ .start = tok.span.start, .any = true };
+                if (depth == 1 and tok.tag == .dollar_ident) {
+                    var k = self.pos + 1;
+                    while (k < self.tokens.len and (self.tokens[k].tag == .whitespace or self.tokens[k].tag == .newline or self.tokens[k].tag == .comment)) k += 1;
+                    slot.keyword = k < self.tokens.len and self.tokens[k].tag == .colon;
+                }
+            }
+            if (depth == 1 and tok.tag == .dot) slot.splat = true else slot.end = tok.span.end;
+        }
+        if (ends and slot.any) {
+            defer slot.* = .{};
+            if (slot.splat and state.first_rest == null) state.first_rest = .{ slot.start, slot.end };
+            if (slot.keyword and !state.misplaced_noted) if (state.first_rest) |rest| {
+                state.misplaced_noted = true;
+                try self.noteMisplacedRest(ast, .{ slot.start, slot.end, rest[0], rest[1] });
+            };
+            if (slot.keyword) {
+                state.seen_keyword = true;
+            } else if (state.seen_keyword and !slot.splat) {
+                noteSyntaxHint("Positional arguments must come before keyword arguments.", slot.start, slot.end);
+                return true;
+            }
+        }
+        return false;
+    }
+
     fn parseIncludeRule(self: *Parser, ast: *Ast) ParseError!NodeIndex {
         const at_tok = self.current();
         const include_line_start = self.lineStartAtByte(at_tok.span.start);
@@ -3804,8 +3860,13 @@ pub const Parser = struct {
             // previous "significant" top-level token was a comma or the
             // opening `(`; another comma in that state is a syntax error.
             var expect_value: bool = true;
+            // A positional argument after a keyword one is an error as the
+            // file is parsed: each top-level argument's extent and kind.
+            var arg_state: IncludeArgState = .{};
+            var slot: IncludeArgSlot = .{};
             while (!self.isAtEnd()) {
                 const tok = self.current();
+                if (try self.checkIncludeArgOrder(ast, tok, depth, &slot, &arg_state)) return error.HardSyntaxError;
                 if (tok.tag == .lparen) {
                     depth += 1;
                     self.advance();
@@ -9629,8 +9690,12 @@ pub const Parser = struct {
         defer self.single_equals_operator = saved_single_equals;
 
         var var_custom_first_positional = false;
+        // The first rest argument, and whether a named one after it was noted.
+        var first_rest: ?[2]u32 = null;
+        var misplaced_noted = false;
 
         while (!self.isAtEnd() and self.current().tag != .rparen) {
+            const arg_start = self.current().span.start;
             if (treat_var_call and var_custom_first_positional and nodes_out.items.len >= 1) {
                 const t0 = self.current().tag;
                 if (t0 == .lbrace or t0 == .comma) return self.failVarFallbackSyntax();
@@ -9715,6 +9780,22 @@ pub const Parser = struct {
                 var_custom_first_positional = true;
             }
 
+            if (final_value != value_node and first_rest == null) {
+                const inner = ast.getNode(value_node);
+                first_rest = .{ inner.span_start, inner.span_end };
+            }
+            if (kw_name != .none and !misplaced_noted) if (first_rest) |rest| {
+                misplaced_noted = true;
+                try self.noteMisplacedRest(ast, .{ arg_start, ast.getNode(value_node).span_end, rest[0], rest[1] });
+            };
+            if (kw_name == .none and final_value == value_node and !treat_var_call) {
+                for (names_out.items) |prev| {
+                    if (prev == .none) continue;
+                    const arg = ast.getNode(value_node);
+                    noteSyntaxHint("Positional arguments must come before keyword arguments.", arg.span_start, arg.span_end);
+                    return error.HardSyntaxError;
+                }
+            }
             try nodes_out.append(self.allocator, final_value);
             try names_out.append(self.allocator, kw_name);
 

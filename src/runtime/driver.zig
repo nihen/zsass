@@ -404,6 +404,11 @@ fn noteCallableDecl(program_ptr: *compiler_mod.Program, entry_source: []const u8
         state.callee_label_len = 0;
         return;
     }
+    if (decl.frame_only) {
+        const label = std.fmt.bufPrint(&state.callee_label_buf, "{s}()", .{decl.name}) catch return;
+        state.callee_label_len = label.len;
+        return;
+    }
     if (decl.module_id >= program_ptr.modules.len) return;
     const m = &program_ptr.modules[decl.module_id];
     const is_entry = decl.module_id == program_ptr.root_index;
@@ -1142,6 +1147,10 @@ const WeightedJob = struct {
 /// CLI entry: parse args, compile a single SCSS input, and write CSS to stdout
 /// or the `-o` path. Supports `--source-map`, `--load-path`, `--trace-diff`,
 /// and `--opcode-histogram`. Exits the process with non-zero on error.
+fn stderrIsTty() bool {
+    return std.Io.File.stderr().isTty(zsass_io_mod.io) catch false;
+}
+
 pub fn main(init: std.process.Init) !void {
     zsass_io_mod.io = init.io;
     const allocator = std.heap.c_allocator;
@@ -2727,7 +2736,7 @@ fn runEnd2EndWithBudget(
     // CLI-FIX-E Step 2: 1 Clear error context before starting compile. The top thread is
     // Avoid referencing the remains of the previous compile.
     error_format.clearErrorContext();
-    error_format.setCliDiagnostics(if (opts.diagnostic_ansi_set) opts.diagnostic_ansi else std.c.isatty(2) != 0, opts.diagnostic_unicode);
+    error_format.setCliDiagnostics(if (opts.diagnostic_ansi_set) opts.diagnostic_ansi else stderrIsTty(), opts.diagnostic_unicode);
 
     var deprecation_opts = opts.deprecation;
 
@@ -3008,7 +3017,7 @@ fn runEnd2EndWithBudget(
             }
             error_format.error_state.error_stack_snapshot_len = count;
             error_format.writeStackTrace(diag_alloc) catch {};
-        } else if (frame_info.has_frame and (call_count > 0 or !file_id_is_entry or error_format.error_state.has_secondary) and
+        } else if (frame_info.has_frame and (call_count > 0 or !file_id_is_entry or error_format.error_state.has_secondary or error_format.error_state.callee_label_len > 0) and
             buildVmErrorTrace(program_ptr, frame_info.source.?, frame_info.path, ctx.span_start, ctx.span_end, module_path, call_sites[0..call_count], inner_ref, inner_name))
         {
             fillSnippetFrameSource(diag_alloc, program_ptr, source, module_path, call_sites[0..call_count]);

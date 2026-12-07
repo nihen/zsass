@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- An error Sass reports as it parses the file (a rule where it may not be,
+  a positional argument after a keyword one) is reported before any that
+  comes from running an earlier statement, and before `@debug` and `@warn`
+  output.
+- A function body holding a style rule, `@include`, `@content`, `@extend`,
+  `@at-root` or another at-rule is an error, as in Sass.
+- Positional arguments are bound before keyword ones, and keywords a rest
+  parameter takes that are never read are an error ("No parameter named").
+- A named argument after a rest argument warns with the `misplaced-rest`
+  deprecation.
+- Errors show no declaration for an argument passed both by position and by
+  name, and long lines no longer overflow the caret of a labeled excerpt.
+- Standard error is checked for a terminal in a way that also builds for
+  Windows.
 - `@-moz-document` reads escapes in its function names (`u\72l(x)` is
   `url(x)`) and comments in its interpolations, and a backslash at its end
   is an error rather than a crash.

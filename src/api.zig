@@ -5557,3 +5557,25 @@ test "api: a sum of a variable and a constant warns of no calculation" {
     try std.testing.expect(std.mem.indexOf(u8, out, "y: 2px;") != null);
     try std.testing.expectEqual(@as(usize, 0), warnings);
 }
+
+test "api: a parse-time error after a statement that fails as it runs is the one reported" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("a {b: $u} @mixin m {@function f() {@return 1}}\n", "/tmp/in.scss", "Mixins may not contain function declarations.");
+    try expectCompileErrorMessage("@debug x; @if true {@function f() {@return 1}}\n", "/tmp/in.scss", "Functions may not be declared in control directives.");
+}
+
+test "api: a function body holds no style rule and no at-rule that writes CSS" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("@function f() {a {b: c}}\n", "/tmp/in.scss", "@function rules may not contain style rules.");
+    try expectCompileErrorMessage("@function f() {@content}\n", "/tmp/in.scss", "This at-rule is not allowed here.");
+    try expectCompileErrorMessage("@function f() {@if true {@include m}}\n", "/tmp/in.scss", "This at-rule is not allowed here.");
+}
+
+test "api: arguments are bound positionally first, and a rest parameter's keywords must be read" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("@function f($a, $b) {@return $a} a {b: f($a: 1, 2)}\n", "/tmp/in.scss", "Positional arguments must come before keyword arguments.");
+    try expectCompileErrorMessage("@mixin m($a, $b) {} a {@include m($a: 1, 2)}\n", "/tmp/in.scss", "Positional arguments must come before keyword arguments.");
+    try expectCompileErrorMessage("@mixin m($a, $b...) {} a {@include m($a: 1, (2 3)...)}\n", "/tmp/in.scss", "Argument $a was passed both by position and by name.");
+    try expectCompileErrorMessage("@mixin m($a...) {} a {@include m($x: 1, $y: 2)}\n", "/tmp/in.scss", "No parameters named $x or $y.");
+    try expectCompilesTo("@use \"sass:meta\";\n@function f($a...) {$k: meta.keywords($a); @return 1}\na {b: f($x: 1)}\n", "a {\n  b: 1;\n}\n");
+}

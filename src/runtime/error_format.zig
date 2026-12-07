@@ -464,6 +464,8 @@ pub const ErrorState = struct {
     secondary_label_buf: [128]u8 = @splat(0),
     secondary_label_len: usize = 0,
     custom_labels: bool = false,
+    /// The labeled spans of one file are in one box all the same.
+    shared_box: bool = false,
 };
 
 /// The values a calculation error is about, and how its message writes
@@ -494,6 +496,13 @@ pub fn setSpanLabels(primary: []const u8, secondary: []const u8) void {
     st.secondary_label_len = @min(secondary.len, st.secondary_label_buf.len);
     @memcpy(st.secondary_label_buf[0..st.secondary_label_len], secondary[0..st.secondary_label_len]);
     st.custom_labels = true;
+    st.shared_box = false;
+}
+
+/// `setSpanLabels` for spans one box shows when they are in one file.
+pub fn setSpanLabelsSharedBox(primary: []const u8, secondary: []const u8) void {
+    setSpanLabels(primary, secondary);
+    error_state.shared_box = true;
 }
 
 pub threadlocal var error_state: ErrorState = std.mem.zeroes(ErrorState);
@@ -906,6 +915,7 @@ pub fn writeTraceFrames(allocator: std.mem.Allocator, frames: []const ErrorTrace
         error_state.primary_label_len = 0;
         error_state.secondary_label_len = 0;
         error_state.custom_labels = false;
+        error_state.shared_box = false;
     };
     if (with_snippet) {
         const from_end = if (error_state.snippet_frame_from_end < slen) error_state.snippet_frame_from_end else 0;
@@ -923,7 +933,12 @@ pub fn writeTraceFrames(allocator: std.mem.Allocator, frames: []const ErrorTrace
         }
     }
 
-    if (labeled and error_state.callee_label_len > 0) {
+    // A callable's frame, with or without its declaration shown.
+    const callee_frame = with_snippet and error_state.callee_label_len > 0;
+    defer if (callee_frame) {
+        error_state.callee_label_len = 0;
+    };
+    if (callee_frame) {
         const idx = slen - 1;
         eprint("{s}{s}", .{ indent, pieces[idx] });
         eprintRepeat(' ', max_width - pieces[idx].len + 2);
@@ -953,12 +968,14 @@ const LabeledSpan = struct {
 
 fn writeLabeledCaret(w: *std.Io.Writer, style: SnippetStyle, span: LabeledSpan) !void {
     const f = span.frame;
-    const start = f.col_no -| 1;
-    const end = if (f.end_line_no == f.line_no) @max(f.end_col_no -| 1, start) else @as(u32, @intCast(f.line_text_len));
+    // The line text is cut short, so a column past it is at its end.
+    const line_len: u32 = @intCast(f.line_text_len);
+    const start = @min(f.col_no -| 1, line_len);
+    const end = if (f.end_line_no == f.line_no) @min(@max(f.end_col_no -| 1, start), line_len) else line_len;
     const color = if (span.primary) ansi_red else ansi_blue;
     if (style.ansi) try w.writeAll(color);
     try w.splatByteAll(' ', start);
-    const n = @max(end - start, 1);
+    const n = @max(end -| start, 1);
     if (span.primary) {
         try w.splatByteAll('^', n);
     } else {
@@ -1019,7 +1036,7 @@ fn writeLabeledSnippets(w: *std.Io.Writer, style: SnippetStyle, primary: *const 
     const p_none = std.mem.eql(u8, p_url, "-") or p_url.len == 0;
     const s_none = std.mem.eql(u8, s_url, "-") or s_url.len == 0;
     // Spans labeled by their values are a box each.
-    const separate = error_state.custom_labels;
+    const separate = error_state.custom_labels and !error_state.shared_box;
     if (separate or p_none or s_none or !std.mem.eql(u8, p_url, s_url)) {
         for ([_]LabeledSpan{ p, s }) |span| {
             const width = decimalWidth(span.line());

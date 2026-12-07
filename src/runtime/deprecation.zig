@@ -19,6 +19,7 @@ pub const DeprecationKind = enum {
     global_builtin, // a global built-in function with a module equivalent
     if_function, // the Sass if() function syntax
     moz_document, // @-moz-document other than an empty url-prefix()
+    misplaced_rest, // a named argument after a rest argument
 
     pub fn kindName(k: DeprecationKind) []const u8 {
         return switch (k) {
@@ -36,6 +37,7 @@ pub const DeprecationKind = enum {
             .global_builtin => "global-builtin",
             .if_function => "if-function",
             .moz_document => "moz-document",
+            .misplaced_rest => "misplaced-rest",
         };
     }
 
