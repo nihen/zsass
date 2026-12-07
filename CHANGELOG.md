@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- Arithmetic in the arguments of `clamp()`, `hypot()`, `min()`,
+  `max()` and `round()` is the calculation's when it has a variable, as
+  it is with written numbers: `$a: 1px; clamp($a, $a + 1px, 5px)` is
+  `2px`, `clamp($a + 1, 2px, 3px)` is an error
+  (`1px and 1 are incompatible.`), and `min($a + 1, 2px)` is the Sass
+  function's `2px`.
+- A default of a mixin or a function declared in a style rule reads the
+  variables of that rule: `a {$x: 1; @mixin m($y: $x) {e: $y}
+  @include m}`.
 - A division that is an element of a comma-separated list written in
   parentheses, or a value of a map, is its quotient: `(1/2, 3/4)` is
   `0.5, 0.75`, also as a declaration's value, an argument, or the list

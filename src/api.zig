@@ -4157,6 +4157,42 @@ test "api: a null at the end of a comma-separated list is passed over" {
     try expectCompilesTo("a {b: (a, null); c: (a, b, null); d: (a, null) c; e: (a, null), c; f: f((a, null)); g: \"#{(a, null)}\"}\n", "a {\n  b: a;\n  c: a, b;\n  d: a c;\n  e: a, c;\n  f: f(a);\n  g: \"a\";\n}\n");
 }
 
+test "api: a default reads a variable of the rule its mixin or function is declared in" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {$x: 1; @mixin m($y: $x) {e: $y} @include m}\n", "a {\n  e: 1;\n}\n");
+    try expectCompilesTo("a {b: c; d {$x: 1; @function f($y: $x) {@return $y} e: f()}}\n", "a {\n  b: c;\n}\na d {\n  e: 1;\n}\n");
+    try expectCompilesTo("a {$x: 1; @function f($y: $x + 1) {@return $y} e: f()}\n", "a {\n  e: 2;\n}\n");
+    try expectCompilesTo("a {$x: 1; @mixin m($y: $x) {e: $y} $x: 2; @include m}\n", "a {\n  e: 2;\n}\n");
+    try expectCompilesTo("a {$x: 1; @mixin m($y: $x, $z: $y) {e: $y $z} @include m}\n", "a {\n  e: 1 1;\n}\n");
+    try expectCompilesTo("a {$x: 1; @mixin m($y: $x) {e: $y} b {@include m} c {$x: 3; @include m}}\n", "a b {\n  e: 1;\n}\na c {\n  e: 3;\n}\n");
+    try expectCompilesTo("a {$x: 1; @mixin m($y: $x * 2) {e: $y} @include m; @include m(5)}\n", "a {\n  e: 2;\n  e: 5;\n}\n");
+    try expectCompilesTo("a {$x: 1px; @function f($y: calc($x + 1%)) {@return $y} e: f()}\n", "a {\n  e: calc(1px + 1%);\n}\n");
+    try expectCompilesTo("$x: 0; a {$x: 1; @mixin m($y: $x) {e: $y} @include m}\n", "a {\n  e: 1;\n}\n");
+}
+
+test "api: arithmetic with a variable in clamp(), hypot(), min(), max() and round() is the calculation's" {
+    // Verified with the official CLI.
+    try expectCompilesTo("$a: 1px; a {b: clamp($a, $a + 1px, 5px)}\n", "a {\n  b: 2px;\n}\n");
+    try expectCompilesTo("$a: 1px; a {b: clamp(0px, $a * 2, 10px); c: clamp(0px, $a - 1px, 10px)}\n", "a {\n  b: 2px;\n  c: 0px;\n}\n");
+    try expectCompilesTo("$a: 1px; a {b: clamp(1px, $a + $a, 5px); c: clamp(1px, ($a + 1px), 5px)}\n", "a {\n  b: 2px;\n  c: 2px;\n}\n");
+    try expectCompilesTo("$a: 1px; a {b: clamp($a, $a + 1%, 5px); c: clamp($a, var(--x) + $a, 5px)}\n", "a {\n  b: clamp(1px, 1px + 1%, 5px);\n  c: clamp(1px, var(--x) + 1px, 5px);\n}\n");
+    try expectCompilesTo("$a: 1px; a {b: clamp(1px, $a + 1em, 5px); c: clamp(1px, 2px - $a, 5px)}\n", "a {\n  b: clamp(1px, 1px + 1em, 5px);\n  c: 1px;\n}\n");
+    try expectCompilesTo("$a: 1px; a {b: hypot($a + 2px, 4px); c: mod($a + 4px, 3px)}\n", "a {\n  b: 5px;\n  c: 2px;\n}\n");
+    try expectCompilesTo("$a: 1px; a {b: CLAMP($a, $a + 1px, 5px)}\n", "a {\n  b: 2px;\n}\n");
+    try expectCompilesTo("$a: 1px; a {b: min($a + 1, 2px)}\n", "a {\n  b: 2px;\n}\n");
+    try expectCompilesTo("$a: 1; a {b: max($a + 1px, 2px)}\n", "a {\n  b: 2px;\n}\n");
+    try expectCompilesTo("$a: 1px; a {b: min($a + 1em + 2, 2px)}\n", "a {\n  b: min(1px + 1em + 2, 2px);\n}\n");
+    try expectCompilesTo("$a: 1%; a {b: min($a + 1, 2px)}\n", "a {\n  b: min(2%, 2px);\n}\n");
+    try expectCompilesTo("$a: 1px; a {b: round(up, $a + 0.4px, 1px); c: round($a * 1.5); d: round(nearest, $a * 1.5, 1px)}\n", "a {\n  b: 2px;\n  c: 2px;\n  d: 2px;\n}\n");
+    try expectCompilesTo("$a: a; a {b: min($a + 1px, 2px)}\n", "a {\n  b: min(a + 1px, 2px);\n}\n");
+    try expectCompilesTo("$x: 1; a {b: min(a -b); c: max(a -b, 1); d: round(a -b); e: clamp(a -b, 1, 2); f: abs(a -b); g: min($x -b); h: min(a -b, $x + 1)}\n", "a {\n  b: min(a -b);\n  c: max(a -b, 1);\n  d: round(a -b);\n  e: clamp(a -b, 1, 2);\n  f: abs(a -b);\n  g: min(1 -b);\n  h: min(a -b, 2);\n}\n");
+    try expectCompileErrorMessage("$a: 1; a {b: clamp($a + 1, 2px, 3px)}\n", "/tmp/in.scss", "2 and 2px are incompatible.");
+    try expectCompileErrorMessage("$a: 1px; a {b: clamp($a + 1, 2px, 3px)}\n", "/tmp/in.scss", "1px and 1 are incompatible.");
+    try expectCompileErrorMessage("$a: 1px; a {b: clamp(1px, $a + 1s, 5px)}\n", "/tmp/in.scss", "1px and 1s are incompatible.");
+    try expectCompileErrorMessage("$a: 1px; a {b: min($a + 1s, 2px)}\n", "/tmp/in.scss", "1px and 1s are incompatible.");
+    try expectCompileErrorMessage("$a: 1px; a {b: min($a + 1, 2s)}\n", "/tmp/in.scss", "2px and 2s are incompatible.");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

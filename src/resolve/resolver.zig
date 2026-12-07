@@ -4101,13 +4101,16 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
     const is_css_math_legacy_call = is_calculation_call and
         !args_are_no_calculation and
         isCssMathLegacyCalcFunctionName(name_slice);
-    const calc_arg_mode = is_vendor_calc_special or is_calc_size_call or is_css_math_legacy_call;
+    // Their arguments are a calculation's arithmetic; only one that is
+    // several values with spaces between is kept as its text
+    // (`min(a -b)`).
+    const whole_call_calc_arg_mode = is_vendor_calc_special or is_calc_size_call;
     // The arguments of a CSS calculation function are a calculation's,
     // where `/` divides without a deprecation; those of any other call are
     // not, even inside one.
     const args_in_calculation = ns_id == .none and !has_custom_function_binding and
-        (calc_arg_mode or (is_calculation_call and !args_are_no_calculation and isCssCalculationFunctionName(name_slice)));
-    const calc_arg_allow_numberish_ident_literals = is_css_math_legacy_call;
+        (whole_call_calc_arg_mode or (is_calculation_call and !args_are_no_calculation and isCssCalculationFunctionName(name_slice)));
+    const calc_arg_allow_numberish_ident_literals = is_css_math_legacy_call and !calculationNameEq(name_slice, "abs");
     const preserve_unquote_calc_first_arg =
         ns_id == .none and (identifierEq(name_slice, "invert") or identifierEq(name_slice, "saturate"));
     const allow_unknown_var_for_calc_if = ctx.calc_arg_mode and
@@ -4129,7 +4132,7 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
             const inner: NodeIndex = @fromBackingInt(@intCast(arg_node.payload));
             const saved_calc_arg_mode = ctx.calc_arg_mode;
             const inherit_calc_arg_mode = saved_calc_arg_mode and args_in_calculation;
-            ctx.calc_arg_mode = inherit_calc_arg_mode or calc_arg_mode;
+            ctx.calc_arg_mode = inherit_calc_arg_mode or whole_call_calc_arg_mode;
             defer ctx.calc_arg_mode = saved_calc_arg_mode;
             const saved_in_calculation = ctx.in_calculation_args;
             ctx.in_calculation_args = args_in_calculation;
@@ -4168,6 +4171,8 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         }
         const saved_calc_arg_mode = ctx.calc_arg_mode;
         const inherit_calc_arg_mode = saved_calc_arg_mode and args_in_calculation;
+        const calc_arg_mode = whole_call_calc_arg_mode or
+            (is_css_math_legacy_call and nodeIsSpaceSeparated(ast, an));
         ctx.calc_arg_mode = inherit_calc_arg_mode or calc_arg_mode;
         defer ctx.calc_arg_mode = saved_calc_arg_mode;
         const saved_in_calculation = ctx.in_calculation_args;
@@ -5273,13 +5278,22 @@ fn isSassFallbackCalculationName(name: []const u8) bool {
         calculationNameEq(name, "round") or calculationNameEq(name, "abs");
 }
 
+fn nodeIsSpaceSeparated(ast: *const ast_flat.Ast, node: NodeIndex) bool {
+    const n = ast.getNode(node);
+    return switch (n.tag) {
+        .expr_space_list => true,
+        .expr_paren => nodeIsSpaceSeparated(ast, @fromBackingInt(@intCast(n.payload))),
+        else => false,
+    };
+}
+
 fn isCssMathLegacyCalcFunctionName(name: []const u8) bool {
     const calc_names = [_][]const u8{
         "clamp",
-        "hypot",
         "max",
         "min",
         "round",
+        "abs",
     };
     for (calc_names) |candidate| {
         if (calculationNameEq(name, candidate)) return true;
@@ -11622,6 +11636,10 @@ fn staticMissingMixinArgument(ctx: *Ctx, mid: MixinId, callee_module: anytype, a
 /// Whether the mixin declares a default for the parameter: defaults are
 /// resolved later, and one that fails stays unresolved.
 fn mixinParamHasDefault(ctx: *Ctx, mixin_id: u32, param_index: u32) bool {
+    if (mixin_id < ctx.prog.mixins.items.len) {
+        const declared = ctx.prog.mixins.items[mixin_id].defaults;
+        if (param_index < declared.len and declared[param_index] != null) return true;
+    }
     for (ctx.pending_callable_defaults.items) |pending| {
         if (pending.kind == .mixin and pending.callable_id == mixin_id and pending.param_index == param_index) return true;
     }
@@ -11744,10 +11762,57 @@ fn resolveCallableParams(
             try out_defaults.append(ctx.a, null);
             try out_default_nodes.append(ctx.a, null);
         } else {
-            try out_defaults.append(ctx.a, null);
-            try out_default_nodes.append(ctx.a, @fromBackingInt(@intCast(def_or_max)));
+            const default_node: NodeIndex = @fromBackingInt(@intCast(def_or_max));
+            if (had_outer_scope and try defaultReadsEnclosingLocal(ctx, default_node)) {
+                // A variable of the rule the callable is declared in is
+                // only in scope here; the default is resolved now, with
+                // the parameters before it.
+                const saved_in_callable = ctx.in_callable;
+                const saved_resolving_default = ctx.resolving_callable_default;
+                ctx.in_callable = true;
+                ctx.resolving_callable_default = true;
+                defer {
+                    ctx.in_callable = saved_in_callable;
+                    ctx.resolving_callable_default = saved_resolving_default;
+                }
+                // The parameter itself is not in scope of its default.
+                const param_name = ctx.pool.get(name_id);
+                const own = ctx.currentScope().fetchRemove(param_name);
+                const resolved = resolveExpr(ast, ctx, default_node);
+                if (own) |entry| try ctx.currentScope().put(ctx.a, entry.key, entry.value);
+                try out_defaults.append(ctx.a, try resolved);
+                try out_default_nodes.append(ctx.a, null);
+            } else {
+                try out_defaults.append(ctx.a, null);
+                try out_default_nodes.append(ctx.a, default_node);
+            }
         }
     }
+}
+
+/// Whether the default at `node` names a variable that a scope around the
+/// callable declares, other than the callable's own.
+fn defaultReadsEnclosingLocal(ctx: *Ctx, node: NodeIndex) !bool {
+    const n = ctx.ast.getNode(node);
+    if (n.span_start > n.span_end or n.span_end > ctx.ast.source.len) return false;
+    const text = ctx.ast.source[n.span_start..n.span_end];
+    if (ctx.scopes.items.len < 2) return false;
+    const outer = ctx.scopes.items[0 .. ctx.scopes.items.len - 1];
+    var cursor: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, text, cursor, '$')) |dollar| {
+        var end = dollar + 1;
+        while (end < text.len and (std.ascii.isAlphanumeric(text[end]) or text[end] == '_' or text[end] == '-' or text[end] >= 0x80)) : (end += 1) {}
+        cursor = end;
+        if (end == dollar + 1) continue;
+        // A name after a dot belongs to a module.
+        if (dollar > 0 and text[dollar - 1] == '.') continue;
+        const raw_id = try ctx.pool.intern(text[dollar + 1 .. end]);
+        const name = ctx.pool.get(try internIdentifierDashCanonical(ctx.pool, ctx.a, raw_id));
+        for (outer) |*scope| {
+            if (lookupSlotInsensitive(scope, name) != null) return true;
+        }
+    }
+    return false;
 }
 
 fn dupExprNodeTextTrimmed(ctx: *Ctx, node_idx: NodeIndex) ![]const u8 {
