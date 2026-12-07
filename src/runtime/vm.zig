@@ -349,6 +349,9 @@ const SavedAtRootSelectorFrame = struct {
     /// The `@extend` counts noted for the scopes set aside.
     extend_counts: []ScopeExtendCount,
     keep_len: usize,
+    /// Kept the whole selector stack: what is written in it nests under
+    /// the innermost selector.
+    nests_under_kept: bool = false,
     parent: ?InternId,
 };
 
@@ -372,6 +375,12 @@ const AtRootQueryFrame = struct {
     decl_lexical: bool,
     /// The kinds of at-rules the query leaves.
     mask: u32,
+    /// The keyframes depth to restore: a query that leaves @keyframes is
+    /// written outside it.
+    saved_keyframes_depth: ?u32 = null,
+    /// The keyframe block is written outside @keyframes around the block,
+    /// with the style rules in it nested.
+    keyframe_block_wrapper: bool = false,
     /// How deep the selectors and the open at-rules are in the block
     /// itself.
     selector_len: usize,
@@ -618,6 +627,12 @@ pub const VM = struct {
     at_root_selector_context_stack: std.ArrayListUnmanaged(bool) = .empty,
     at_rule_media_stack: std.ArrayListUnmanaged(bool) = .empty,
     at_rule_decl_container_stack: std.ArrayListUnmanaged(bool) = .empty,
+    /// Per open at-rule: whether it holds its declarations itself, not in
+    /// a copy of the style rule around it (@font-face).
+    at_rule_own_decls_stack: std.ArrayListUnmanaged(bool) = .empty,
+    /// Per open at-rule that holds its own declarations: the depth of the
+    /// selector stack when it opened.
+    at_rule_own_decls_selector_depth: std.ArrayListUnmanaged(usize) = .empty,
     open_at_rule_bubble_stack: std.ArrayListUnmanaged(OpenAtRuleBubbleFrame) = .empty,
     /// See KeyframeNestedAtRuleFrame for details. Push with emit_at_rule_begin
     /// and pop at emit_at_rule_end in parallel with `open_at_rule_bubble_stack`.
@@ -800,6 +815,8 @@ pub const VM = struct {
             at_root_selector_context_stack: std.ArrayListUnmanaged(bool),
             at_rule_media_stack: std.ArrayListUnmanaged(bool),
             at_rule_decl_container_stack: std.ArrayListUnmanaged(bool),
+            at_rule_own_decls_stack: std.ArrayListUnmanaged(bool),
+            at_rule_own_decls_selector_depth: std.ArrayListUnmanaged(usize),
             open_at_rule_bubble_stack: std.ArrayListUnmanaged(OpenAtRuleBubbleFrame),
             keyframe_nested_at_rule_stack: std.ArrayListUnmanaged(KeyframeNestedAtRuleFrame),
             at_root_bubble_stack: std.ArrayListUnmanaged(AtRootBubbleFrame),
@@ -938,6 +955,8 @@ pub const VM = struct {
         self.at_root_selector_context_stack.deinit(self.allocator);
         self.at_rule_media_stack.deinit(self.allocator);
         self.at_rule_decl_container_stack.deinit(self.allocator);
+        self.at_rule_own_decls_stack.deinit(self.allocator);
+        self.at_rule_own_decls_selector_depth.deinit(self.allocator);
         self.open_at_rule_bubble_stack.deinit(self.allocator);
         self.keyframe_nested_at_rule_stack.deinit(self.allocator);
         self.at_root_bubble_stack.deinit(self.allocator);
@@ -2342,6 +2361,8 @@ pub const VM = struct {
         self.open_rule_selector_depth_stack.clearRetainingCapacity();
         self.at_rule_media_stack.clearRetainingCapacity();
         self.at_rule_decl_container_stack.clearRetainingCapacity();
+        self.at_rule_own_decls_stack.clearRetainingCapacity();
+        self.at_rule_own_decls_selector_depth.clearRetainingCapacity();
         self.open_at_rule_bubble_stack.clearRetainingCapacity();
         self.keyframe_nested_at_rule_stack.clearRetainingCapacity();
         self.at_root_bubble_stack.clearRetainingCapacity();
@@ -4420,6 +4441,11 @@ pub const VM = struct {
             },
             .emit_rule_begin_current_maybe => {
                 try self.closeOpenMaybeCurrentRuleBeforeBoundary();
+                // @font-face holds its declarations itself.
+                if (self.open_rule_depth == 0 and self.atRuleHoldsOwnDeclarations()) {
+                    try self.maybe_current_rule_stack.append(self.allocator, .inactive);
+                    return .continue_exec;
+                }
                 try self.openCurrentRuleBlock(true, inst.arg_a != 0);
             },
             .push_selector_scope => {
@@ -5000,6 +5026,8 @@ pub const VM = struct {
                 try self.at_root_selector_context_stack.append(self.allocator, has_selector_context);
                 try self.at_rule_media_stack.append(self.allocator, is_media);
                 try self.at_rule_decl_container_stack.append(self.allocator, atRuleAllowsDirectDeclarations(raw_name));
+                try self.at_rule_own_decls_stack.append(self.allocator, std.ascii.eqlIgnoreCase(raw_name, "font-face"));
+                try self.at_rule_own_decls_selector_depth.append(self.allocator, self.selector_stack.items.len);
                 if (has_selector_context) self.at_root_selector_context_depth += 1;
                 if (is_media) self.media_query_depth += 1;
                 self.open_block_depth += 1;
@@ -5037,6 +5065,12 @@ pub const VM = struct {
                 }
                 if (self.at_rule_decl_container_stack.items.len > 0) {
                     _ = self.at_rule_decl_container_stack.pop();
+                }
+                if (self.at_rule_own_decls_stack.items.len > 0) {
+                    _ = self.at_rule_own_decls_stack.pop();
+                }
+                if (self.at_rule_own_decls_selector_depth.items.len > 0) {
+                    _ = self.at_rule_own_decls_selector_depth.pop();
                 }
                 if (self.open_at_rule_bubble_stack.items.len > 0) {
                     _ = self.open_at_rule_bubble_stack.pop();
@@ -5687,8 +5721,14 @@ pub const VM = struct {
         try self.rule_ir.rule_entry_of.put(self.allocator, self.rule_ir.nodes.items[node_idx].payload, @intCast(entry));
     }
 
-    fn pushAtRootScope(self: *VM, keep_prefix: bool) VMError!void {
-        const keep_len: usize = if (keep_prefix)
+    fn pushAtRootScope(self: *VM, keep_prefix_arg: bool) VMError!void {
+        // Right in an at-rule that holds its own declarations, the style
+        // rule around it is a selector to nest under, not a rule to leave.
+        const keep_all = keep_prefix_arg and self.ownDeclarationsAtRuleRightHere();
+        const keep_prefix = keep_prefix_arg;
+        const keep_len: usize = if (keep_all)
+            self.selector_stack.items.len
+        else if (keep_prefix)
             @min(self.selector_prefix_depth, self.selector_stack.items.len)
         else
             0;
@@ -5713,6 +5753,7 @@ pub const VM = struct {
             .extend_counts = saved_counts,
             .keep_len = keep_len,
             .parent = parent,
+            .nests_under_kept = keep_all,
         });
         self.selector_stack.items.len = keep_len;
         self.selector_owner_stack.items.len = keep_len;
@@ -5789,7 +5830,12 @@ pub const VM = struct {
         const mask: u32 = if (query.all)
             (if (query.include) 0 else all)
         else if (query.include) all & ~named else named;
-        const keeps_rule = if (query.all) query.include else query.include == query.rule;
+        const keeps_rule_named = if (query.all) query.include else query.include == query.rule;
+        // Right in an at-rule that holds its own declarations, the style
+        // rule around it stays a selector to nest under while the query
+        // keeps that at-rule.
+        const keeps_rule = keeps_rule_named or (self.ownDeclarationsAtRuleRightHere() and
+            (self.rule_ir.atRootBubbleMaskForName(self.intern_pool, "font-face") & mask) == 0);
 
         // A declaration written directly in the block needs a style rule
         // around it, or an at-rule that holds declarations and is written
@@ -5829,10 +5875,43 @@ pub const VM = struct {
 
         if (!keeps_rule) try self.pushAtRootScope(false);
         try self.pushAtRootBubble(mask);
+        var saved_keyframes_depth: ?u32 = null;
+        if (self.in_keyframes_block_depth > 0 and
+            (self.rule_ir.atRootBubbleMaskForName(self.intern_pool, "keyframes") & mask) != 0)
+        {
+            saved_keyframes_depth = self.in_keyframes_block_depth;
+            self.in_keyframes_block_depth = 0;
+        }
+        // Kept, the keyframe block it is in is written outside @keyframes
+        // as it is, and the style rules in it nest under the selectors
+        // around @keyframes.
+        var wrapper = false;
+        var scoped = !keeps_rule;
+        var forbidden = decl_forbidden;
+        if (saved_keyframes_depth != null and keeps_rule and self.selector_stack.items.len > 0 and
+            self.at_root_saved_selector_frames.items.len > 0)
+        {
+            const step_id = self.selector_stack.items[self.selector_stack.items.len - 1];
+            const outer = self.at_root_saved_selector_frames.items[self.at_root_saved_selector_frames.items.len - 1];
+            try self.pushAtRootScope(false);
+            scoped = true;
+            for (outer.selectors, 0..) |sel, i| {
+                try self.selector_stack.append(self.allocator, sel);
+                try self.selector_owner_stack.append(self.allocator, if (i < outer.owner_modules.len) outer.owner_modules[i] else self.currentEmitModuleTag());
+                try self.scope_push_ir_lens.append(self.allocator, self.rule_ir.nodes.items.len);
+            }
+            try self.rule_ir.appendAtRuleBegin(self.allocator, step_id, null, 0, false, self.currentSourceSpan());
+            try self.rule_ir.markBareBlockNameAt(self.allocator, self.rule_ir.nodes.items.len - 1);
+            self.open_block_depth += 1;
+            wrapper = true;
+            forbidden = true;
+        }
         try self.at_root_query_stack.append(self.allocator, .{
-            .scoped = !keeps_rule,
+            .saved_keyframes_depth = saved_keyframes_depth,
+            .keyframe_block_wrapper = wrapper,
+            .scoped = scoped,
             .bubbled = mask != 0,
-            .decl_forbidden = decl_forbidden,
+            .decl_forbidden = forbidden,
             .decl_holder = decl_holder,
             .decl_lexical = decl_lexical,
             .mask = mask,
@@ -5852,6 +5931,12 @@ pub const VM = struct {
 
     fn popAtRootQuery(self: *VM) VMError!void {
         const frame = self.at_root_query_stack.pop() orelse return;
+        if (frame.saved_keyframes_depth) |depth| self.in_keyframes_block_depth = depth;
+        if (frame.keyframe_block_wrapper) {
+            try self.closeRuleBlockIfOpen();
+            try self.rule_ir.appendAtRuleEnd(self.allocator, self.currentSourceSpan());
+            if (self.open_block_depth > 0) self.open_block_depth -= 1;
+        }
         if (frame.bubbled) try self.popAtRootBubble();
         if (frame.scoped) try self.popAtRootScope();
     }
@@ -5898,6 +5983,11 @@ pub const VM = struct {
         return self.at_root_saved_selector_frames.items[self.at_root_saved_selector_frames.items.len - 1].parent;
     }
 
+    pub fn currentAtRootNestsUnderKept(self: *const VM) bool {
+        if (self.at_root_saved_selector_frames.items.len == 0) return false;
+        return self.at_root_saved_selector_frames.items[self.at_root_saved_selector_frames.items.len - 1].nests_under_kept;
+    }
+
     pub fn currentAtRootKeepLen(self: *const VM) ?usize {
         if (self.at_root_saved_selector_frames.items.len == 0) return null;
         return self.at_root_saved_selector_frames.items[self.at_root_saved_selector_frames.items.len - 1].keep_len;
@@ -5926,6 +6016,19 @@ pub const VM = struct {
             );
         }
         return context;
+    }
+
+    /// The innermost open at-rule holds its declarations itself, and no
+    /// style rule has opened in it.
+    fn ownDeclarationsAtRuleRightHere(self: *const VM) bool {
+        return self.atRuleHoldsOwnDeclarations() and self.at_rule_own_decls_selector_depth.items.len != 0 and
+            self.at_rule_own_decls_selector_depth.items[self.at_rule_own_decls_selector_depth.items.len - 1] == self.selector_stack.items.len;
+    }
+
+    /// The innermost open at-rule holds its declarations itself.
+    pub fn atRuleHoldsOwnDeclarations(self: *const VM) bool {
+        return self.at_rule_own_decls_stack.items.len != 0 and
+            self.at_rule_own_decls_stack.items[self.at_rule_own_decls_stack.items.len - 1];
     }
 
     fn declarationAtRuleActive(self: *const VM) bool {
@@ -6363,6 +6466,7 @@ pub const VM = struct {
     fn ensureCurrentRuleOpenForDeclaration(self: *VM) VMError!void {
         if (self.selector_stack.items.len == 0) return;
         if (self.open_rule_depth != 0) return;
+        if (self.atRuleHoldsOwnDeclarations()) return;
         // A declaration that resumes the current parent rule immediately after
         // a nested child rule (`.a { &::after {...} color: red; }`) is a
         // source-order split of one nested block, not a fresh top-level

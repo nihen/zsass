@@ -1013,6 +1013,10 @@ pub const RuleIR = struct {
     /// What declarations and comments written directly in an `@at-root`
     /// leave, by payload: they have no flags to say so.
     at_root_loose_masks: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// Payloads of at-rule blocks written with the name as it is, without
+    /// an at sign: a keyframe block an @at-root query took out of
+    /// @keyframes.
+    bare_block_names: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// Borrowed from VM during `runTop()` for cross-module @extend scope checks.
     module_visibility_matrix: []const bool = &.{},
     module_visibility_n: u32 = 0,
@@ -1089,6 +1093,7 @@ pub const RuleIR = struct {
         self.at_root_groups.deinit(allocator);
         self.at_root_group_infos.deinit(allocator);
         self.at_root_loose_masks.deinit(allocator);
+        self.bare_block_names.deinit(allocator);
         self.rule_entries.deinit(allocator);
         self.rule_entry_of.deinit(allocator);
         self.bubble_segment_origin.deinit(allocator);
@@ -1615,6 +1620,10 @@ pub const RuleIR = struct {
 
     pub fn setPreserveAtRuleBlockFollowingBlankAt(self: *RuleIR, node_idx: usize, enabled: bool) void {
         self.setFlagAt(node_idx, NodeFlags.preserve_at_rule_block_following_blank, enabled);
+    }
+
+    pub fn markBareBlockNameAt(self: *RuleIR, allocator: std.mem.Allocator, node_idx: usize) error{OutOfMemory}!void {
+        try self.bare_block_names.put(allocator, self.nodes.items[node_idx].payload, {});
     }
 
     pub fn setPlainCssPreserveNestedAtRuleAt(self: *RuleIR, node_idx: usize, enabled: bool) void {
@@ -5870,6 +5879,16 @@ pub const RuleIR = struct {
         return if (has_text) pos else 0;
     }
 
+    /// An at-rule other than @media and @supports keeps its empty block
+    /// (); a style rule and those two lose it.
+    fn compressedEmptyBlockIsKept(statement: []const u8) bool {
+        if (statement.len < 2 or statement[0] != '@') return false;
+        var end: usize = 1;
+        while (end < statement.len and (std.ascii.isAlphanumeric(statement[end]) or statement[end] == '-' or statement[end] == '_')) : (end += 1) {}
+        const name = statement[1..end];
+        return !std.mem.eql(u8, name, "media") and !std.mem.eql(u8, name, "supports");
+    }
+
     fn compressCss(allocator: std.mem.Allocator, expanded: []const u8) error{OutOfMemory}![]const u8 {
         var first: std.ArrayList(u8) = .empty;
         errdefer first.deinit(allocator);
@@ -6421,7 +6440,9 @@ pub const RuleIR = struct {
             const structural = paren_depth == 0;
             if (c == '}' and structural) {
                 const block_start = block_prelude_starts.pop();
-                if (out.items.len != 0 and out.items[out.items.len - 1] == '{') {
+                if (out.items.len != 0 and out.items[out.items.len - 1] == '{' and
+                    !compressedEmptyBlockIsKept(out.items[block_start orelse 0 ..]))
+                {
                     // Drop the empty block together with its prelude.
                     out.items.len = block_start orelse 0;
                     statement_start = out.items.len;
@@ -11888,7 +11909,7 @@ pub const RuleIR = struct {
                     while (j < emit_state.indent_level) : (j += 1) {
                         try emit.writeAll("  ");
                     }
-                    try emit.writeAll("@");
+                    if (!self.bare_block_names.contains(node.payload)) try emit.writeAll("@");
                     try emit.writeAll(name);
                     if (isSupportsAtRuleName(name) and prelude_id == std.math.maxInt(u32)) return error.SassError;
                     if (prelude_id != std.math.maxInt(u32)) {

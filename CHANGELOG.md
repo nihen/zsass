@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- In `@font-face` written in a style rule, a style rule nests under the
+  selector around it (`a {@font-face {b {c: d}}}` gives `a b`), the
+  declarations and comments stay directly in `@font-face`, and an
+  `@at-root` that keeps `@font-face` keeps that selector.
+- An `@at-root` query that leaves `@keyframes` writes what it holds
+  outside it; inside a keyframe block that keeps the style rule, the
+  block is written out as it is, with the style rules nested in it.
+  `@at-root x` in a keyframe block is `Style rules may not be used
+  within keyframe blocks.`
+- Compressed output keeps the empty block of an at-rule other than
+  `@media` and `@supports` (`@font-face{}`).
 - `-` before a number with more than one unit, or one below the line,
   writes `-` before its text and gives a string: `-$a` with
   `$a: math.div(1, 2px)` is `-calc(0.5 / 1px)`, where it was

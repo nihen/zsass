@@ -88,7 +88,8 @@ pub fn openCurrentRuleBlock(self: anytype, maybe: bool, suppress_top_level_blank
 pub fn emitCommentWithRuleWrap(self: anytype, text_id: InternId, source_col: u32, leading_same_line: bool) !void {
     const need_wrap = self.selector_stack.items.len > 0 and
         self.open_rule_depth == 0 and
-        !self.load_css_strict_top_level;
+        !self.load_css_strict_top_level and
+        !self.atRuleHoldsOwnDeclarations();
     if (need_wrap) {
         const selector_id = self.selector_stack.items[self.selector_stack.items.len - 1];
         const parent_depth: usize = self.selector_stack.items.len - 1;

@@ -77,7 +77,7 @@ fn selectorParentForCombination(self: anytype, raw_selector: []const u8) ?Intern
             if (std.mem.indexOfScalar(u8, raw_selector, '&') != null) {
                 return saved_parent;
             }
-            if (keep_len > 0 and keep_len == self.selector_prefix_depth and self.selector_stack.items.len > 0) {
+            if (keep_len > 0 and (keep_len == self.selector_prefix_depth or self.currentAtRootNestsUnderKept()) and self.selector_stack.items.len > 0) {
                 return self.selector_stack.items[self.selector_stack.items.len - 1];
             }
             return null;
@@ -105,8 +105,9 @@ pub fn resolveSelectorInternForStackWithMode(self: anytype, sel_u: u32, mode: an
     const raw = self.intern_pool.get(raw_id);
     switch (mode) {
         .plain_css_preserve => {
-            if (self.selector_prefix_depth > 0 and
-                self.selector_stack.items.len == self.selector_prefix_depth and
+            if (((self.selector_prefix_depth > 0 and
+                self.selector_stack.items.len == self.selector_prefix_depth) or
+                (self.currentAtRootNestsUnderKept() and self.currentAtRootKeepLen() == self.selector_stack.items.len)) and
                 self.selector_stack.items.len > 0 and
                 std.mem.indexOfScalar(u8, raw, '&') == null)
             {
@@ -167,8 +168,9 @@ pub fn internDynamicSelectorValueWithMode(self: anytype, v: Value, mode: anytype
     }
     switch (mode) {
         .plain_css_preserve => {
-            if (self.selector_prefix_depth > 0 and
-                self.selector_stack.items.len == self.selector_prefix_depth and
+            if (((self.selector_prefix_depth > 0 and
+                self.selector_stack.items.len == self.selector_prefix_depth) or
+                (self.currentAtRootNestsUnderKept() and self.currentAtRootKeepLen() == self.selector_stack.items.len)) and
                 self.selector_stack.items.len > 0 and
                 std.mem.indexOfScalar(u8, raw, '&') == null)
             {
@@ -268,7 +270,7 @@ fn resolveAtRootParentReferencesInRawSelector(self: anytype, raw_id: InternId) !
 
     const raw = self.intern_pool.get(raw_id);
     if (std.mem.indexOfScalar(u8, raw, '&') == null) {
-        if (keep_len > 0 and keep_len == self.selector_prefix_depth) return null;
+        if (keep_len > 0 and (keep_len == self.selector_prefix_depth or self.currentAtRootNestsUnderKept())) return null;
         try self.validateDynamicSelectorForSelectorResolve(raw);
         return raw_id;
     }

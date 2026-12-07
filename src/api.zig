@@ -1605,6 +1605,26 @@ test "api: compressed output follows the official CLI" {
     }
 }
 
+test "api: compressed output keeps the empty block of an at-rule other than @media and @supports" {
+    // Verified with the official CLI.
+    const cases = [_]struct { source: []const u8, css: []const u8 }{
+        .{ .source = "@font-face {}\n", .css = "@font-face{}\n" },
+        .{ .source = "@keyframes k {}\n", .css = "@keyframes k{}\n" },
+        .{ .source = "@media m {@font-face {}}\n", .css = "@media m{@font-face{}}\n" },
+        .{ .source = "@foo {/* x */}\n", .css = "@foo{}\n" },
+        .{ .source = "@MEDIA m {}\n", .css = "@MEDIA m{}\n" },
+        .{ .source = "@media m {}\n", .css = "" },
+        .{ .source = "@supports (a: b) {}\n", .css = "" },
+        .{ .source = "@media m {@font-face {@at-root (with: media) {x {y: z}}}}\n", .css = "@media m{@font-face{}x{y:z}}\n" },
+    };
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const css = try compileSourceToCss(arena.allocator(), case.source, "", &.{}, .{ .output_style = .compressed });
+        try std.testing.expectEqualStrings(case.css, css);
+    }
+}
+
 test "api: compressed output writes a token the way its value says" {
     const cases = [_]struct { source: []const u8, path: []const u8 = "", css: []const u8 }{
         // A number that was rounded to be written loses its zero after a
@@ -5153,6 +5173,56 @@ test "api: a calculation keeps the calc() in the arguments of a function it does
     try expectCompilesTo("a {b: calc(foo(1px, calc(1px + 1%)))}\n", "a {\n  b: calc(foo(1px, calc(1px + 1%)));\n}\n");
     try expectCompilesTo("a {b: foo(calc(1px + 1%))}\n", "a {\n  b: foo(calc(1px + 1%));\n}\n");
     try expectCompilesTo("a {b: calc(foo(min(1px, 1%)))}\n", "a {\n  b: calc(foo(min(1px, 1%)));\n}\n");
+}
+
+test "api: a style rule in @font-face nests under the selector around it, and its declarations stay in it" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {@font-face {& {y: z}}}\n", "@font-face {\n  a {\n    y: z;\n  }\n}\n");
+    try expectCompilesTo("a {@font-face {@at-root (with: font-face) {x {y: z}}}}\n", "@font-face {\n  a x {\n    y: z;\n  }\n}\n");
+    try expectCompilesTo("a {@font-face {@at-root (with: rule) {x {y: z}}}}\n", "@font-face {}\na x {\n  y: z;\n}\n");
+    try expectCompilesTo("a {@font-face {@at-root (without: font-face) {x {y: z}}}}\n", "@font-face {}\na x {\n  y: z;\n}\n");
+    try expectCompilesTo("a {@font-face {@at-root (without: font-face) {y: z}}}\n", "@font-face {}\ny: z;\n");
+    try expectCompilesTo("a {@font-face {@at-root x {y: z}}}\n", "@font-face {\n  a x {\n    y: z;\n  }\n}\n");
+    try expectCompilesTo("a {@font-face {font-family: x; @at-root (with: rule) {x {y: z}} src: y}}\n", "@font-face {\n  font-family: x;\n}\na x {\n  y: z;\n}\n@font-face {\n  src: y;\n}\n");
+    try expectCompilesTo("a {@font-face {x {y: z}}}\n", "@font-face {\n  a x {\n    y: z;\n  }\n}\n");
+    try expectCompilesTo("a {b: c; @font-face {@at-root (with: rule) {y: z}}}\n", "a {\n  b: c;\n}\n@font-face {}\ny: z;\n");
+    try expectCompilesTo("a {@font-face {font-family: x; b {c: d}}}\n", "@font-face {\n  font-family: x;\n  a b {\n    c: d;\n  }\n}\n");
+    try expectCompilesTo("@font-face {b {c: d}}\n", "@font-face {\n  b {\n    c: d;\n  }\n}\n");
+    try expectCompilesTo("a {@font-face {&.x {c: d}}}\n", "@font-face {\n  a.x {\n    c: d;\n  }\n}\n");
+    try expectCompilesTo("a {@font-face {font-family: x}}\n", "@font-face {\n  font-family: x;\n}\n");
+    try expectCompilesTo("a, b {@font-face {c {d: e}}}\n", "@font-face {\n  a c, b c {\n    d: e;\n  }\n}\n");
+    try expectCompilesTo("a {@font-face {@media x {c {d: e}}}}\n", "@font-face {\n  @media x {\n    a c {\n      d: e;\n    }\n  }\n}\n");
+    try expectCompilesTo("a {@page {x: y}}\n", "@page {\n  a {\n    x: y;\n  }\n}\n");
+    try expectCompilesTo("a {@page :first {x: y; b {c: d}}}\n", "@page :first {\n  a {\n    x: y;\n  }\n  a b {\n    c: d;\n  }\n}\n");
+    try expectCompilesTo("a {@property --x {syntax: \"*\"}}\n", "@property --x {\n  a {\n    syntax: \"*\";\n  }\n}\n");
+    try expectCompilesTo("a {@counter-style x {system: cyclic}}\n", "@counter-style x {\n  a {\n    system: cyclic;\n  }\n}\n");
+    try expectCompilesTo("a {@font-face {@at-root (with: media) {y {z: w}}}}\n", "@font-face {}\ny {\n  z: w;\n}\n");
+    try expectCompilesTo("a {@font-face {@at-root y {z: w}}}\n", "@font-face {\n  a y {\n    z: w;\n  }\n}\n");
+    try expectCompilesTo("a {@font-face {@at-root {y {z: w}}}}\n", "@font-face {\n  a y {\n    z: w;\n  }\n}\n");
+    try expectCompilesTo("a {@font-face {@at-root & y {z: w}}}\n", "@font-face {\n  a y {\n    z: w;\n  }\n}\n");
+    try expectCompilesTo("a {@font-face {@at-root {&.y {z: w}}}}\n", "@font-face {\n  a.y {\n    z: w;\n  }\n}\n");
+    try expectCompilesTo("a {@font-face {@at-root (without: rule) {y {z: w}}}}\n", "@font-face {\n  a y {\n    z: w;\n  }\n}\n");
+    try expectCompilesTo("a {@font-face {@at-root (with: font-face) {y: z}}}\n", "@font-face {\n  y: z;\n}\n");
+    try expectCompilesTo("@media x {a {@font-face {@at-root y {z: w}}}}\n", "@media x {\n  @font-face {\n    a y {\n      z: w;\n    }\n  }\n}\n");
+    try expectCompilesTo("a {@font-face {b {@at-root y {z: w}}}}\n", "@font-face {\n  y {\n    z: w;\n  }\n}\n");
+    try expectCompilesTo("a {@font-face {/* x */ b: c}}\n", "@font-face { /* x */\n  b: c;\n}\n");
+    try expectCompilesTo("a {@font-face {b: c; /* x */ d {e: f}}}\n", "@font-face {\n  b: c; /* x */\n  a d {\n    e: f;\n  }\n}\n");
+}
+
+test "api: an @at-root query that leaves @keyframes writes its block outside it" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@keyframes k {@at-root (without: keyframes) {x {y: z}}}\n", "@keyframes k {}\nx {\n  y: z;\n}\n");
+    try expectCompilesTo("@keyframes k {from {@at-root (without: all) {x {y: z}}}}\n", "@keyframes k {}\nx {\n  y: z;\n}\n");
+    try expectCompilesTo("@keyframes k {from {@at-root (without: keyframes) {x {y: z}}}}\n", "@keyframes k {}\nfrom {\n  x {\n    y: z;\n  }\n}\n");
+    try expectCompileErrorMessage("@keyframes k {from {@at-root (without: keyframes) {y: z}}}\n", "/tmp/in.scss", "Declarations may only be used within style rules.");
+    try expectCompilesTo("@keyframes k {from {a: b; @at-root (without: keyframes) {x {y: z}}}}\n", "@keyframes k {\n  from {\n    a: b;\n  }\n}\nfrom {\n  x {\n    y: z;\n  }\n}\n");
+    try expectCompilesTo("a {@keyframes k {from {@at-root (without: all) {x {y: z}}}}}\n", "@keyframes k {}\nx {\n  y: z;\n}\n");
+    try expectCompilesTo("a {@keyframes k {from {@at-root (without: keyframes) {x {y: z}}}}}\n", "@keyframes k {}\nfrom {\n  a x {\n    y: z;\n  }\n}\n");
+    try expectCompileErrorMessage("@keyframes k {from {@at-root x {y: z}}}\n", "/tmp/in.scss", "Style rules may not be used within keyframe blocks.");
+    try expectCompilesTo("@media m {@keyframes k {from {@at-root (without: keyframes) {x {y: z}}}}}\n", "@media m {\n  @keyframes k {}\n  from {\n    x {\n      y: z;\n    }\n  }\n}\n");
+    try expectCompilesTo("@keyframes k {from {@at-root (without: keyframes) {x {y: z} w {v: u}}}}\n", "@keyframes k {}\nfrom {\n  x {\n    y: z;\n  }\n  w {\n    v: u;\n  }\n}\n");
+    try expectCompilesTo("@keyframes k {from {@at-root (without: keyframes) {x {y: z; &:hover {a: b}}}}}\n", "@keyframes k {}\nfrom {\n  x {\n    y: z;\n  }\n  x:hover {\n    a: b;\n  }\n}\n");
+    try expectCompilesTo("@keyframes k {50% {@at-root (without: keyframes) {x {y: z}}}}\n", "@keyframes k {}\n50% {\n  x {\n    y: z;\n  }\n}\n");
 }
 
 test "api: a function condition whose `//` hides its parenthesis is an error" {

@@ -1708,9 +1708,36 @@ fn atRootPreludeIsWithoutAllQuery(pool: *InternPool, raw_id: InternId) bool {
 
 /// `@at-root` with a query: the query's text is evaluated and read when the
 /// rule runs, and says then which rules the body leaves.
-fn tryCompileFilteredAtRoot(ctx: CompileCtx, ar: anytype) CompileError!bool {
+/// Whether a query written in the prelude leaves @keyframes.
+fn staticAtRootQueryLeavesKeyframes(ctx: CompileCtx, query_raw: InternId) bool {
+    if (query_raw == .none) return false;
+    const raw = ctx.pool.get(query_raw);
+    if (std.mem.indexOf(u8, raw, "#{") != null) return false;
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    var names: std.ArrayListUnmanaged([]const u8) = .empty;
+    const result = css_utils.parseAtRootQueryText(arena.allocator(), raw, &names) catch return false;
+    const query = switch (result) {
+        .query => |q| q,
+        .failure => return false,
+    };
+    if (query.all) return !query.include;
+    var named = false;
+    for (names.items) |name| {
+        if (std.ascii.eqlIgnoreCase(name, "keyframes")) named = true;
+    }
+    return query.include != named;
+}
+
+fn tryCompileFilteredAtRoot(ctx_in: CompileCtx, ar: anytype) CompileError!bool {
     if (!ar.at_root_is_query) return false;
     const prelude_expr = ar.prelude_expr orelse return false;
+    var ctx = ctx_in;
+    // What leaves @keyframes is written outside it.
+    if (ctx.in_keyframes_context and staticAtRootQueryLeavesKeyframes(ctx, ar.at_root_query_raw)) {
+        ctx.in_keyframes_context = false;
+        ctx.keyframe_block_depth = 0;
+    }
 
     try compileExpr(ctx, prelude_expr);
     try ctx.cb.emit(.push_at_root_query, 0, 0);
@@ -1729,6 +1756,12 @@ fn tryCompileHoistedAtRoot(ctx: CompileCtx, ar: anytype) CompileError!bool {
     const raw_name = atRuleNameRaw(ctx.pool.get(ar.name_intern));
     if (!std.mem.eql(u8, raw_name, "at-root")) return false;
     if (ar.at_root_is_query) return false;
+    // A selector written after @at-root in a keyframe block is a style rule
+    // there.
+    if (ar.prelude_expr != null and ctx.in_keyframes_context and ctx.keyframe_block_depth > 0) {
+        try emitSassErrorMessage(ctx, "Style rules may not be used within keyframe blocks.");
+        return true;
+    }
 
     try ctx.cb.emit(.push_at_root_scope, 0, 0);
     errdefer ctx.cb.emit(.pop_at_root_scope, 0, 0) catch |err| {
@@ -1843,7 +1876,7 @@ fn atRuleIsKeyframes(raw_name: []const u8) bool {
 }
 
 fn atRuleClearsParentSelectorContext(raw_name: []const u8) bool {
-    return std.mem.eql(u8, raw_name, "font-face") or atRuleIsKeyframes(raw_name);
+    return atRuleIsKeyframes(raw_name);
 }
 
 fn exprAt(resolved: *const ResolvedProgram, idx: ExprIndex) ResolvedExpr {
