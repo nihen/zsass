@@ -2886,7 +2886,7 @@ pub const VM = struct {
             },
             .neg => {
                 // A division written with a slash is its quotient here.
-                const a = try self.coerceSlashFreeValue(try self.maybeResolveParentSelectorValue(try self.pop()));
+                const a = try self.coerceInterpolatedSlashListValue(try self.maybeResolveParentSelectorValue(try self.pop()));
                 if (a.kind() == .number) {
                     try self.push(try Value.number(-a.asF64(&self.number_pool), a.unitId(&self.number_pool), &self.number_pool, self.allocator));
                 } else {
@@ -2895,7 +2895,7 @@ pub const VM = struct {
                 }
             },
             .pos => {
-                const a = try self.coerceSlashFreeValue(try self.maybeResolveParentSelectorValue(try self.pop()));
+                const a = try self.coerceInterpolatedSlashListValue(try self.maybeResolveParentSelectorValue(try self.pop()));
                 if (a.kind() == .number) {
                     try self.push(a);
                 } else {
@@ -2904,7 +2904,7 @@ pub const VM = struct {
                 }
             },
             .slash_prefix => {
-                const a = try self.coerceSlashFreeValue(try self.maybeResolveParentSelectorValue(try self.pop()));
+                const a = try self.coerceInterpolatedSlashListValue(try self.maybeResolveParentSelectorValue(try self.pop()));
                 const result = unaryPrefixValue(self, "/", a, .allow_calc) catch |e| return self.undefinedUnaryOperation(e, a, "/");
                 try self.push(result);
             },

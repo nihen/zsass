@@ -3989,6 +3989,10 @@ test "api: a default is not yet inside the mixin and a unary operator divides a 
     try expectCompilesTo("a {$a: a/b; x: -$a}\n", "a {\n  x: -a/b;\n}\n");
     try expectCompilesTo("$v: 1/2;\n@function f($x: /$v) {@return $x}\na {x: f()}\n", "a {\n  x: /0.5;\n}\n");
     try expectCompilesTo("$v: 1/2;\na {x: /$v}\n", "a {\n  x: /0.5;\n}\n");
+    // The text of a string is not read as a number.
+    try expectCompilesTo("@use \"sass:string\";\na {$u: string.unquote(\"calc(2)\"); x: /$u}\n", "a {\n  x: /calc(2);\n}\n");
+    try expectCompilesTo("@use \"sass:string\";\na {$u: string.unquote(\"1/2\"); x: /$u; y: -$u; z: +$u}\n", "a {\n  x: /1/2;\n  y: -1/2;\n  z: +1/2;\n}\n");
+    try expectCompilesTo("@use \"sass:string\";\na {$u: string.unquote(\"2\"); x: /$u; y: -$u; z: +$u}\n", "a {\n  x: /2;\n  y: -2;\n  z: +2;\n}\n");
 }
 
 test "api: a function condition whose `//` hides its parenthesis is an error" {
