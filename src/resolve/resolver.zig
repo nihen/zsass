@@ -6393,8 +6393,9 @@ fn resolveAtRootQueryExpr(ctx: *Ctx, raw: []const u8, span: Span) ResolveError!E
         fn at(message: []const u8, b: ?u32, offset: usize) ResolveError {
             error_format.setContextMessage(message);
             if (b) |start| {
+                // Sass points at where it stopped reading, an empty span.
                 const pos = start + @as(u32, @intCast(offset));
-                error_format.recordErrorSpan(pos, pos + 1, 0);
+                error_format.recordErrorSpan(pos, pos, 0);
             }
             return error.SassError;
         }

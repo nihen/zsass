@@ -5593,6 +5593,20 @@ test "api: @-moz-document reads line comments in interpolation and rejects escap
     try expectCompileErrorMessage("@-moz-document \\200075rl(x) { a { x: y } }\n", "/tmp/in.scss", "Invalid function name.");
 }
 
+test "a declaration that also reads as a selector reports why it is not a style rule" {
+    try expectCompileErrorMessage("x { a:b) }\n", "/tmp/in.scss", "Unexpected \")\".");
+    try expectCompileErrorMessage("x { a:b @c d }\n", "/tmp/in.scss", "expected \"{\".");
+    try expectCompileErrorMessage("x { a:b @c; }\n", "/tmp/in.scss", "expected \";\".");
+    try expectCompileErrorMessage("x { a; }\n", "/tmp/in.scss", "expected \"{\".");
+    try expectCompileErrorMessage("x { a: b) }\n", "/tmp/in.scss", "expected \";\".");
+    try expectCompileErrorMessage("#{a})}\n", "/tmp/in.scss", "Unexpected \")\".");
+}
+
+test "an @at-root query left open reports what Sass expected" {
+    try expectCompileErrorMessage("@media a {b {@at-root (with: a {x {y: z}}}}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("@media a {b {@at-root (with: {x {y: z}}}}\n", "/tmp/in.scss", "Expected expression.");
+}
+
 fn expectSourceMapMappings(source: []const u8, style: OutputStyle, want: []const u8) !void {
     const alloc = std.testing.allocator;
     var out = try compileSourceToCssWithSourceMap(alloc, source, "t.scss", &.{}, null, .{ .output_style = style });

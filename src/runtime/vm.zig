@@ -10529,7 +10529,8 @@ pub const VM = struct {
             const line_end = error_format.lineTextEnd(diag.text, at);
             const line_no: u32 = @intCast(error_format.lineNumberAt(diag.text, line_start));
             const col_no: u32 = @intCast(at - line_start + 1);
-            error_format.fillTraceFrame(&out[n], "-", inner_label, line_no, col_no, line_no, col_no + 1, diag.text[line_start..line_end]);
+            // Sass points at the place it stopped reading, an empty span.
+            error_format.fillTraceFrame(&out[n], "-", inner_label, line_no, col_no, line_no, col_no, diag.text[line_start..line_end]);
             return n + 1;
         }
         const source = self.diagnosticSource(module_id, path) orelse {

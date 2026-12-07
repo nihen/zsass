@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- A statement in a block that is neither a declaration nor a style rule
+  reports the error Sass does: a declaration with no space after its
+  colon (`a:b)`), or with no colon at all, reports why it is not a
+  style rule; an `@at-root` query left open reports `expected ")".` or
+  `Expected expression.` where the block starts; and errors that point
+  where reading stopped have an empty span, as colored output shows.
 - Source maps match Sass: each value maps to where it is written,
   through variables, arguments, defaults, rest and spread arguments,
   `@content` blocks, `!global` assignments, `@each`, `@for` and

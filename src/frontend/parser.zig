@@ -104,6 +104,8 @@ pub const Parser = struct {
     /// body. Mirrors the legacy parser.zig flag: used by future sub-commits
     /// to treat `result: {}` as a declaration rather than a propset.
     in_css_custom_function: bool = false,
+    /// The selector read last stopped at a semicolon.
+    selector_ended_at_semicolon: bool = false,
     /// Inside the body of a `@function`, where `@return` belongs.
     in_function_body: bool = false,
 
@@ -235,6 +237,14 @@ pub const Parser = struct {
             span.end = span.start;
         }
         noteSyntaxHint(message, span.start, span.end);
+        return error.SyntaxError;
+    }
+
+    /// A selector stops where the stray character is: Sass points at an
+    /// empty span there.
+    fn failUnexpectedInSelector(self: *const Parser, comptime message: []const u8) ParseError {
+        const span = self.currentTokenSpan();
+        noteSyntaxHint(message, span.start, span.start);
         return error.SyntaxError;
     }
 
@@ -678,7 +688,7 @@ pub const Parser = struct {
                 }
             }
             if (found_brace_fp) return self.parseStyleRule(ast);
-            return self.parseDeclaration(ast);
+            return self.parseDeclarationOrRule(ast);
         }
 
         const stmt_start_tok = self.tokens[self.pos];
@@ -746,7 +756,7 @@ pub const Parser = struct {
 
         if (found_brace) return self.parseStyleRule(ast);
 
-        if (!self.is_indented_syntax) return self.parseDeclaration(ast);
+        if (!self.is_indented_syntax) return self.parseDeclarationOrRule(ast);
 
         // Indented syntax has no `{}` block marker for style rules.
         // Try declaration first (most common inside rule bodies), and when
@@ -783,6 +793,65 @@ pub const Parser = struct {
             },
             else => return err,
         }
+    }
+
+    /// A declaration whose name the colon follows directly, with no space
+    /// after the colon, reads as a selector too (`a:b`): when it is not a
+    /// declaration, Sass reports why it is not a style rule either.
+    fn parseDeclarationOrRule(self: *Parser, ast: *Ast) ParseError!NodeIndex {
+        const saved_pos = self.pos;
+        const ambiguous = self.colonDirectlyBeforeValue(saved_pos);
+        const has_colon = self.statementHasTopLevelColon(saved_pos);
+        if (self.parseDeclaration(ast)) |decl| {
+            return decl;
+        } else |err| {
+            if (!ambiguous or (err != error.SyntaxError and err != error.HardSyntaxError)) return err;
+            const declaration_hint = syntax_hint;
+            self.pos = saved_pos;
+            self.selector_ended_at_semicolon = false;
+            _ = self.parseStyleRule(ast) catch {};
+            // A statement the semicolon ends is a declaration after all.
+            if (has_colon and self.selector_ended_at_semicolon) syntax_hint = declaration_hint;
+            return err;
+        }
+    }
+
+    /// The statement at `start_pos` is a plain name, a colon, and a value
+    /// that starts right after it.
+    fn colonDirectlyBeforeValue(self: *const Parser, start_pos: usize) bool {
+        var p = start_pos;
+        if (p < self.tokens.len and self.tokens[p].tag == .hash_lbrace) return !self.statementHasTopLevelColon(start_pos);
+        if (p >= self.tokens.len or self.tokens[p].tag != .ident) return false;
+        const name = self.tokens[p].span;
+        if (name.end - name.start >= 2 and std.mem.startsWith(u8, self.source[name.start..name.end], "--")) return false;
+        p += 1;
+        // With no colon at all, it is no declaration.
+        if (!self.statementHasTopLevelColon(start_pos)) return true;
+        if (p >= self.tokens.len or self.tokens[p].tag != .colon) return false;
+        p += 1;
+        if (p >= self.tokens.len) return false;
+        return switch (self.tokens[p].tag) {
+            .whitespace, .newline, .comment, .semicolon, .rbrace, .eof => false,
+            else => true,
+        };
+    }
+
+    fn statementHasTopLevelColon(self: *const Parser, start_pos: usize) bool {
+        var depth: u32 = 0;
+        var p = start_pos;
+        while (p < self.tokens.len) : (p += 1) {
+            switch (self.tokens[p].tag) {
+                .lparen, .lbracket, .hash_lbrace => depth += 1,
+                .rparen, .rbracket => depth -|= 1,
+                .rbrace => if (depth == 0) return false else {
+                    depth -= 1;
+                },
+                .semicolon, .lbrace, .eof => if (depth == 0) return false,
+                .colon => if (depth == 0) return true,
+                else => {},
+            }
+        }
+        return false;
     }
 
     fn startsBareCommentCloseLine(self: *const Parser, start_pos: usize) bool {
@@ -1016,6 +1085,11 @@ pub const Parser = struct {
                 self.advance();
                 continue;
             }
+            if (tok.tag == .rbrace) return self.failUnexpectedInSelector("expected \"{\".");
+            if (tok.tag == .semicolon) {
+                self.selector_ended_at_semicolon = true;
+                return self.failUnexpectedInSelector("expected \"{\".");
+            }
 
             if (tok.tag == .lparen) {
                 try self.pushSelectorBracket(&stack, '(');
@@ -1037,7 +1111,7 @@ pub const Parser = struct {
                     continue;
                 }
                 if (stack.items.len > 0) return self.failExpectingCloser(stack.items[stack.items.len - 1]);
-                return self.failExpecting("Unexpected \")\".");
+                return self.failUnexpectedInSelector("Unexpected \")\".");
             }
             if (tok.tag == .rbracket) {
                 if (stack.items.len > 0 and stack.items[stack.items.len - 1] == '[') {
@@ -1047,7 +1121,7 @@ pub const Parser = struct {
                     continue;
                 }
                 if (stack.items.len > 0) return self.failExpectingCloser(stack.items[stack.items.len - 1]);
-                return self.failExpecting("Unexpected \"]\".");
+                return self.failUnexpectedInSelector("Unexpected \"]\".");
             }
             if (stack.items.len > 0) {
                 last_significant_end = tok.span.end;
@@ -1267,7 +1341,7 @@ pub const Parser = struct {
                     continue;
                 }
                 if (stack.items.len > 0) return self.failExpectingCloser(stack.items[stack.items.len - 1]);
-                return self.failExpecting("Unexpected \")\".");
+                return self.failUnexpectedInSelector("Unexpected \")\".");
             }
             if (tok.tag == .rbracket) {
                 if (stack.items.len > 0 and stack.items[stack.items.len - 1] == '[') {
@@ -3276,6 +3350,15 @@ pub const Parser = struct {
                 continue;
             }
             if (depth > 0) {
+                // A query left open where the block starts: Sass reads the
+                // query as an expression up to there.
+                if (tok.tag == .lbrace and !self.is_indented_syntax and self.source[start] == '(') {
+                    const last = std.mem.trimEnd(u8, self.source[start..tok.span.start], " \t\r\n\x0c");
+                    const last_char = if (last.len > 0) last[last.len - 1] else '(';
+                    const message = if (last_char == '(' or last_char == ':') "Expected expression." else "expected \")\".";
+                    noteSyntaxHint(message, tok.span.start, tok.span.start);
+                    return error.SyntaxError;
+                }
                 last_significant_end = tok.span.end;
                 self.advance();
                 continue;
