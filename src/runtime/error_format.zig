@@ -795,7 +795,7 @@ pub fn writeTraceFrames(allocator: std.mem.Allocator, frames: []const ErrorTrace
 
     var max_width: usize = 0;
     for (frames, 0..) |f, idx| {
-        pieces[idx] = try allocator.print("{s} {d}:{d}", .{ f.path_buf[0..f.path_len], f.line_no, f.col_no });
+        pieces[idx] = try allocator.print("{s} {d}:{d}", .{ displayPath(f.path_buf[0..f.path_len]), f.line_no, f.col_no });
         filled += 1;
         if (pieces[idx].len > max_width) max_width = pieces[idx].len;
     }
@@ -880,7 +880,7 @@ fn formatDiagnosticToWriter(w: *std.Io.Writer, err: anyerror) !void {
     while (i < slen) : (i += 1) {
         const f = &error_state.error_stack_snapshot[i];
         pieces[i] = std.fmt.bufPrint(&piece_bufs[i], "{s} {d}:{d}", .{
-            f.path_buf[0..f.path_len],
+            displayPath(f.path_buf[0..f.path_len]),
             f.line_no,
             f.col_no,
         }) catch "?";

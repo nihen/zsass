@@ -2588,7 +2588,9 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
             try compileExpr(ctx, b.rhs);
             const direct_value = b.op == .div and ctx.direct_value != null and ctx.direct_value.? == e;
             const div_flags: u32 = @as(u32, @intFromBool(direct_value)) |
-                (@as(u32, @intFromBool(b.op == .div and b.in_calculation)) << 1);
+                (@as(u32, @intFromBool(b.op == .div and b.in_calculation)) << 1) |
+                (@as(u32, @intFromBool(b.op == .div and b.slash_bound)) << 2) |
+                (@as(u32, b.fallback_calculation) << 4);
             try ctx.cb.emit(mapBinOpcode(b.op), @intFromBool(b.op == .div and b.lhs_written_slash), div_flags);
             if (b.in_calculation) ctx.cb.code.items[ctx.cb.code.items.len - 1].flags |= opcode_mod.instruction_flag_in_calculation;
             if (b.strict_sum) ctx.cb.code.items[ctx.cb.code.items.len - 1].flags |= opcode_mod.instruction_flag_strict_calculation_sum;

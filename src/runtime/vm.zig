@@ -2771,8 +2771,49 @@ pub const VM = struct {
     /// with a unit (`calc()`, `clamp()`, not `min()` or `max()`).
     fn checkStrictCalculationSum(self: *VM, chunk: *const Chunk, a: Value, b: Value) VMError!void {
         if (self.pc == 0 or self.pc > chunk.code.len) return;
-        if ((chunk.code[self.pc - 1].flags & opcode_mod.instruction_flag_strict_calculation_sum) == 0) return;
+        const inst = chunk.code[self.pc - 1];
+        const fallback: u32 = (inst.arg_b >> 4) & 7;
+        if (fallback != 0) try self.warnFallbackCalculationSum(fallback, a, b);
+        if ((inst.flags & opcode_mod.instruction_flag_strict_calculation_sum) == 0) return;
         try self.checkStrictSumValues(a, b);
+    }
+
+    /// The global round() of one number with a unit is the Sass function,
+    /// which the CSS calculation will not be.
+    fn warnRoundWithUnit(self: *VM, builtin_id: u32, arg: Value) VMError!void {
+        const round_id = builtin_mod.resolveLegacyGlobal("round") orelse return;
+        if (builtin_id != round_id) return;
+        if (!deprecation_mod.mayReport(&self.deprecation_opts, .global_builtin)) return;
+        if (arg.kind() != .number or arg.unitId(&self.number_pool) == .none) return;
+        const fid: usize = self.diagnosticModuleIndex();
+        if (fid >= self.program.modules.len) return;
+        const mod = &self.program.modules[fid];
+        const pos = self.diagnosticLineCol(@intCast(fid), mod, self.current_source_span.start) orelse return;
+        try deprecation_mod.emitDeprecation(&self.deprecation_opts, .global_builtin, "In future versions of Sass, round() will be interpreted as a CSS round() calculation. This requires an explicit modulus when rounding numbers with units. If you want to use the Sass function, call math.round() instead.\n\nSee https://sass-lang.com/d/import", mod.module_path, pos.line, pos.col);
+    }
+
+    /// A sum of numbers with and without a unit in `min()`, `max()`,
+    /// `round()`, or `abs()` makes it the Sass function, which is
+    /// deprecated as a global.
+    fn warnFallbackCalculationSum(self: *VM, fallback: u32, a: Value, b: Value) VMError!void {
+        if (!deprecation_mod.mayReport(&self.deprecation_opts, .global_builtin)) return;
+        const lhs = (try coerceSlashListToNumberish(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, a)) orelse a;
+        const rhs = (try coerceSlashListToNumberish(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, b)) orelse b;
+        if (lhs.kind() != .number or rhs.kind() != .number) return;
+        if ((lhs.unitId(&self.number_pool) == .none) == (rhs.unitId(&self.number_pool) == .none)) return;
+        const name: []const u8 = switch (fallback) {
+            1 => "min",
+            2 => "max",
+            3 => "round",
+            else => "abs",
+        };
+        const fid: usize = self.diagnosticModuleIndex();
+        if (fid >= self.program.modules.len) return;
+        const mod = &self.program.modules[fid];
+        const pos = self.diagnosticLineCol(@intCast(fid), mod, self.current_source_span.start) orelse return;
+        var buf: [512]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "In future versions of Sass, {s}() will be interpreted as the CSS {s}() calculation. This doesn't allow unitless numbers to be mixed with numbers with units. If you want to use the Sass function, call math.{s}() instead.\n\nSee https://sass-lang.com/d/import", .{ name, name, name }) catch return;
+        try deprecation_mod.emitDeprecation(&self.deprecation_opts, .global_builtin, msg, mod.module_path, pos.line, pos.col);
     }
 
     fn checkStrictSumValues(self: *VM, a: Value, b: Value) VMError!void {
@@ -3003,10 +3044,12 @@ pub const VM = struct {
                     const mod = &self.program.modules[fid];
                     if (mod.module_path.len == 0) break :blk null;
                     const pos = self.diagnosticLineCol(@intCast(fid), mod, self.current_source_span.start) orelse break :blk null;
-                    const message = if (a.kind() == .number and b.kind() == .number and deprecation_mod.mayReport(&self.deprecation_opts, .slash_div))
-                        self.slashDivMessage(@intCast(fid), mod.module_path, (inst.arg_b & 1) != 0)
+                    const message = if (!((try self.dividesAsNumber(a)) and (try self.dividesAsNumber(b)) and deprecation_mod.mayReport(&self.deprecation_opts, .slash_div)))
+                        null
+                    else if ((inst.arg_b & 4) != 0)
+                        try self.boundSlashDivMessage(a, b)
                     else
-                        null;
+                        self.slashDivMessage(@intCast(fid), mod.module_path, (inst.arg_b & 1) != 0);
                     break :blk .{
                         .opts = &self.deprecation_opts,
                         .path = mod.module_path,
@@ -4369,6 +4412,7 @@ pub const VM = struct {
         }
         // Spread arguments are bound once expanded, below.
         if (meta.global_replacement != 0 and !names_seen.splat) try self.warnGlobalBuiltin(builtin_id, meta.global_replacement, args, arg_names);
+        if (meta.calculation_call and argc == 1 and !names_seen.splat and !names_seen.named) try self.warnRoundWithUnit(builtin_id, args[0]);
         const saved_call_name = self.current_builtin_call_name;
         self.current_builtin_call_name = if (meta.global_replacement != 0) builtin_mod.globalBuiltinName(meta.global_replacement) else "";
         defer self.current_builtin_call_name = saved_call_name;
@@ -9909,6 +9953,56 @@ pub const VM = struct {
         error_format.fillTraceFrame(&out[n], path, inner_label, line_no, col_no, end_pos.line, end_pos.col, line_text);
         n += 1;
         return n;
+    }
+
+    /// The slash-div warning for numbers written with a slash between them
+    /// whose value is bound: math.div() of their values.
+    fn boundSlashDivMessage(self: *VM, a: Value, b: Value) VMError![]u8 {
+        var aw = std.Io.Writer.Allocating.init(self.allocator);
+        defer aw.deinit();
+        const w = &aw.writer;
+        w.writeAll("Using / for division is deprecated and will be removed in Dart Sass 2.0.0.\n\nRecommendation: ") catch return error.OutOfMemory;
+        try self.writeMathDivOfValues(w, a, b);
+        w.writeAll("\n\nMore info and automated migrator: https://sass-lang.com/d/slash-div") catch return error.OutOfMemory;
+        return aw.toOwnedSlice() catch error.OutOfMemory;
+    }
+
+    fn writeMathDivOfValues(self: *VM, w: *std.Io.Writer, a: Value, b: Value) VMError!void {
+        w.writeAll("math.div(") catch return error.OutOfMemory;
+        if (a.kind() == .list and a.listSlash(value_mod.empty_list_meta_pool)) {
+            const items = self.list_pool.items[a.listHandle()];
+            if (items.len >= 2) {
+                // Numbers before the last are divided first.
+                try self.writeMathDivOfSlashItems(w, items);
+            } else try self.writeOperandValue(w, a);
+        } else try self.writeOperandValue(w, a);
+        w.writeAll(", ") catch return error.OutOfMemory;
+        try self.writeOperandValue(w, b);
+        w.writeAll(")") catch return error.OutOfMemory;
+    }
+
+    fn writeMathDivOfSlashItems(self: *VM, w: *std.Io.Writer, items: []const Value) VMError!void {
+        if (items.len == 1) return self.writeOperandValue(w, items[0]);
+        w.writeAll("math.div(") catch return error.OutOfMemory;
+        try self.writeMathDivOfSlashItems(w, items[0 .. items.len - 1]);
+        w.writeAll(", ") catch return error.OutOfMemory;
+        try self.writeOperandValue(w, items[items.len - 1]);
+        w.writeAll(")") catch return error.OutOfMemory;
+    }
+
+    fn writeOperandValue(self: *VM, w: *std.Io.Writer, v: Value) VMError!void {
+        const coerced = (try coerceSlashListToNumberish(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, v)) orelse
+            try coerceCalcStringToNumberish(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, v);
+        const text = try valueToArithmeticOperandText(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, coerced);
+        defer self.allocator.free(text);
+        w.writeAll(text) catch return error.OutOfMemory;
+    }
+
+    /// A number, or numbers with slashes between them, which a division
+    /// divides as one.
+    fn dividesAsNumber(self: *VM, v: Value) VMError!bool {
+        if (v.kind() == .number) return true;
+        return (try coerceSlashListToNumberish(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, v)) != null;
     }
 
     /// The slash-div warning for the division at the current position,

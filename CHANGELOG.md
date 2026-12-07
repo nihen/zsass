@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- Numbers written with a slash between them warn that `/` divides them
+  where it does: beside another operator, and bound to a variable, an
+  argument, a parameter's default, a return value, or an `@each` list,
+  as in Sass. The recommended replacement nests `math.div()` along a
+  chain of divisions and spaces `/` in `calc()`.
+- `min()`, `max()`, `round()`, and `abs()` warn that they are the Sass
+  function when a sum in them mixes numbers with and without a unit, and
+  `round()` does for one number with a unit, as in Sass.
+- The suggestion of the legacy `if()` deprecation writes its arguments
+  as Sass does, the deprecation comes before an error in its arguments,
+  and a branch that is not taken may use an undefined variable.
 - An error or warning whose span covers several lines shows each of
   them, with a line from its start to its end, and the line-number
   gutter is as wide as the widest number, as in Sass. Without Unicode

@@ -268,7 +268,10 @@ fn evalBinary(env: anytype, prog: anytype, payload: u32, expr_idx: anytype) Erro
             // Dividing numbers with `/` is deprecated: folding it would lose
             // the warning, so the VM divides them and warns.
             // A calculation's `/` is not deprecated.
-            const deprecated = !b.in_calculation and lhs.kind() == .number and rhs.kind() == .number;
+            // A calculation that simplified to a number divides as one.
+            const deprecated = !b.in_calculation and
+                (try coerceCalcStringToNumberish(env, lhs)).kind() == .number and
+                (try coerceCalcStringToNumberish(env, rhs)).kind() == .number;
             if (@hasDecl(@TypeOf(env.*), "probeDeprecations")) {
                 if (env.probeDeprecations() and deprecated) return error.NonStaticExpr;
             }

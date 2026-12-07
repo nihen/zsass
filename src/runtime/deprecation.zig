@@ -236,22 +236,80 @@ pub fn slashDivMessage(allocator: std.mem.Allocator, source: []const u8, span_st
     const text = stripOuterParens(spanned);
     const before = std.mem.trimEnd(u8, source[0..start], " \t\r\n");
     const parenthesized = text.len != spanned.len or (before.len > 0 and before[before.len - 1] == '(');
-    const slash = topLevelSlash(text) orelse return null;
-    var lhs_buf: [256]u8 = undefined;
-    var rhs_buf: [256]u8 = undefined;
-    // calc() takes the operands as written, math.div() without their
-    // parentheses; neither keeps comments.
-    const lhs_written = withoutComments(text[0..slash], &lhs_buf) orelse return null;
-    const rhs_written = withoutComments(text[slash + 1 ..], &rhs_buf) orelse return null;
-    const lhs = stripOuterParens(lhs_written);
-    const rhs = stripOuterParens(rhs_written);
+    if (topLevelSlash(text) == null) return null;
+    var plain_buf: [512]u8 = undefined;
+    // Neither form keeps comments.
+    const plain = withoutComments(text, &plain_buf) orelse return null;
+    var div_buf: [1024]u8 = undefined;
+    var div_w: std.Io.Writer = .fixed(&div_buf);
+    writeMathDiv(&div_w, plain) catch return null;
+    const math_div = div_w.buffered();
     const more_info = "More info and automated migrator: https://sass-lang.com/d/slash-div";
-    // Only two numbers written out, as the whole value, are warned
-    // about without calc(): `$x: 6px / 2`, not `$x: $a / 2`.
-    if (direct_value and !parenthesized and isNumberLiteralText(lhs) and isNumberLiteralText(rhs)) {
-        return std.fmt.allocPrint(allocator, "Using / for division is deprecated and will be removed in Dart Sass 2.0.0.\n\nRecommendation: math.div({s}, {s})\n\n{s}", .{ lhs, rhs, more_info }) catch null;
+    // Only numbers written out, as the whole value, are warned about
+    // without calc(): `$x: 6px / 2`, not `$x: $a / 2`.
+    if (direct_value and !parenthesized and slashOperandsAreNumbers(plain)) {
+        return std.fmt.allocPrint(allocator, "Using / for division is deprecated and will be removed in Dart Sass 2.0.0.\n\nRecommendation: {s}\n\n{s}", .{ math_div, more_info }) catch null;
     }
-    return std.fmt.allocPrint(allocator, "Using / for division outside of calc() is deprecated and will be removed in Dart Sass 2.0.0.\n\nRecommendation: math.div({s}, {s}) or calc({s} / {s})\n\n{s}", .{ lhs, rhs, lhs_written, rhs_written, more_info }) catch null;
+    var calc_buf: [1024]u8 = undefined;
+    var calc_w: std.Io.Writer = .fixed(&calc_buf);
+    writeSpacedSlashes(&calc_w, plain) catch return null;
+    return std.fmt.allocPrint(allocator, "Using / for division outside of calc() is deprecated and will be removed in Dart Sass 2.0.0.\n\nRecommendation: {s} or calc({s})\n\n{s}", .{ math_div, calc_w.buffered(), more_info }) catch null;
+}
+
+/// `text`, a division, as math.div() calls: a division on its left that
+/// is not in parentheses is one as well.
+fn writeMathDiv(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    const slash = topLevelSlash(text) orelse return writeSpacedSlashes(w, stripOuterParens(text));
+    const lhs = std.mem.trim(u8, text[0..slash], " \t\r\n");
+    const rhs = std.mem.trim(u8, text[slash + 1 ..], " \t\r\n");
+    try w.writeAll("math.div(");
+    if (topLevelSlash(lhs) != null) try writeMathDiv(w, lhs) else try writeSpacedSlashes(w, stripOuterParens(lhs));
+    try w.writeAll(", ");
+    try writeSpacedSlashes(w, stripOuterParens(rhs));
+    try w.writeAll(")");
+}
+
+/// `text` with one space on each side of every `/` outside strings.
+fn writeSpacedSlashes(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    var quote: u8 = 0;
+    var i: usize = 0;
+    var pending_space = false;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        if (quote != 0) {
+            try w.writeByte(c);
+            if (c == '\\' and i + 1 < text.len) {
+                i += 1;
+                try w.writeByte(text[i]);
+            } else if (c == quote) quote = 0;
+            continue;
+        }
+        if (c == '/') {
+            try w.writeAll(" / ");
+            pending_space = false;
+            while (i + 1 < text.len and std.ascii.isWhitespace(text[i + 1])) i += 1;
+            continue;
+        }
+        if (std.ascii.isWhitespace(c)) {
+            pending_space = true;
+            continue;
+        }
+        if (pending_space) {
+            try w.writeByte(' ');
+            pending_space = false;
+        }
+        if (c == '"' or c == '\'') quote = c;
+        try w.writeByte(c);
+    }
+}
+
+/// Every operand of the division `text` is a number as written.
+fn slashOperandsAreNumbers(text: []const u8) bool {
+    const slash = topLevelSlash(text) orelse return isNumberLiteralText(stripOuterParens(text));
+    const lhs = std.mem.trim(u8, text[0..slash], " \t\r\n");
+    const rhs = std.mem.trim(u8, text[slash + 1 ..], " \t\r\n");
+    if (lhs.len != 0 and lhs[0] == '(') return false;
+    return slashOperandsAreNumbers(lhs) and isNumberLiteralText(rhs);
 }
 
 /// `text` is a number as written: digits, a point, an exponent, a unit.

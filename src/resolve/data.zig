@@ -324,6 +324,14 @@ pub const ResolvedProgram = struct {
         /// `max()`, `round()`, and `abs()`: a unitless number does not
         /// combine with one that has a unit.
         strict_sum: bool = false,
+        /// For `div`: numbers written with a slash between them whose value
+        /// is bound to a variable, an argument, or a return value, which
+        /// divides them with a deprecation warning of their values.
+        slash_bound: bool = false,
+        /// For `add` and `sub` in an argument of `min()`, `max()`,
+        /// `round()`, or `abs()` (1 to 4 in that order): numbers with and
+        /// without a unit make it the Sass function, with a warning.
+        fallback_calculation: u3 = 0,
     }) = .empty,
     unary_exprs: std.ArrayListUnmanaged(struct { operand: ExprIndex, op: UnaryOp }) = .empty,
     call_exprs: std.ArrayListUnmanaged(struct {
