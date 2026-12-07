@@ -3558,9 +3558,75 @@ pub const RuleIR = struct {
         while (pass_count < 64) : (pass_count += 1) {
             const merge_changed = try self.rewriteMergedNestedMediaRuleIR(allocator, pool);
             const direct_hoist_changed = try self.rewriteRuleDirectMediaHoistsRuleIR(allocator, pool);
-            if (!merge_changed and !direct_hoist_changed) return;
+            if (!merge_changed and !direct_hoist_changed) return self.mergeMediaThroughOtherAtRules(allocator, pool);
         }
         return error.SassError;
+    }
+
+    /// An @media in another at-rule in an @media takes the query of the
+    /// outer one as well, and is dropped where the two cannot both hold:
+    /// `@media screen {@foo {@media (min-width: 1px) {...}}}` writes
+    /// `@media screen and (min-width: 1px)` in `@foo`.
+    fn mergeMediaThroughOtherAtRules(
+        self: *RuleIR,
+        allocator: std.mem.Allocator,
+        pool: *InternPool,
+    ) error{ OutOfMemory, SassError }!void {
+        // Open blocks: the node index of each, or null for one that is no
+        // at-rule other than @media.
+        var open: std.ArrayListUnmanaged(?usize) = .empty;
+        defer open.deinit(allocator);
+        var dropped: std.ArrayListUnmanaged([2]usize) = .empty;
+        defer dropped.deinit(allocator);
+        var i: usize = 0;
+        while (i < self.nodes.items.len) : (i += 1) {
+            const node = self.nodes.items[i];
+            switch (node.kind) {
+                .rule_begin => try open.append(allocator, null),
+                .at_rule_begin => {
+                    if (self.nodeIsMediaBlock(pool, node) and !self.nodeIsPlainCssPreserveAtRule(node)) {
+                        // The nearest @media around it, past at-rules only.
+                        var k = open.items.len;
+                        var through_other = false;
+                        var parent: ?usize = null;
+                        while (k > 0) {
+                            k -= 1;
+                            const idx = open.items[k] orelse break;
+                            const outer = self.nodes.items[idx];
+                            if (self.nodeIsMediaBlock(pool, outer)) {
+                                parent = idx;
+                                break;
+                            }
+                            through_other = true;
+                        }
+                        if (parent != null and through_other) {
+                            switch (try self.mergeMediaPreludeIntoChild(allocator, pool, self.nodes.items[parent.?], node)) {
+                                .dropped => {
+                                    const end = self.findMatchingBlockEnd(i) orelse return error.SassError;
+                                    try dropped.append(allocator, .{ i, end + 1 });
+                                    i = end;
+                                    continue;
+                                },
+                                .moved, .keep_nested => {},
+                            }
+                        }
+                    }
+                    try open.append(allocator, i);
+                },
+                .rule_end, .at_rule_end => _ = open.pop(),
+                else => {},
+            }
+        }
+        if (dropped.items.len == 0) return;
+        var out: RebuiltBuffers = .{};
+        errdefer out.deinit(allocator);
+        var from: usize = 0;
+        for (dropped.items) |range| {
+            try out.appendSlice(allocator, self.nodes.items[from..range[0]], self.node_source_files.items[from..range[0]]);
+            from = range[1];
+        }
+        try out.appendSlice(allocator, self.nodes.items[from..], self.node_source_files.items[from..]);
+        self.replaceNodeBuffers(allocator, out.nodes, out.files);
     }
 
     fn isTopLevelCssImportItem(self: *const RuleIR, pool: *const InternPool, item: TopLevelItem) bool {

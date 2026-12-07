@@ -5250,6 +5250,36 @@ test "api: a mixin declared in a style rule reads and sets the variables of that
     try expectCompilesTo("a {$x: 1; @mixin m {@each $x in 3 4 {} } @include m; e: $x}\n", "a {\n  e: 1;\n}\n");
 }
 
+test "api: a declaration needs a style rule only in @media and @supports" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("@media m {x: y}\n", "/tmp/in.scss", "expected \"{\".");
+    try expectCompileErrorMessage("@media m {@supports (a: b) {x: y}}\n", "/tmp/in.scss", "expected \"{\".");
+    try expectCompilesTo("@media m {@layer l {x: y}}\n", "@media m {\n  @layer l {\n    x: y;\n  }\n}\n");
+    try expectCompilesTo("@media m {@container c {x: y}}\n", "@media m {\n  @container c {\n    x: y;\n  }\n}\n");
+    try expectCompilesTo("@media m {@scope (a) {x: y}}\n", "@media m {\n  @scope (a) {\n    x: y;\n  }\n}\n");
+    try expectCompilesTo("@media m {@foo {x: y}}\n", "@media m {\n  @foo {\n    x: y;\n  }\n}\n");
+    try expectCompilesTo("@foo {@media n {x: y}}\n", "@foo {\n  @media n {\n    x: y;\n  }\n}\n");
+    try expectCompilesTo("@layer l {@media n {x: y}}\n", "@layer l {\n  @media n {\n    x: y;\n  }\n}\n");
+    try expectCompileErrorMessage("@supports (a: b) {x: y}\n", "/tmp/in.scss", "expected \"{\".");
+    try expectCompilesTo("@supports (a: b) {@foo {x: y}}\n", "@supports (a: b) {\n  @foo {\n    x: y;\n  }\n}\n");
+    try expectCompilesTo("@media m {@font-face {@at-root (without: font-face) {@foo {x: y}}}}\n", "@media m {\n  @font-face {}\n  @foo {\n    x: y;\n  }\n}\n");
+    try expectCompilesTo("@media m {@at-root (without: media) {@foo {x: y}}}\n", "@foo {\n  x: y;\n}\n");
+}
+
+test "api: an @media in another at-rule in an @media takes the outer query too" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@media screen {@supports (a: b) {@media (min-width: 1px) {a {b: c}}}}\n", "@media screen {\n  @supports (a: b) {\n    @media screen and (min-width: 1px) {\n      a {\n        b: c;\n      }\n    }\n  }\n}\n");
+    try expectCompilesTo("@media screen {@layer l {@media (min-width: 1px) {a {b: c}}}}\n", "@media screen {\n  @layer l {\n    @media screen and (min-width: 1px) {\n      a {\n        b: c;\n      }\n    }\n  }\n}\n");
+    try expectCompilesTo("@media screen {@foo {@media (min-width: 1px) {a {b: c}}}}\n", "@media screen {\n  @foo {\n    @media screen and (min-width: 1px) {\n      a {\n        b: c;\n      }\n    }\n  }\n}\n");
+    try expectCompilesTo("@media screen {@foo {a {@media (min-width: 1px) {b: c}}}}\n", "@media screen {\n  @foo {\n    @media screen and (min-width: 1px) {\n      a {\n        b: c;\n      }\n    }\n  }\n}\n");
+    try expectCompilesTo("@media m {@foo {@media n {a {b: c}}}}\n", "@media m {\n  @foo {}\n}\n");
+    try expectCompilesTo("@media m {@foo {@media n {x: y}}}\n", "@media m {\n  @foo {}\n}\n");
+    try expectCompilesTo("@media screen {@foo {@bar {@media (min-width: 1px) {a {b: c}}}}}\n", "@media screen {\n  @foo {\n    @bar {\n      @media screen and (min-width: 1px) {\n        a {\n          b: c;\n        }\n      }\n    }\n  }\n}\n");
+    try expectCompilesTo("@media screen {@foo {@media (min-width: 1px) {@media (max-width: 2px) {a {b: c}}}}}\n", "@media screen {\n  @foo {\n    @media screen and (min-width: 1px) and (max-width: 2px) {\n      a {\n        b: c;\n      }\n    }\n  }\n}\n");
+    try expectCompilesTo("@media screen {@keyframes k {@media (min-width: 1px) {from {b: c}}}}\n", "@media screen {\n  @keyframes k {\n    @media screen and (min-width: 1px) {\n      from {\n        b: c;\n      }\n    }\n  }\n}\n");
+    try expectCompilesTo("@media screen {a {@foo {@media (min-width: 1px) {b: c}}}}\n", "@media screen {\n  @foo {\n    @media screen and (min-width: 1px) {\n      a {\n        b: c;\n      }\n    }\n  }\n}\n");
+}
+
 test "api: a function condition whose `//` hides its parenthesis is an error" {
     // Verified with the official CLI.
     try expectCompileErrorMessage("@supports url(//x) {@c}\n", "/tmp/in.scss", "expected \")\".");

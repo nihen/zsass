@@ -5025,7 +5025,8 @@ pub const VM = struct {
                 const has_selector_context = atRootPreludeActsLikeSelector(self.intern_pool, name_id, prelude_id);
                 try self.at_root_selector_context_stack.append(self.allocator, has_selector_context);
                 try self.at_rule_media_stack.append(self.allocator, is_media);
-                try self.at_rule_decl_container_stack.append(self.allocator, atRuleAllowsDirectDeclarations(raw_name));
+                // Only @media and @supports need a style rule around a declaration.
+                try self.at_rule_decl_container_stack.append(self.allocator, !std.mem.eql(u8, raw_name, "media") and !std.mem.eql(u8, raw_name, "supports"));
                 try self.at_rule_own_decls_stack.append(self.allocator, std.ascii.eqlIgnoreCase(raw_name, "font-face"));
                 try self.at_rule_own_decls_selector_depth.append(self.allocator, self.selector_stack.items.len);
                 if (has_selector_context) self.at_root_selector_context_depth += 1;
@@ -6031,9 +6032,13 @@ pub const VM = struct {
             self.at_rule_own_decls_stack.items[self.at_rule_own_decls_stack.items.len - 1];
     }
 
+    /// An at-rule other than @media and @supports is open around the
+    /// statement, so a declaration in it is read as one.
     fn declarationAtRuleActive(self: *const VM) bool {
-        return self.at_rule_decl_container_stack.items.len != 0 and
-            self.at_rule_decl_container_stack.items[self.at_rule_decl_container_stack.items.len - 1];
+        for (self.at_rule_decl_container_stack.items) |holds| {
+            if (holds) return true;
+        }
+        return false;
     }
 
     fn internExtendTargetValue(self: *VM, v: Value) VMError!InternId {
@@ -7124,7 +7129,7 @@ pub const VM = struct {
             }
         }
         if (unread or self.open_block_depth == 0 or (self.load_css_strict_top_level and self.open_rule_depth == 0) or
-            (self.mediaQueryActive() and self.open_rule_depth == 0 and !self.declarationAtRuleActive()))
+            (self.at_rule_decl_container_stack.items.len != 0 and self.open_rule_depth == 0 and !self.declarationAtRuleActive()))
         {
             // Written there, it reads as a selector missing its block. The
             // indented syntax reads its indentation first, which is not

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- A declaration needs a style rule around it only where the innermost
+  at-rules are `@media` and `@supports`: `@media m {@layer l {x: y}}`
+  and `@foo {@media n {x: y}}` compile, and `@supports (a: b) {x: y}`
+  is `expected "{".`
+- An `@media` in another at-rule in an `@media` takes the outer query
+  too (`@media screen {@foo {@media (min-width: 1px) {...}}}` writes
+  `@media screen and (min-width: 1px)` in `@foo`), and is dropped where
+  the two queries cannot both hold.
 - A mixin declared in a style rule reads the variables of that rule
   when it passes arguments to its content block
   (`@content($x)`), and setting one of them sets it in the rule.
