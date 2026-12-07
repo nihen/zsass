@@ -83,6 +83,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `At least one argument must be passed.` The numbers are checked
   first (`min("a", $b: 2)` is `"a" is not a number.`), and a name is
   shown with hyphens.
+- The query of `@at-root` is evaluated and then read, as the official
+  CLI does: `(with: $names)`, `(#{$kind}: rule)`, and `(with: "media")`
+  work, the keyword and the names are read in any case, and a query that
+  is none is an error with the official message, shown in the text the
+  query gave (`Expected "with" or "without".`, `expected ":".`,
+  `Expected identifier.`, `expected ")".`). A query was matched as source
+  text before, and anything else was written as an unknown at-rule.
+- `@at-root` can leave, or stay in, an at-rule of any name:
+  `@foo {b {@at-root (without: foo) {x {y: z}}}}` writes `x` outside
+  `@foo`. `with` leaves every at-rule it does not name.
+- An at-rule left empty is written, as `@layer l {}` or
+  `@container c {}`; only `@media` and `@supports` go when nothing is
+  left in them.
+- `@at-root` is followed by a block in SCSS: `@at-root (with: media);` is
+  `expected "{".`.
+- A syntax error in an expression of an interpolation in text, a media
+  feature, or an `@at-root` query has the parser's message and place
+  (`a {b: f#{c.d}}` is `expected "(".` where the `.d` ends) instead of
+  `Compilation failed.`. An expression missing right after `#{` is
+  reported where the `#{` is.
 - A `%` with no value before it or after it is a value of its own, not
   part of a name: `%b` is `% b`, `a%` is `a %`, and `foo(%b)` is
   `foo(% b)`. A later value of a comma-separated list that starts with

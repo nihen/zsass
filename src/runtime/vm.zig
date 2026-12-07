@@ -354,12 +354,24 @@ const SavedAtRootSelectorFrame = struct {
 
 const AtRootBubbleFrame = struct {
     start_idx: usize,
-    mask: u8,
+    mask: u32,
+};
+
+const AtRootQueryFrame = struct {
+    scoped: bool,
+    bubbled: bool,
+};
+
+const EvaluatedTextDiag = struct {
+    text: []const u8,
+    offset: usize,
 };
 
 const OpenAtRuleBubbleFrame = struct {
     node_idx: usize,
-    type_mask: u8,
+    /// The at-rule's name with its `@`: the bit of its kind is looked up
+    /// when it is needed, since a later query can give the name its own.
+    name_id: InternId,
 };
 
 /// Frame stacked at emit_at_rule_begin and popped by emit_at_rule_end.
@@ -391,13 +403,6 @@ const KeyframeNestedAtRuleFrame = struct {
     /// True if this at-rule is @keyframes body (decrement in_keyframes_block_depth at end).
     is_keyframes: bool = false,
 };
-
-fn atRuleBubbleTypeMask(raw_name: []const u8) u8 {
-    if (std.mem.eql(u8, raw_name, "media")) return rule_ir_mod.at_root_bubble_media_mask;
-    if (std.mem.eql(u8, raw_name, "supports")) return rule_ir_mod.at_root_bubble_supports_mask;
-    if (std.mem.eql(u8, raw_name, "layer")) return rule_ir_mod.at_root_bubble_layer_mask;
-    return 0;
-}
 
 fn atRuleAllowsDirectDeclarations(raw_name: []const u8) bool {
     return std.mem.eql(u8, raw_name, "page") or
@@ -598,6 +603,11 @@ pub const VM = struct {
     at_root_selector_context_depth: u32 = 0,
     media_query_depth: u32 = 0,
     at_root_bubble_stack: std.ArrayListUnmanaged(AtRootBubbleFrame) = .empty,
+    /// What each running `@at-root` query set aside, undone when it ends.
+    at_root_query_stack: std.ArrayListUnmanaged(AtRootQueryFrame) = .empty,
+    /// Text an expression gave that is no valid syntax, and where: the
+    /// error is reported in that text instead of the source.
+    evaluated_text_diag: ?EvaluatedTextDiag = null,
     /// Correspondence management of `emit_rule_begin_current_maybe` / `emit_rule_end_maybe`.
     maybe_current_rule_stack: std.ArrayListUnmanaged(MaybeCurrentRuleState) = .empty,
     /// The most recent selector that was once popped by source-order split. Used for reopening in subsequent declaration.
@@ -901,6 +911,7 @@ pub const VM = struct {
         self.open_at_rule_bubble_stack.deinit(self.allocator);
         self.keyframe_nested_at_rule_stack.deinit(self.allocator);
         self.at_root_bubble_stack.deinit(self.allocator);
+        self.at_root_query_stack.deinit(self.allocator);
         self.maybe_current_rule_stack.deinit(self.allocator);
         self.clearSavedAtRootSelectorFrames();
         self.at_root_saved_selector_frames.deinit(self.allocator);
@@ -2304,6 +2315,8 @@ pub const VM = struct {
         self.open_at_rule_bubble_stack.clearRetainingCapacity();
         self.keyframe_nested_at_rule_stack.clearRetainingCapacity();
         self.at_root_bubble_stack.clearRetainingCapacity();
+        self.at_root_query_stack.clearRetainingCapacity();
+        self.evaluated_text_diag = null;
         self.at_root_selector_context_depth = 0;
         self.media_query_depth = 0;
         self.in_keyframes_block_depth = 0;
@@ -3024,6 +3037,8 @@ pub const VM = struct {
             .pop_at_root_scope,
             .push_at_root_bubble,
             .pop_at_root_bubble,
+            .push_at_root_query,
+            .pop_at_root_query,
             .emit_decl_dynamic,
             .push_prop_namespace,
             .pop_prop_namespace,
@@ -4853,7 +4868,7 @@ pub const VM = struct {
                 }
                 try self.open_at_rule_bubble_stack.append(self.allocator, .{
                     .node_idx = at_rule_node_idx,
-                    .type_mask = atRuleBubbleTypeMask(raw_name),
+                    .name_id = name_id,
                 });
                 try self.keyframe_nested_at_rule_stack.append(self.allocator, kf_frame);
                 if (is_keyframes) self.in_keyframes_block_depth += 1;
@@ -5071,8 +5086,10 @@ pub const VM = struct {
             },
             .push_at_root_scope => try self.pushAtRootScope(inst.arg_a == 0),
             .pop_at_root_scope => try self.popAtRootScope(),
-            .push_at_root_bubble => try self.pushAtRootBubble(@truncate(inst.arg_a)),
+            .push_at_root_bubble => try self.pushAtRootBubble(inst.arg_b),
             .pop_at_root_bubble => self.popAtRootBubble(),
+            .push_at_root_query => try self.pushAtRootQuery(),
+            .pop_at_root_query => try self.popAtRootQuery(),
             .emit_decl_dynamic => {
                 const val = try self.maybeResolveParentSelectorValue(try self.pop());
                 const propv = try self.maybeResolveParentSelectorValue(try self.pop());
@@ -5570,7 +5587,52 @@ pub const VM = struct {
         try self.scope_push_ir_lens.appendSlice(self.allocator, frame.push_ir_lens);
     }
 
-    fn pushAtRootBubble(self: *VM, mask: u8) VMError!void {
+    /// Read the query text on the stack and leave what it excludes: the
+    /// style rules when it excludes them, and the at-rules of the kinds it
+    /// excludes for what the block writes.
+    fn pushAtRootQuery(self: *VM) VMError!void {
+        const value = try self.pop();
+        const text_id = if (value.isString())
+            value.stringIntern()
+        else
+            try self.valueToInternIdRawForSelectorResolve(value);
+        const text = self.intern_pool.get(text_id);
+        var names: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer {
+            for (names.items) |name| self.allocator.free(name);
+            names.deinit(self.allocator);
+        }
+        const query = switch (try css_utils.parseAtRootQueryText(self.allocator, text, &names)) {
+            .query => |q| q,
+            .failure => |f| {
+                self.evaluated_text_diag = .{ .text = text, .offset = f.offset };
+                error_format.setContextMessage(f.message);
+                return error.SassError;
+            },
+        };
+        var named: u32 = 0;
+        for (names.items) |name| {
+            named |= (try self.rule_ir.atRootBubbleMaskForQueryName(self.allocator, self.intern_pool, name)) orelse
+                rule_ir_mod.at_root_bubble_other_mask;
+        }
+        const all = rule_ir_mod.at_root_bubble_all_mask;
+        const mask: u32 = if (query.all)
+            (if (query.include) 0 else all)
+        else if (query.include) all & ~named else named;
+        const keeps_rule = if (query.all) query.include else query.include == query.rule;
+
+        if (!keeps_rule) try self.pushAtRootScope(false);
+        try self.pushAtRootBubble(mask);
+        try self.at_root_query_stack.append(self.allocator, .{ .scoped = !keeps_rule, .bubbled = mask != 0 });
+    }
+
+    fn popAtRootQuery(self: *VM) VMError!void {
+        const frame = self.at_root_query_stack.pop() orelse return;
+        if (frame.bubbled) self.popAtRootBubble();
+        if (frame.scoped) try self.popAtRootScope();
+    }
+
+    fn pushAtRootBubble(self: *VM, mask: u32) VMError!void {
         if (mask == 0) return;
         try self.at_root_bubble_stack.append(self.allocator, .{
             .start_idx = self.rule_ir.nodes.items.len,
@@ -5585,10 +5647,12 @@ pub const VM = struct {
         if (frame.start_idx >= end_idx) return;
         self.rule_ir.markTopLevelRangeBubbleFlags(frame.start_idx, end_idx, frame.mask);
 
-        var outer_bubble_mask: u8 = 0;
+        var outer_bubble_mask: u32 = 0;
         var wrapper_node_idx: ?usize = null;
         for (self.open_at_rule_bubble_stack.items) |entry| {
-            const matched = entry.type_mask & frame.mask;
+            const full_name = self.intern_pool.get(entry.name_id);
+            const raw_name = if (full_name.len > 0 and full_name[0] == '@') full_name[1..] else full_name;
+            const matched = self.rule_ir.atRootBubbleMaskForName(self.intern_pool, raw_name) & frame.mask;
             if (matched != 0) {
                 outer_bubble_mask |= matched;
                 continue;
@@ -9255,6 +9319,15 @@ pub const VM = struct {
             (if (imported and site_count == 0) "@import" else top_label)
         else
             diagnosticCallLabel(inner_ref, self.innerMostChunkName(), &label_buf);
+        if (self.evaluated_text_diag) |diag| {
+            const at = @min(diag.offset, diag.text.len);
+            const line_start = if (std.mem.lastIndexOfScalar(u8, diag.text[0..at], '\n')) |nl| nl + 1 else 0;
+            const line_end = std.mem.indexOfScalarPos(u8, diag.text, at, '\n') orelse diag.text.len;
+            const line_no: u32 = @intCast(std.mem.count(u8, diag.text[0..line_start], "\n") + 1);
+            const col_no: u32 = @intCast(at - line_start + 1);
+            error_format.fillTraceFrame(&out[n], "-", inner_label, line_no, col_no, line_no, col_no + 1, diag.text[line_start..line_end]);
+            return n + 1;
+        }
         const source = self.diagnosticSource(module_id, path) orelse {
             // No source to show: the position alone, from the module's line
             // table when the code is the module's own.

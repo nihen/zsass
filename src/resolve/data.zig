@@ -222,21 +222,6 @@ pub const RuleData = struct {
     body_direct: []StmtIndex,
 };
 
-pub const AtRootBehavior = enum {
-    none,
-    without_media,
-    without_layer,
-    without_supports,
-    without_media_supports,
-    without_all,
-    with_rule,
-    with_media,
-    with_layer,
-    with_supports,
-    with_media_supports,
-    with_all,
-};
-
 pub const ResolvedContentBlock = struct {
     id: u32,
     param_names: []InternId,
@@ -436,7 +421,10 @@ pub const ResolvedProgram = struct {
         prelude_expr: ?ExprIndex,
         media_flags: u8 = 0,
         is_plain_css: bool = false,
-        at_root_behavior: AtRootBehavior = .none,
+        /// The `@at-root` has a query; `prelude_expr` gives its text.
+        at_root_is_query: bool = false,
+        /// The query as the source has it.
+        at_root_query_raw: InternId = .none,
         body_direct: []StmtIndex,
         had_block: bool,
     }) = .empty,

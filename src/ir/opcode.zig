@@ -209,6 +209,11 @@ pub const Opcode = enum(u8) {
     push_at_root_bubble,
     /// Finalize bubble flags for the current `@at-root (...)` body.
     pop_at_root_bubble,
+    /// Pop the text of an `@at-root` query, read it, and leave the rules it
+    /// excludes until `pop_at_root_query`.
+    push_at_root_query,
+    /// Return to the rules left by `push_at_root_query`.
+    pop_at_root_query,
     /// Pop prefix string and push nested-property namespace scope (`foo: { ... }`).
     push_prop_namespace,
     /// Pop nested-property namespace scope.

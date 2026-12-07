@@ -138,7 +138,6 @@ const ResolvedStmt = data_mod.ResolvedStmt;
 const SelectorRuleKind = data_mod.SelectorRuleKind;
 const DeclPropKind = data_mod.DeclPropKind;
 pub const RuleData = data_mod.RuleData;
-pub const AtRootBehavior = data_mod.AtRootBehavior;
 const ResolvedContentBlock = data_mod.ResolvedContentBlock;
 const FlowLocalFallback = data_mod.FlowLocalFallback;
 const CommentData = data_mod.CommentData;
@@ -5978,9 +5977,112 @@ fn resolveMediaPreludeExprAt(ctx: *Ctx, text: []const u8, span: Span, base: ?u32
     return resolveMediaPreludeExpr(ctx, text, span);
 }
 
+/// Where `text` leaves the nesting it starts in, or meets `stop` outside
+/// any nesting: quotes, comments, interpolation, and brackets are skipped.
+fn scanToCloserOrByte(text: []const u8, start: usize, stop: ?u8) ?usize {
+    var depth: u32 = 0;
+    var p = start;
+    while (p < text.len) {
+        const c = text[p];
+        if (c == '\\') {
+            p += 2;
+            continue;
+        }
+        if (c == '"' or c == '\'') {
+            p += 1;
+            while (p < text.len and text[p] != c) p += if (text[p] == '\\') 2 else 1;
+            p += 1;
+            continue;
+        }
+        if (c == '/' and p + 1 < text.len and text[p + 1] == '*') {
+            const end = std.mem.indexOfPos(u8, text, p + 2, "*/") orelse return null;
+            p = end + 2;
+            continue;
+        }
+        if (c == '#' and p + 1 < text.len and text[p + 1] == '{') {
+            const end = findInterpExprEnd(text, p + 2) orelse return null;
+            p = end + 1;
+            continue;
+        }
+        if (c == '(' or c == '[') {
+            depth += 1;
+        } else if (c == ')' or c == ']') {
+            if (depth == 0) return if (c == ')') p else null;
+            depth -= 1;
+        } else if (depth == 0 and stop != null and c == stop.?) {
+            return p;
+        }
+        p += 1;
+    }
+    return null;
+}
+
+/// The query of an `@at-root`, `(<expression>)` or
+/// `(<expression>: <expression>)`, as the text its expressions give: the
+/// official CLI reads that text as the query when the rule runs.
+fn resolveAtRootQueryExpr(ctx: *Ctx, raw: []const u8, span: Span) ResolveError!ExprIndex {
+    const source = ctx.ast.source;
+    const base: ?u32 = blk: {
+        if (span.start > source.len or span.end > source.len or span.end < span.start) break :blk null;
+        const at = std.mem.indexOf(u8, source[span.start..span.end], raw) orelse break :blk null;
+        break :blk span.start + @as(u32, @intCast(at));
+    };
+    const fail = struct {
+        fn at(message: []const u8, b: ?u32, offset: usize) ResolveError {
+            error_format.setContextMessage(message);
+            if (b) |start| {
+                const pos = start + @as(u32, @intCast(offset));
+                error_format.recordErrorSpan(pos, pos + 1, 0);
+            }
+            return error.SassError;
+        }
+    };
+    const ws = " \t\r\n\x0c";
+    std.debug.assert(raw.len > 0 and raw[0] == '(');
+    const close = scanToCloserOrByte(raw, 1, null) orelse {
+        const first = std.mem.indexOfNonePos(u8, raw, 1, ws) orelse raw.len;
+        return fail.at("Expected expression.", base, @min(first + 1, raw.len));
+    };
+    if (std.mem.indexOfNonePos(u8, raw, close + 1, ws)) |extra| {
+        return fail.at("expected \"{\".", base, extra);
+    }
+    const colon = scanToCloserOrByte(raw[0..close], 1, ':');
+
+    const saved = sub_expr_closer_message;
+    sub_expr_closer_message = "expected \")\".";
+    defer sub_expr_closer_message = saved;
+    const saved_allow_unknown_var = ctx.allow_unknown_var_literal;
+    ctx.allow_unknown_var_literal = false;
+    defer ctx.allow_unknown_var_literal = saved_allow_unknown_var;
+
+    var parts: [5]ExprIndex = undefined;
+    var n: usize = 0;
+    parts[n] = try appendRawTextLiteralExpr(ctx.prog, ctx.a, try ctx.pool.intern("("), span);
+    n += 1;
+    const name_end = colon orelse close;
+    const pieces = [_]?[2]usize{ .{ 1, name_end }, if (colon) |c| .{ c + 1, close } else null };
+    for (pieces, 0..) |maybe_piece, i| {
+        const piece = maybe_piece orelse continue;
+        if (i == 1) {
+            parts[n] = try appendRawTextLiteralExpr(ctx.prog, ctx.a, try ctx.pool.intern(": "), span);
+            n += 1;
+        }
+        const first = std.mem.indexOfNonePos(u8, raw, piece[0], ws) orelse raw.len;
+        if (first >= piece[1]) return fail.at("Expected expression.", base, piece[1]);
+        parts[n] = try parseSubExprAt(ctx, raw[piece[0]..piece[1]], span, if (base) |b| b + @as(u32, @intCast(piece[0])) else null);
+        n += 1;
+    }
+    parts[n] = try appendRawTextLiteralExpr(ctx.prog, ctx.a, try ctx.pool.intern(")"), span);
+    n += 1;
+    return try appendInterpExprResolved(ctx, parts[0..n], span, false);
+}
+
 /// The official CLI's message for what an expression in parentheses leaves
 /// unread, set while such an expression is parsed.
 threadlocal var sub_expr_closer_message: ?[]const u8 = null;
+/// How long the opener before such an expression is (`#{` is 2), when an
+/// expression that is missing is reported there.
+threadlocal var sub_expr_opener_len: u32 = 0;
 
 fn parseSubExpr(ctx: *Ctx, inner: []const u8, outer_span: Span) ResolveError!ExprIndex {
     return parseSubExprAt(ctx, inner, outer_span, null);
@@ -6000,7 +6102,41 @@ fn parseSubExprAt(ctx: *Ctx, inner: []const u8, outer_span: Span, base: ?u32) Re
     parser.max_syntax_depth = maxSyntaxDepth(ctx);
     defer parser.deinit();
     parser.pos = 0;
-    const expr_root = parser.parseExpression(&sub_ast) catch |err| return subParseError(err);
+    parser_mod.resetSyntaxHints();
+    const expr_root = parser.parseExpression(&sub_ast) catch |err| {
+        const hint = parser_mod.takeSyntaxHint();
+        if (err == error.OutOfMemory or resource_budget.isLimitError(err)) return subParseError(err);
+        // What the parser expected, where the source has the text.
+        const source = ctx.ast.source;
+        const in_source = @intFromPtr(inner.ptr) >= @intFromPtr(source.ptr) and
+            @intFromPtr(inner.ptr) + inner.len <= @intFromPtr(source.ptr) + source.len;
+        const placed = base != null or in_source;
+        const delta = subSourceDelta(ctx, inner, 0, base);
+        // Where the first token of the text is: an expression missing at
+        // the start is reported at the opener before the text, when it has
+        // one.
+        var first: usize = 0;
+        while (first < parser.tokens.len) : (first += 1) {
+            const t = parser.tokens[first].tag;
+            if (t != .whitespace and t != .newline and t != .comment) break;
+        }
+        const first_start: u32 = if (first < parser.tokens.len) parser.tokens[first].span.start else @intCast(inner.len);
+        const message: []const u8 = if (hint) |h| h.message else "Expected expression.";
+        if (hint != null or error_format.currentContextMessage() == null) {
+            error_format.setContextMessage(message);
+            if (placed) {
+                const fail_start: u32 = if (hint) |h| @min(h.start, @as(u32, @intCast(inner.len))) else @intCast(inner.len);
+                const fail_len: u32 = if (hint) |h| @max(h.end -| h.start, 1) else 1;
+                // Only what follows the opener at once is reported there.
+                const at_opener = sub_expr_opener_len != 0 and std.mem.eql(u8, message, "Expected expression.") and
+                    first_start == 0 and (if (hint != null) fail_start == 0 else parser.pos <= first);
+                const at: i64 = if (at_opener) delta - @as(i64, sub_expr_opener_len) else delta + @as(i64, @max(fail_start, first_start));
+                const len: i64 = if (at_opener) sub_expr_opener_len else fail_len;
+                if (at >= 0) error_format.recordErrorSpan(@intCast(at), @intCast(at + len), 0);
+            }
+        }
+        return error.SassError;
+    };
     var ppos = parser.pos;
     while (ppos < parser.tokens.len) {
         const t = parser.tokens[ppos].tag;
@@ -6064,6 +6200,9 @@ fn parseSubExprAt(ctx: *Ctx, inner: []const u8, outer_span: Span, base: ?u32) Re
     const saved_closer_message = sub_expr_closer_message;
     sub_expr_closer_message = null;
     defer sub_expr_closer_message = saved_closer_message;
+    const saved_opener_len = sub_expr_opener_len;
+    sub_expr_opener_len = 0;
+    defer sub_expr_opener_len = saved_opener_len;
     const result = try resolveExpr(&sub_ast, &sub_ctx, expr_root);
     if (base) |b| {
         shiftSubExprSpans(ctx, b, expr_base, call_base);
@@ -6217,6 +6356,9 @@ fn appendInterpolationParts(ctx: *Ctx, text: []const u8, span: Span, out: *std.A
                 const saved_closer_message = sub_expr_closer_message;
                 sub_expr_closer_message = "expected \"}\".";
                 defer sub_expr_closer_message = saved_closer_message;
+                const saved_opener_len = sub_expr_opener_len;
+                sub_expr_opener_len = 2;
+                defer sub_expr_opener_len = saved_opener_len;
                 // Text the source holds as it is gives its expressions the
                 // places they have there.
                 const source = ctx.ast.source;
@@ -11191,6 +11333,7 @@ const AtRuleStmtDeps = struct {
     pub const stripMediaSourceComments = resolverStripMediaSourceComments;
     pub const resolveMediaPreludeExpr = resolverResolveMediaPreludeExpr;
     pub const resolveMediaPreludeExprAt = resolverResolveMediaPreludeExprAt;
+    pub const resolveAtRootQueryExpr = resolverResolveAtRootQueryExpr;
     pub const resolveSupportsPreludeExpr = resolverResolveSupportsPreludeExpr;
     pub const resolveExpr = resolverResolveExpr;
     pub const appendExpr = resolverAppendExpr;
@@ -11205,6 +11348,7 @@ const resolverMediaPreludeNeedsEvaluation = mediaPreludeNeedsEvaluation;
 const resolverStripMediaSourceComments = stripMediaSourceComments;
 const resolverResolveMediaPreludeExpr = resolveMediaPreludeExpr;
 const resolverResolveMediaPreludeExprAt = resolveMediaPreludeExprAt;
+const resolverResolveAtRootQueryExpr = resolveAtRootQueryExpr;
 const resolverResolveSupportsPreludeExpr = resolveSupportsPreludeExpr;
 const resolverResolveExpr = resolveExpr;
 const resolverResolveStmt = resolveStmt;
@@ -14600,15 +14744,16 @@ test "resolver: include name starting with -- errors even with __ declaration" {
     ));
 }
 
-test "resolver: empty @at-root query emits no at-rule statement" {
+test "resolver: the query of an empty @at-root is kept to be evaluated" {
+    // Verified with the official CLI: `@at-root (with: 1) {}` is an error.
     var bundle = try parseAndResolve(std.testing.allocator,
         \\@at-root (without: media) {}
     );
     defer bundle.deinit();
     const pr = &bundle.modules[bundle.root_index];
-    try std.testing.expectEqual(@as(usize, 0), pr.at_rule_stmts.items.len);
-    try std.testing.expectEqual(@as(usize, 1), pr.top_stmts.len);
-    try std.testing.expect(pr.stmts.items[pr.top_stmts[0]].kind == .noop);
+    try std.testing.expectEqual(@as(usize, 1), pr.at_rule_stmts.items.len);
+    try std.testing.expect(pr.at_rule_stmts.items[0].at_root_is_query);
+    try std.testing.expectEqual(@as(usize, 0), pr.at_rule_stmts.items[0].body_direct.len);
 }
 
 test "resolver: literal nested property rule is marked as property namespace" {

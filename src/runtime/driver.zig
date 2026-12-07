@@ -2902,7 +2902,13 @@ fn runEnd2EndWithBudget(
             vm.importedErrorTrace(&error_format.error_state.error_stack_snapshot, ctx.file_id, ctx.span_start, ctx.span_end)
         else
             null;
-        if (imported_frames) |found| {
+        if (vm.evaluated_text_diag != null) {
+            // The error is in text an expression gave: the trace shows
+            // that text in place of the source.
+            const count = vm.buildDiagnosticTrace(&error_format.error_state.error_stack_snapshot);
+            error_format.error_state.error_stack_snapshot_len = count;
+            error_format.writeStackTrace(diag_alloc) catch {};
+        } else if (imported_frames) |found| {
             var count = found;
             if (at_call_site and found > 1) {
                 // The call reported in its place is named by the chunk it

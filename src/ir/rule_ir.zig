@@ -438,9 +438,25 @@ const FlushedChunk = struct {
     ends_with_at_rule_block: bool = false,
 };
 
-pub const at_root_bubble_media_mask: u8 = 1 << 0;
-pub const at_root_bubble_supports_mask: u8 = 1 << 1;
-pub const at_root_bubble_layer_mask: u8 = 1 << 2;
+/// The kinds of at-rule a rule can be lifted out of by `@at-root`, one bit
+/// each: the three every stylesheet knows, one for an at-rule no query has
+/// named, and one for each name a query gives besides.
+pub const at_root_bubble_media_mask: u32 = 1 << 0;
+pub const at_root_bubble_supports_mask: u32 = 1 << 1;
+pub const at_root_bubble_layer_mask: u32 = 1 << 2;
+pub const at_root_bubble_other_mask: u32 = 1 << 3;
+pub const at_root_bubble_named_base: u5 = 4;
+pub const at_root_bubble_named_max: usize = 19;
+pub const at_root_bubble_all_mask: u32 = (1 << 23) - 1;
+const at_root_bubble_flags_shift: u5 = 9;
+
+/// The bit of an at-rule every stylesheet knows, or none.
+pub fn atRootBubbleFixedMask(raw_name: []const u8) u32 {
+    if (std.ascii.eqlIgnoreCase(raw_name, "media")) return at_root_bubble_media_mask;
+    if (std.ascii.eqlIgnoreCase(raw_name, "supports")) return at_root_bubble_supports_mask;
+    if (std.ascii.eqlIgnoreCase(raw_name, "layer")) return at_root_bubble_layer_mask;
+    return 0;
+}
 
 fn renderedNeedsCharset(text: []const u8) bool {
     for (text) |c| {
@@ -485,6 +501,11 @@ fn isConditionalAtRuleName(name: []const u8) bool {
         std.mem.eql(u8, raw, "supports") or
         std.mem.eql(u8, raw, "layer") or
         std.mem.eql(u8, raw, "container");
+}
+
+fn isDroppedWhenEmptyAtRuleName(name: []const u8) bool {
+    const raw = if (name.len > 0 and name[0] == '@') name[1..] else name;
+    return std.mem.eql(u8, raw, "media") or std.mem.eql(u8, raw, "supports");
 }
 
 fn isSupportsAtRuleName(name: []const u8) bool {
@@ -949,6 +970,9 @@ pub const RuleIR = struct {
     strings: std.ArrayListUnmanaged([]const u8) = .empty,
     extend_edges: std.ArrayListUnmanaged(ExtendEdge) = .empty,
     extend_relation_media: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    /// The at-rules `@at-root` queries have named besides `@media`,
+    /// `@supports`, and `@layer`: the place of a name is its bit.
+    at_root_named_types: std.ArrayListUnmanaged(InternId) = .empty,
     /// Borrowed from VM during `runTop()` for cross-module @extend scope checks.
     module_visibility_matrix: []const bool = &.{},
     module_visibility_n: u32 = 0,
@@ -979,9 +1003,8 @@ pub const RuleIR = struct {
     const NodeFlags = struct {
         const suppress_leading_blank: u32 = 1 << 0;
         const suppress_following_stmt_gap_blank: u32 = 1 << 1;
-        const bubble_without_media: u32 = 1 << 2;
-        const bubble_without_supports: u32 = 1 << 3;
-        const bubble_without_layer: u32 = 1 << 4;
+        // Bits 9 and up hold the kinds of at-rule the node is lifted out
+        // of (`at_root_bubble_flags_shift`).
         // Flag set at at_rule_begin / at_rule_end of hoisted @media block.
         // writer does not suppress blank (stmt_gap / fallback) after the corresponding at-rule block ends
         // (Equivalent to legacy `preserve_stmt_gap_blank`, lifted from parent style_rule
@@ -1019,6 +1042,7 @@ pub const RuleIR = struct {
         self.flushed_chunks.deinit(allocator);
         self.extend_edges.deinit(allocator);
         self.extend_relation_media.deinit(allocator);
+        self.at_root_named_types.deinit(allocator);
         self.strings.deinit(allocator);
         self.extra.deinit(allocator);
         self.node_source_files.deinit(allocator);
@@ -1564,20 +1588,37 @@ pub const RuleIR = struct {
         self.setFlagAt(node_idx, NodeFlags.origin_at_root_hoisted, enabled);
     }
 
-    fn bubbleMaskToNodeFlags(mask: u8) u32 {
-        var flags: u32 = 0;
-        if ((mask & at_root_bubble_media_mask) != 0) flags |= NodeFlags.bubble_without_media;
-        if ((mask & at_root_bubble_supports_mask) != 0) flags |= NodeFlags.bubble_without_supports;
-        if ((mask & at_root_bubble_layer_mask) != 0) flags |= NodeFlags.bubble_without_layer;
-        return flags;
+    fn bubbleMaskToNodeFlags(mask: u32) u32 {
+        return (mask & at_root_bubble_all_mask) << at_root_bubble_flags_shift;
     }
 
-    fn nodeFlagsToBubbleMask(flags: u32) u8 {
-        var mask: u8 = 0;
-        if ((flags & NodeFlags.bubble_without_media) != 0) mask |= at_root_bubble_media_mask;
-        if ((flags & NodeFlags.bubble_without_supports) != 0) mask |= at_root_bubble_supports_mask;
-        if ((flags & NodeFlags.bubble_without_layer) != 0) mask |= at_root_bubble_layer_mask;
-        return mask;
+    fn nodeFlagsToBubbleMask(flags: u32) u32 {
+        return flags >> at_root_bubble_flags_shift;
+    }
+
+    /// The bit of the at-rule named `raw_name`: its own when it is one
+    /// every stylesheet knows or a query has named it, the common one
+    /// otherwise.
+    pub fn atRootBubbleMaskForName(self: *const RuleIR, pool: *const InternPool, raw_name: []const u8) u32 {
+        const fixed = atRootBubbleFixedMask(raw_name);
+        if (fixed != 0) return fixed;
+        for (self.at_root_named_types.items, 0..) |id, i| {
+            if (std.ascii.eqlIgnoreCase(pool.get(id), raw_name)) {
+                return @as(u32, 1) << @intCast(at_root_bubble_named_base + i);
+            }
+        }
+        return at_root_bubble_other_mask;
+    }
+
+    /// The bit of the at-rule a query names, given one of its own when it
+    /// has none yet. Null when no bit is left.
+    pub fn atRootBubbleMaskForQueryName(self: *RuleIR, allocator: std.mem.Allocator, pool: *InternPool, raw_name: []const u8) error{OutOfMemory}!?u32 {
+        const known = self.atRootBubbleMaskForName(pool, raw_name);
+        if (known != at_root_bubble_other_mask) return known;
+        if (self.at_root_named_types.items.len >= at_root_bubble_named_max) return null;
+        const id = try pool.intern(raw_name);
+        try self.at_root_named_types.append(allocator, id);
+        return @as(u32, 1) << @intCast(at_root_bubble_named_base + self.at_root_named_types.items.len - 1);
     }
 
     fn getNodeFlagsForNode(self: *const RuleIR, node: Node) u32 {
@@ -1592,13 +1633,13 @@ pub const RuleIR = struct {
         self.extra.items[off] = flags;
     }
 
-    fn clearBubbleMaskForNode(self: *RuleIR, node: Node, mask: u8) void {
+    fn clearBubbleMaskForNode(self: *RuleIR, node: Node, mask: u32) void {
         var flags = self.getNodeFlagsForNode(node);
         flags &= ~bubbleMaskToNodeFlags(mask);
         self.setNodeFlagsForNode(node, flags);
     }
 
-    fn nodeHasBubbleMaskForNode(self: *const RuleIR, node: Node, mask: u8) bool {
+    fn nodeHasBubbleMaskForNode(self: *const RuleIR, node: Node, mask: u32) bool {
         return (nodeFlagsToBubbleMask(self.getNodeFlagsForNode(node)) & mask) != 0;
     }
 
@@ -1622,7 +1663,7 @@ pub const RuleIR = struct {
         self.setNodeFlagsForNode(node, flags);
     }
 
-    pub fn markTopLevelRangeBubbleFlags(self: *RuleIR, start_idx: usize, end_idx: usize, mask: u8) void {
+    pub fn markTopLevelRangeBubbleFlags(self: *RuleIR, start_idx: usize, end_idx: usize, mask: u32) void {
         if (mask == 0 or start_idx >= end_idx or end_idx > self.nodes.items.len) return;
         const bubble_flags = bubbleMaskToNodeFlags(mask);
         var i = start_idx;
@@ -1641,7 +1682,7 @@ pub const RuleIR = struct {
         }
     }
 
-    pub fn addBubbleMaskAt(self: *RuleIR, node_idx: usize, mask: u8) void {
+    pub fn addBubbleMaskAt(self: *RuleIR, node_idx: usize, mask: u32) void {
         if (mask == 0 or node_idx >= self.nodes.items.len) return;
         var flags = self.getNodeFlagsAt(node_idx);
         flags |= bubbleMaskToNodeFlags(mask);
@@ -2265,16 +2306,13 @@ pub const RuleIR = struct {
         return topLevelItemEndInNodes(nodes, start_idx) catch null;
     }
 
-    fn bubbleMaskForAtRuleNode(self: *const RuleIR, pool: *const InternPool, node: Node) u8 {
+    fn bubbleMaskForAtRuleNode(self: *const RuleIR, pool: *const InternPool, node: Node) u32 {
         if (node.kind != .at_rule_begin) return 0;
         if (node.payload >= self.extra.items.len) return 0;
         const name_id: InternId = @fromBackingInt(@intCast(self.extra.items[node.payload]));
         const full_name = pool.get(name_id);
         const raw_name = if (full_name.len > 0 and full_name[0] == '@') full_name[1..] else full_name;
-        if (std.mem.eql(u8, raw_name, "media")) return at_root_bubble_media_mask;
-        if (std.mem.eql(u8, raw_name, "supports")) return at_root_bubble_supports_mask;
-        if (std.mem.eql(u8, raw_name, "layer")) return at_root_bubble_layer_mask;
-        return 0;
+        return self.atRootBubbleMaskForName(pool, raw_name);
     }
 
     fn firstRenderableStyleOrAtRuleNodeIndex(nodes: []const Node) ?usize {
@@ -2296,7 +2334,7 @@ pub const RuleIR = struct {
         pool: *const InternPool,
         start_idx: usize,
         end_idx: usize,
-        parent_bubble_mask: ?u8,
+        parent_bubble_mask: ?u32,
     ) error{ OutOfMemory, SassError }!NormalizedBubbleRange {
         var out: NormalizedBubbleRange = .{};
         errdefer out.deinit(allocator);
@@ -2422,7 +2460,7 @@ pub const RuleIR = struct {
         self.node_source_files.appendSliceAssumeCapacity(normalized.after.files.items);
         // What still wants to bubble has reached the root of the loaded
         // module; it must not bubble out of the block around the load.
-        for (self.nodes.items[start_idx..]) |node| self.clearBubbleMaskForNode(node, 0xFF);
+        for (self.nodes.items[start_idx..]) |node| self.clearBubbleMaskForNode(node, at_root_bubble_all_mask);
     }
 
     /// Print the comment at `node_idx` on a line of its own, even when it
@@ -4766,7 +4804,9 @@ pub const RuleIR = struct {
                         const begin_node = self.nodes.items[blk.idx];
                         const name_id = self.extra.items[begin_node.payload];
                         const name = intern_pool.get(@fromBackingInt(@intCast(name_id)));
-                        const keep_empty = blk.keep_empty_block or !isConditionalAtRuleName(name);
+                        // Only `@media` and `@supports` go when nothing
+                        // is left in them; any other at-rule stays, empty.
+                        const keep_empty = blk.keep_empty_block or !isDroppedWhenEmptyAtRuleName(name);
                         if (!keep_empty) {
                             skip[blk.idx] = true;
                             skip[i] = true;

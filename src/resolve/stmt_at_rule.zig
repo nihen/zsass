@@ -15,7 +15,6 @@ const InternId = @import("../runtime/intern_pool.zig").InternId;
 const ExprIndex = data.ExprIndex;
 const StmtIndex = data.StmtIndex;
 const Span = data.Span;
-const AtRootBehavior = data.AtRootBehavior;
 const ResolveError = data.ResolveError;
 
 const media_prelude_has_interp_flag = data.media_prelude_has_interp_flag;
@@ -256,7 +255,6 @@ pub fn resolveAtRuleStmt(ctx: anytype, n: AstNode, span: Span, comptime deps: an
         .prelude_expr = prelude_expr,
         .media_flags = media_flags,
         .is_plain_css = in_plain_css_module,
-        .at_root_behavior = .none,
         .body_direct = body_roots,
         .had_block = body_extra != std.math.maxInt(u32),
     });
@@ -272,74 +270,6 @@ pub fn resolveAtRuleStmt(ctx: anytype, n: AstNode, span: Span, comptime deps: an
 fn atRootSelectorLooksLikeQuery(selector_text: []const u8) bool {
     const trimmed = std.mem.trim(u8, selector_text, " \t\r\n");
     return trimmed.len >= 2 and trimmed[0] == '(' and std.mem.indexOfScalar(u8, trimmed, ':') != null;
-}
-
-fn classifyAtRootSelectorText(selector_text: []const u8) AtRootBehavior {
-    const raw = std.mem.trim(u8, selector_text, " \t\n\r");
-    if (raw.len < 2 or raw[0] != '(' or raw[raw.len - 1] != ')') return .none;
-
-    const inner = std.mem.trim(u8, raw[1 .. raw.len - 1], " \t\n\r");
-    const colon = std.mem.findScalar(u8, inner, ':') orelse return .none;
-    const prefix = std.mem.trim(u8, inner[0..colon], " \t\n\r");
-    const query_part = std.mem.trim(u8, inner[colon + 1 ..], " \t\n\r");
-
-    const is_without = cssIdentEquals(prefix, "without");
-    const is_with = cssIdentEquals(prefix, "with");
-    if (!is_without and !is_with) return .none;
-
-    var has_media = false;
-    var has_layer = false;
-    var has_supports = false;
-    var has_all = false;
-    var has_rule = false;
-    var rest = query_part;
-    while (rest.len > 0) {
-        rest = std.mem.trimStart(u8, rest, " \t\n\r");
-        if (rest.len == 0) break;
-
-        // SAFETY: both tokenization branches assign `token` before it is matched.
-        var token: []const u8 = undefined;
-        if (rest[0] == '"' or rest[0] == '\'') {
-            const quote = rest[0];
-            const end = std.mem.findScalarPos(u8, rest, 1, quote) orelse return .none;
-            token = rest[1..end];
-            rest = rest[end + 1 ..];
-        } else {
-            const end = std.mem.findAny(u8, rest, " \t\n\r") orelse rest.len;
-            token = rest[0..end];
-            rest = rest[end..];
-        }
-
-        if (cssIdentEquals(token, "media")) {
-            has_media = true;
-        } else if (cssIdentEquals(token, "layer")) {
-            has_layer = true;
-        } else if (cssIdentEquals(token, "supports")) {
-            has_supports = true;
-        } else if (cssIdentEquals(token, "all")) {
-            has_all = true;
-        } else if (cssIdentEquals(token, "rule")) {
-            has_rule = true;
-        }
-    }
-
-    if (is_without) {
-        if (has_all) return .without_all;
-        if (has_media and has_supports) return .without_media_supports;
-        if (has_media) return .without_media;
-        if (has_layer) return .without_layer;
-        if (has_supports) return .without_supports;
-        if (has_rule) return .without_all;
-        return .none;
-    }
-
-    if (has_all) return .with_all;
-    if (has_media and has_supports) return .with_media_supports;
-    if (has_media) return .with_media;
-    if (has_layer) return .with_layer;
-    if (has_supports) return .with_supports;
-    if (has_rule) return .with_rule;
-    return .none;
 }
 
 fn atRootQueryStartsOnNextLine(source: []const u8, span: Span) bool {
@@ -384,14 +314,15 @@ pub fn resolveAtRootStmt(ctx: anytype, n: AstNode, span: Span, comptime deps: an
     }
 
     var selector_raw_text: ?[]const u8 = null;
-    var at_root_behavior: AtRootBehavior = .none;
+    var query_raw: ?[]const u8 = null;
     if (selector_slot != std.math.maxInt(u32)) {
         const sel_node: NodeIndex = @fromBackingInt(@intCast(selector_slot));
         const sn = ctx.ast.getNode(sel_node);
         if (sn.tag == .expr_unquoted_ident) {
             const raw_id: InternId = @fromBackingInt(@intCast(sn.payload));
             selector_raw_text = ctx.pool.get(raw_id);
-            at_root_behavior = classifyAtRootSelectorText(selector_raw_text.?);
+            const trimmed = std.mem.trim(u8, selector_raw_text.?, " \t\r\n");
+            if (trimmed.len > 0 and trimmed[0] == '(') query_raw = trimmed;
         }
     }
     if (selector_raw_text) |raw| {
@@ -412,11 +343,14 @@ pub fn resolveAtRootStmt(ctx: anytype, n: AstNode, span: Span, comptime deps: an
                 }
             }
         }
-        return try deps.appendNoop(ctx, span);
+        // A query is evaluated, and read, even when its block is empty.
+        if (query_raw == null or body_extra == std.math.maxInt(u32)) return try deps.appendNoop(ctx, span);
     }
 
     var prelude_expr: ?ExprIndex = null;
-    if (selector_slot != std.math.maxInt(u32)) {
+    if (query_raw) |raw| {
+        prelude_expr = try deps.resolveAtRootQueryExpr(ctx, raw, span);
+    } else if (selector_slot != std.math.maxInt(u32)) {
         const sel_node: NodeIndex = @fromBackingInt(@intCast(selector_slot));
         const sn = ctx.ast.getNode(sel_node);
         if (sn.tag == .expr_unquoted_ident) {
@@ -439,7 +373,8 @@ pub fn resolveAtRootStmt(ctx: anytype, n: AstNode, span: Span, comptime deps: an
         .name_intern = at_root_name,
         .prelude_expr = prelude_expr,
         .is_plain_css = isPlainCssStylesheetPath(ctx.module_path),
-        .at_root_behavior = at_root_behavior,
+        .at_root_is_query = query_raw != null,
+        .at_root_query_raw = if (query_raw) |raw| try ctx.pool.intern(raw) else .none,
         .body_direct = body_roots,
         .had_block = body_extra != std.math.maxInt(u32),
     });

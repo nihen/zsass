@@ -45,7 +45,6 @@ const UnaryOp = resolver.UnaryOp;
 const StmtKind = resolver.StmtKind;
 const RuleData = resolver.RuleData;
 const ResolvedBundle = resolver.ResolvedBundle;
-const AtRootBehavior = resolver.AtRootBehavior;
 pub const CompileError = error{ OutOfMemory, Unsupported, ProgramTooLarge };
 const meta_call_builtin_id: u32 = 77;
 const meta_apply_builtin_id: u32 = 78;
@@ -54,9 +53,9 @@ const rule_flag_plain_css_combine_parent: u16 = 1 << 1;
 const rule_flag_selector_validation_failed: u16 = 1 << 2;
 const calc_interp_marker = calc_utils.calc_interp_marker;
 const calc_interp_preserve_start = calc_utils.calc_interp_preserve_start;
-const at_root_bubble_media_mask: u8 = rule_ir_mod.at_root_bubble_media_mask;
-const at_root_bubble_supports_mask: u8 = rule_ir_mod.at_root_bubble_supports_mask;
-const at_root_bubble_layer_mask: u8 = rule_ir_mod.at_root_bubble_layer_mask;
+const at_root_bubble_media_mask: u32 = rule_ir_mod.at_root_bubble_media_mask;
+const at_root_bubble_supports_mask: u32 = rule_ir_mod.at_root_bubble_supports_mask;
+const at_root_bubble_layer_mask: u32 = rule_ir_mod.at_root_bubble_layer_mask;
 
 fn checkedU16(value: u32, comptime what: []const u8) CompileError!u16 {
     if (value > std.math.maxInt(u16)) {
@@ -742,6 +741,8 @@ fn topChunkIsCrossEntryPure(top: *const Chunk) bool {
             .pop_at_root_scope,
             .push_at_root_bubble,
             .pop_at_root_bubble,
+            .push_at_root_query,
+            .pop_at_root_query,
             .push_prop_namespace,
             .pop_prop_namespace,
             .emit_decl,
@@ -1674,8 +1675,9 @@ fn atRootPreludeLooksLikeQuery(resolved: *const ResolvedProgram, pool: *InternPo
     return trimmed.len > 0 and trimmed[0] == '(';
 }
 
-fn atRootPreludeIsWithoutAllQuery(resolved: *const ResolvedProgram, pool: *InternPool, maybe_expr: ?ExprIndex) bool {
-    const raw = staticPreludeText(resolved, pool, maybe_expr) orelse return false;
+fn atRootPreludeIsWithoutAllQuery(pool: *InternPool, raw_id: InternId) bool {
+    if (raw_id == .none) return false;
+    const raw = pool.get(raw_id);
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len < 2 or trimmed[0] != '(' or trimmed[trimmed.len - 1] != ')') return false;
 
@@ -1701,76 +1703,29 @@ fn atRootPreludeIsWithoutAllQuery(resolved: *const ResolvedProgram, pool: *Inter
     return false;
 }
 
-fn atRootBehaviorKeepsRule(behavior: AtRootBehavior) bool {
-    return switch (behavior) {
-        .without_media,
-        .without_layer,
-        .without_supports,
-        .without_media_supports,
-        .with_rule,
-        .with_all,
-        => true,
-        else => false,
-    };
-}
-
-fn atRootBehaviorBubbleMask(behavior: AtRootBehavior) u8 {
-    return switch (behavior) {
-        .without_media => at_root_bubble_media_mask,
-        .without_layer => at_root_bubble_layer_mask,
-        .without_supports => at_root_bubble_supports_mask,
-        .without_media_supports => at_root_bubble_media_mask | at_root_bubble_supports_mask,
-        .without_all, .with_rule => at_root_bubble_media_mask | at_root_bubble_supports_mask | at_root_bubble_layer_mask,
-        .with_media => at_root_bubble_supports_mask | at_root_bubble_layer_mask,
-        .with_layer => at_root_bubble_media_mask | at_root_bubble_supports_mask,
-        .with_supports => at_root_bubble_media_mask | at_root_bubble_layer_mask,
-        .with_media_supports => at_root_bubble_layer_mask,
-        .with_all, .none => 0,
-    };
-}
-
+/// `@at-root` with a query: the query's text is evaluated and read when the
+/// rule runs, and says then which rules the body leaves.
 fn tryCompileFilteredAtRoot(ctx: CompileCtx, ar: anytype) CompileError!bool {
-    const raw_name = atRuleNameRaw(ctx.pool.get(ar.name_intern));
-    if (!std.mem.eql(u8, raw_name, "at-root")) return false;
-    if (ar.at_root_behavior == .none) return false;
+    if (!ar.at_root_is_query) return false;
+    const prelude_expr = ar.prelude_expr orelse return false;
 
-    const keep_rule = atRootBehaviorKeepsRule(ar.at_root_behavior);
-    const bubble_mask = atRootBehaviorBubbleMask(ar.at_root_behavior);
-
-    if (!keep_rule) {
-        try ctx.cb.emit(.push_at_root_scope, 1, 0);
-        errdefer ctx.cb.emit(.pop_at_root_scope, 0, 0) catch |err| {
-            std.debug.panic("tryCompileFilteredAtRoot: failed to unwind at-root scope: {s}", .{@errorName(err)});
-        };
-    }
-    if (bubble_mask != 0) {
-        try ctx.cb.emit(.push_at_root_bubble, bubble_mask, 0);
-        errdefer ctx.cb.emit(.pop_at_root_bubble, 0, 0) catch |err| {
-            std.debug.panic("tryCompileFilteredAtRoot: failed to unwind at-root bubble: {s}", .{@errorName(err)});
-        };
-    }
-
-    if (keep_rule and stmtSliceCanUseSimpleSourceOrderLowering(ctx.resolved, ar.body_direct)) {
+    try compileExpr(ctx, prelude_expr);
+    try ctx.cb.emit(.push_at_root_query, 0, 0);
+    if (stmtSliceCanUseSimpleSourceOrderLowering(ctx.resolved, ar.body_direct)) {
         try compileCurrentSelectorSourceOrderedMaybe(ctx, ar.body_direct);
     } else {
         for (ar.body_direct) |child_si| {
             try compileStmt(ctx, child_si);
         }
     }
-
-    if (bubble_mask != 0) {
-        try ctx.cb.emit(.pop_at_root_bubble, 0, 0);
-    }
-    if (!keep_rule) {
-        try ctx.cb.emit(.pop_at_root_scope, 0, 0);
-    }
+    try ctx.cb.emit(.pop_at_root_query, 0, 0);
     return true;
 }
 
 fn tryCompileHoistedAtRoot(ctx: CompileCtx, ar: anytype) CompileError!bool {
     const raw_name = atRuleNameRaw(ctx.pool.get(ar.name_intern));
     if (!std.mem.eql(u8, raw_name, "at-root")) return false;
-    if (atRootPreludeLooksLikeQuery(ctx.resolved, ctx.pool, ar.prelude_expr)) return false;
+    if (ar.at_root_is_query) return false;
 
     try ctx.cb.emit(.push_at_root_scope, 0, 0);
     errdefer ctx.cb.emit(.pop_at_root_scope, 0, 0) catch |err| {
@@ -2875,7 +2830,7 @@ fn compileAtRuleBody(
                     const child_ar = ctx.resolved.at_rule_stmts.items[child_st.payload];
                     const child_name = atRuleNameRaw(ctx.pool.get(child_ar.name_intern));
                     if (std.mem.eql(u8, child_name, "at-root") and
-                        atRootPreludeIsWithoutAllQuery(ctx.resolved, ctx.pool, child_ar.prelude_expr))
+                        atRootPreludeIsWithoutAllQuery(ctx.pool, child_ar.at_root_query_raw))
                     {
                         hoisted_keyframe_at_root_children.appendAssumeCapacity(child_si);
                         continue;
@@ -4964,16 +4919,15 @@ fn analyzeAtRootStmtShape(
     content_analysis: MixinAnalysis,
     depth: u8,
 ) MixinAnalysis {
-    if (at_rule.at_root_behavior != .none) {
-        if (atRootBehaviorKeepsRule(at_rule.at_root_behavior)) {
-            return analyzeStmtRange(modules, pool, resolved, module_id, at_rule.body_direct, content_analysis, depth + 1);
-        }
+    if (at_rule.at_root_is_query) {
+        // What the query excludes is known when it runs: the body may
+        // write into the open rule, or leave it.
+        const body = analyzeStmtRange(modules, pool, resolved, module_id, at_rule.body_direct, content_analysis, depth + 1);
         return .{
-            .may_emit_decl = false,
+            .may_emit_decl = body.may_emit_decl,
             .needs_mid_close = true,
         };
     }
-
     if (!atRootPreludeLooksLikeQuery(resolved, pool, at_rule.prelude_expr)) {
         return .{
             .may_emit_decl = false,

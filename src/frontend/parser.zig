@@ -30,7 +30,7 @@ const syntax_nesting_message = resource_budget.syntax_nesting_message;
 
 /// The furthest failure's message, kept until the parse ends; see
 /// `Parser.failExpecting`.
-const SyntaxHint = struct { message: []const u8, start: u32, end: u32 };
+pub const SyntaxHint = struct { message: []const u8, start: u32, end: u32 };
 threadlocal var syntax_hint: ?SyntaxHint = null;
 /// Where the text being parsed starts in the file: an interpolation is
 /// parsed apart from the text around it.
@@ -55,6 +55,14 @@ pub fn resetSyntaxHints() void {
     syntax_hint = null;
     syntax_hint_offset = 0;
     weak_syntax_hint = null;
+}
+
+/// What the parse that failed last expected and where, forgotten once
+/// taken.
+pub fn takeSyntaxHint() ?SyntaxHint {
+    const hint = syntax_hint;
+    resetSyntaxHints();
+    return hint;
 }
 
 /// What the parse that failed last expected, as the official CLI says it.
@@ -3142,6 +3150,14 @@ pub const Parser = struct {
                     .span_end = sel_span.end,
                 });
                 selector_slot = sel_node.toU32();
+            }
+        }
+        // A block follows, whatever the prelude is.
+        if (!self.is_indented_syntax) {
+            self.skipWhitespaceAndComments();
+            if (self.isAtEnd() or self.current().tag != .lbrace) {
+                if (selector_slot == std.math.maxInt(u32)) return self.failExpecting("expected end of rule.");
+                return self.failExpecting("expected \"{\".");
             }
         }
 
@@ -7848,17 +7864,35 @@ pub const Parser = struct {
         const open_tok = self.current();
         std.debug.assert(open_tok.tag == .hash_lbrace);
         self.advance(); // skip #{
+        // An expression missing right after `#{` is reported there.
+        const at_opener = !self.isAtEnd() and switch (self.current().tag) {
+            .whitespace, .newline, .comment => false,
+            else => true,
+        };
         self.skipWhitespaceAndComments();
 
         // `#{}` (empty interpolation) is a syntax error in Sass.
         if (!self.isAtEnd() and self.current().tag == .rbrace) {
+            if (at_opener) {
+                noteSyntaxHint("Expected expression.", open_tok.span.start, open_tok.span.end);
+                return error.SyntaxError;
+            }
             return self.failExpecting("Expected expression.");
         }
 
         const prev_interp_mode = self.in_interpolation_body;
         self.in_interpolation_body = true;
         defer self.in_interpolation_body = prev_interp_mode;
-        const inner = try self.parseCommaListOrSingle(ast);
+        const inner = self.parseCommaListOrSingle(ast) catch |err| {
+            if (at_opener) {
+                if (syntax_hint) |h| {
+                    if (h.start == open_tok.span.end + syntax_hint_offset and std.mem.eql(u8, h.message, "Expected expression.")) {
+                        syntax_hint = .{ .message = h.message, .start = h.start - 2, .end = h.start };
+                    }
+                }
+            }
+            return err;
+        };
         self.unquoteNodeForInterpolation(ast, inner);
 
         self.skipWhitespaceAndComments();
@@ -8275,7 +8309,17 @@ pub const Parser = struct {
         const saved_offset = syntax_hint_offset;
         syntax_hint_offset += byte_offset;
         defer syntax_hint_offset = saved_offset;
-        const result = try sub.parseExpression(ast);
+        const result = sub.parseExpression(ast) catch |err| {
+            // An expression missing right after `#{` is reported there.
+            if (syntax_hint) |h| {
+                if (h.start == syntax_hint_offset and syntax_hint_offset >= 2 and
+                    std.mem.eql(u8, h.message, "Expected expression."))
+                {
+                    syntax_hint = .{ .message = h.message, .start = h.start - 2, .end = h.start };
+                }
+            }
+            return err;
+        };
         // What the expression leaves unread is no part of the interpolation.
         sub.skipWhitespaceAndComments();
         if (!sub.isAtEnd()) return sub.failExpecting("expected \"}\".");
