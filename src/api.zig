@@ -5852,6 +5852,17 @@ test "api: forwarded built-in modules list and find their members as the officia
     try expectCompileFails("@use \"sass:list\";\na {b: list.list-separator(a b)}\n", "/tmp/in.scss");
 }
 
+test "api: exists checks see only what top-level code has declared so far" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@use \"sass:meta\";\n@if not meta.mixin-exists(\"m\") { a { b: c } }\n@mixin m { x: y }\n", "a {\n  b: c;\n}\n");
+    try expectCompilesTo("@use \"sass:meta\";\n$x: meta.function-exists(\"f\");\n@function f() { @return 1 }\na {b: $x; c: meta.function-exists(\"f\")}\n", "a {\n  b: false;\n  c: true;\n}\n");
+}
+
+test "api: a module's own function shadows a forwarded built-in one" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{.{ "_fd.scss", "@forward \"sass:math\";\n@function div($a, $b) { @return 0 }\n" }}, "@use \"sass:meta\";\n@use \"fd\";\na {b: fd.div(1, 2); c: fd.abs(-1); d: length(meta.module-functions(fd))}\n", "a {\n  b: 0;\n  c: 1;\n  d: 24;\n}\n");
+}
+
 test "api: a folded global exists call warns in a negated condition" {
     // Verified with the official CLI.
     try expectDeprecationCodes("@if not function-exists(\"abs\") { a { b: c } }\n", "global-builtin");

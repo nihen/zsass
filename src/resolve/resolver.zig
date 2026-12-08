@@ -3569,6 +3569,12 @@ fn tryFoldMetaBuiltinExists(
         },
         meta_function_exists_id => blk: {
             if (lookupIdentifierIdInsensitive(&ctx.prog.function_names, query_name) != null) {
+                // One declared further on exists only once that runs: not
+                // yet in top-level code, which runs in order.
+                if (!lookupVoidFlagInsensitive(&ctx.seen_function_decls, query_name)) {
+                    if (ctx.in_callable) return null;
+                    break :blk try appendBoolLiteralExpr(ctx, false, span);
+                }
                 break :blk try appendBoolLiteralExpr(ctx, true, span);
             }
             if (lookupVoidFlagInsensitive(&ctx.ambiguous_star_functions, query_name)) {
@@ -3585,6 +3591,12 @@ fn tryFoldMetaBuiltinExists(
         },
         meta_mixin_exists_id => blk: {
             if (lookupIdentifierIdInsensitive(&ctx.prog.mixin_names, query_name) != null) {
+                // One declared further on exists only once that runs: not
+                // yet in top-level code, which runs in order.
+                if (!lookupVoidFlagInsensitive(&ctx.seen_mixin_decls, query_name)) {
+                    if (ctx.in_callable) return null;
+                    break :blk try appendBoolLiteralExpr(ctx, false, span);
+                }
                 break :blk try appendBoolLiteralExpr(ctx, true, span);
             }
             if (lookupVoidFlagInsensitive(&ctx.ambiguous_star_mixins, query_name)) {
