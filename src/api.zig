@@ -5872,6 +5872,11 @@ test "api: forwarded built-in conflicts fail even when the module shadows the na
     try expectCompileFails("@use \"cf\";\na {b: cf.length(1)}\n", entry_path);
 }
 
+test "api: top-level code calls a star-imported member until the local declaration runs" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{.{ "_dep.scss", "@mixin m { x: y }\n@function g() { @return 1 }\n" }}, "@use \"dep\" as *;\na {@include m; c: g()}\n@mixin m { q: r }\n@function g() { @return 2 }\nb {@include m; c: g()}\n", "a {\n  x: y;\n  c: 1;\n}\n\nb {\n  q: r;\n  c: 2;\n}\n");
+}
+
 test "api: a module's own function shadows a forwarded built-in one" {
     // Verified with the official CLI.
     try expectFilesCompileTo(&.{.{ "_fd.scss", "@forward \"sass:math\";\n@function div($a, $b) { @return 0 }\n" }}, "@use \"sass:meta\";\n@use \"fd\";\na {b: fd.div(1, 2); c: fd.abs(-1); d: length(meta.module-functions(fd))}\n", "a {\n  b: 0;\n  c: 1;\n  d: 24;\n}\n");

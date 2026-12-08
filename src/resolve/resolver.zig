@@ -4691,7 +4691,12 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
             return try appendExpr(ctx.prog, ctx.a, .{ .kind = .sass_error, .payload = @backingInt(msg_id), .span = span });
         };
     }
-    const local_fid = lookupIdentifierIdInsensitive(&ctx.prog.function_names, lookup_name);
+    var local_fid = lookupIdentifierIdInsensitive(&ctx.prog.function_names, lookup_name);
+    // Top-level code runs in order: until a local declaration runs, a
+    // star-imported function of that name is the one called.
+    if (local_fid != null and !ctx.in_callable and
+        !lookupVoidFlagInsensitive(&ctx.seen_function_decls, lookup_name) and
+        ctx.lookupStarFunction(lookup_name) != null) local_fid = null;
     const astart = try appendCallArgsWithNames(ctx.prog, ctx.a, arg_buf.items, arg_name_buf.items);
     if (local_fid) |fid| {
         const cidx: u32 = @intCast(ctx.prog.call_exprs.items.len);
@@ -12675,7 +12680,12 @@ fn resolveIncludeStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex 
             },
         }
     } else {
-        if (lookupIdentifierIdInsensitive(&ctx.prog.mixin_names, name_slice)) |local_mid| {
+        // Top-level code runs in order: until a local declaration runs, a
+        // star-imported mixin of that name is the one included.
+        const local_shadowed_by_star = !ctx.in_callable and
+            !lookupVoidFlagInsensitive(&ctx.seen_mixin_decls, name_slice) and
+            ctx.lookupStarMixin(name_slice) != null;
+        if (if (local_shadowed_by_star) null else lookupIdentifierIdInsensitive(&ctx.prog.mixin_names, name_slice)) |local_mid| {
             if (ctx.in_callable) {
                 const local_idx: usize = @intCast(local_mid);
                 const local_is_resolved = local_idx < ctx.prog.mixins.items.len and

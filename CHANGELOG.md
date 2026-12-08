@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- Top-level code that includes a mixin or calls a function before a
+  local declaration of that name runs uses the member imported with
+  `@use ... as *`, as the official CLI does.
 - `mixin-exists()` and `function-exists()` in top-level code are false
   for a mixin or function declared further on, as they are when the code
   runs.
