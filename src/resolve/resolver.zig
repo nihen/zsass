@@ -3300,7 +3300,7 @@ fn mergeForwardRuleIntoImportScope(ctx: *Ctx, fr: ForwardRuleResolved, remove_lo
     }
 }
 
-fn resolveBuiltinModuleVariableNumber(module_name: []const u8, var_name: []const u8) ?f64 {
+pub fn resolveBuiltinModuleVariableNumber(module_name: []const u8, var_name: []const u8) ?f64 {
     if (!identifierEqSass(module_name, "math")) return null;
 
     if (identifierEqSass(var_name, "pi")) return std.math.pi;

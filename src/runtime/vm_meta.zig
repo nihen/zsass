@@ -160,6 +160,29 @@ fn internQualifiedDisplayIdentifier(ctx: *BuiltinContext, module_name: []const u
     return internString(ctx, full);
 }
 
+fn memberTargetOrder(module_id: u32, id: anytype) u64 {
+    return (@as(u64, module_id) << 33) | (@as(u64, 1) << 32) | @as(u64, @intCast(id));
+}
+
+/// A built-in module's member forwarded by module `mid`: after the members
+/// of the modules it forwards, before its own.
+fn forwardedBuiltinOrder(mid: u32, order: u32) u64 {
+    return (@as(u64, mid) << 33) | order;
+}
+
+/// The members in the order the official CLI lists them.
+fn sortMapPairsByOrder(items: []MapPair, orders: []u64) void {
+    std.debug.assert(items.len == orders.len);
+    var i: usize = 1;
+    while (i < items.len) : (i += 1) {
+        var j = i;
+        while (j > 0 and orders[j - 1] > orders[j]) : (j -= 1) {
+            std.mem.swap(MapPair, &items[j - 1], &items[j]);
+            std.mem.swap(u64, &orders[j - 1], &orders[j]);
+        }
+    }
+}
+
 fn sortMapPairs(ctx: *BuiltinContext, items: []MapPair) void {
     const Ctx = struct {
         ctx: *BuiltinContext,
@@ -1414,9 +1437,12 @@ fn meta_module_variables(ctx: *BuiltinContext, args: []const Value, arg_names: [
     if (b[0]) |m| if (m.kind() == .nil) return reportModuleArgumentMismatch(ctx, m);
     const module_info = try findModule(ctx, b[0] orelse return error.BuiltinArity);
     const vm = getVM(ctx);
+    const builtin_mod = @import("../builtin/mod.zig");
 
     var pairs: std.ArrayListUnmanaged(MapPair) = .empty;
     defer pairs.deinit(ctx.allocator);
+    var orders: std.ArrayListUnmanaged(u64) = .empty;
+    defer orders.deinit(ctx.allocator);
 
     switch (module_info) {
         .current => {
@@ -1429,6 +1455,7 @@ fn meta_module_variables(ctx: *BuiltinContext, args: []const Value, arg_names: [
                     .key = Value.string(try internDisplayIdentifier(ctx, entry.key_ptr.*), true),
                     .value = if (entry.value_ptr.* < globals.len) globals[entry.value_ptr.*] else Value.nil_v,
                 });
+                try orders.append(ctx.allocator, memberTargetOrder(mid, entry.value_ptr.*));
             }
         },
         .user => |mid| {
@@ -1446,14 +1473,22 @@ fn meta_module_variables(ctx: *BuiltinContext, args: []const Value, arg_names: [
                         .key = Value.string(try internDisplayIdentifier(ctx, entry.key_ptr.*), true),
                         .value = value,
                     });
+                    try orders.append(ctx.allocator, memberTargetOrder(target.module_id, target.slot));
                 }
             }
         },
-        .builtin => {},
+        .builtin => |bname| {
+            const math_names = [_][]const u8{ "e", "pi", "epsilon", "max-safe-integer", "min-safe-integer", "max-number", "min-number" };
+            if (std.mem.eql(u8, bname, "math")) for (math_names) |n| {
+                const v = resolver.resolveBuiltinModuleVariableNumber("math", n) orelse continue;
+                try pairs.append(ctx.allocator, .{ .key = Value.string(try internString(ctx, n), true), .value = Value.numberUnitless(v) });
+                try orders.append(ctx.allocator, builtin_mod.memberOrder("math", n));
+            };
+        },
         .not_found => return error.SassError,
     }
 
-    sortMapPairs(ctx, pairs.items);
+    sortMapPairsByOrder(pairs.items, orders.items);
     return pushMapPairs(ctx, pairs.items);
 }
 
@@ -1469,6 +1504,8 @@ fn meta_module_functions(ctx: *BuiltinContext, args: []const Value, arg_names: [
 
     var pairs: std.ArrayListUnmanaged(MapPair) = .empty;
     defer pairs.deinit(ctx.allocator);
+    var orders: std.ArrayListUnmanaged(u64) = .empty;
+    defer orders.deinit(ctx.allocator);
 
     switch (module_info) {
         .current => {
@@ -1482,14 +1519,17 @@ fn meta_module_functions(ctx: *BuiltinContext, args: []const Value, arg_names: [
                     .key = Value.string(display_id, true),
                     .value = try makeModuleFunctionCallable(ctx, module_name, entry.value_ptr.*.module_id, entry.value_ptr.*.id, entry.key_ptr.*),
                 });
+                try orders.append(ctx.allocator, memberTargetOrder(entry.value_ptr.*.module_id, entry.value_ptr.*.id));
             }
             var bit = mod.exported_builtin_fns.iterator();
             while (bit.next()) |entry| {
+                const member = builtin_mod.forwardedMember(entry.value_ptr.*, entry.key_ptr.*) orelse continue;
                 const display_id = try internDisplayIdentifier(ctx, entry.key_ptr.*);
                 try pairs.append(ctx.allocator, .{
                     .key = Value.string(display_id, true),
-                    .value = try makeBuiltinFunctionCallable(ctx, entry.value_ptr.*, entry.key_ptr.*, false),
+                    .value = try makeBuiltinFunctionCallable(ctx, entry.value_ptr.*, member.name, false),
                 });
+                try orders.append(ctx.allocator, forwardedBuiltinOrder(mid, member.order));
             }
         },
         .user => |mid| {
@@ -1503,14 +1543,17 @@ fn meta_module_functions(ctx: *BuiltinContext, args: []const Value, arg_names: [
                         .key = Value.string(display_id, true),
                         .value = try makeModuleFunctionCallable(ctx, module_name, entry.value_ptr.*.module_id, entry.value_ptr.*.id, entry.key_ptr.*),
                     });
+                    try orders.append(ctx.allocator, memberTargetOrder(entry.value_ptr.*.module_id, entry.value_ptr.*.id));
                 }
                 var bit = mod.exported_builtin_fns.iterator();
                 while (bit.next()) |entry| {
+                    const member = builtin_mod.forwardedMember(entry.value_ptr.*, entry.key_ptr.*) orelse continue;
                     const display_id = try internDisplayIdentifier(ctx, entry.key_ptr.*);
                     try pairs.append(ctx.allocator, .{
                         .key = Value.string(display_id, true),
-                        .value = try makeBuiltinFunctionCallable(ctx, entry.value_ptr.*, entry.key_ptr.*, false),
+                        .value = try makeBuiltinFunctionCallable(ctx, entry.value_ptr.*, member.name, false),
                     });
+                    try orders.append(ctx.allocator, forwardedBuiltinOrder(mid, member.order));
                 }
             }
         },
@@ -1520,17 +1563,19 @@ fn meta_module_functions(ctx: *BuiltinContext, args: []const Value, arg_names: [
             try builtin_mod.fillBuiltinFunctionNameToIdMap(ctx.allocator, bname, &fns);
             var it = fns.iterator();
             while (it.next()) |entry| {
+                if (builtin_mod.memberOrder(bname, entry.key_ptr.*) >= 1000) continue;
                 const display_id = try internDisplayIdentifier(ctx, entry.key_ptr.*);
                 try pairs.append(ctx.allocator, .{
                     .key = Value.string(display_id, true),
                     .value = try makeBuiltinFunctionCallable(ctx, entry.value_ptr.*, entry.key_ptr.*, false),
                 });
+                try orders.append(ctx.allocator, builtin_mod.memberOrder(bname, entry.key_ptr.*));
             }
         },
         .not_found => return error.SassError,
     }
 
-    sortMapPairs(ctx, pairs.items);
+    sortMapPairsByOrder(pairs.items, orders.items);
     return pushMapPairs(ctx, pairs.items);
 }
 
@@ -1543,6 +1588,8 @@ fn meta_module_mixins(ctx: *BuiltinContext, args: []const Value, arg_names: []co
 
     var pairs: std.ArrayListUnmanaged(MapPair) = .empty;
     defer pairs.deinit(ctx.allocator);
+    var orders: std.ArrayListUnmanaged(u64) = .empty;
+    defer orders.deinit(ctx.allocator);
 
     switch (module_info) {
         .current => {
@@ -1556,6 +1603,7 @@ fn meta_module_mixins(ctx: *BuiltinContext, args: []const Value, arg_names: []co
                     .key = Value.string(display_id, true),
                     .value = try makeUserMixinCallable(ctx, entry.value_ptr.*.module_id, entry.value_ptr.*.id, entry.key_ptr.*, mixinAcceptsContent(vm, entry.value_ptr.*.module_id, entry.value_ptr.*.id)),
                 });
+                try orders.append(ctx.allocator, memberTargetOrder(entry.value_ptr.*.module_id, entry.value_ptr.*.id));
             }
         },
         .user => |mid| {
@@ -1569,6 +1617,7 @@ fn meta_module_mixins(ctx: *BuiltinContext, args: []const Value, arg_names: []co
                         .key = Value.string(display_id, true),
                         .value = try makeUserMixinCallable(ctx, entry.value_ptr.*.module_id, entry.value_ptr.*.id, entry.key_ptr.*, mixinAcceptsContent(vm, entry.value_ptr.*.module_id, entry.value_ptr.*.id)),
                     });
+                    try orders.append(ctx.allocator, memberTargetOrder(entry.value_ptr.*.module_id, entry.value_ptr.*.id));
                 }
             }
         },
@@ -1576,25 +1625,28 @@ fn meta_module_mixins(ctx: *BuiltinContext, args: []const Value, arg_names: []co
             if (std.mem.eql(u8, bname, "meta")) {
                 const css_id = try internString(ctx, "css");
                 try pairs.append(ctx.allocator, .{
-                    .key = Value.string(css_id, false),
+                    .key = Value.string(css_id, true),
                     .value = try makeBuiltinMixinCallable(ctx, builtin_mod.meta_css_mixin_id, "css", false),
                 });
+                try orders.append(ctx.allocator, 0);
                 const apply_id = try internString(ctx, "apply");
                 try pairs.append(ctx.allocator, .{
-                    .key = Value.string(apply_id, false),
+                    .key = Value.string(apply_id, true),
                     .value = try makeBuiltinMixinCallable(ctx, builtin_mod.meta_apply_mixin_id, "apply", true),
                 });
+                try orders.append(ctx.allocator, 2);
                 const load_css_id = try internString(ctx, "load-css");
                 try pairs.append(ctx.allocator, .{
-                    .key = Value.string(load_css_id, false),
+                    .key = Value.string(load_css_id, true),
                     .value = try makeBuiltinMixinCallable(ctx, builtin_mod.meta_load_css_mixin_id, "load-css", false),
                 });
+                try orders.append(ctx.allocator, 1);
             }
         },
         .not_found => return error.SassError,
     }
 
-    sortMapPairs(ctx, pairs.items);
+    sortMapPairsByOrder(pairs.items, orders.items);
     return pushMapPairs(ctx, pairs.items);
 }
 

@@ -1195,3 +1195,57 @@ test "resolveLegacyGlobal: meta names accept underscores but keep case-sensitive
     try testing.expectEqual(resolve("meta", "feature-exists"), resolveLegacyGlobal("feature_exists"));
     try testing.expectEqual(@as(?Id, null), resolveLegacyGlobal("TYPE-OF"));
 }
+
+/// The order the official CLI lists a built-in module's members in.
+const member_orders = [_]struct { module: []const u8, names: []const []const u8 }{
+    .{ .module = "math", .names = &.{ "abs", "acos", "asin", "atan", "atan2", "ceil", "clamp", "cos", "compatible", "floor", "hypot", "is-unitless", "log", "max", "min", "percentage", "pow", "random", "round", "sin", "sqrt", "tan", "unit", "div", "e", "pi", "epsilon", "max-safe-integer", "min-safe-integer", "max-number", "min-number" } },
+    .{ .module = "string", .names = &.{ "unquote", "quote", "to-upper-case", "to-lower-case", "length", "insert", "index", "slice", "unique-id", "split" } },
+    .{ .module = "list", .names = &.{ "length", "nth", "set-nth", "join", "append", "zip", "index", "is-bracketed", "separator", "slash" } },
+    .{ .module = "map", .names = &.{ "get", "set", "merge", "remove", "keys", "values", "has-key", "deep-merge", "deep-remove" } },
+    .{ .module = "selector", .names = &.{ "is-superselector", "simple-selectors", "parse", "nest", "append", "extend", "replace", "unify" } },
+    .{ .module = "color", .names = &.{ "red", "green", "blue", "mix", "invert", "hue", "saturation", "lightness", "adjust-hue", "lighten", "darken", "saturate", "desaturate", "grayscale", "hwb", "whiteness", "blackness", "opacify", "fade-in", "transparentize", "fade-out", "alpha", "opacity", "space", "to-space", "is-legacy", "is-missing", "is-in-gamut", "to-gamut", "channel", "same", "is-powerless", "complement", "adjust", "scale", "change", "ie-hex-str" } },
+    .{ .module = "meta", .names = &.{ "feature-exists", "inspect", "type-of", "keywords", "calc-name", "calc-args", "accepts-content", "global-variable-exists", "variable-exists", "function-exists", "mixin-exists", "content-exists", "module-variables", "module-functions", "module-mixins", "get-function", "get-mixin", "get-module", "load", "call", "css", "load-css", "apply" } },
+};
+
+/// A member's place in that order: in `module`, or in any module when
+/// `module` is empty. Unknown names come last.
+pub fn memberOrder(module: []const u8, name: []const u8) u32 {
+    for (member_orders) |row| {
+        if (module.len > 0 and !std.mem.eql(u8, row.module, module)) continue;
+        for (row.names, 0..) |n, i| {
+            if (n.len != name.len) continue;
+            var same = true;
+            for (n, name) |a, b| {
+                if (a != b and !((a == '-' and b == '_') or (a == '_' and b == '-'))) same = false;
+            }
+            if (same) return @intCast(i);
+        }
+        if (module.len > 0) break;
+    }
+    return 1000;
+}
+
+/// The member a forwarded built-in function is, by the name it is
+/// forwarded as: the longest member name `key` ends with. Null for a name
+/// the official CLI does not list.
+pub fn forwardedMember(id: Id, key: []const u8) ?struct { name: []const u8, order: u32 } {
+    const table = buildResolveTable();
+    var best: ?[]const u8 = null;
+    var best_module: []const u8 = "";
+    for (table) |row| {
+        if (row.id != id or !std.mem.endsWith(u8, key, row.n)) continue;
+        if (best == null or row.n.len > best.?.len) {
+            best = row.n;
+            best_module = row.m;
+        }
+    }
+    const name = best orelse return null;
+    const order = memberOrder(best_module, name);
+    if (order >= 1000) return null;
+    // Grouped by module; the order of the modules themselves is not kept.
+    var module_rank: u32 = 0;
+    for (member_orders, 0..) |row, i| {
+        if (std.mem.eql(u8, row.module, best_module)) module_rank = @intCast(i);
+    }
+    return .{ .name = name, .order = module_rank * 100 + order };
+}

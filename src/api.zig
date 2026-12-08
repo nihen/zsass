@@ -5797,3 +5797,25 @@ test "api: argument checks of color, map, math, meta and legacy if functions" {
     try expectCompileErrorMessage("a {b: alpha(1)}\n", p, "$color: 1 is not a color.");
     try expectCompileErrorMessage("@for $i from 1.5 through 3 {a {b: $i}}\n", p, "1.5 is not an int.");
 }
+
+test "api: module members are listed in the official CLI's order" {
+    // Verified with the official CLI.
+    try expectCompilesTo(
+        "@use \"sass:meta\"; @use \"sass:list\";\na {b: meta.inspect(meta.module-functions(list))}\n",
+        "a {\n  b: (\"length\": get-function(\"length\"), \"nth\": get-function(\"nth\"), \"set-nth\": get-function(\"set-nth\"), \"join\": get-function(\"join\"), \"append\": get-function(\"append\"), \"zip\": get-function(\"zip\"), \"index\": get-function(\"index\"), \"is-bracketed\": get-function(\"is-bracketed\"), \"separator\": get-function(\"separator\"), \"slash\": get-function(\"slash\"));\n}\n",
+    );
+    try expectCompilesTo(
+        "@use \"sass:meta\"; @use \"sass:math\";\na {b: meta.inspect(map-keys(meta.module-variables(math)))}\n",
+        "a {\n  b: \"e\", \"pi\", \"epsilon\", \"max-safe-integer\", \"min-safe-integer\", \"max-number\", \"min-number\";\n}\n",
+    );
+    try expectCompilesTo(
+        "@use \"sass:meta\";\na {b: meta.inspect(meta.module-mixins(meta))}\n",
+        "a {\n  b: (\"css\": get-mixin(\"css\"), \"load-css\": get-mixin(\"load-css\"), \"apply\": get-mixin(\"apply\"));\n}\n",
+    );
+}
+
+test "api: a message writes a number within epsilon of an integer as the integer" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("a {b: 1.000000000001px + 1em}\n", "/tmp/in.scss", "1px and 1em have incompatible units.");
+    try expectCompilesTo("@use \"sass:meta\";\na {b: meta.inspect(1e-13 1e-11 -0.0)}\n", "a {\n  b: 0 0.00000000001 -0;\n}\n");
+}

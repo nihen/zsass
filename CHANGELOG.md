@@ -19,6 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `function-exists()`, `variable-exists()` and `mixin-exists()` warn of
   the global built-in deprecation when their result is known in advance,
   and `feature-exists()` warns of its `feature-exists` deprecation.
+- `meta.module-functions()`, `meta.module-variables()` and
+  `meta.module-mixins()` list members in the official CLI's order and
+  only the members it lists; `meta.module-variables()` lists the
+  variables of `sass:math`.
+- `meta.inspect()`, `@debug`, `@error` and error messages write a number
+  within Sass's epsilon of an integer as that integer.
 
 ## 0.5.6 (2026-12-08)
 
