@@ -5887,6 +5887,11 @@ test "api: a callable sees a top-level declaration further on only once it has r
     try expectCompilesTo("@use \"sass:math\" as *;\na {x: div(6, 3)}\n@function div($a, $b) { @return 99 }\nb {x: div(6, 3)}\n", "a {\n  x: 2;\n}\n\nb {\n  x: 99;\n}\n");
     try expectCompilesTo("a {x: abs(var(--x))}\n@function abs($x) { @return 99 }\n", "a {\n  x: abs(var(--x));\n}\n");
     try expectCompilesTo("@function k($n) { @return function-exists($n) mixin-exists(\"m\") }\na {c: k(\"f\"); @mixin m {}}\n@function f() { @return 1 }\n@mixin m {}\nb {c: k(\"f\")}\n", "a {\n  c: false false;\n}\n\nb {\n  c: true true;\n}\n");
+    try expectCompilesTo("a {v: f()}\n@function f() { @return 2 }\nb {v: f()}\n", "a {\n  v: f();\n}\n\nb {\n  v: 2;\n}\n");
+    try expectCompilesTo("a {v: min(1px + 1%, 2px)}\n@function min($args...) { @return 99 }\n", "a {\n  v: min(1px + 1%, 2px);\n}\n");
+    try expectCompileFails("a {@include m}\n@mixin m { x: y }\n", "/tmp/in.scss");
+    try expectCompilesTo("@if false { a {@include m} }\n@mixin m { x: y }\nb {@include m}\n", "b {\n  x: y;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_dep.scss", "@function f() { @return 1 }\n" }}, "@import \"dep\";\n@function k($n) { @return function-exists($n) }\na {v: k(\"f\")}\n@function f() { @return 2 }\n", "a {\n  v: true;\n}\n");
     try expectCompilesTo("$-zsass-declared-function-g: 7;\n@function g() { @return 1 }\na {v: $-zsass-declared-function-g}\n", "a {\n  v: 7;\n}\n");
 }
 

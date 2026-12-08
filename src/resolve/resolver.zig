@@ -4255,9 +4255,12 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
     // name as written.
     const name_slice = if (ns_id == .none) canonicalCalculationFunctionName(unescaped_name) orelse unescaped_name else unescaped_name;
     const lookup_name = unescaped_name;
+    // Top-level code runs in order: a local function is no binding until
+    // its declaration has run.
+    const local_function_declared = lookupIdentifierIdInsensitive(&ctx.prog.function_names, lookup_name) != null and
+        (ctx.in_callable or lookupVoidFlagInsensitive(&ctx.seen_function_decls, lookup_name));
     const has_custom_function_binding = ns_id == .none and
-        (lookupIdentifierIdInsensitive(&ctx.prog.function_names, lookup_name) != null or
-            ctx.lookupStarFunction(lookup_name) != null);
+        (local_function_declared or ctx.lookupStarFunction(lookup_name) != null);
     // A module's function brought in by `@use ... as *` is no calculation.
     const is_calculation_call = ns_id == .none and !has_custom_function_binding and !raw_name_is_interpolated and
         lookupIdentifierIdInsensitive(&ctx.star_builtin_fns, lookup_name) == null;
@@ -4728,13 +4731,10 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
     var local_fid = lookupIdentifierIdInsensitive(&ctx.prog.function_names, lookup_name);
     // A global a local declaration further on replaces does not warn.
     var gated_top_level = false;
-    // Top-level code runs in order: until a local declaration runs, a
-    // star-imported function of that name is the one called.
+    // Top-level code runs in order: until a local declaration runs, the
+    // call is to whatever else has that name, or plain CSS.
     if (local_fid != null and !ctx.in_callable and
-        !lookupVoidFlagInsensitive(&ctx.seen_function_decls, lookup_name) and
-        (ctx.lookupStarFunction(lookup_name) != null or
-            lookupIdentifierIdInsensitive(&ctx.star_builtin_fns, lookup_name) != null or
-            builtin_mod.resolveGlobalFunctionReference(lookup_name) != null))
+        !lookupVoidFlagInsensitive(&ctx.seen_function_decls, lookup_name))
     {
         gated_top_level = true;
         local_fid = null;
@@ -10293,7 +10293,8 @@ fn callableDeclaredSlot(ctx: *Ctx, kind: CallableDeclKind, name: []const u8) Res
 /// A top-level declaration runs where it is written: it sets its hidden
 /// global there, for what looks it up before.
 fn appendCallableDeclaredStmt(ctx: *Ctx, kind: CallableDeclKind, n: AstNode, span: Span) ResolveError!StmtIndex {
-    if (ctx.visiting_imports.items.len != 0 or !isFileRootStmt(ctx)) return try appendNoop(ctx, span);
+    // One an `@import` at the top level brings in is declared there too.
+    if (!isFileRootStmt(ctx) or (ctx.visiting_imports.items.len != 0 and ctx.style_rule_depth != 0)) return try appendNoop(ctx, span);
     const raw_name = ctx.pool.get(@fromBackingInt(@intCast(ctx.ast.getExtraU32(n.payload))));
     const name = try css_utils.unescapeSassIdentifier(ctx.a, raw_name);
     const slot = try callableDeclaredSlot(ctx, kind, name);
@@ -12786,9 +12787,11 @@ fn resolveIncludeStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex 
     } else {
         // Top-level code runs in order: until a local declaration runs, a
         // star-imported mixin of that name is the one included.
+        // Top-level code runs in order: until a local declaration runs,
+        // the include is of whatever else has that name, or fails.
         const local_shadowed_by_star = !ctx.in_callable and
             !lookupVoidFlagInsensitive(&ctx.seen_mixin_decls, name_slice) and
-            ctx.lookupStarMixin(name_slice) != null;
+            lookupIdentifierIdInsensitive(&ctx.prog.mixin_names, name_slice) != null;
         // A callable may run before a top-level declaration further on: the
         // local mixin is included only once that has run.
         if (try callableRefersAhead(ctx, .mixin, name_slice, span.start)) {
@@ -12820,7 +12823,7 @@ fn resolveIncludeStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex 
         } else if (builtin_mod.resolveLegacyGlobalMixin(name_slice)) |bid| {
             mid = builtinMixinIdToSentinel(bid) orelse return error.UnknownMixin;
             callee_module = local_module_id_sentinel;
-        } else if (gated_mid != null) {
+        } else if (gated_mid != null or local_shadowed_by_star) {
             // Nothing else of that name: an error if it runs before.
             mid = std.math.maxInt(MixinId);
             callee_module = local_module_id_sentinel;
@@ -12885,18 +12888,10 @@ fn resolveIncludeStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex 
 
     if (gated_mid) |local_mid| {
         const local_idx = try appendIncludeStmt(ctx, local_module_id_sentinel, local_mid, name_id, arg_start, arg_count, content_block, span);
-        const fallback_idx = if (mid == std.math.maxInt(MixinId)) blk: {
-            const sidx: StmtIndex = @intCast(ctx.prog.stmts.items.len);
-            // The official CLI marks the spaces after the include as well.
-            var err_span = span;
-            while (err_span.end < ctx.ast.source.len and (ctx.ast.source[err_span.end] == ' ' or ctx.ast.source[err_span.end] == '\t')) err_span.end += 1;
-            // ... or its content block.
-            if (err_span.end < ctx.ast.source.len and ctx.ast.source[err_span.end] == '{') {
-                if (findMatchingParenSimpleBrace(ctx.ast.source, err_span.end)) |close| err_span.end = @intCast(close + 1);
-            }
-            try ctx.prog.stmts.append(ctx.a, .{ .kind = .static_error, .payload = @backingInt(try ctx.pool.intern("Undefined mixin.")), .span = err_span, .origin_id = ctx.currentOrigin() });
-            break :blk sidx;
-        } else try appendIncludeStmt(ctx, callee_module, mid, name_id, arg_start, arg_count, content_block, span);
+        const fallback_idx = if (mid == std.math.maxInt(MixinId))
+            try appendUndefinedMixinStmt(ctx, span)
+        else
+            try appendIncludeStmt(ctx, callee_module, mid, name_id, arg_start, arg_count, content_block, span);
         const declared = try appendExpr(ctx.prog, ctx.a, .{ .kind = .var_ref, .payload = try callableDeclaredSlot(ctx, .mixin, name_slice), .span = span });
         const bstart: u32 = @intCast(ctx.prog.if_branches.items.len);
         try ctx.prog.if_branches.append(ctx.a, .{ .cond_expr = declared, .body_start = local_idx, .body_len = 1 });
@@ -12907,7 +12902,23 @@ fn resolveIncludeStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex 
         try ctx.prog.stmts.append(ctx.a, .{ .kind = .if_chain, .payload = if_idx, .span = span, .origin_id = ctx.currentOrigin() });
         return idx;
     }
+    if (mid == std.math.maxInt(MixinId)) return try appendUndefinedMixinStmt(ctx, span);
     return try appendIncludeStmt(ctx, callee_module, mid, name_id, arg_start, arg_count, content_block, span);
+}
+
+/// `Undefined mixin.` when the include runs: it may be in a branch that
+/// does not.
+fn appendUndefinedMixinStmt(ctx: *Ctx, span: Span) ResolveError!StmtIndex {
+    const sidx: StmtIndex = @intCast(ctx.prog.stmts.items.len);
+    // The official CLI marks the spaces after the include as well.
+    var err_span = span;
+    while (err_span.end < ctx.ast.source.len and (ctx.ast.source[err_span.end] == ' ' or ctx.ast.source[err_span.end] == '\t')) err_span.end += 1;
+    // ... or its content block.
+    if (err_span.end < ctx.ast.source.len and ctx.ast.source[err_span.end] == '{') {
+        if (findMatchingParenSimpleBrace(ctx.ast.source, err_span.end)) |close| err_span.end = @intCast(close + 1);
+    }
+    try ctx.prog.stmts.append(ctx.a, .{ .kind = .static_error, .payload = @backingInt(try ctx.pool.intern("Undefined mixin.")), .span = err_span, .origin_id = ctx.currentOrigin() });
+    return sidx;
 }
 
 fn findMatchingParenSimpleBrace(src: []const u8, open: usize) ?usize {
