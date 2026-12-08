@@ -1544,7 +1544,7 @@ fn writeCompoundSelector(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, 
     }
 }
 
-fn writeSimpleSelector(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, ss: *const SimpleSelector) std.mem.Allocator.Error!void {
+pub fn writeSimpleSelector(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, ss: *const SimpleSelector) std.mem.Allocator.Error!void {
     switch (ss.*) {
         .type_selector => |name| {
             try buf.appendSlice(allocator, name);

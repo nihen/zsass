@@ -227,6 +227,13 @@ pub fn resolveAtRuleStmt(ctx: anytype, n: AstNode, span: Span, comptime deps: an
 
             var roots_buf: std.ArrayListUnmanaged(StmtIndex) = .empty;
             defer roots_buf.deinit(ctx.a);
+            // Other than `@media` and `@supports`, an at-rule holds
+            // declarations of its own.
+            const holds_declarations = !is_media_at_rule and !is_supports_at_rule;
+            if (holds_declarations) ctx.declaration_at_rule_depth += 1;
+            defer if (holds_declarations) {
+                ctx.declaration_at_rule_depth -= 1;
+            };
             ctx.nested_stmt_depth += 1;
             try ctx.pushScope(ctx.a);
             if (!ctx.in_callable and ctx.next_local_slot < ctx.prog.next_global_slot) {

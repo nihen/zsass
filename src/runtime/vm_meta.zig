@@ -25,6 +25,7 @@ const reportArgumentTypeMismatch = shared.reportArgumentTypeMismatch;
 
 const VM = vm_mod.VM;
 const error_format = @import("error_format.zig");
+const deprecation_mod = @import("deprecation.zig");
 const vm_module_load = @import("vm_module_load.zig");
 
 fn getVM(ctx: *BuiltinContext) *VM {
@@ -76,6 +77,16 @@ fn findUseBinding(
     const trimmed = trimSassNamespace(module_name);
     if (!std.mem.eql(u8, trimmed, module_name)) {
         if (use_map.get(trimmed)) |binding| return binding;
+    }
+    return null;
+}
+
+/// The value of `name` in `map`, `_` and `-` being the same.
+fn sassNameIn(comptime V: type, map: *const std.StringHashMapUnmanaged(V), name: []const u8) ?V {
+    if (map.get(name)) |v| return v;
+    var it = map.iterator();
+    while (it.next()) |entry| {
+        if (@import("../builtin/mod.zig").identifierEqSassCase(entry.key_ptr.*, name)) return entry.value_ptr.*;
     }
     return null;
 }
@@ -157,6 +168,29 @@ fn internQualifiedDisplayIdentifier(ctx: *BuiltinContext, module_name: []const u
     const full = try ctx.allocator.print("{s}.{s}", .{ module_name, member });
     defer ctx.allocator.free(full);
     return internString(ctx, full);
+}
+
+fn memberTargetOrder(module_id: u32, id: anytype) u64 {
+    return (@as(u64, module_id) << 33) | (@as(u64, 1) << 32) | @as(u64, @intCast(id));
+}
+
+/// A built-in module's member forwarded by module `mid`: after the members
+/// of the modules it forwards, before its own.
+fn forwardedBuiltinOrder(mid: u32, order: u32) u64 {
+    return (@as(u64, mid) << 33) | order;
+}
+
+/// The members in the order the official CLI lists them.
+fn sortMapPairsByOrder(items: []MapPair, orders: []u64) void {
+    std.debug.assert(items.len == orders.len);
+    var i: usize = 1;
+    while (i < items.len) : (i += 1) {
+        var j = i;
+        while (j > 0 and orders[j - 1] > orders[j]) : (j -= 1) {
+            std.mem.swap(MapPair, &items[j - 1], &items[j]);
+            std.mem.swap(u64, &orders[j - 1], &orders[j]);
+        }
+    }
 }
 
 fn sortMapPairs(ctx: *BuiltinContext, items: []MapPair) void {
@@ -522,14 +556,14 @@ fn builtinFunctionExistsCompat(ctx: *BuiltinContext, module_name: []const u8, fu
 
 fn builtinFunctionIdCompat(ctx: *BuiltinContext, module_name: []const u8, function_name: []const u8) BuiltinError!?u32 {
     const builtin_mod = @import("../builtin/mod.zig");
-    if (builtin_mod.resolve(module_name, function_name)) |id| return id;
+    if (builtin_mod.resolveMember(module_name, function_name)) |id| return id;
     if (std.mem.findScalar(u8, function_name, '_') != null) {
         const normalized = try ctx.allocator.dupe(u8, function_name);
         defer ctx.allocator.free(normalized);
         for (normalized) |*ch| {
             if (ch.* == '_') ch.* = '-';
         }
-        if (builtin_mod.resolve(module_name, normalized)) |id| return id;
+        if (builtin_mod.resolveMember(module_name, normalized)) |id| return id;
     }
     return null;
 }
@@ -1004,6 +1038,10 @@ fn meta_feature_exists(ctx: *BuiltinContext, args: []const Value, arg_names: []c
     const params = [_][]const u8{"feature"};
     const b = try shared.bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &params, 1);
     const feature_v = b[0] orelse return error.BuiltinArity;
+    // It warns once its argument is bound, whatever the argument is.
+    if (ctx.deprecation_opts) |opts| {
+        try deprecation_mod.emitDeprecation(opts, .feature_exists, "The feature-exists() function is deprecated.\n\nMore info: https://sass-lang.com/d/feature-exists", "", 0, 0);
+    }
     if (feature_v.kind() != .string) return reportArgumentTypeMismatch(ctx, "feature", feature_v, "string");
     const feature = ctx.intern_pool.get(feature_v.stringIntern());
     // feature-exists() does not equate dash/underscore (dash-sensitive).
@@ -1146,6 +1184,11 @@ fn meta_variable_exists(ctx: *BuiltinContext, args: []const Value, arg_names: []
             return Value.true_v;
         }
     }
+    // A `sass:math` variable `@use`d `as *`.
+    var bit = mod.star_builtin_vars.iterator();
+    while (bit.next()) |entry| {
+        if (@import("../builtin/mod.zig").identifierEqSassCase(name, entry.key_ptr.*)) return Value.true_v;
+    }
     return Value.false_v;
 }
 
@@ -1170,6 +1213,7 @@ fn meta_global_variable_exists(ctx: *BuiltinContext, args: []const Value, arg_na
                 return if (moduleDeclaredVarExists(vm, vm.current_module, name)) Value.true_v else Value.false_v;
             },
             .user => |mid| {
+                if (mid < vm.program.modules.len and lookupIdentifierId(&vm.program.modules[mid].exported_builtin_vars, name) != null) return Value.true_v;
                 return if (moduleDeclaredVarExists(vm, mid, name)) Value.true_v else Value.false_v;
             },
             .builtin => |module_name| {
@@ -1182,6 +1226,7 @@ fn meta_global_variable_exists(ctx: *BuiltinContext, args: []const Value, arg_na
     const local_exists = moduleDeclaredVarExists(vm, vm.current_module, name);
     if (voidMapContainsIdentifier(&current_mod.ambiguous_star_vars, name) and !local_exists) return reportAmbiguousGlobal("variable");
     if (local_exists) return Value.true_v;
+    if (lookupIdentifierId(&current_mod.star_builtin_vars, name) != null) return Value.true_v;
     if (lookupIdentifierVarTarget(&current_mod.star_vars, name)) |target| {
         if (vm.isModuleGlobalDeclared(target.value.module_id, target.value.slot)) {
             return Value.true_v;
@@ -1233,7 +1278,9 @@ fn resolveSpecificFunctionCallable(ctx: *BuiltinContext, module_info: ModuleId, 
                 return try makeUserFunctionCallable(ctx, entry.value.module_id, entry.value.id, entry.key);
             }
             if (lookupIdentifierId(&mod.exported_builtin_fns, name)) |entry| {
-                return try makeBuiltinFunctionCallable(ctx, entry.value, entry.key, false);
+                // Named as the member it is, not as it is forwarded.
+                const member_name = if (@import("../builtin/mod.zig").forwardedMember(entry.value, entry.key)) |m| m.name else entry.key;
+                return try makeBuiltinFunctionCallable(ctx, entry.value, member_name, false);
             }
             return null;
         },
@@ -1406,11 +1453,15 @@ fn meta_mixin_exists(ctx: *BuiltinContext, args: []const Value, arg_names: []con
 fn meta_module_variables(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
     const params = [_][]const u8{"module"};
     const b = try shared.bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &params, 1);
+    if (b[0]) |m| if (m.kind() == .nil) return reportModuleArgumentMismatch(ctx, m);
     const module_info = try findModule(ctx, b[0] orelse return error.BuiltinArity);
     const vm = getVM(ctx);
+    const builtin_mod = @import("../builtin/mod.zig");
 
     var pairs: std.ArrayListUnmanaged(MapPair) = .empty;
     defer pairs.deinit(ctx.allocator);
+    var orders: std.ArrayListUnmanaged(u64) = .empty;
+    defer orders.deinit(ctx.allocator);
 
     switch (module_info) {
         .current => {
@@ -1423,6 +1474,7 @@ fn meta_module_variables(ctx: *BuiltinContext, args: []const Value, arg_names: [
                     .key = Value.string(try internDisplayIdentifier(ctx, entry.key_ptr.*), true),
                     .value = if (entry.value_ptr.* < globals.len) globals[entry.value_ptr.*] else Value.nil_v,
                 });
+                try orders.append(ctx.allocator, memberTargetOrder(mid, entry.value_ptr.*));
             }
         },
         .user => |mid| {
@@ -1431,6 +1483,8 @@ fn meta_module_variables(ctx: *BuiltinContext, args: []const Value, arg_names: [
                 var it = mod.exported_vars.iterator();
                 while (it.next()) |entry| {
                     if (voidMapContainsIdentifier(&mod.ambiguous_export_vars, entry.key_ptr.*)) continue;
+                    // Listed in the place of the built-in variable it shadows.
+                    if (sassNameIn(u32, &mod.exported_builtin_vars, entry.key_ptr.*) != null) continue;
                     const target = entry.value_ptr.*;
                     const value = if (target.module_id < vm.mod_globals_bufs.len) blk: {
                         const globals = vm.mod_globals_bufs[target.module_id];
@@ -1440,20 +1494,44 @@ fn meta_module_variables(ctx: *BuiltinContext, args: []const Value, arg_names: [
                         .key = Value.string(try internDisplayIdentifier(ctx, entry.key_ptr.*), true),
                         .value = value,
                     });
+                    try orders.append(ctx.allocator, memberTargetOrder(target.module_id, target.slot));
+                }
+                var bit = mod.exported_builtin_vars.iterator();
+                while (bit.next()) |entry| {
+                    const name = builtin_mod.math_variable_names[entry.value_ptr.*];
+                    // A variable of the module itself gives its value in the
+                    // built-in one's place.
+                    const value = if (sassNameIn(resolver.VarTarget, &mod.exported_vars, entry.key_ptr.*)) |target| blk: {
+                        if (target.module_id >= vm.mod_globals_bufs.len) break :blk Value.nil_v;
+                        const globals = vm.mod_globals_bufs[target.module_id];
+                        break :blk if (target.slot < globals.len) globals[target.slot] else Value.nil_v;
+                    } else Value.numberUnitless(resolver.resolveBuiltinModuleVariableNumber("math", name) orelse continue);
+                    try pairs.append(ctx.allocator, .{
+                        .key = Value.string(try internDisplayIdentifier(ctx, entry.key_ptr.*), true),
+                        .value = value,
+                    });
+                    try orders.append(ctx.allocator, forwardedBuiltinOrder(mid, 23 + entry.value_ptr.*));
                 }
             }
         },
-        .builtin => {},
+        .builtin => |bname| {
+            if (std.mem.eql(u8, bname, "math")) for (builtin_mod.math_variable_names) |n| {
+                const v = resolver.resolveBuiltinModuleVariableNumber("math", n) orelse continue;
+                try pairs.append(ctx.allocator, .{ .key = Value.string(try internString(ctx, n), true), .value = Value.numberUnitless(v) });
+                try orders.append(ctx.allocator, builtin_mod.memberOrder("math", n));
+            };
+        },
         .not_found => return error.SassError,
     }
 
-    sortMapPairs(ctx, pairs.items);
+    sortMapPairsByOrder(pairs.items, orders.items);
     return pushMapPairs(ctx, pairs.items);
 }
 
 fn meta_module_functions(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
     const params = [_][]const u8{"module"};
     const b = try shared.bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &params, 1);
+    if (b[0]) |m| if (m.kind() == .nil) return reportModuleArgumentMismatch(ctx, m);
     const module_info = try findModule(ctx, b[0] orelse return error.BuiltinArity);
     const module_v = b[0] orelse return error.BuiltinArity;
     const module_name: ?[]const u8 = if (module_v.kind() == .string) ctx.intern_pool.get(module_v.stringIntern()) else null;
@@ -1462,6 +1540,8 @@ fn meta_module_functions(ctx: *BuiltinContext, args: []const Value, arg_names: [
 
     var pairs: std.ArrayListUnmanaged(MapPair) = .empty;
     defer pairs.deinit(ctx.allocator);
+    var orders: std.ArrayListUnmanaged(u64) = .empty;
+    defer orders.deinit(ctx.allocator);
 
     switch (module_info) {
         .current => {
@@ -1475,14 +1555,17 @@ fn meta_module_functions(ctx: *BuiltinContext, args: []const Value, arg_names: [
                     .key = Value.string(display_id, true),
                     .value = try makeModuleFunctionCallable(ctx, module_name, entry.value_ptr.*.module_id, entry.value_ptr.*.id, entry.key_ptr.*),
                 });
+                try orders.append(ctx.allocator, memberTargetOrder(entry.value_ptr.*.module_id, entry.value_ptr.*.id));
             }
             var bit = mod.exported_builtin_fns.iterator();
             while (bit.next()) |entry| {
+                const member = builtin_mod.forwardedMember(entry.value_ptr.*, entry.key_ptr.*) orelse continue;
                 const display_id = try internDisplayIdentifier(ctx, entry.key_ptr.*);
                 try pairs.append(ctx.allocator, .{
                     .key = Value.string(display_id, true),
-                    .value = try makeBuiltinFunctionCallable(ctx, entry.value_ptr.*, entry.key_ptr.*, false),
+                    .value = try makeBuiltinFunctionCallable(ctx, entry.value_ptr.*, member.name, false),
                 });
+                try orders.append(ctx.allocator, forwardedBuiltinOrder(mid, member.order));
             }
         },
         .user => |mid| {
@@ -1496,14 +1579,17 @@ fn meta_module_functions(ctx: *BuiltinContext, args: []const Value, arg_names: [
                         .key = Value.string(display_id, true),
                         .value = try makeModuleFunctionCallable(ctx, module_name, entry.value_ptr.*.module_id, entry.value_ptr.*.id, entry.key_ptr.*),
                     });
+                    try orders.append(ctx.allocator, memberTargetOrder(entry.value_ptr.*.module_id, entry.value_ptr.*.id));
                 }
                 var bit = mod.exported_builtin_fns.iterator();
                 while (bit.next()) |entry| {
+                    const member = builtin_mod.forwardedMember(entry.value_ptr.*, entry.key_ptr.*) orelse continue;
                     const display_id = try internDisplayIdentifier(ctx, entry.key_ptr.*);
                     try pairs.append(ctx.allocator, .{
                         .key = Value.string(display_id, true),
-                        .value = try makeBuiltinFunctionCallable(ctx, entry.value_ptr.*, entry.key_ptr.*, false),
+                        .value = try makeBuiltinFunctionCallable(ctx, entry.value_ptr.*, member.name, false),
                     });
+                    try orders.append(ctx.allocator, forwardedBuiltinOrder(mid, member.order));
                 }
             }
         },
@@ -1513,17 +1599,19 @@ fn meta_module_functions(ctx: *BuiltinContext, args: []const Value, arg_names: [
             try builtin_mod.fillBuiltinFunctionNameToIdMap(ctx.allocator, bname, &fns);
             var it = fns.iterator();
             while (it.next()) |entry| {
+                if (builtin_mod.memberOrder(bname, entry.key_ptr.*) >= 1000) continue;
                 const display_id = try internDisplayIdentifier(ctx, entry.key_ptr.*);
                 try pairs.append(ctx.allocator, .{
                     .key = Value.string(display_id, true),
                     .value = try makeBuiltinFunctionCallable(ctx, entry.value_ptr.*, entry.key_ptr.*, false),
                 });
+                try orders.append(ctx.allocator, builtin_mod.memberOrder(bname, entry.key_ptr.*));
             }
         },
         .not_found => return error.SassError,
     }
 
-    sortMapPairs(ctx, pairs.items);
+    sortMapPairsByOrder(pairs.items, orders.items);
     return pushMapPairs(ctx, pairs.items);
 }
 
@@ -1536,6 +1624,8 @@ fn meta_module_mixins(ctx: *BuiltinContext, args: []const Value, arg_names: []co
 
     var pairs: std.ArrayListUnmanaged(MapPair) = .empty;
     defer pairs.deinit(ctx.allocator);
+    var orders: std.ArrayListUnmanaged(u64) = .empty;
+    defer orders.deinit(ctx.allocator);
 
     switch (module_info) {
         .current => {
@@ -1549,6 +1639,7 @@ fn meta_module_mixins(ctx: *BuiltinContext, args: []const Value, arg_names: []co
                     .key = Value.string(display_id, true),
                     .value = try makeUserMixinCallable(ctx, entry.value_ptr.*.module_id, entry.value_ptr.*.id, entry.key_ptr.*, mixinAcceptsContent(vm, entry.value_ptr.*.module_id, entry.value_ptr.*.id)),
                 });
+                try orders.append(ctx.allocator, memberTargetOrder(entry.value_ptr.*.module_id, entry.value_ptr.*.id));
             }
         },
         .user => |mid| {
@@ -1562,6 +1653,7 @@ fn meta_module_mixins(ctx: *BuiltinContext, args: []const Value, arg_names: []co
                         .key = Value.string(display_id, true),
                         .value = try makeUserMixinCallable(ctx, entry.value_ptr.*.module_id, entry.value_ptr.*.id, entry.key_ptr.*, mixinAcceptsContent(vm, entry.value_ptr.*.module_id, entry.value_ptr.*.id)),
                     });
+                    try orders.append(ctx.allocator, memberTargetOrder(entry.value_ptr.*.module_id, entry.value_ptr.*.id));
                 }
             }
         },
@@ -1569,25 +1661,28 @@ fn meta_module_mixins(ctx: *BuiltinContext, args: []const Value, arg_names: []co
             if (std.mem.eql(u8, bname, "meta")) {
                 const css_id = try internString(ctx, "css");
                 try pairs.append(ctx.allocator, .{
-                    .key = Value.string(css_id, false),
+                    .key = Value.string(css_id, true),
                     .value = try makeBuiltinMixinCallable(ctx, builtin_mod.meta_css_mixin_id, "css", false),
                 });
+                try orders.append(ctx.allocator, 0);
                 const apply_id = try internString(ctx, "apply");
                 try pairs.append(ctx.allocator, .{
-                    .key = Value.string(apply_id, false),
+                    .key = Value.string(apply_id, true),
                     .value = try makeBuiltinMixinCallable(ctx, builtin_mod.meta_apply_mixin_id, "apply", true),
                 });
+                try orders.append(ctx.allocator, 2);
                 const load_css_id = try internString(ctx, "load-css");
                 try pairs.append(ctx.allocator, .{
-                    .key = Value.string(load_css_id, false),
+                    .key = Value.string(load_css_id, true),
                     .value = try makeBuiltinMixinCallable(ctx, builtin_mod.meta_load_css_mixin_id, "load-css", false),
                 });
+                try orders.append(ctx.allocator, 1);
             }
         },
         .not_found => return error.SassError,
     }
 
-    sortMapPairs(ctx, pairs.items);
+    sortMapPairsByOrder(pairs.items, orders.items);
     return pushMapPairs(ctx, pairs.items);
 }
 

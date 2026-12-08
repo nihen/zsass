@@ -55,6 +55,7 @@ const validatePlainCssValue = ir_validate.validatePlainCssValue;
 const isEscapedCharacter = css_utils.isEscapedCharacter;
 
 fn resolverStderrPrint(comptime fmt: []const u8, args: anytype) void {
+    error_format.diagnostics_written = true;
     var buf: [8192]u8 = undefined;
     var err_file = std.Io.File.stderr();
     var w = err_file.writer(zsass_io.io, buf[0..]);
@@ -255,6 +256,7 @@ const UndoMapId = enum(u8) {
     star_functions,
     star_placeholders,
     star_builtin_fns,
+    star_builtin_vars,
     import_star_vars,
     ambiguous_star_vars,
     ambiguous_star_mixins,
@@ -298,7 +300,7 @@ fn UndoMapMeta(comptime map_id: UndoMapId) type {
     const Value = switch (map_id) {
         .star_vars => CrossVarTarget,
         .star_mixins, .star_functions => CrossCallableTarget,
-        .star_placeholders, .star_builtin_fns, .prog_mixin_names, .prog_function_names => u32,
+        .star_placeholders, .star_builtin_fns, .star_builtin_vars, .prog_mixin_names, .prog_function_names => u32,
         .import_star_vars => bool,
         .ambiguous_star_vars, .ambiguous_star_mixins, .ambiguous_star_functions, .seen_mixin_decls, .seen_function_decls => void,
     };
@@ -314,6 +316,7 @@ fn UndoMapMeta(comptime map_id: UndoMapId) type {
                 .star_functions => &ctx.star_functions,
                 .star_placeholders => &ctx.star_placeholders,
                 .star_builtin_fns => &ctx.star_builtin_fns,
+                .star_builtin_vars => &ctx.star_builtin_vars,
                 .import_star_vars => &ctx.import_star_vars,
                 .ambiguous_star_vars => &ctx.ambiguous_star_vars,
                 .ambiguous_star_mixins => &ctx.ambiguous_star_mixins,
@@ -327,7 +330,7 @@ fn UndoMapMeta(comptime map_id: UndoMapId) type {
             return switch (map_id) {
                 .star_vars => .{ .var_target = val },
                 .star_mixins, .star_functions => .{ .callable_target = val },
-                .star_placeholders, .star_builtin_fns, .prog_mixin_names, .prog_function_names => .{ .u32_v = val },
+                .star_placeholders, .star_builtin_fns, .star_builtin_vars, .prog_mixin_names, .prog_function_names => .{ .u32_v = val },
                 .import_star_vars => .{ .bool_v = val },
                 .ambiguous_star_vars, .ambiguous_star_mixins, .ambiguous_star_functions, .seen_mixin_decls, .seen_function_decls => .{ .void_v = {} },
             };
@@ -337,7 +340,7 @@ fn UndoMapMeta(comptime map_id: UndoMapId) type {
             return switch (map_id) {
                 .star_vars => prev.var_target,
                 .star_mixins, .star_functions => prev.callable_target,
-                .star_placeholders, .star_builtin_fns, .prog_mixin_names, .prog_function_names => prev.u32_v,
+                .star_placeholders, .star_builtin_fns, .star_builtin_vars, .prog_mixin_names, .prog_function_names => prev.u32_v,
                 .import_star_vars => prev.bool_v,
                 .ambiguous_star_vars, .ambiguous_star_mixins, .ambiguous_star_functions, .seen_mixin_decls, .seen_function_decls => {},
             };
@@ -440,6 +443,14 @@ const Ctx = struct {
     star_functions_have_mixed_alias_keys: bool = false,
     star_placeholders: std.StringHashMapUnmanaged(u32) = .empty,
     star_builtin_fns: std.StringHashMapUnmanaged(u32) = .empty,
+    /// A `sass:math` variable in the global scope -> its index in
+    /// `builtin_mod.math_variable_names`.
+    star_builtin_vars: std.StringHashMapUnmanaged(u32) = .empty,
+    /// The built-in members `@use`d `as *` anywhere in the file, imported
+    /// files included, which leave no scope: what run-time lookups such as
+    /// `meta.get-function($name)` find.
+    runtime_star_builtin_fns: std.StringHashMapUnmanaged(u32) = .empty,
+    runtime_star_builtin_vars: std.StringHashMapUnmanaged(u32) = .empty,
     /// Var name exposed from `@forward` via `@import`.
     /// value=true means that the original variable comes from the `!default` declaration, and the top-level bare assign is
     /// Used to determine whether to treat it as a local shadow without write-through.
@@ -498,6 +509,10 @@ const Ctx = struct {
     plain_css_style_rule_depth: u32 = 0,
     /// nested property-namespace depth (`foo: { ... }`).
     property_namespace_depth: u32 = 0,
+    /// enclosing `@include` content-block depth.
+    content_block_depth: u32 = 0,
+    /// enclosing at-rules that hold declarations of their own.
+    declaration_at_rule_depth: u32 = 0,
     /// function/mixin parameter default expressions that must be resolved after the
     /// full module (including `@import` inline expansion) is known.
     pending_callable_defaults: std.ArrayListUnmanaged(PendingCallableDefault) = .empty,
@@ -586,6 +601,9 @@ const Ctx = struct {
         self.ambiguous_star_functions.deinit(alloc);
         self.star_placeholders.deinit(alloc);
         self.star_builtin_fns.deinit(alloc);
+        self.runtime_star_builtin_fns.deinit(alloc);
+        self.runtime_star_builtin_vars.deinit(alloc);
+        self.star_builtin_vars.deinit(alloc);
         self.import_star_vars.deinit(alloc);
         self.forward_rules.deinit(alloc);
         for (self.undo_layers.items) |*layer| {
@@ -777,7 +795,7 @@ const Ctx = struct {
         }
     }
 
-    inline fn recordMapMut(self: *Ctx, alloc: std.mem.Allocator, comptime map_id: UndoMapId, key: []const u8) !void {
+    pub inline fn recordMapMut(self: *Ctx, alloc: std.mem.Allocator, comptime map_id: UndoMapId, key: []const u8) !void {
         if (self.undo_layers.items.len == 0) return;
         const top = &self.undo_layers.items[self.undo_layers.items.len - 1];
         const Meta = UndoMapMeta(map_id);
@@ -2499,12 +2517,34 @@ fn literalBoolValueWithConfigDefaults(ctx: *Ctx, e: ExprIndex, allow_configurabl
     // `if(sass(&): "&"; else: "")` must therefore stay dynamic even when the
     // resolver is currently at top level.
     if (exprMayDependOnParentSelector(ctx, e)) return null;
+    // A folded global call keeps its warning, not its value, at run time.
+    if (e < ctx.prog.exprs.items.len and ctx.prog.exprs.items[e].kind == .builtin_call) {
+        const p = ctx.prog.exprs.items[e].payload;
+        if (p < ctx.prog.builtin_calls.items.len and ctx.prog.builtin_calls.items[p].builtin_id == builtin_mod.known_value_id) {
+            return literalBoolValueWithConfigDefaults(ctx, ctx.prog.call_args.items[ctx.prog.builtin_calls.items[p].arg_start], allow_configurable_defaults);
+        }
+    }
     const value = tryStaticEvalValueWithConfigDefaults(ctx, e, allow_configurable_defaults) orelse return null;
     return value.isTruthy();
 }
 
 fn literalBoolValue(ctx: *Ctx, e: ExprIndex) ?bool {
     return literalBoolValueWithConfigDefaults(ctx, e, false);
+}
+
+/// Whether the condition `e` reads a folded global call, whose warning
+/// it must still give when it is known in advance.
+fn conditionReadsKnownValue(ctx: *Ctx, e: ExprIndex) bool {
+    if (isKnownValueCall(ctx, e)) return true;
+    const before = builtin_mod.known_value_reads;
+    _ = literalBoolValueForFlowControl(ctx, e);
+    return builtin_mod.known_value_reads != before;
+}
+
+fn isKnownValueCall(ctx: *Ctx, e: ExprIndex) bool {
+    if (e >= ctx.prog.exprs.items.len or ctx.prog.exprs.items[e].kind != .builtin_call) return false;
+    const p = ctx.prog.exprs.items[e].payload;
+    return p < ctx.prog.builtin_calls.items.len and ctx.prog.builtin_calls.items[p].builtin_id == builtin_mod.known_value_id;
 }
 
 fn literalBoolValueForFlowControl(ctx: *Ctx, e: ExprIndex) ?bool {
@@ -3120,6 +3160,11 @@ fn mergeStarUserModule(ctx: *Ctx, module_id: u32) !void {
             ctx.star_builtin_fns.putAssumeCapacity(name, target);
         }
     }
+    var bvit = ex.builtin_vars.iterator();
+    while (bvit.next()) |e| {
+        try ctx.recordMapMut(ctx.a, .star_builtin_vars, e.key_ptr.*);
+        try ctx.star_builtin_vars.put(ctx.a, e.key_ptr.*, e.value_ptr.*);
+    }
 }
 
 fn rebindUnassignedGlobalVarRefsToCrossTarget(
@@ -3167,6 +3212,12 @@ fn mergeForwardRuleIntoImportScope(ctx: *Ctx, fr: ForwardRuleResolved, remove_lo
                 try ctx.recordMapMut(ctx.a, .star_builtin_fns, out_name);
                 try ctx.star_builtin_fns.put(ctx.a, out_name, entry.value_ptr.*);
             }
+            if (std.mem.eql(u8, module_name, "math")) for (builtin_mod.math_variable_names, 0..) |vname, index| {
+                const out_name = try withForwardPrefix(ctx.prog, fr.prefix, vname);
+                if (!forwardAllowsVar(out_name, fr.show, fr.hide)) continue;
+                try ctx.recordMapMut(ctx.a, .star_builtin_vars, out_name);
+                try ctx.star_builtin_vars.put(ctx.a, out_name, @intCast(index));
+            };
         },
         .user_module => |module_id| {
             const loader = try requireModuleLoader(ctx);
@@ -3271,6 +3322,13 @@ fn mergeForwardRuleIntoImportScope(ctx: *Ctx, fr: ForwardRuleResolved, remove_lo
                 try ctx.recordMapMut(ctx.a, .star_builtin_fns, out_name);
                 try ctx.star_builtin_fns.put(ctx.a, out_name, entry.value_ptr.*);
             }
+            var bvit = ex.builtin_vars.iterator();
+            while (bvit.next()) |e| {
+                const out_name = try withForwardPrefix(ctx.prog, fr.prefix, e.key_ptr.*);
+                if (!forwardAllowsVar(out_name, fr.show, fr.hide)) continue;
+                try ctx.recordMapMut(ctx.a, .star_builtin_vars, out_name);
+                try ctx.star_builtin_vars.put(ctx.a, out_name, e.value_ptr.*);
+            }
 
             var pit = ex.placeholders.iterator();
             while (pit.next()) |entry| {
@@ -3287,7 +3345,7 @@ fn mergeForwardRuleIntoImportScope(ctx: *Ctx, fr: ForwardRuleResolved, remove_lo
     }
 }
 
-fn resolveBuiltinModuleVariableNumber(module_name: []const u8, var_name: []const u8) ?f64 {
+pub fn resolveBuiltinModuleVariableNumber(module_name: []const u8, var_name: []const u8) ?f64 {
     if (!identifierEqSass(module_name, "math")) return null;
 
     if (identifierEqSass(var_name, "pi")) return std.math.pi;
@@ -3502,7 +3560,9 @@ fn tryFoldMetaBuiltinExists(
                 error_format.setContextMessage(ambiguous_star_var_message);
                 return error.SassError;
             }
-            if (lookupConfigVarTargetInsensitive(&ctx.star_vars, query_name) != null) {
+            if (lookupConfigVarTargetInsensitive(&ctx.star_vars, query_name) != null or
+                lookupIdentifierIdInsensitive(&ctx.star_builtin_vars, query_name) != null)
+            {
                 break :blk try appendBoolLiteralExpr(ctx, true, span);
             }
             break :blk try appendBoolLiteralExpr(ctx, false, span);
@@ -3615,6 +3675,11 @@ fn resolveExprVariable(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
     if (lookupGlobalSlot(ctx.prog, raw_name)) |slot| {
         return try appendExpr(ctx.prog, ctx.a, .{ .kind = .var_ref, .payload = slot, .span = span });
     }
+    if (lookupIdentifierIdInsensitive(&ctx.star_builtin_vars, raw_name)) |index| {
+        if (resolveBuiltinModuleVariableNumber("math", builtin_mod.math_variable_names[index])) |num| {
+            return try appendNumberLiteral(ctx.prog, ctx.a, num, .none, span);
+        }
+    }
     if (ctx.in_callable or ctx.in_lazy_branch) {
         const slot = lookupGlobalSlot(ctx.prog, raw_name) orelse blk: {
             const new_slot = try ctx.declareGlobal(name_id);
@@ -3685,6 +3750,11 @@ fn resolveExprNamespacedVar(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, spa
                 return error.SassError;
             }
             const target = lookupExportsVarTarget(ex, ctx.pool.get(name_id)) orelse {
+                if (lookupIdentifierIdInsensitive(&ex.builtin_vars, ctx.pool.get(name_id))) |index| {
+                    if (resolveBuiltinModuleVariableNumber("math", builtin_mod.math_variable_names[index])) |num| {
+                        return try appendNumberLiteral(ctx.prog, ctx.a, num, .none, span);
+                    }
+                }
                 if (lazy_callable_error) return try appendSassErrorExpr(ctx, span);
                 return error.UnknownVar;
             };
@@ -4495,7 +4565,7 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         };
         switch (binding) {
             .builtin_module => |mod| {
-                const bid = builtin_mod.resolve(mod, name_slice) orelse {
+                const bid = builtin_mod.resolveMember(mod, name_slice) orelse {
                     if (ctx.in_callable and !ctx.resolving_callable_default) {
                         return try appendSassErrorExpr(ctx, span);
                     }
@@ -4655,7 +4725,18 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         const not_the_sass_function = sass_fallback and !std.mem.eql(u8, unescaped_name, name_slice);
         if (if (calc_passthrough or not_the_sass_function) null else globalBuiltinForCall(name_slice, sass_fallback)) |bid| {
             if (try tryFoldMetaBuiltinExists(ctx, bid, arg_buf.items, arg_name_buf.items, span)) |folded| {
-                return folded;
+                // The global name still warns when the call runs.
+                const fstart = try appendCallArgsWithNames(ctx.prog, ctx.a, &.{folded}, &.{.none});
+                const fidx: u32 = @intCast(ctx.prog.builtin_calls.items.len);
+                try ctx.prog.builtin_calls.append(ctx.a, .{
+                    .builtin_id = builtin_mod.known_value_id,
+                    .arg_start = fstart,
+                    .arg_count = 1,
+                    .span_start = span.start,
+                    .span_end = span.end,
+                    .global_name = try ctx.pool.intern(name_slice),
+                });
+                return try appendExpr(ctx.prog, ctx.a, .{ .kind = .builtin_call, .payload = fidx, .span = span });
             }
             try noteMetaLoadTarget(ctx, bid, arg_buf.items, arg_name_buf.items);
             const bidx: u32 = @intCast(ctx.prog.builtin_calls.items.len);
@@ -6551,6 +6632,7 @@ fn parseSubExprAt(ctx: *Ctx, inner: []const u8, outer_span: Span, base: ?u32) Re
         .star_functions_have_mixed_alias_keys = ctx.star_functions_have_mixed_alias_keys,
         .star_placeholders = ctx.star_placeholders,
         .star_builtin_fns = ctx.star_builtin_fns,
+        .star_builtin_vars = ctx.star_builtin_vars,
         .forward_rules = ctx.forward_rules,
         .next_local_slot = ctx.next_local_slot,
         .in_callable = ctx.in_callable,
@@ -9504,6 +9586,8 @@ fn evalCssIfAtomSymbolic(ctx: *Ctx, text: []const u8, span: Span) ResolveError!?
         if (end_idx == trimmed.len - 1) {
             const inner = std.mem.trim(u8, trimmed[5..end_idx], " \t\r\n");
             const expr_idx = parseSubExpr(ctx, inner, span) catch return null;
+            // A folded global call still runs for its warning.
+            if (conditionReadsKnownValue(ctx, expr_idx)) return .{ .sass_expr = expr_idx };
             if (literalBoolValue(ctx, expr_idx)) |cond| {
                 return if (cond) .sass_true else .sass_false;
             }
@@ -10114,10 +10198,24 @@ fn resolveLegacyIfBuiltinExpr(
 ) ResolveError!ExprIndex {
     if (args.len != arg_names.len) return error.SassError;
 
+    // Too many arguments by position are reported before any is bound.
+    var positional_count: usize = 0;
+    for (arg_names) |name| {
+        if (name == call_arg_splat_sentinel) break;
+        if (name == .none) positional_count += 1;
+    } else if (positional_count > 3) {
+        var buf: [96]u8 = undefined;
+        error_format.setContextMessage(error_format.formatTooManyPositional(&buf, 3, positional_count, positional_count != args.len) catch return error.SassError);
+        noteLegacyIfDeclaration();
+        return error.SassError;
+    }
+
     var condition_expr: ?ExprIndex = null;
     var if_true_expr: ?ExprIndex = null;
     var if_false_expr: ?ExprIndex = null;
     var positional_index: usize = 0;
+    var unknown: [8]InternId = undefined;
+    var unknown_count: usize = 0;
 
     const appendPositional = struct {
         fn append(
@@ -10203,7 +10301,10 @@ fn resolveLegacyIfBuiltinExpr(
             if_false_expr = expr;
             continue;
         }
-        return error.SassError;
+        // A name of no parameter is reported once a missing one is not.
+        if (unknown_count == unknown.len) return error.SassError;
+        unknown[unknown_count] = arg_name;
+        unknown_count += 1;
     }
 
     const missing: ?[]const u8 = if (condition_expr == null)
@@ -10216,6 +10317,20 @@ fn resolveLegacyIfBuiltinExpr(
         null;
     if (missing) |msg| {
         error_format.setContextMessage(msg);
+        noteLegacyIfDeclaration();
+        return error.SassError;
+    }
+    if (unknown_count != 0) {
+        var buf: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        w.writeAll(if (unknown_count == 1) "No parameter named " else "No parameters named ") catch {};
+        for (unknown[0..unknown_count], 0..) |name_id, i| {
+            if (i > 0) w.writeAll(if (i == unknown_count - 1) " or " else ", ") catch {};
+            const raw = ctx.pool.get(name_id);
+            w.print("${s}", .{if (raw.len > 0 and raw[0] == '$') raw[1..] else raw}) catch {};
+        }
+        w.writeAll(".") catch {};
+        error_format.setContextMessage(w.buffered());
         noteLegacyIfDeclaration();
         return error.SassError;
     }
@@ -10449,6 +10564,9 @@ fn parsePropertyNamespaceSelector(
 ) ?struct { prefix: InternId, prefix_expr: ExprIndex, value_expr: ?ExprIndex, value_flags: u16 } {
     const trimmed = std.mem.trim(u8, selector_text, " \t\r\n");
     if (trimmed.len == 0) return null;
+    // Where declarations are not allowed, `a: {` is a selector.
+    if (ctx.style_rule_depth == 0 and !ctx.in_callable and ctx.content_block_depth == 0 and
+        ctx.declaration_at_rule_depth == 0 and ctx.property_namespace_depth == 0) return null;
 
     var i: usize = 0;
     while (i < trimmed.len) : (i += 1) {
@@ -10653,6 +10771,11 @@ fn appendDynamicTextExprParts(
 }
 
 fn validateResolvedLiteralSelector(selector: []const u8) bool {
+    if (@import("../selector/selector_check.zig").check(selector) != null) return false;
+    return validatePlainLiteralSelector(selector);
+}
+
+fn validatePlainLiteralSelector(selector: []const u8) bool {
     validateSelectorDelimiters(selector) catch return false;
     validateSelectorParentheses(selector) catch return false;
     validatePseudoClassArgs(selector) catch return false;
@@ -10662,7 +10785,9 @@ fn validateResolvedLiteralSelector(selector: []const u8) bool {
 fn resolvedLiteralSelectorSyntaxValid(ctx: *Ctx, literal_id: InternId) ResolveError!bool {
     const gop = try ctx.literal_selector_syntax_cache.getOrPut(ctx.a, literal_id);
     if (!gop.found_existing) {
-        gop.value_ptr.* = validateResolvedLiteralSelector(ctx.pool.get(literal_id));
+        const text = ctx.pool.get(literal_id);
+        // Plain CSS has selectors Sass's own do not allow: `.b&`.
+        gop.value_ptr.* = if (isPlainCssStylesheetPath(ctx.module_path)) validatePlainLiteralSelector(text) else validateResolvedLiteralSelector(text);
     }
     return gop.value_ptr.*;
 }
@@ -10682,11 +10807,6 @@ fn resolveSelectorRuleData(ctx: *Ctx, sel_node: NodeIndex, span: Span) ResolveEr
         stripped_selector_owned = stripped;
         break :blk stripped;
     };
-    // `/bar/` combinators are no longer supported.
-    if (containsReferenceCombinator(text)) {
-        error_format.setContextMessage("expected selector.");
-        return error.SassError;
-    }
     if (in_plain_css_module) {
         const plain_css_is_top_level = ctx.plain_css_style_rule_depth == 0;
         validatePlainCssSelector(text, plain_css_is_top_level) catch return error.SassError;
@@ -11337,6 +11457,7 @@ fn resolveDeclarationStmt(ctx: *Ctx, n: AstNode, span: Span, in_plain_css_module
                     // A module's own variable may not be set; another is
                     // undefined.
                     if (isBuiltinModuleVariable(module_name, namespaced.member)) {
+                        recordSpanWithoutSemicolon(ctx, span);
                         error_format.setContextMessage("Cannot modify built-in variable.");
                     }
                     return error.UnknownVar;
@@ -11480,6 +11601,13 @@ fn resolveDeclarationStmt(ctx: *Ctx, n: AstNode, span: Span, in_plain_css_module
     return idx;
 }
 
+/// A statement's span up to its semicolon, as the official CLI shows it.
+fn recordSpanWithoutSemicolon(ctx: *Ctx, span: Span) void {
+    var end = span.end;
+    if (end > span.start and end <= ctx.ast.source.len and ctx.ast.source[end - 1] == ';') end -= 1;
+    error_format.recordErrorSpan(span.start, end, 0);
+}
+
 fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
     const off: ExtraIndex = n.payload;
     const name_id: InternId = @fromBackingInt(@intCast(ctx.ast.getExtraU32(off)));
@@ -11497,6 +11625,29 @@ fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtI
         lookupBoolFlagInsensitive(&ctx.import_star_vars, name) == null)
     {
         error_format.setContextMessage(ambiguous_star_var_message);
+        return error.SassError;
+    }
+    // A built-in module's variable in the global scope may not be set.
+    if ((is_top_level_decl or is_global) and lookupGlobalSlot(ctx.prog, name) == null and
+        lookupIdentifierIdInsensitive(&ctx.star_builtin_vars, name) != null)
+    {
+        // It has a value, which `!default` keeps.
+        if (is_default) return appendNoop(ctx, span);
+        var end = span.end;
+        if (end > span.start and end <= ctx.ast.source.len and ctx.ast.source[end - 1] == ';') end -= 1;
+        // In a flow block it is an error only if it runs.
+        if (ctx.in_callable or !is_top_level_decl) {
+            const idx: StmtIndex = @intCast(ctx.prog.stmts.items.len);
+            try ctx.prog.stmts.append(ctx.a, .{
+                .kind = .static_error,
+                .payload = @backingInt(try ctx.pool.intern("Cannot modify built-in variable.")),
+                .span = .{ .start = span.start, .end = end },
+                .origin_id = ctx.currentOrigin(),
+            });
+            return idx;
+        }
+        recordSpanWithoutSemicolon(ctx, span);
+        error_format.setContextMessage("Cannot modify built-in variable.");
         return error.SassError;
     }
     const star_target = ctx.lookupStarVar(name_id);
@@ -11695,8 +11846,10 @@ fn resolveIfStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
                         .body_start = then_res.start,
                         .body_len = then_res.len,
                     });
-                } else if (stmtListContainsContentCall(ctx.ast, then_body)) {
-                    ctx.mixin_accepts_content = true;
+                } else {
+                    if (stmtListContainsContentCall(ctx.ast, then_body)) ctx.mixin_accepts_content = true;
+                    // The condition still runs for the warning it gives.
+                    if (conditionReadsKnownValue(ctx, cond_e)) try own_branches.append(ctx.a, .{ .cond_expr = cond_e, .body_start = 0, .body_len = 0 });
                 }
             } else {
                 const then_res = try resolveStmtListInFlowControlScope(ctx, then_body);
@@ -11740,6 +11893,7 @@ fn resolveIfStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
             if (literalBoolValueForFlowControl(ctx, ec_e)) |cond| {
                 if (!cond) {
                     if (stmtListContainsContentCall(ctx.ast, eb)) ctx.mixin_accepts_content = true;
+                    if (conditionReadsKnownValue(ctx, ec_e)) try own_branches.append(ctx.a, .{ .cond_expr = ec_e, .body_start = 0, .body_len = 0 });
                     continue;
                 }
                 const eb_res = try resolveStmtListInFlowControlScope(ctx, eb);
@@ -11809,10 +11963,12 @@ fn resolveForStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
     const step_slot = try ctx.declareLocal(try ctx.pool.intern("__zsass_for_step"));
     // The bounds are checked as the loop starts: `to` with `from`, which
     // is in the cursor by then.
+    // A bound's errors are shown at the bound as written, parentheses and
+    // all: each check is at its bound, and `from` is there in the second.
     const from_value = try resolveExpr(ctx.ast, ctx, from_n);
-    const fe = try wrapForBoundCheck(ctx, &.{from_value}, span);
-    const from_ref = try appendExpr(ctx.prog, ctx.a, .{ .kind = .var_ref, .payload = cursor_slot, .span = span });
-    const te = try wrapForBoundCheck(ctx, &.{ from_ref, try resolveExpr(ctx.ast, ctx, to_n) }, span);
+    const fe = try wrapForBoundCheck(ctx, &.{from_value}, nodeSpan(ctx.ast, from_n));
+    const from_ref = try appendExpr(ctx.prog, ctx.a, .{ .kind = .var_ref, .payload = cursor_slot, .span = nodeSpan(ctx.ast, from_n) });
+    const te = try wrapForBoundCheck(ctx, &.{ from_ref, try resolveExpr(ctx.ast, ctx, to_n) }, nodeSpan(ctx.ast, to_n));
     const body = try resolveStmtListInFlowControl(ctx, body_ex);
     const raw_for_body = readChildList(ctx.ast, body_ex);
     var fb_start = body.start;
@@ -12182,6 +12338,8 @@ const resolverResolveExpr = resolveExpr;
 const resolverResolveStmt = resolveStmt;
 
 fn resolveContentBlock(ctx: *Ctx, using_extra: u32, body_extra: u32) ResolveError!u32 {
+    ctx.content_block_depth += 1;
+    defer ctx.content_block_depth -= 1;
     return stmt_content.resolveContentBlock(ctx, using_extra, body_extra, ContentStmtDeps);
 }
 
@@ -12220,6 +12378,9 @@ fn predeclareGlobalSlotsInStmt(ctx: *Ctx, node: NodeIndex) ResolveError!void {
             const name = ctx.pool.get(name_id);
             try ctx.markDeclaredGlobal(name_id);
             if (lookupGlobalSlot(ctx.prog, name) != null) return;
+            // Setting a built-in module's variable is an error, reported
+            // when the declaration is resolved.
+            if (lookupIdentifierIdInsensitive(&ctx.star_builtin_vars, name) != null) return;
             // Only a `!global` in a flow block declares it, which may not run.
             const slot = try ctx.declareGlobal(name_id);
             try ctx.prog.unknown_global_slots.append(ctx.a, slot);
@@ -13731,11 +13892,13 @@ const preamble_prog_string_maps = .{
     .{ "star_functions", CallableTarget },
     .{ "ambiguous_star_functions", void },
     .{ "star_builtin_fns", u32 },
+    .{ "star_builtin_vars", u32 },
     .{ "exported_mixins", CallableTarget },
     .{ "ambiguous_export_mixins", void },
     .{ "exported_functions", CallableTarget },
     .{ "ambiguous_export_functions", void },
     .{ "exported_builtin_fns", u32 },
+    .{ "exported_builtin_vars", u32 },
     .{ "exported_vars", VarTarget },
     .{ "ambiguous_export_vars", void },
     .{ "exported_default_vars", VarTarget },
@@ -13785,6 +13948,8 @@ const preamble_ctx_default_only = [_][]const u8{
     "style_rule_depth",
     "plain_css_style_rule_depth",
     "property_namespace_depth",
+    "content_block_depth",
+    "declaration_at_rule_depth",
     "allow_unknown_var_literal",
     "calc_arg_mode",
     "in_calculation_args",
@@ -13818,6 +13983,9 @@ const preamble_ctx_string_maps = .{
     .{ "ambiguous_star_functions", void },
     .{ "star_placeholders", u32 },
     .{ "star_builtin_fns", u32 },
+    .{ "star_builtin_vars", u32 },
+    .{ "runtime_star_builtin_fns", u32 },
+    .{ "runtime_star_builtin_vars", u32 },
     .{ "import_star_vars", bool },
     .{ "seen_mixin_decls", void },
     .{ "seen_function_decls", void },
@@ -14591,7 +14759,14 @@ fn resolveSingleAst(
         try copyStringSetWithOwnedKeys(a2, &prog.ambiguous_star_mixins, &ctx.ambiguous_star_mixins);
         try copyStringMapWithOwnedKeys(CrossCallableTarget, a2, &prog.star_functions, &ctx.star_functions);
         try copyStringSetWithOwnedKeys(a2, &prog.ambiguous_star_functions, &ctx.ambiguous_star_functions);
+        {
+            var rit = ctx.runtime_star_builtin_fns.iterator();
+            while (rit.next()) |e| if (!ctx.star_builtin_fns.contains(e.key_ptr.*)) try ctx.star_builtin_fns.put(ctx.a, e.key_ptr.*, e.value_ptr.*);
+            var rvit = ctx.runtime_star_builtin_vars.iterator();
+            while (rvit.next()) |e| if (!ctx.star_builtin_vars.contains(e.key_ptr.*)) try ctx.star_builtin_vars.put(ctx.a, e.key_ptr.*, e.value_ptr.*);
+        }
         try copyStringMapWithOwnedKeys(u32, a2, &prog.star_builtin_fns, &ctx.star_builtin_fns);
+        try copyStringMapWithOwnedKeys(u32, a2, &prog.star_builtin_vars, &ctx.star_builtin_vars);
     }
     const forward_rules = try ctx.forward_rules.toOwnedSlice(a2);
     ctx.deinitScopes(a2);
@@ -14680,6 +14855,7 @@ fn resolveParsedModule(self: *ModuleResolver, ast: *const ast_flat.Ast, module_p
         try copyStringMapWithOwnedKeys(CallableTarget, a, &tmp.prog.exported_functions, &exports.functions);
         try copyStringSetWithOwnedKeys(a, &tmp.prog.ambiguous_export_functions, &exports.ambiguous_functions);
         try copyStringMapWithOwnedKeys(u32, a, &tmp.prog.exported_builtin_fns, &exports.builtin_functions);
+        try copyStringMapWithOwnedKeys(u32, a, &tmp.prog.exported_builtin_vars, &exports.builtin_vars);
         try copyStringMapWithOwnedKeys(VarTarget, a, &tmp.prog.exported_vars, &exports.vars);
         try copyStringSetWithOwnedKeys(a, &tmp.prog.ambiguous_export_vars, &exports.ambiguous_vars);
         try copyStringMapWithOwnedKeys(VarTarget, a, &tmp.prog.exported_default_vars, &exports.default_vars);

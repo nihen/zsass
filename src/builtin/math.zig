@@ -2188,6 +2188,9 @@ pub fn math_abs(ctx: *BuiltinContext, args: []const Value, arg_names: []const In
 /// `math.clamp()` takes numbers; only the bare `clamp()` is the CSS
 /// calculation that keeps what the browser works out.
 pub fn math_clamp_module(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
+    // math.clamp() is no calculation: one argument is not a CSS value that
+    // may stand for all three.
+    if (args.len < 3) _ = try bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &.{ "min", "number", "max" }, 3);
     if (args.len == 3) {
         const param_names = [_][]const u8{ "min", "number", "max" };
         const bound = bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &param_names, 3) catch return error.SassError;
@@ -3221,10 +3224,14 @@ pub fn math_log(ctx: *BuiltinContext, args: []const Value, arg_names: []const In
 /// `from`'s unit, as the official CLI checks them once both are evaluated.
 pub fn forBoundCheck(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
     if (args.len != 1 and args.len != 2) return error.BuiltinArity;
-    const bound = args[args.len - 1];
+    const written = args[args.len - 1];
+    // A bound written with a slash is its quotient, named as it is written.
+    const written_text: ?[]const u8 = if (isSlashDivision(ctx, written)) try shared.valueToInspectionString(ctx, written) else null;
+    defer if (written_text) |t| ctx.allocator.free(t);
+    const bound = if (written_text != null) (try slashQuotient(ctx, written)) orelse written else written;
     if (bound.kind() != .number) {
-        const text = try shared.valueToInspectionString(ctx, bound);
-        defer ctx.allocator.free(text);
+        const text = written_text orelse try shared.valueToInspectionString(ctx, bound);
+        defer if (written_text == null) ctx.allocator.free(text);
         return reportForBound("{s} is not a number.", .{text});
     }
     if (args.len == 1) return bound;
@@ -3232,7 +3239,11 @@ pub fn forBoundCheck(ctx: *BuiltinContext, args: []const Value) BuiltinError!Val
     const from = args[0];
     const from_unit_id = from.unitId(ctx.number_pool);
     const from_unit: []const u8 = if (from_unit_id == .none) "" else ctx.intern_pool.get(from_unit_id);
-    if (shared.fuzzyInt(from.asF64(ctx.number_pool)) == null) return reportForBound("{d}{s} is not an int.", .{ from.asF64(ctx.number_pool), from_unit });
+    if (shared.fuzzyInt(from.asF64(ctx.number_pool)) == null) {
+        // The check is at `to`; this error is at `from`.
+        error_format.setCalcErrorValues(from.bits, null, "", "");
+        return reportForBound("{d}{s} is not an int.", .{ from.asF64(ctx.number_pool), from_unit });
+    }
 
     const unit_id = bound.unitId(ctx.number_pool);
     const unit: []const u8 = if (unit_id == .none) "" else ctx.intern_pool.get(unit_id);
@@ -3244,8 +3255,8 @@ pub fn forBoundCheck(ctx: *BuiltinContext, args: []const Value) BuiltinError!Val
         else
             units_mod.convertComparableUnitCi(value, unit, from_unit);
         value = converted orelse {
-            const text = try shared.valueToInspectionString(ctx, bound);
-            defer ctx.allocator.free(text);
+            const text = written_text orelse try shared.valueToInspectionString(ctx, bound);
+            defer if (written_text == null) ctx.allocator.free(text);
             if (std.mem.indexOfAny(u8, from_unit, "*/") != null) return reportForBound("Expected {s} to have units {s}.", .{ text, from_unit });
             if (units_mod.familyUnitsPhrase(from_unit)) |phrase| return reportForBound("Expected {s} to have {s}.", .{ text, phrase });
             return reportForBound("Expected {s} to have unit {s}.", .{ text, from_unit });
@@ -3254,6 +3265,26 @@ pub fn forBoundCheck(ctx: *BuiltinContext, args: []const Value) BuiltinError!Val
     // A unitless `to` takes `from`'s unit.
     if (shared.fuzzyInt(value) == null) return reportForBound("{d}{s} is not an int.", .{ value, from_unit });
     return bound;
+}
+
+fn isSlashDivision(ctx: *BuiltinContext, v: Value) bool {
+    return v.kind() == .list and v.listSlash(ctx.list_meta_pool.items) and v.listCoerceSlash(ctx.list_meta_pool.items) and
+        !v.listFromBuiltinSlash();
+}
+
+/// The quotient of a division written with slashes, or null when one of
+/// its terms is not a number.
+fn slashQuotient(ctx: *BuiltinContext, v: Value) BuiltinError!?Value {
+    const items = ctx.list_pool.items[v.listHandle()];
+    if (items.len < 2) return null;
+    var acc = items[0];
+    if (isSlashDivision(ctx, acc)) acc = (try slashQuotient(ctx, acc)) orelse return null;
+    for (items[1..]) |item| {
+        const rhs = if (isSlashDivision(ctx, item)) (try slashQuotient(ctx, item)) orelse return null else item;
+        if (acc.kind() != .number or rhs.kind() != .number) return null;
+        acc = try math_div(ctx, &.{ acc, rhs }, &.{});
+    }
+    return acc;
 }
 
 fn reportForBound(comptime fmt: []const u8, args: anytype) BuiltinError {

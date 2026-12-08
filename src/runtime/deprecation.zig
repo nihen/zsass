@@ -20,6 +20,9 @@ pub const DeprecationKind = enum {
     if_function, // the Sass if() function syntax
     moz_document, // @-moz-document other than an empty url-prefix()
     misplaced_rest, // a named argument after a rest argument
+    feature_exists, // meta.feature-exists()
+    bogus_combinators, // a selector with leading, trailing or repeated combinators
+    adjacent_compounds, // compound selectors with no whitespace between them
 
     pub fn kindName(k: DeprecationKind) []const u8 {
         return switch (k) {
@@ -38,6 +41,9 @@ pub const DeprecationKind = enum {
             .if_function => "if-function",
             .moz_document => "moz-document",
             .misplaced_rest => "misplaced-rest",
+            .feature_exists => "feature-exists",
+            .bogus_combinators => "bogus-combinators",
+            .adjacent_compounds => "adjacent-compounds",
         };
     }
 
@@ -692,6 +698,51 @@ fn offsetLineCol(source: []const u8, offset: u32) struct { line: u32, col: u32 }
     return .{ .line = line, .col = @intCast(end - line_start + 1) };
 }
 
+/// A deprecation warning located in its heading, `on line 1, column 2 of
+/// path:`, then the source line, with no trace.
+pub fn emitDeprecationOnLine(
+    opts: *DeprecationOpts,
+    kind: DeprecationKind,
+    msg: []const u8,
+    path: []const u8,
+    line: u32,
+    col: u32,
+    end_col: u32,
+    line_text: []const u8,
+) !void {
+    if (opts.probe) return error.SassError;
+    if (active_recorder) |recorder| recorder.record(kind, msg, path, line, col);
+    if (opts.fatal.contains(kind)) {
+        var buf: [2048]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "{s}\n\nThis is only an error because you've set the {s} deprecation to be fatal.\nRemove this setting if you need to keep using this feature.", .{ msg, kind.kindName() }) catch msg;
+        error_format.setContextMessage(text);
+        return error.FatalDeprecation;
+    }
+    if (opts.quiet) return;
+    if (opts.silenced.contains(kind)) return;
+    if (opts.alreadyWarned(warningKey(kind, msg, path, line, col))) return;
+    if (!opts.verbose) {
+        const shown = opts.shown_counts.get(kind);
+        if (shown >= max_repeated_warnings) {
+            opts.omitted += 1;
+            return;
+        }
+        opts.shown_counts.set(kind, shown + 1);
+    }
+    opts.emitted.insert(kind);
+    var path_buf: [1024]u8 = undefined;
+    const shown_path = error_format.prettyPath(path, &path_buf);
+    if (error_format.ansiDiagnosticsEnabled()) {
+        error_format.stderrPrint("\x1b[33m\x1b[1mDeprecation Warning\x1b[0m [\x1b[34m{s}\x1b[0m] on line {d}, column {d} of {s}: \n{s}\n", .{ kind.kindName(), line, col, shown_path, msg });
+    } else {
+        error_format.stderrPrint("DEPRECATION WARNING [{s}] on line {d}, column {d} of {s}: \n{s}\n", .{ kind.kindName(), line, col, shown_path, msg });
+    }
+    var frame: error_format.ErrorTraceFrame = undefined;
+    error_format.fillTraceFrame(&frame, path, "", line, col, line, end_col, line_text);
+    error_format.writeFrameExcerpt(&frame);
+    error_format.stderrPrint("\n", .{});
+}
+
 fn emitDeprecationAt(
     opts: *DeprecationOpts,
     kind: DeprecationKind,
@@ -793,6 +844,7 @@ fn warningKey(kind: DeprecationKind, msg: []const u8, path: []const u8, line: u3
 /// compilation is done, when any were.
 pub fn writeOmittedSummary(opts: *const DeprecationOpts) void {
     if (opts.omitted == 0 or opts.quiet) return;
+    error_format.diagnostics_written = true;
     var err_file = std.Io.File.stderr();
     var err_buf: [256]u8 = undefined;
     var err_w = err_file.writerStreaming(zsass_io.io, err_buf[0..]);

@@ -560,12 +560,12 @@ test "api: interpolation body ignores comment text that looks like nested interp
 test "api: plain css selector accepts escaped ampersand literal" {
     const alloc = std.testing.allocator;
     const src =
-        \\.\\[\\.component-button\\:hover_\\&\\]\\:u-opacity-100 { opacity: 1; }
+        \\.\[\.component-button\:hover_\&\]\:u-opacity-100 { opacity: 1; }
     ;
     const css = try compileSourceToCss(alloc, src, "/tmp/in.scss", &.{}, .{});
     defer alloc.free(css);
     try std.testing.expectEqualStrings(
-        \\.\\[\\.component-button\\:hover_\\&\\]\\:u-opacity-100 {
+        \\.\[\.component-button\:hover_\&\]\:u-opacity-100 {
         \\  opacity: 1;
         \\}
         \\
@@ -5737,4 +5737,254 @@ test "a source map points a value set by a global assignment in a mixin there" {
     ;
     try expectSourceMapMappings(source, .expanded, "AAKA;EACE,GAJI;EAKJ");
     try expectSourceMapMappings(source, .compressed, "AAKA,GACE,EAJI,IAKJ");
+}
+
+/// The deprecation codes a compilation warns of, in order, comma-separated.
+fn expectDeprecationCodes(source: []const u8, want: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var recorder: deprecation_mod.DeprecationRecorder = .{ .alloc = alloc };
+    defer recorder.deinit();
+    {
+        const prev = deprecation_mod.swapActiveRecorder(&recorder);
+        defer _ = deprecation_mod.swapActiveRecorder(prev);
+        const out = compileSourceToCss(alloc, source, "", &.{}, .{ .quiet = true }) catch "";
+        if (out.len > 0) alloc.free(out);
+    }
+    var codes: std.ArrayListUnmanaged(u8) = .empty;
+    defer codes.deinit(alloc);
+    for (recorder.items.items) |item| {
+        if (codes.items.len > 0) try codes.append(alloc, ',');
+        try codes.appendSlice(alloc, item.kind.kindName());
+    }
+    try std.testing.expectEqualStrings(want, codes.items);
+}
+
+test "api: selector syntax errors are reported where the official CLI reports them" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("a[ {b: c}\n", "/tmp/in.scss", "Expected identifier.");
+    try expectCompileErrorStart("a[ {b: c}\n", 3);
+    try expectCompileErrorMessage("a:not(b {c: d}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("a[b {c: d}}\n", "/tmp/in.scss", "unmatched \"}\".");
+    try expectCompileErrorMessage("% {b: c}\n", "/tmp/in.scss", "Expected identifier.");
+    try expectCompileErrorMessage("$x: \"%1 b\";\nc a#{$x}d e {b: c}\n", "/tmp/in.scss", "Expected identifier.");
+    try expectCompileErrorMessage("$x: \"a!b\";\n#{$x} {b: c}\n", "/tmp/in.scss", "expected selector.");
+    try expectCompileErrorMessage("$x: \", a\";\n#{$x} {b: c}\n", "/tmp/in.scss", "expected selector.");
+    try expectCompileErrorStart("$x: \" \";\n#{$x} {b: c}\n", 15);
+    try expectCompileErrorStart("&-x {b: c}\n", 0);
+    try expectCompileErrorStart("a, &-x {b: c}\n", 3);
+    // A declaration value with a brace is no selector.
+    try expectCompileErrorMessage("a {b: foo(a{b})}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompilesTo("a, , b {c: d}\n", "a, b {\n  c: d;\n}\n");
+}
+
+test "api: a nested property is a selector where declarations are not allowed" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("a: {b: c}\n", "/tmp/in.scss", "Expected identifier.");
+    try expectCompileErrorStart("a: {b: c}\n", 2);
+    try expectCompileErrorMessage("@media x { a: {b: c} }\n", "/tmp/in.scss", "Expected identifier.");
+    try expectCompileErrorMessage("--x: {a: b}\n", "/tmp/in.scss", "Expected identifier.");
+    try expectCompileErrorMessage("{b: c}\n", "/tmp/in.scss", "expected end of rule.");
+    try expectCompileErrorMessage("x { {b: c} }\n", "/tmp/in.scss", "expected end of rule.");
+    try expectCompilesTo("@foo { a: {b: c} }\n", "@foo {\n  a-b: c;\n}\n");
+    try expectCompilesTo("@mixin m { x { @content; } }\n@include m { a: {b: c} }\n", "x {\n  a-b: c;\n}\n");
+    try expectCompilesTo("@function --a() { a: {b: c}; }\n", "@function --a() {\n  a-b: c;\n}\n");
+    try expectCompilesTo("@function --a() { result: 1 + 2 }\n", "@function --a() {\n  result: 1 + 2 ;\n}\n");
+}
+
+test "api: selectors misusing combinators warn of bogus-combinators" {
+    // Verified with the official CLI.
+    try expectDeprecationCodes("a b c > {b: c}\n", "bogus-combinators");
+    try expectDeprecationCodes("a + + b {b: c}\n", "bogus-combinators");
+    try expectDeprecationCodes("> a {b: c}\n", "bogus-combinators");
+    try expectDeprecationCodes("x, y { a > {e: f} }\n", "bogus-combinators,bogus-combinators");
+    // Not when a style rule comes first, or the declaration is in an
+    // at-rule or a later copy of the rule.
+    try expectDeprecationCodes("a > { b {c: d} }\n", "");
+    try expectDeprecationCodes("a > { b {c: d} e: f; }\n", "");
+    try expectDeprecationCodes("a > { @media x { e: f; } }\n", "");
+    try expectDeprecationCodes("x { > a {b: c} }\n", "");
+}
+
+test "api: adjacent compound selectors warn of adjacent-compounds" {
+    // Verified with the official CLI.
+    try expectDeprecationCodes("[a]b {c: d}\n", "adjacent-compounds");
+    try expectDeprecationCodes(".a|b {c: d}\n", "adjacent-compounds");
+    try expectDeprecationCodes(":not([a]b) {c: d}\n", "adjacent-compounds");
+    try expectDeprecationCodes("x {@extend [a]b !optional;}\n", "adjacent-compounds");
+    try expectDeprecationCodes("@use \"sass:selector\";\na {b: selector.parse(\"[a]b\")}\n", "adjacent-compounds");
+    try expectDeprecationCodes(".a* {b: c}\n", "");
+    try expectDeprecationCodes("[a] b {c: d}\n", "");
+}
+
+test "api: module-only functions and sass:math members as the official CLI treats them" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {b: div(1, 2); c: split(\"a b\", \" \"); d: channel(red, \"red\")}\n", "a {\n  b: div(1, 2);\n  c: split(\"a b\", \" \");\n  d: channel(red, \"red\");\n}\n");
+    try expectCompilesTo("a {b: ie_hex_str(red)}\n", "a {\n  b: #FFFF0000;\n}\n");
+    try expectCompilesTo("@use \"sass:meta\";\na {b: meta.call(meta.get-function(\"alpha\"), c=d, e=f)}\n", "a {\n  b: alpha(c=d, e=f);\n}\n");
+    try expectCompilesTo("@use \"sass:math\" as *;\n@use \"sass:meta\";\n@function f($n) {@return meta.variable-exists($n)}\na {b: f(pi)}\n", "a {\n  b: true;\n}\n");
+    try expectCompileErrorMessage("@use \"sass:math\" as *;\n@if true { $pi: 1 !global; }\n", "/tmp/in.scss", "Cannot modify built-in variable.");
+    // Only a branch that runs sets it.
+    try expectCompilesTo("@use \"sass:math\" as *;\n@use \"sass:meta\";\n@if not meta.global-variable-exists(\"pi\") { $pi: 3 !global; }\na {b: $pi}\n", "a {\n  b: 3.1415926536;\n}\n");
+    try expectCompilesTo("@use \"sass:math\" as *;\n@use \"sass:meta\";\n@function f($n) {@return meta.variable-exists($n)}\na {b: f(\"PI\"); c: f(\"max_number\")}\n", "a {\n  b: false;\n  c: true;\n}\n");
+    try expectCompilesTo("a {a: math-div(4, 2); b: str-split(\"a b\", \" \"); c: accepts-content(f)}\n", "a {\n  a: math-div(4, 2);\n  b: str-split(\"a b\", \" \");\n  c: accepts-content(f);\n}\n");
+}
+
+fn expectFilesCompileTo(files: []const [2][]const u8, entry: []const u8, want: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    for (files) |f| try writeApiTmpFileAll(&tmp_dir, f[0], f[1]);
+    const tmp_path = try zsass_io.realPathAlloc(tmp_dir.dir, ".", alloc);
+    defer alloc.free(tmp_path);
+    const entry_path = try std.fs.path.join(alloc, &.{ tmp_path, "entry.scss" });
+    defer alloc.free(entry_path);
+    const css = try compileSourceToCss(alloc, entry, entry_path, &.{}, .{ .quiet = true });
+    defer alloc.free(css);
+    try std.testing.expectEqualStrings(want, css);
+}
+
+test "api: forwarded built-in modules list and find their members as the official CLI does" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{.{ "_l.scss", "@forward \"sass:list\" as list-*;\n" }}, "@use \"sass:meta\";\n@use \"l\";\na {b: meta.inspect(map-keys(meta.module-functions(l))); c: meta.inspect(meta.get-function(\"list-slash\", $module: \"l\"))}\n", "a {\n  b: \"list-length\", \"list-nth\", \"list-set-nth\", \"list-join\", \"list-append\", \"list-zip\", \"list-index\", \"list-is-bracketed\", \"list-separator\", \"list-slash\";\n  c: get-function(\"slash\");\n}\n");
+    try expectFilesCompileTo(&.{.{ "_m.scss", "@forward \"sass:meta\";\n" }}, "@use \"sass:meta\";\n@use \"m\";\na {b: length(meta.module-functions(m))}\n", "a {\n  b: 20;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_x.scss", "@forward \"sass:math\";\n" }}, "@import \"x\";\na {b: math-round(1.5)}\n", "a {\n  b: math-round(1.5);\n}\n");
+    try expectFilesCompileTo(&.{.{ "_x.scss", "@use \"sass:math\" as *;\n" }}, "@import \"x\";\na {b: div(1, 2)}\n", "a {\n  b: div(1, 2);\n}\n");
+    try expectCompileFails("@use \"sass:list\";\na {b: list.list-separator(a b)}\n", "/tmp/in.scss");
+}
+
+test "api: a folded global exists call warns in a negated condition" {
+    // Verified with the official CLI.
+    try expectDeprecationCodes("@if not function-exists(\"abs\") { a { b: c } }\n", "global-builtin");
+    try expectDeprecationCodes("a {b: if(sass(function-exists(\"abs\")): 1; else: 2)}\n", "global-builtin");
+    // The branch that does not run is not resolved.
+    try expectCompilesTo("@if not function-exists(\"abs\") { a { b: $undefined; } }\na {v: ok}\n", "a {\n  v: ok;\n}\n");
+}
+
+test "api: extend and keyframe selector errors" {
+    // Verified with the official CLI.
+    try expectCompileErrorStart("x {@extend a, b c !optional;}\n", 14);
+    try expectCompileErrorStart("$t: \"a b\"; x {@extend c, #{$t};}\n", 27);
+    try expectCompileErrorMessage("x {@extend a.b:hover;}\n", "/tmp/in.scss", "compound selectors may no longer be extended.\nConsider `@extend a, .b, :hover` instead.\nSee https://sass-lang.com/d/extend-compound for details.\n");
+    try expectCompileErrorMessage("@keyframes k { [a] {c: d} }\n", "/tmp/in.scss", "Expected number.");
+    try expectCompileErrorMessage("@keyframes k { -a {c: d} }\n", "/tmp/in.scss", "Expected \"to\" or \"from\".");
+}
+
+test "api: selector function errors in their argument's text" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("@use \"sass:selector\";\na {b: selector.parse(\"a{\")}\n", "/tmp/in.scss", "$selector: expected selector.");
+    try expectCompileErrorMessage("@use \"sass:selector\";\na {b: selector.parse(\"a[\")}\n", "/tmp/in.scss", "$selector: Expected identifier.");
+    try expectCompileErrorMessage("@use \"sass:selector\";\na {b: selector.parse(\", a\")}\n", "/tmp/in.scss", "$selector: expected selector.");
+}
+
+test "api: folded global exists functions and feature-exists still warn" {
+    // Verified with the official CLI.
+    try expectDeprecationCodes("a {b: function-exists(a)}\n", "global-builtin");
+    try expectDeprecationCodes("@mixin m {} a {b: mixin-exists(m)}\n", "global-builtin");
+    try expectDeprecationCodes("@if variable-exists(y) {a {b: c}} @else if function-exists(g) {x {y: z}}\n", "global-builtin,global-builtin");
+    try expectCompilesTo("@if variable-exists(y) {a {b: c}} @else {d {e: f}}\n", "d {\n  e: f;\n}\n");
+    try expectDeprecationCodes("@use \"sass:meta\"; a {b: meta.feature-exists(at-error)}\n", "feature-exists");
+    try expectDeprecationCodes("@use \"sass:meta\"; a {b: meta.feature-exists(null)}\n", "feature-exists");
+}
+
+test "api: selector and module arguments of the wrong type" {
+    // Verified with the official CLI.
+    const sel = " is not a valid selector: it must be a string,\na list of strings, or a list of lists of strings.";
+    try expectCompileErrorMessage("@use \"sass:selector\"; a {b: selector.append((a: b))}\n", "/tmp/in.scss", "(a: b)" ++ sel);
+    try expectCompileErrorMessage("@use \"sass:selector\"; a {b: selector.parse((a: b))}\n", "/tmp/in.scss", "$selector: (a: b)" ++ sel);
+    try expectCompileErrorMessage("@use \"sass:selector\"; a {b: selector.simple-selectors((a: b))}\n", "/tmp/in.scss", "$selector: (a: b)" ++ sel);
+    try expectCompileErrorMessage("@use \"sass:meta\"; a {b: meta.module-functions(null)}\n", "/tmp/in.scss", "$module: null is neither a string nor a module reference.");
+    try expectCompileErrorMessage("@use \"sass:meta\"; a {b: meta.module-variables(null)}\n", "/tmp/in.scss", "$module: null is neither a string nor a module reference.");
+    try expectCompilesTo("a {b: alpha(c=d, e=f, g=h)}\n", "a {\n  b: alpha(c=d, e=f, g=h);\n}\n");
+}
+
+test "api: argument checks of color, map, math, meta and legacy if functions" {
+    // Verified with the official CLI.
+    const p = "/tmp/in.scss";
+    try expectCompileErrorMessage("a {b: rgba(red)}\n", p, "$channels: Expected red channel to be a number, was red.");
+    try expectCompileErrorMessage("a {b: hsl(red)}\n", p, "$channels: Expected hue channel to be a number, was red.");
+    try expectCompileErrorMessage("a {b: color(red)}\n", p, "$description: red is not a string.");
+    try expectCompileErrorMessage("a {b: 1 - (a: b)}\n", p, "(a: b) isn't a valid CSS value.");
+    try expectCompileErrorMessage("@use \"sass:map\"; a {b: map.merge(1, 2, 3)}\n", p, "$map1: 1 is not a map.");
+    try expectCompileErrorMessage("@use \"sass:color\"; a {b: color.adjust(red, 1, 2)}\n", p, "Only one positional argument is allowed. All other arguments must be passed by name.");
+    try expectCompileErrorMessage("@use \"sass:math\"; a {b: math.clamp(1, 2)}\n", p, "Missing argument $max.");
+    try expectCompileErrorMessage("a {b: if(true, 1, 2, 3)}\n", p, "Only 3 arguments allowed, but 4 were passed.");
+    try expectCompileErrorMessage("a {b: if(true, 1, 2, $x: 1)}\n", p, "No parameter named $x.");
+    try expectCompileErrorMessage("@use \"sass:meta\"; a {b: meta.call()}\n", p, "Missing argument $function.");
+    try expectCompileErrorMessage("a {b: grayscale(\"x\")}\n", p, "$color: \"x\" is not a color.");
+    try expectCompileErrorMessage("a {b: alpha(1)}\n", p, "$color: 1 is not a color.");
+    try expectCompileErrorMessage("@for $i from 1.5 through 3 {a {b: $i}}\n", p, "1.5 is not an int.");
+}
+
+test "api: module members are listed in the official CLI's order" {
+    // Verified with the official CLI.
+    try expectCompilesTo(
+        "@use \"sass:meta\"; @use \"sass:list\";\na {b: meta.inspect(meta.module-functions(list))}\n",
+        "a {\n  b: (\"length\": get-function(\"length\"), \"nth\": get-function(\"nth\"), \"set-nth\": get-function(\"set-nth\"), \"join\": get-function(\"join\"), \"append\": get-function(\"append\"), \"zip\": get-function(\"zip\"), \"index\": get-function(\"index\"), \"is-bracketed\": get-function(\"is-bracketed\"), \"separator\": get-function(\"separator\"), \"slash\": get-function(\"slash\"));\n}\n",
+    );
+    try expectCompilesTo(
+        "@use \"sass:meta\"; @use \"sass:math\";\na {b: meta.inspect(map-keys(meta.module-variables(math)))}\n",
+        "a {\n  b: \"e\", \"pi\", \"epsilon\", \"max-safe-integer\", \"min-safe-integer\", \"max-number\", \"min-number\";\n}\n",
+    );
+    try expectCompilesTo(
+        "@use \"sass:meta\";\na {b: meta.inspect(meta.module-mixins(meta))}\n",
+        "a {\n  b: (\"css\": get-mixin(\"css\"), \"load-css\": get-mixin(\"load-css\"), \"apply\": get-mixin(\"apply\"));\n}\n",
+    );
+}
+
+test "api: a message writes a number within epsilon of an integer as the integer" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("a {b: 1.000000000001px + 1em}\n", "/tmp/in.scss", "1px and 1em have incompatible units.");
+    try expectCompilesTo("@use \"sass:meta\";\na {b: meta.inspect(1e-13 1e-11 -0.0)}\n", "a {\n  b: 0 0.00000000001 -0;\n}\n");
+}
+
+test "api: sass:math variables through @forward, @use as * and @import" {
+    // Verified with the official CLI.
+    const alloc = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try writeApiTmpFileAll(&tmp_dir, "_w.scss",
+        \\@function cc() {@return 1}
+        \\@function bb() {@return 1}
+    );
+    try writeApiTmpFileAll(&tmp_dir, "_u.scss",
+        \\@forward "w";
+        \\@forward "sass:math" as m-*;
+        \\@function zz() {@return 1}
+        \\@function aa() {@return 1}
+    );
+    const tmp_path = try zsass_io.realPathAlloc(tmp_dir.dir, ".", alloc);
+    defer alloc.free(tmp_path);
+    const entry_path = try std.fs.path.join(alloc, &.{ tmp_path, "entry.scss" });
+    defer alloc.free(entry_path);
+
+    const cases = [_]struct { source: []const u8, want: []const u8 }{
+        .{ .source = "@use \"u\"; a {b: u.$m-pi}\n", .want = "a {\n  b: 3.1415926536;\n}\n" },
+        .{ .source = "@use \"u\" as *; a {b: $m-e}\n", .want = "a {\n  b: 2.7182818285;\n}\n" },
+        .{ .source = "@import \"u\"; a {b: $m-pi}\n", .want = "a {\n  b: 3.1415926536;\n}\n" },
+        .{ .source = "@use \"sass:math\" as *; a {b: $pi}\n", .want = "a {\n  b: 3.1415926536;\n}\n" },
+        .{ .source = "@use \"sass:math\" as *; $pi: 1 !default; a {b: $pi}\n", .want = "a {\n  b: 3.1415926536;\n}\n" },
+        .{ .source = "@use \"sass:meta\"; @use \"u\"; a {b: meta.global-variable-exists(m-pi, u)}\n", .want = "a {\n  b: true;\n}\n" },
+        .{
+            .source = "@use \"sass:meta\"; @use \"sass:map\"; @use \"u\"; a {b: map.keys(meta.module-functions(u))}\n",
+            .want = "a {\n  b: \"cc\", \"bb\", \"m-abs\", \"m-acos\", \"m-asin\", \"m-atan\", \"m-atan2\", \"m-ceil\", \"m-clamp\", \"m-cos\", \"m-compatible\", \"m-floor\", \"m-hypot\", \"m-is-unitless\", \"m-log\", \"m-max\", \"m-min\", \"m-percentage\", \"m-pow\", \"m-random\", \"m-round\", \"m-sin\", \"m-sqrt\", \"m-tan\", \"m-unit\", \"m-div\", \"zz\", \"aa\";\n}\n",
+        },
+    };
+    for (cases) |case| {
+        const css = try compileSourceToCss(alloc, case.source, entry_path, &.{}, .{ .quiet = true });
+        defer alloc.free(css);
+        std.testing.expectEqualStrings(case.want, css) catch |err| {
+            std.debug.print("source: {s}", .{case.source});
+            return err;
+        };
+    }
+    try expectCompileErrorMessage("@use \"sass:math\" as *; $pi: 1;\n", "/tmp/in.scss", "Cannot modify built-in variable.");
+}
+
+test "api: the legacy if() as a function value" {
+    // Verified with the official CLI.
+    try expectCompilesTo(
+        "@use \"sass:meta\"; a {b: meta.call(meta.get-function(if), true, 1, 2); c: meta.call(meta.get-function(if), null, 1, 2); d: meta.inspect(meta.get-function(\"if\")); e: function-exists(if)}\n",
+        "a {\n  b: 1;\n  c: 2;\n  d: get-function(\"if\");\n  e: true;\n}\n",
+    );
+    try expectCompileErrorMessage("@use \"sass:meta\"; a {b: meta.call(meta.get-function(if), true, 1)}\n", "/tmp/in.scss", "Missing argument $if-false.");
 }

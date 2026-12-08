@@ -388,11 +388,13 @@ pub const ModuleChunks = struct {
     star_functions: std.StringHashMapUnmanaged(resolver.CallableTarget) = .empty,
     ambiguous_star_functions: std.StringHashMapUnmanaged(void) = .empty,
     star_builtin_fns: std.StringHashMapUnmanaged(u32) = .empty,
+    star_builtin_vars: std.StringHashMapUnmanaged(u32) = .empty,
     exported_mixins: std.StringHashMapUnmanaged(resolver.CallableTarget) = .empty,
     ambiguous_export_mixins: std.StringHashMapUnmanaged(void) = .empty,
     exported_functions: std.StringHashMapUnmanaged(resolver.CallableTarget) = .empty,
     ambiguous_export_functions: std.StringHashMapUnmanaged(void) = .empty,
     exported_builtin_fns: std.StringHashMapUnmanaged(u32) = .empty,
+    exported_builtin_vars: std.StringHashMapUnmanaged(u32) = .empty,
     /// introspection metadata: exported variable name -> module/slot target
     exported_vars: std.StringHashMapUnmanaged(resolver.VarTarget) = .empty,
     ambiguous_export_vars: std.StringHashMapUnmanaged(void) = .empty,
@@ -2383,6 +2385,15 @@ fn emitStaticError(ctx: CompileCtx, message: []const u8) CompileError!void {
     try ctx.cb.emit(.emit_error, 1, 0);
 }
 
+/// Fails at run time with `message` about the arguments of meta.call() or
+/// meta.apply(), beside the callable's declaration.
+fn emitStaticArgumentError(ctx: CompileCtx, message: []const u8, callable: opcode_mod.StaticArgumentCallable) CompileError!void {
+    const msg_id = try ctx.pool.intern(message);
+    const msg_idx = try ctx.cb.addConst(Value.string(msg_id, false));
+    try ctx.cb.emit(.load_const, 0, msg_idx);
+    try ctx.cb.emit(.emit_error, 4, @backingInt(callable));
+}
+
 fn emitForcedSassError(ctx: CompileCtx) CompileError!void {
     const nil_idx = try ctx.cb.addConst(Value.nil_v);
     try ctx.cb.emit(.load_const, 0, nil_idx);
@@ -2846,7 +2857,7 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
                     // The arguments are evaluated before the call fails.
                     var ai: u32 = 0;
                     while (ai < c.arg_count) : (ai += 1) try compileExpr(ctx, resolved.call_args.items[c.arg_start + ai]);
-                    try emitStaticError(ctx, "Missing argument $function.");
+                    try emitStaticArgumentError(ctx, "Missing argument $function.", .meta_call);
                     // The call's value, never reached.
                     const nil_idx = try ctx.cb.addConst(Value.nil_v);
                     return ctx.cb.emit(.load_const, 0, nil_idx);
@@ -4161,7 +4172,7 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
                         // The arguments are evaluated before the include fails.
                         var ai: u32 = 0;
                         while (ai < inc.arg_count) : (ai += 1) try compileExpr(ctx, resolved.call_args.items[inc.arg_start + ai]);
-                        return emitStaticError(ctx, "Missing argument $mixin.");
+                        return emitStaticArgumentError(ctx, "Missing argument $mixin.", .meta_apply);
                     };
                     try compileExpr(ctx, resolved.call_args.items[mixin_idx]);
                     var forwarded: std.ArrayListUnmanaged(u32) = .empty;
@@ -6000,12 +6011,14 @@ fn compileOneModule(
         try cloneStringHashMapOwnedKeys(void, arena, &resolved.ambiguous_star_mixins, &res.ambiguous_star_mixins);
         try cloneStringHashMapOwnedKeys(resolver.CallableTarget, arena, &resolved.star_functions, &res.star_functions);
         try cloneStringHashMapOwnedKeys(void, arena, &resolved.ambiguous_star_functions, &res.ambiguous_star_functions);
+        try cloneStringHashMapOwnedKeys(u32, arena, &resolved.star_builtin_vars, &res.star_builtin_vars);
         try cloneStringHashMapOwnedKeys(u32, arena, &resolved.star_builtin_fns, &res.star_builtin_fns);
         try cloneStringHashMapOwnedKeys(resolver.CallableTarget, arena, &resolved.exported_mixins, &res.exported_mixins);
         try cloneStringHashMapOwnedKeys(void, arena, &resolved.ambiguous_export_mixins, &res.ambiguous_export_mixins);
         try cloneStringHashMapOwnedKeys(resolver.CallableTarget, arena, &resolved.exported_functions, &res.exported_functions);
         try cloneStringHashMapOwnedKeys(void, arena, &resolved.ambiguous_export_functions, &res.ambiguous_export_functions);
         try cloneStringHashMapOwnedKeys(u32, arena, &resolved.exported_builtin_fns, &res.exported_builtin_fns);
+        try cloneStringHashMapOwnedKeys(u32, arena, &resolved.exported_builtin_vars, &res.exported_builtin_vars);
         try cloneStringHashMapOwnedKeys(resolver.VarTarget, arena, &resolved.exported_vars, &res.exported_vars);
         try cloneStringHashMapOwnedKeys(void, arena, &resolved.ambiguous_export_vars, &res.ambiguous_export_vars);
         try cloneStringHashMapOwnedKeys(resolver.VarTarget, arena, &resolved.exported_default_vars, &res.exported_default_vars);

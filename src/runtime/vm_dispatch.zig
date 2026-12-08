@@ -176,8 +176,43 @@ fn noteBuiltinDeclaration(self: anytype, builtin_id: u32, argc: usize, arg_names
         if (i >= arg_names.len or arg_names[i] == .none) positional += 1;
     }
     const too_many = std.mem.startsWith(u8, msg, "Only ");
-    const row = builtin_mod.declarationFor(builtin_id, positional, too_many) orelse return;
+    const row = builtin_mod.declarationFor(builtin_id, self.current_builtin_call_name, positional, too_many) orelse return;
+    // A missing parameter the overload does not declare is the overload's
+    // own error once its arguments bound, so there is no declaration to show.
+    const missing = "Missing argument ";
+    if (std.mem.startsWith(u8, msg, missing)) {
+        const param = std.mem.trimEnd(u8, msg[missing.len..], ".");
+        if (!declaresParameter(row.text, param)) return;
+    }
     self.callable_decl_error = .{ .module_id = 0, .start = 0, .end = 0, .name = "", .callee_frame = false, .builtin_url = row.url, .builtin_text = row.text };
+}
+
+fn declaresParameter(text: []const u8, param: []const u8) bool {
+    var rest = text;
+    while (std.mem.indexOf(u8, rest, param)) |at| {
+        const end = at + param.len;
+        if (end >= rest.len or !(std.ascii.isAlphanumeric(rest[end]) or rest[end] == '-' or rest[end] == '_')) return true;
+        rest = rest[end..];
+    }
+    return false;
+}
+
+/// `alpha(c=d, e=f)`: Microsoft's filter syntax, which takes any number of
+/// arguments.
+fn isLegacyAlphaFilterCall(self: anytype, builtin_id: u32, args: []const Value) bool {
+    if (args.len < 2) return false;
+    const name = self.current_builtin_call_name;
+    // A function reference is called with no name.
+    const is_alpha = if (name.len == 0)
+        builtin_id == (builtin_mod.resolveGlobalFunctionReference("alpha") orelse return false)
+    else
+        std.mem.eql(u8, name, "alpha");
+    if (!is_alpha) return false;
+    for (args) |a| {
+        if (a.kind() != .string or a.stringQuoted(&.{})) return false;
+        if (!builtin_mod.isLegacyAlphaFilterSyntax(self.intern_pool.get(a.stringIntern()))) return false;
+    }
+    return true;
 }
 
 pub fn dispatchBuiltinArgs(self: anytype, builtin_id: u32, args: []const Value, arg_names: []const InternId) !Value {
@@ -192,6 +227,11 @@ pub fn dispatchBuiltinArgs(self: anytype, builtin_id: u32, args: []const Value, 
     defer deprecation_mod.builtin_call_site = saved_site;
     var bound_buf: [256]u8 = undefined;
     if (builtin_mod.boundUnknownKeywordMessage(self.intern_pool, builtin_id, args.len, arg_names, &bound_buf)) |msg| {
+        error_format.setContextMessage(msg);
+        noteBuiltinDeclaration(self, builtin_id, args.len, arg_names);
+        return reportBuiltinDispatchFailure(self, builtin_id, error.BuiltinArity);
+    }
+    if (if (isLegacyAlphaFilterCall(self, builtin_id, args)) null else builtin_mod.tooManyPositionalMessage(builtin_id, arg_names, args.len, &bound_buf)) |msg| {
         error_format.setContextMessage(msg);
         noteBuiltinDeclaration(self, builtin_id, args.len, arg_names);
         return reportBuiltinDispatchFailure(self, builtin_id, error.BuiltinArity);
@@ -508,7 +548,11 @@ pub fn invokeCallable(
             return error.BuiltinUnsupported;
         }
         if (handle == meta_call_builtin_id) {
-            const control_idx = findMetaControlArgIndexRuntime(self, arg_names, args.len, "function") orelse return error.BuiltinArity;
+            const control_idx = findMetaControlArgIndexRuntime(self, arg_names, args.len, "function") orelse {
+                error_format.setContextMessage("Missing argument $function.");
+                noteBuiltinDeclaration(self, handle, args.len, arg_names);
+                return error.BuiltinArity;
+            };
             const target = try callableWithPreboundFlag(self, args[control_idx]);
             try self.validateMetaCallTarget(target, false);
             var forwarded_args = std.ArrayListUnmanaged(Value).empty;

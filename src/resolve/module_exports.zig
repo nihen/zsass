@@ -423,6 +423,8 @@ pub fn buildModuleExports(
                 var fbit = builtin_functions.iterator();
                 while (fbit.next()) |e| {
                     const name = e.key_ptr.*;
+                    // Internal aliases such as `list-separator` are no members.
+                    if (builtin_mod.memberOrder(module_name, name) >= 1000) continue;
                     const out_name = try withForwardPrefix(prog, fr.prefix, name);
                     if (!forwardAllowsPlain(out_name, fr.show, fr.hide)) continue;
                     if (lookupIdentifierIdInsensitive(&out.builtin_functions, out_name)) |existing| {
@@ -449,6 +451,13 @@ pub fn buildModuleExports(
                         return error.SassError;
                     }
                     try out.builtin_mixins.put(meta_alloc, out_name, e.value_ptr.*);
+                }
+                if (std.mem.eql(u8, module_name, "math")) {
+                    for (builtin_mod.math_variable_names, 0..) |name, index| {
+                        const out_name = try withForwardPrefix(prog, fr.prefix, name);
+                        if (!forwardAllowsVar(out_name, fr.show, fr.hide)) continue;
+                        try out.builtin_vars.put(meta_alloc, out_name, @intCast(index));
+                    }
                 }
             },
             .user_module => |forward_module_id| {
@@ -554,6 +563,12 @@ pub fn buildModuleExports(
                         return error.SassError;
                     }
                     try out.builtin_functions.put(meta_alloc, out_name, e.value_ptr.*);
+                }
+                var bvit = dep.builtin_vars.iterator();
+                while (bvit.next()) |e| {
+                    const out_name = try withForwardPrefix(prog, fr.prefix, e.key_ptr.*);
+                    if (!forwardAllowsVar(out_name, fr.show, fr.hide)) continue;
+                    try out.builtin_vars.put(meta_alloc, out_name, e.value_ptr.*);
                 }
                 var bmit = dep.builtin_mixins.iterator();
                 while (bmit.next()) |e| {

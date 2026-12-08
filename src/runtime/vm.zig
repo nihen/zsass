@@ -6,6 +6,7 @@ const stack_guard = @import("stack_guard.zig");
 const resource_budget = @import("resource_budget.zig");
 const builtin = @import("builtin");
 const opcode_mod = @import("../ir/opcode.zig");
+const color_diagnose = @import("../builtin/color_diagnose.zig");
 const media_prelude = @import("../resolve/media_prelude.zig");
 const supports_prelude = @import("../resolve/supports_prelude.zig");
 const ast_cache_mod = @import("../resolve/ast_cache.zig");
@@ -30,6 +31,7 @@ const css_utils = @import("css_utils.zig");
 const ir_validate = @import("../ir/validate.zig");
 const selector_mod = @import("../selector/selector.zig");
 const selector_helpers_mod = @import("../selector/selector_helpers.zig");
+const selector_check_mod = @import("../selector/selector_check.zig");
 const zsass_io = @import("io.zig");
 const deprecation_mod = @import("deprecation.zig");
 const intern_pool_mod = @import("intern_pool.zig");
@@ -738,6 +740,9 @@ pub const VM = struct {
     maybe_current_rule_stack: std.ArrayListUnmanaged(MaybeCurrentRuleState) = .empty,
     /// The most recent selector that was once popped by source-order split. Used for reopening in subsequent declaration.
     recent_popped_selector: ?InternId = null,
+    /// Style rules whose selectors misuse combinators, warned of when
+    /// something other than a style rule is put in them first.
+    bogus_rules: std.ArrayListUnmanaged(BogusRule) = .empty,
     recent_popped_selector_owner: u32 = 0,
     /// Z10-SAMESEL: True only if the previous opcode was `push_selector_scope*`.
     /// Is the following `emit_rule_begin_current*` a fresh (immediately after push) user-written rule?
@@ -1042,6 +1047,7 @@ pub const VM = struct {
         self.selector_stack.deinit(self.allocator);
         self.selector_owner_stack.deinit(self.allocator);
         self.scope_push_ir_lens.deinit(self.allocator);
+        self.bogus_rules.deinit(self.allocator);
         self.scope_extend_counts.deinit(self.allocator);
         self.open_rule_selector_depth_stack.deinit(self.allocator);
         self.at_root_selector_context_stack.deinit(self.allocator);
@@ -4808,6 +4814,7 @@ pub const VM = struct {
                 else
                     @fromBackingInt(@intCast(inst.arg_b));
                 const target_raw = std.mem.trim(u8, self.intern_pool.get(target_selector), " \t\r\n");
+                try self.warnAdjacentCompoundsAt(target_raw, self.currentSourceSpan());
                 const is_placeholder = if ((inst.arg_a & 0x2) != 0)
                     true
                 else
@@ -4824,6 +4831,7 @@ pub const VM = struct {
                     try self.currentMediaContext(),
                 );
                 const extend_span = self.currentSourceSpan();
+                errdefer self.narrowExtendErrorSpan(extend_span);
                 self.rule_ir.extend_source_span = .{ extend_span.start, extend_span.end, extend_span.file_id, @backingInt(self.current_origin) };
                 defer self.rule_ir.extend_source_span = null;
                 if (self.load_css_module_tag_override) |_| {
@@ -4918,6 +4926,7 @@ pub const VM = struct {
             .emit_rule_end_pop => {
                 try self.closeRuleBlock();
                 self.restoreShadowedRuleMaps();
+                if (self.bogus_rules.items.len > 0) try self.closeBogusRule();
                 self.recent_popped_selector = self.selector_stack.pop();
                 self.recent_popped_selector_owner = self.selector_owner_stack.pop() orelse self.currentEmitModuleTag();
                 self.suppressParentReopenMergeAfterSameSelectorChild();
@@ -4926,6 +4935,7 @@ pub const VM = struct {
             .pop_rule_scope => {
                 try self.closeOpenMaybeCurrentRuleBeforeBoundary();
                 self.restoreShadowedRuleMaps();
+                if (self.bogus_rules.items.len > 0) try self.closeBogusRule();
                 self.recent_popped_selector = self.selector_stack.pop();
                 self.recent_popped_selector_owner = self.selector_owner_stack.pop() orelse self.currentEmitModuleTag();
                 self.suppressParentReopenMergeAfterSameSelectorChild();
@@ -4949,6 +4959,7 @@ pub const VM = struct {
                 try self.reopenRecentNestedRuleForDeclaration();
                 try self.ensureCurrentRuleOpenForDeclaration();
                 try self.ensureDeclarationInStyleRule();
+                if (self.bogus_rules.items.len > 0) try self.noteBogusRuleChild(self.current_source_span, false);
                 const input_prop_name = self.intern_pool.get(@fromBackingInt(@intCast(prop)));
                 if (self.prop_namespace_stack.items.len > 0 and std.mem.startsWith(u8, input_prop_name, "--")) {
                     return error.SassError;
@@ -4993,6 +5004,7 @@ pub const VM = struct {
                 try self.reopenRecentNestedRuleForDeclaration();
                 try self.ensureCurrentRuleOpenForDeclaration();
                 try self.ensureDeclarationInStyleRule();
+                if (self.bogus_rules.items.len > 0) try self.noteBogusRuleChild(self.current_source_span, false);
                 const input_prop_name = self.intern_pool.get(@fromBackingInt(@intCast(prop)));
                 if (self.prop_namespace_stack.items.len > 0 and std.mem.startsWith(u8, input_prop_name, "--")) {
                     return error.SassError;
@@ -5179,6 +5191,7 @@ pub const VM = struct {
                 try self.reopenRecentNestedRuleForDeclaration();
                 try self.ensureCurrentRuleOpenForDeclaration();
                 try self.ensureDeclarationInStyleRule();
+                if (self.bogus_rules.items.len > 0) try self.noteBogusRuleChild(self.current_source_span, false);
                 const input_prop_name = self.intern_pool.get(@fromBackingInt(@intCast(prop)));
                 if (self.prop_namespace_stack.items.len > 0 and std.mem.startsWith(u8, input_prop_name, "--")) {
                     return error.SassError;
@@ -5552,6 +5565,7 @@ pub const VM = struct {
                 // col is always valid ast.source criteria (see rule_ir emitCommentNode).
                 const source_col: u32 = inst.arg_a & 0x7FFF;
                 const leading_same_line: bool = (inst.arg_a & 0x8000) != 0;
+                if (self.bogus_rules.items.len > 0 and self.selector_stack.items.len > 0) try self.noteBogusRuleChild(self.current_source_span, true);
                 try self.emitCommentWithRuleWrap(text_id, source_col, leading_same_line);
             },
             .emit_comment_dynamic => {
@@ -5573,6 +5587,7 @@ pub const VM = struct {
                     );
                 const source_col: u32 = inst.arg_a & 0x7FFF;
                 const leading_same_line: bool = (inst.arg_a & 0x8000) != 0;
+                if (self.bogus_rules.items.len > 0 and self.selector_stack.items.len > 0) try self.noteBogusRuleChild(self.current_source_span, true);
                 try self.emitCommentWithRuleWrap(text_id, source_col, leading_same_line);
             },
             .emit_error => {
@@ -5582,6 +5597,9 @@ pub const VM = struct {
                     error_format.setContextMessage(self.intern_pool.get(val.stringIntern()));
                     if (inst.arg_a == 2) {
                         self.callable_decl_error = .{ .module_id = 0, .start = 0, .end = 0, .name = "", .callee_frame = false, .builtin_url = "", .builtin_text = resolver_mod.legacy_if_declaration };
+                    } else if (inst.arg_a == 4) {
+                        const callable = std.enums.fromInt(opcode_mod.StaticArgumentCallable, inst.arg_b) orelse return error.BadJump;
+                        self.callable_decl_error = .{ .module_id = 0, .start = 0, .end = 0, .name = "", .callee_frame = false, .builtin_url = "sass:meta", .builtin_text = callable.declaration() };
                     } else if (inst.arg_a == 3) {
                         // A namespace taken again: the @use that took it.
                         const fid = self.diagnosticModuleIndex();
@@ -5718,6 +5736,7 @@ pub const VM = struct {
                     val,
                 );
                 try self.ensureDeclarationInStyleRule();
+                if (self.bogus_rules.items.len > 0) try self.noteBogusRuleChild(self.current_source_span, false);
                 const prop_id = try self.applyPropertyNamespace(@fromBackingInt(@intCast(prop)));
                 const raw_fragment = self.intern_pool.get(raw_id);
                 const unmarked_fragment = try calc_utils.stripCalcInterpolationPreserveMarkers(self.allocator, raw_fragment);
@@ -6130,6 +6149,7 @@ pub const VM = struct {
                 return error.SassError;
             }
         } else if (!dynamic and (inst.arg_a & rule_flag_selector_validation_failed) != 0) {
+            if (self.checkRuleSelector(null)) return error.SassError;
             const selector = self.intern_pool.get(@fromBackingInt(@intCast(inst.arg_b)));
             error_format.setContextMessage(selector_helpers_mod.invalidSelectorMessage(selector));
             return error.SassError;
@@ -6151,8 +6171,13 @@ pub const VM = struct {
                 }
                 break :blk try self.intern_pool.intern(stripped);
             }
+            if (v.isString() and self.checkRuleSelector(self.intern_pool.get(v.stringIntern()))) return error.SassError;
+            if (v.isString()) try self.warnAdjacentCompounds(self.intern_pool.get(v.stringIntern()));
             break :blk self.internDynamicSelectorValueWithMode(v, mode) catch |err| {
-                if (err == error.SassError) self.noteInterpolatedSelectorError(v);
+                if (err == error.SassError) {
+                    if (!self.hasActiveSelectorContext() and v.isString() and self.noteSuffixedParentSpan(self.intern_pool.get(v.stringIntern()))) return err;
+                    self.noteInterpolatedSelectorError(v);
+                }
                 return err;
             };
         } else try self.resolveSelectorInternForStackWithMode(inst.arg_b, mode);
@@ -6205,6 +6230,199 @@ pub const VM = struct {
             try self.scope_push_ir_lens.append(self.allocator, self.rule_ir.nodes.items.len);
             try self.noteRuleEntered();
         }
+        if (!dynamic and !in_keyframes_step) try self.warnAdjacentCompounds(self.intern_pool.get(@fromBackingInt(@intCast(inst.arg_b))));
+        try self.noteBogusRule(out_id);
+    }
+
+    /// Points an error about one selector of an `@extend` target at that
+    /// selector as written, or at the expression of an interpolation that
+    /// wrote it.
+    fn narrowExtendErrorSpan(self: *VM, extend_span: anytype) void {
+        const msg = error_format.currentContextMessage() orelse return;
+        if (!std.mem.startsWith(u8, msg, "complex selectors may not") and
+            !std.mem.startsWith(u8, msg, "compound selectors may no longer") and
+            !std.mem.startsWith(u8, msg, "Parent selectors aren't allowed")) return;
+        const fid: usize = extend_span.file_id;
+        if (fid >= self.program.modules.len) return;
+        const source = self.program.modules[fid].source;
+        if (extend_span.end > source.len) return;
+        var start: usize = extend_span.start;
+        if (!std.mem.startsWith(u8, source[start..extend_span.end], "@extend")) return;
+        start += "@extend".len;
+        while (start < extend_span.end and std.ascii.isWhitespace(source[start])) start += 1;
+        const written = extendTargetWritten(source, start, extend_span.end) orelse return;
+        var parts: [64][2]usize = undefined;
+        const n = splitWrittenSelectorList(written, &parts);
+        const interp = std.mem.indexOf(u8, written, "#{");
+        var lo: usize = undefined;
+        var hi: usize = undefined;
+        if (interp) |at| {
+            const close = css_utils.interpolationEnd(written, at + 2, 1) orelse return;
+            lo = at + 2;
+            hi = close;
+            while (lo < hi and std.ascii.isWhitespace(written[lo])) lo += 1;
+            while (hi > lo and std.ascii.isWhitespace(written[hi - 1])) hi -= 1;
+        } else {
+            const index = rule_ir_mod.RuleIR.extend_error_part;
+            if (index >= n) return;
+            lo = parts[index][0];
+            hi = parts[index][1];
+            while (lo < hi and std.ascii.isWhitespace(written[lo])) lo += 1;
+            while (hi > lo and std.ascii.isWhitespace(written[hi - 1])) hi -= 1;
+        }
+        if (lo >= hi) return;
+        var span = extend_span;
+        span.start = @intCast(start + lo);
+        span.end = @intCast(start + hi);
+        self.failure_span = span;
+    }
+
+    /// Warns of compound selectors written with no whitespace between them
+    /// in the selector of the rule being opened, `text`.
+    fn warnAdjacentCompounds(self: *VM, text_in: []const u8) VMError!void {
+        return self.warnAdjacentCompoundsAt(text_in, self.current_source_span);
+    }
+
+    fn warnAdjacentCompoundsAt(self: *VM, text_in: []const u8, span: anytype) VMError!void {
+        if (std.mem.indexOfAny(u8, text_in, "]|") == null and std.mem.indexOfScalar(u8, text_in, ')') == null) return;
+        var found: [selector_check_mod.max_adjacent]selector_check_mod.Adjacent = undefined;
+        const text = std.mem.trimEnd(u8, text_in, " \t\r\n");
+        const n = selector_check_mod.adjacentCompounds(text, &found);
+        if (n == 0) return;
+        const fid: usize = self.diagnosticModuleIndex();
+        if (fid >= self.program.modules.len) return;
+        const source = self.spanSource(fid);
+        if (span.end > source.len or span.start >= span.end) return;
+        var sel_start: usize = span.start;
+        var extend = false;
+        for ([_][]const u8{ "@at-root", "@extend" }) |prefix| {
+            if (std.mem.startsWith(u8, source[sel_start..span.end], prefix)) {
+                extend = prefix[1] == 'e';
+                sel_start += prefix.len;
+                while (sel_start < span.end and std.ascii.isWhitespace(source[sel_start])) sel_start += 1;
+            }
+        }
+        const raw_written = if (extend) extendTargetWritten(source, sel_start, span.end) else ruleSelectorWritten(source, sel_start, span.end);
+        const written = std.mem.trimEnd(u8, raw_written orelse return, " \t\r\n");
+        for (found[0..n]) |adj| {
+            // In what an interpolation wrote, the interpolation as written.
+            const start = selector_helpers_mod.literalWriting(written, text, adj.start) orelse
+                (selector_helpers_mod.interpolationWriting(written, text, adj.start) orelse continue)[0] -| 2;
+            const end = if (selector_helpers_mod.literalWriting(written, text, adj.end - 1)) |at| at + 1 else (selector_helpers_mod.interpolationWriting(written, text, adj.end - 1) orelse continue)[1] + 1;
+            const abs_start = sel_start + start;
+            const abs_end = sel_start + @max(end, start + 1);
+            const line_start = error_format.lineStartBefore(source, abs_start);
+            const line_end = error_format.lineTextEnd(source, abs_start);
+            const line_no: u32 = @intCast(error_format.lineNumberAt(source, line_start));
+            const col: u32 = @intCast(abs_start - line_start + 1);
+            const end_col: u32 = @intCast(@min(abs_end, line_end) - line_start + 1);
+            const msg = try std.fmt.allocPrint(self.allocator, "Adjacent compound selectors must be separated by whitespace. This will be an error in Dart Sass 2.0.0. Suggestion:\n\n{s} {s}\n\nMore info: https://sass-lang.com/d/adjacent-compounds", .{ text[adj.start..adj.split], text[adj.split..adj.end] });
+            defer self.allocator.free(msg);
+            try deprecation_mod.emitDeprecationOnLine(&self.deprecation_opts, .adjacent_compounds, msg, self.program.modules[fid].module_path, line_no, col, end_col, source[line_start..line_end]);
+        }
+    }
+
+    /// A style rule is entered: the one around it has had its first
+    /// children, and this one is remembered when its selector misuses
+    /// combinators.
+    fn noteBogusRule(self: *VM, selector: InternId) VMError!void {
+        const depth = self.selector_stack.items.len;
+        while (self.bogus_rules.items.len > 0 and self.bogus_rules.items[self.bogus_rules.items.len - 1].depth >= depth) _ = self.bogus_rules.pop();
+        if (self.bogus_rules.items.len > 0) {
+            const parent = &self.bogus_rules.items[self.bogus_rules.items.len - 1];
+            if (parent.depth + 1 == depth) parent.first_children = false;
+        }
+        const text = self.intern_pool.get(selector);
+        if (std.mem.indexOfAny(u8, text, ">+~") == null) return;
+        const report = (selector_helpers_mod.bogusCombinatorReport(self.allocator, text, 0) catch return error.OutOfMemory) orelse return;
+        self.allocator.free(report.text);
+        try self.bogus_rules.append(self.allocator, .{
+            .depth = depth,
+            .selector = selector,
+            .at_rules = self.open_at_rule_bubble_stack.items.len,
+            .span = self.current_source_span,
+        });
+    }
+
+    /// The current style rule ends: warned of when its selector misuses
+    /// combinators and something other than a style rule came first in it.
+    fn closeBogusRule(self: *VM) VMError!void {
+        const last = self.bogus_rules.getLastOrNull() orelse return;
+        const depth = self.selector_stack.items.len;
+        if (last.depth != depth or self.selector_stack.items[depth - 1] != last.selector) return;
+        _ = self.bogus_rules.pop();
+        const child = last.child orelse return;
+        // One warning for each complex selector that misuses combinators.
+        var from: usize = 0;
+        while (true) {
+            const report = (selector_helpers_mod.bogusCombinatorReport(self.allocator, self.intern_pool.get(last.selector), from) catch return error.OutOfMemory) orelse return;
+            defer self.allocator.free(report.text);
+            try self.warnBogusRule(last, child, last.child_is_comment and !last.has_declaration, report);
+            from = report.index + 1;
+        }
+    }
+
+    /// Something other than a style rule, at `child`, is put in the
+    /// current style rule.
+    fn noteBogusRuleChild(self: *VM, child: Span, comment: bool) VMError!void {
+        const last = &self.bogus_rules.items[self.bogus_rules.items.len - 1];
+        const depth = self.selector_stack.items.len;
+        if (last.depth != depth or self.selector_stack.items[depth - 1] != last.selector or
+            last.at_rules != self.open_at_rule_bubble_stack.items.len or
+            !last.first_children) return;
+        if (!comment) last.has_declaration = true;
+        if (last.child != null) return;
+        last.child = child;
+        last.child_is_comment = comment;
+    }
+
+    fn warnBogusRule(self: *VM, last: BogusRule, child: Span, comment: bool, report: selector_helpers_mod.BogusReport) VMError!void {
+        const msg = switch (report.kind) {
+            .none => return,
+            .leading => try std.fmt.allocPrint(self.allocator, "The selector \"{s}\" is invalid CSS.\nThis will be an error in Dart Sass 2.0.0.\n\nMore info: https://sass-lang.com/d/bogus-combinators", .{report.text}),
+            .trailing => try std.fmt.allocPrint(self.allocator, "The selector \"{s}\" is only valid for nesting and shouldn't\nhave children other than style rules. It will be omitted from the generated CSS.\nThis will be an error in Dart Sass 2.0.0.\n\nMore info: https://sass-lang.com/d/bogus-combinators", .{report.text}),
+            .repeated => try std.fmt.allocPrint(self.allocator, "The selector \"{s}\" is invalid CSS. It will be omitted from the generated CSS.\nThis will be an error in Dart Sass 2.0.0.\n\nMore info: https://sass-lang.com/d/bogus-combinators", .{report.text}),
+        };
+        defer self.allocator.free(msg);
+        // Shown at the selector of the rule, or at the one complex
+        // selector of it that misuses combinators.
+        var at = last.span;
+        const fid: usize = @intCast(at.file_id);
+        if (fid < self.program.modules.len) {
+            const source = self.spanSource(fid);
+            if (at.end <= source.len and std.mem.startsWith(u8, source[at.start..at.end], "@at-root")) {
+                at.start += "@at-root".len;
+                while (at.start < at.end and std.ascii.isWhitespace(source[at.start])) at.start += 1;
+            }
+            if (at.end <= source.len and at.start < at.end) if (ruleSelectorWritten(source, at.start, at.end)) |written| {
+                const sel = std.mem.trimEnd(u8, written, " \t\r\n");
+                at.end = at.start + @as(u32, @intCast(sel.len));
+                if (selectorComplexRange(sel, report.index, report.count)) |r| {
+                    at.end = at.start + @as(u32, @intCast(r[1]));
+                    at.start += @intCast(r[0]);
+                }
+            };
+        }
+        const saved_span = self.current_source_span;
+        self.current_source_span = at;
+        defer self.current_source_span = saved_span;
+        if (report.kind == .trailing) {
+            if (fid < self.program.modules.len) {
+                const source = self.spanSource(@intCast(child.file_id));
+                var end: usize = @min(@as(usize, child.end), source.len);
+                while (end > child.start and (source[end - 1] == ';' or std.ascii.isWhitespace(source[end - 1]))) end -= 1;
+                const start: usize = @min(@as(usize, child.start), end);
+                const line_start = error_format.lineStartBefore(source, start);
+                const line_end = error_format.lineTextEnd(source, start);
+                const line_no: u32 = @intCast(error_format.lineNumberAt(source, line_start));
+                const end_pos = sourceLineCol(source, @intCast(end));
+                error_format.fillTraceFrame(&error_format.error_state.secondary, self.program.modules[@intCast(child.file_id)].module_path, "", line_no, @intCast(start - line_start + 1), end_pos.line, end_pos.col, source[line_start..line_end]);
+                error_format.error_state.has_secondary = true;
+                error_format.setSpanLabelsSharedBox("invalid selector", if (comment) "this is not a style rule\n(try converting to a //-style comment)" else "this is not a style rule");
+            }
+        }
+        defer error_format.error_state.has_secondary = false;
+        try deprecation_mod.emitDeprecation(&self.deprecation_opts, .bogus_combinators, msg, "", 0, 0);
     }
 
     /// Whether the rules written here are in the innermost at-rule around
@@ -6592,7 +6810,23 @@ pub const VM = struct {
     }
 
     pub fn validateLiteralSelectorForSelectorResolve(self: *const VM, selector: []const u8) VMError!void {
-        try validateLiteralSelectorForScope(selector, self.hasActiveSelectorContext());
+        validateLiteralSelectorForScope(selector, self.hasActiveSelectorContext()) catch |err| {
+            // A parent selector with a suffix is shown as itself: `&-x`.
+            if (!self.hasActiveSelectorContext()) if (ampersandWithSuffixRange(selector)) |r| {
+                const fid: usize = self.diagnosticModuleIndex();
+                const span = self.current_source_span;
+                if (fid < self.program.modules.len) {
+                    const source = @constCast(self).spanSource(fid);
+                    if (span.start + r[1] <= source.len and std.mem.eql(u8, source[span.start + r[0] .. span.start + r[1]], selector[r[0]..r[1]])) {
+                        const start = span.start + @as(u32, @intCast(r[0]));
+                        const end = span.start + @as(u32, @intCast(r[1]));
+                        @constCast(self).failure_span = .{ .start = start, .end = end, .file_id = span.file_id };
+                        error_format.recordErrorSpan(start, end, span.file_id);
+                    }
+                }
+            };
+            return err;
+        };
     }
 
     pub fn validateDynamicSelectorForSelectorResolve(self: *const VM, selector: []const u8) VMError!void {
@@ -7591,11 +7825,17 @@ pub const VM = struct {
         if (!deprecation_mod.mayReport(&self.deprecation_opts, .global_builtin)) return;
         if (!builtin_mod.signatureFits(self.intern_pool, builtin_id, args.len, arg_names)) return;
         const replacement = builtin_mod.globalBuiltinReplacement(row);
-        const filter_names = [_][]const u8{ "grayscale", "invert", "saturate", "opacity", "alpha" };
+        const filter_names = [_][]const u8{ "grayscale", "invert", "opacity" };
         const name = builtin_mod.globalBuiltinName(row);
+        // A number or a special function such as var() makes it CSS's
+        // filter function, which is no Sass function to warn about.
         for (filter_names) |filter| {
-            if (std.mem.eql(u8, name, filter) and (args.len == 0 or !self.isColorArgument(args[0]))) return;
+            if (std.mem.eql(u8, name, filter) and (args.len == 0 or self.isCssFilterArgument(args[0]))) return;
         }
+        // saturate() with one argument is CSS's, whatever the argument.
+        if (std.mem.eql(u8, name, "saturate") and args.len <= 1) return;
+        // alpha(opacity=50) is Internet Explorer's filter.
+        if (std.mem.eql(u8, name, "alpha") and (args.len == 0 or self.isLegacyAlphaFilter(args[0]))) return;
         // abs() warns for a number only, and a percentage has its own
         // deprecation instead.
         if (std.mem.eql(u8, name, "abs")) {
@@ -7652,6 +7892,20 @@ pub const VM = struct {
                 if (fid < self.program.modules.len and std.ascii.endsWithIgnoreCase(self.program.modules[fid].module_path, ".sass")) {
                     return error.SassError;
                 }
+                // Followed by a block, it is a selector Sass fails to read.
+                if (fid < self.program.modules.len) {
+                    const source = self.program.modules[fid].source;
+                    const start: usize = self.current_source_span.start;
+                    if (start < source.len) if (ruleSelectorWritten(source, start, source.len)) |written| {
+                        if (std.mem.indexOfScalar(u8, written, ';') == null) if (selector_check_mod.check(written)) |problem| {
+                            error_format.setContextMessage(problem.message);
+                            const pos: u32 = @intCast(start + problem.offset);
+                            self.failure_span = .{ .start = pos, .end = pos, .file_id = self.current_source_span.file_id };
+                            error_format.recordErrorSpan(pos, pos, self.current_source_span.file_id);
+                            return error.SassError;
+                        };
+                    };
+                }
                 error_format.setContextMessage("expected \"{\".");
                 // The `{` it lacks is looked for where it ends.
                 var at_end = self.current_source_span;
@@ -7676,6 +7930,17 @@ pub const VM = struct {
         if (span.end <= span.start) return;
         self.failure_span = span;
         error_format.recordErrorSpan(span.start, span.end, span.file_id);
+    }
+
+    fn isCssFilterArgument(self: *const VM, v: Value) bool {
+        if (v.isNumber() or v.kind() == .calc_fragment or v.kind() == .interp_fragment) return true;
+        if (!v.isString() or v.stringQuoted(self.string_flags_pool.items)) return false;
+        return color_diagnose.isSpecialText(self.intern_pool.get(v.stringIntern()));
+    }
+
+    fn isLegacyAlphaFilter(self: *const VM, v: Value) bool {
+        if (!v.isString() or v.stringQuoted(self.string_flags_pool.items)) return false;
+        return builtin_mod.isLegacyAlphaFilterSyntax(std.mem.trim(u8, self.intern_pool.get(v.stringIntern()), " \t\n\r"));
     }
 
     fn isColorArgument(self: *const VM, v: Value) bool {
@@ -7709,6 +7974,91 @@ pub const VM = struct {
 
     /// A selector an interpolation wrote that is none: the error is shown in
     /// that text, beside the interpolation it is in.
+    /// The first syntax error in the selector of the rule being opened, as
+    /// `selector_check` finds it: `out` is what its interpolation wrote, or
+    /// null for a selector written as is. True when one was reported.
+    fn checkRuleSelector(self: *VM, out: ?[]const u8) bool {
+        const fid: usize = self.diagnosticModuleIndex();
+        if (fid >= self.program.modules.len) return false;
+        const source = self.spanSource(fid);
+        const span = self.current_source_span;
+        if (span.end > source.len or span.start >= span.end) return false;
+        const src_start: usize = span.start;
+        if (source[src_start] == '@') return false;
+        const written = ruleSelectorWritten(source, src_start, span.end) orelse return false;
+        const text = if (out) |o| blk: {
+            // What it wrote may end with the whitespace written after it.
+            const written_ws = written.len - std.mem.trimEnd(u8, written, " \t\r\n").len;
+            const out_ws = o.len - std.mem.trimEnd(u8, o, " \t\r\n").len;
+            const trailing = written_ws -| out_ws;
+            const t = self.allocator.alloc(u8, o.len + trailing) catch return false;
+            @memcpy(t[0..o.len], o);
+            @memcpy(t[o.len..], written[written.len - trailing ..]);
+            break :blk t;
+        } else written;
+        var keep_text = false;
+        defer if (out != null and !keep_text) self.allocator.free(text);
+        // An interpolation that writes no selector fails at the block.
+        if (out != null and std.mem.trim(u8, text, " \t\r\n").len == 0) {
+            error_format.setContextMessage("expected selector.");
+            const pos: u32 = @intCast(src_start + written.len);
+            self.failure_span = .{ .start = pos, .end = pos, .file_id = span.file_id };
+            error_format.recordErrorSpan(pos, pos, span.file_id);
+            return true;
+        }
+        // What an interpolation wrote is read as a selector alone.
+        const problem = (if (out != null) selector_check_mod.checkText(text) else selector_check_mod.check(text)) orelse return false;
+        error_format.setContextMessage(problem.message);
+        const at = if (out == null) problem.offset else selector_helpers_mod.literalWriting(written, text, problem.offset) orelse {
+            // Written by an interpolation: shown in what it wrote.
+            const inner = selector_helpers_mod.interpolationWriting(written, text, problem.offset) orelse return true;
+            const start: u32 = @intCast(src_start + inner[0]);
+            const end: u32 = @intCast(src_start + inner[1]);
+            self.failure_span = .{ .start = start, .end = end, .file_id = span.file_id };
+            error_format.recordErrorSpan(start, end, span.file_id);
+            if (self.interpolated_error_text) |old| self.allocator.free(old);
+            self.interpolated_error_text = @constCast(text);
+            keep_text = true;
+            var line_no: u32 = 1;
+            var line_start: usize = 0;
+            for (text[0..problem.offset], 0..) |_, i| if (error_format.endsLineAt(text, i)) {
+                line_no += 1;
+                line_start = i + 1;
+            };
+            const line_end = if (std.mem.indexOfAnyPos(u8, text, problem.offset, "\n\r\x0c")) |e|
+                (if (text[e] == '\n') e else e + 1)
+            else
+                text.len;
+            self.callable_decl_error = .{ .module_id = 0, .start = 0, .end = 0, .name = "", .callee_frame = false, .builtin_text = text[line_start..line_end], .text_line = line_no, .text_col = @intCast(problem.offset - line_start + 1), .text_width = 1 };
+            error_format.setSpanLabels("", "error in interpolated output");
+            return true;
+        };
+        const pos: u32 = @intCast(src_start + at);
+        self.failure_span = .{ .start = pos, .end = pos, .file_id = span.file_id };
+        error_format.recordErrorSpan(pos, pos, span.file_id);
+        return true;
+    }
+
+    /// Shows a parent selector with a suffix, which an interpolation wrote,
+    /// as the compound selector written for it.
+    fn noteSuffixedParentSpan(self: *VM, text: []const u8) bool {
+        const r = ampersandWithSuffixRange(text) orelse return false;
+        const fid: usize = self.diagnosticModuleIndex();
+        if (fid >= self.program.modules.len) return false;
+        const source = self.spanSource(fid);
+        const span = self.current_source_span;
+        if (span.end > source.len or span.start >= span.end) return false;
+        const written = std.mem.trimEnd(u8, ruleSelectorWritten(source, span.start, span.end) orelse return false, " \t\r\n");
+        const at = selector_helpers_mod.literalWriting(written, std.mem.trimEnd(u8, text, " \t\r\n"), r[0]) orelse
+            (selector_helpers_mod.interpolationWriting(written, std.mem.trimEnd(u8, text, " \t\r\n"), r[0]) orelse return false)[0];
+        const range = writtenCompoundRange(written, at);
+        const start: u32 = span.start + @as(u32, @intCast(range[0]));
+        const end: u32 = span.start + @as(u32, @intCast(range[1]));
+        self.failure_span = .{ .start = start, .end = end, .file_id = span.file_id };
+        error_format.recordErrorSpan(start, end, span.file_id);
+        return true;
+    }
+
     fn noteInterpolatedSelectorError(self: *VM, v: Value) void {
         const msg = error_format.currentContextMessage() orelse return;
         const unterminated = std.mem.eql(u8, msg, "expected more input.");
@@ -11405,6 +11755,8 @@ inline fn builtinSkipsSlashFreeCoercion(builtin_id: u32) bool {
         builtin_mod.global_hwb_id,
         // A calculation's values are checked as they are.
         builtin_mod.calc_value_check_id,
+        // A `@for` bound names a division as it is written.
+        builtin_mod.for_bound_check_id,
         92,
         93,
         94,
@@ -12164,6 +12516,9 @@ fn subValues(
     const rhs_marked = shouldMarkCalcString(pool, b) or shouldMarkCalcString(pool, rhs);
     const mark_result = lhs_marked or rhs_marked or preserve_css_math;
     if (colorArithmeticShouldError(pool, lhs, rhs)) {
+        return error.SassError;
+    }
+    if (listValueContainsMapRecursive(list_pool, lhs) or listValueContainsMapRecursive(list_pool, rhs)) {
         return error.SassError;
     }
 
@@ -13764,6 +14119,171 @@ fn isEscapedSelectorCharacter(text: []const u8, index: usize) bool {
     return (backslashes % 2) == 1;
 }
 
+/// Where the first `&` with a suffix is, through the end of its suffix.
+fn ampersandWithSuffixRange(selector: []const u8) ?[2]usize {
+    if (!selectorHasAmpersandWithSuffixLegacy(selector)) return null;
+    var i: usize = 0;
+    while (i + 1 < selector.len) : (i += 1) {
+        if (selector[i] != '&') continue;
+        const next = selector[i + 1];
+        if (!(std.ascii.isAlphanumeric(next) or next == '-' or next == '_')) continue;
+        var end = i + 1;
+        while (end < selector.len and (std.ascii.isAlphanumeric(selector[end]) or selector[end] == '-' or selector[end] == '_' or selector[end] >= 0x80)) end += 1;
+        return .{ i, end };
+    }
+    return null;
+}
+
+const BogusRule = struct {
+    /// The length of the selector stack with the rule in it.
+    depth: usize,
+    selector: InternId,
+    /// The at-rules open where the rule is.
+    at_rules: usize,
+    span: Span,
+    /// No style rule has been put in it yet.
+    first_children: bool = true,
+    /// The first thing other than a style rule put in it then.
+    child: ?Span = null,
+    child_is_comment: bool = false,
+    /// A declaration has been put in it then.
+    has_declaration: bool = false,
+};
+
+/// The source of the selector of a style rule at `start`: up to its first
+/// brace, in brackets or not.
+fn ruleSelectorWritten(source: []const u8, start: usize, end: usize) ?[]const u8 {
+    var i = start;
+    while (i < end) : (i += 1) {
+        switch (source[i]) {
+            '"', '\'' => {
+                const q = source[i];
+                i += 1;
+                while (i < end and source[i] != q) : (i += 1) {
+                    if (source[i] == '\\') i += 1;
+                }
+            },
+            '\\' => i += 1,
+            '#' => if (i + 1 < end and source[i + 1] == '{') {
+                i = css_utils.interpolationEnd(source[0..end], i + 2, 1) orelse return null;
+            },
+            '{' => return source[start..i],
+            else => {},
+        }
+    }
+    return null;
+}
+
+/// Where the complex selector `index` of `count` in the list `written` is,
+/// when `written` writes `count` of them or a list they are each of.
+fn selectorComplexRange(written: []const u8, index: usize, count: usize) ?[2]usize {
+    var commas: std.ArrayListUnmanaged(usize) = .empty;
+    var buf: [64]usize = undefined;
+    commas = .initBuffer(&buf);
+    var depth: u32 = 0;
+    var i: usize = 0;
+    while (i < written.len) : (i += 1) {
+        const c = written[i];
+        if (c == '#' and i + 1 < written.len and written[i + 1] == '{') {
+            i = css_utils.interpolationEnd(written, i + 2, 1) orelse return null;
+            continue;
+        }
+        switch (c) {
+            '\\' => i += 1,
+            '(', '[' => depth += 1,
+            ')', ']' => depth -|= 1,
+            ',' => if (depth == 0) commas.appendBounded(i) catch return null,
+            else => {},
+        }
+    }
+    const written_count = commas.items.len + 1;
+    if (written_count == 1 or count % written_count != 0) return null;
+    const k = index % written_count;
+    var start: usize = if (k == 0) 0 else commas.items[k - 1] + 1;
+    const end: usize = if (k == commas.items.len) written.len else commas.items[k];
+    while (start < end and std.ascii.isWhitespace(written[start])) start += 1;
+    return .{ start, start + std.mem.trimEnd(u8, written[start..end], " \t\r\n").len };
+}
+
+/// The selectors of `written` split at its top-level commas, into `out`.
+fn splitWrittenSelectorList(written: []const u8, out: [][2]usize) usize {
+    var n: usize = 0;
+    var start: usize = 0;
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < written.len) : (i += 1) {
+        switch (written[i]) {
+            '"', '\'' => {
+                const q = written[i];
+                i += 1;
+                while (i < written.len and written[i] != q) : (i += 1) {
+                    if (written[i] == '\\') i += 1;
+                }
+            },
+            '\\' => i += 1,
+            '(', '[', '{' => depth += 1,
+            ')', ']', '}' => depth -|= 1,
+            ',' => if (depth == 0) {
+                if (n < out.len) out[n] = .{ start, i };
+                n += 1;
+                start = i + 1;
+            },
+            else => {},
+        }
+    }
+    if (n < out.len) out[n] = .{ start, written.len };
+    return @min(n + 1, out.len);
+}
+
+/// The source of the target of an `@extend` at `start`: up to its flags or
+/// its end.
+fn extendTargetWritten(source: []const u8, start: usize, end: usize) ?[]const u8 {
+    var i = start;
+    while (i < end) : (i += 1) {
+        switch (source[i]) {
+            '"', '\'' => {
+                const q = source[i];
+                i += 1;
+                while (i < end and source[i] != q) : (i += 1) {
+                    if (source[i] == '\\') i += 1;
+                }
+            },
+            '\\' => i += 1,
+            '#' => if (i + 1 < end and source[i + 1] == '{') {
+                i = css_utils.interpolationEnd(source[0..end], i + 2, 1) orelse return null;
+            },
+            ';', '!', '}', '\n', '\r' => return source[start..i],
+            else => {},
+        }
+    }
+    return source[start..end];
+}
+
+/// The compound selector of `written` that `at` is in, interpolations
+/// included.
+fn writtenCompoundRange(written: []const u8, at: usize) [2]usize {
+    var start: usize = 0;
+    var i: usize = 0;
+    var depth: u32 = 0;
+    while (i < written.len) : (i += 1) {
+        const c = written[i];
+        if (c == '#' and i + 1 < written.len and written[i + 1] == '{') {
+            i = css_utils.interpolationEnd(written, i + 2, 1) orelse written.len;
+            continue;
+        }
+        switch (c) {
+            '(', '[' => depth += 1,
+            ')', ']' => depth -|= 1,
+            ' ', '\t', '\n', '\r', ',', '>', '+', '~' => if (depth == 0) {
+                if (i >= at) return .{ start, i };
+                start = i + 1;
+            },
+            else => {},
+        }
+    }
+    return .{ start, written.len };
+}
+
 fn selectorHasAmpersandWithSuffixLegacy(selector: []const u8) bool {
     var in_string: u8 = 0;
     var bracket_depth: u32 = 0;
@@ -13898,6 +14418,7 @@ fn validateDynamicSelectorForScope(selector: []const u8, has_parent_context: boo
         return error.SassError;
     }
     if (!has_parent_context and selectorHasAmpersandWithSuffixLegacy(selector)) {
+        error_format.setContextMessage("A top-level selector may not contain a parent selector with a suffix.");
         return error.SassError;
     }
     if (selectorHasAtSignLegacy(selector) or
@@ -17799,7 +18320,7 @@ test "vm: global round with SassScript modulo still follows builtin arity" {
     var vm = try VM.init(allocator, &r.pool, &r.color_pool, &rule_ir, &r.program);
     defer vm.deinit();
 
-    try std.testing.expectError(error.SassError, vm.runTop());
+    try std.testing.expectError(error.BuiltinArity, vm.runTop());
 }
 
 test "vm: round(strategy, number) preserves unresolved var() as css fallback" {

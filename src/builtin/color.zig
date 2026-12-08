@@ -145,7 +145,7 @@ fn isLegacyAlphaFilterName(name: []const u8) bool {
     return true;
 }
 
-fn isLegacyAlphaFilterSyntax(text: []const u8) bool {
+pub fn isLegacyAlphaFilterSyntax(text: []const u8) bool {
     const trimmed = std.mem.trim(u8, text, " \t\n\r");
     if (trimmed.len == 0) return false;
     if (std.mem.findAny(u8, trimmed, "\"'") != null) return false;
@@ -648,9 +648,6 @@ fn rgbaFromCoercedColorAndAlpha(
 
 fn color_rgbImpl(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId, fallback_name: []const u8) BuiltinError!Value {
     if (args.len == 1 and (arg_names.len == 0 or arg_names[0] == .none)) {
-        if (args[0].kind() == .color) return args[0];
-        if (tryCoerceColorArg(ctx, args[0])) |single_color| return single_color;
-
         if (try splitSlashValue(ctx, args[0])) |parts| {
             if (tryCoerceColorArg(ctx, parts.left)) |coerced_color| {
                 return rgbaFromCoercedColorAndAlpha(ctx, fallback_name, coerced_color, parts.right);
@@ -1167,8 +1164,6 @@ fn color_hslImpl(
     arg_names: []const InternId,
     fallback_name: []const u8,
 ) BuiltinError!Value {
-    if (args.len == 1 and args[0].kind() == .color and (arg_names.len == 0 or arg_names[0] == .none)) return args[0];
-
     const bound = bindColorArgs(ctx, args, arg_names, &.{ "hue", "saturation", "lightness", "alpha" }, true) catch |err| {
         if (err == error.BuiltinArity and shouldSerializeConstructorFallback(ctx, args)) {
             return serializeLegacyConstructorFallback(ctx, fallback_name, args);
@@ -2107,6 +2102,16 @@ fn parseColorOpArgs(ctx: *BuiltinContext, args: []const Value, arg_names: []cons
     errdefer entries.deinit(ctx.allocator);
     try entries.ensureTotalCapacity(ctx.allocator, args.len);
 
+    // The arguments are counted before the color is checked.
+    var positional: usize = 0;
+    for (0..args.len) |i| {
+        if (i >= arg_names.len or arg_names[i] == .none) positional += 1;
+    }
+    if (positional > 1) {
+        error_format.setContextMessage("Only one positional argument is allowed. All other arguments must be passed by name.");
+        return error.BuiltinType;
+    }
+
     for (args, 0..) |arg, i| {
         const name_id: InternId = if (i < arg_names.len) arg_names[i] else .none;
         if (name_id == .none) {
@@ -3013,7 +3018,6 @@ fn hasColorPassthroughArgument(ctx: *BuiltinContext, description: Value) bool {
 
 fn color_colorImpl(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
     if (args.len == 0) return badArity(1, args.len);
-    if (args.len == 1 and (arg_names.len == 0 or arg_names[0] == .none) and args[0].kind() == .color) return args[0];
 
     var has_named = false;
     for (arg_names) |name_id| {
@@ -3860,29 +3864,28 @@ fn alphaLikeImpl(ctx: *BuiltinContext, args: []const Value, arg_names: []const I
 
     const arg0 = args[0];
     if (arg0.isString()) {
-        if (arg0.stringQuoted(ctx.string_flags_pool.items)) {
-            if (alphaLikeIsModule(mode)) return reportArgumentTypeMismatch(ctx, "color", arg0, "color");
-            return serializeFilterFunction(ctx, fn_name, arg0, false);
-        }
+        if (arg0.stringQuoted(ctx.string_flags_pool.items)) return reportArgumentTypeMismatch(ctx, "color", arg0, "color");
 
         const raw = std.mem.trim(u8, ctx.intern_pool.get(arg0.stringIntern()), " \t\n\r");
         if (std.mem.eql(u8, fn_name, "alpha") and isLegacyAlphaFilterSyntax(raw)) {
             return serializeFilterFunction(ctx, "alpha", arg0, false);
         }
 
-        if (alphaLikeIsModule(mode)) return reportArgumentTypeMismatch(ctx, "color", arg0, "color");
+        // Only a special function, such as var(), stands for CSS's amount.
+        if (alphaLikeIsModule(mode) or !std.mem.eql(u8, fn_name, "opacity") or !color_diagnose.isSpecial(ctx, arg0)) return reportArgumentTypeMismatch(ctx, "color", arg0, "color");
         return serializeFilterFunction(ctx, fn_name, arg0, std.mem.eql(u8, fn_name, "opacity"));
     }
+    // alpha() is no CSS function but for Internet Explorer's filter.
+    const css_name = !std.mem.eql(u8, fn_name, "alpha");
     if (arg0.isNumber()) {
-        if (mode == .module_alpha) return reportArgumentTypeMismatch(ctx, "color", arg0, "color");
+        if (mode == .module_alpha or !css_name) return reportArgumentTypeMismatch(ctx, "color", arg0, "color");
         return serializeFilterFunction(ctx, fn_name, arg0, false);
     }
     if (arg0.kind() == .calc_fragment or arg0.kind() == .interp_fragment) {
-        if (alphaLikeIsModule(mode)) return reportArgumentTypeMismatch(ctx, "color", arg0, "color");
+        if (alphaLikeIsModule(mode) or !css_name) return reportArgumentTypeMismatch(ctx, "color", arg0, "color");
         return serializeFilterFunction(ctx, fn_name, arg0, true);
     }
-    if (alphaLikeIsModule(mode)) return reportArgumentTypeMismatch(ctx, "color", arg0, "color");
-    return serializeFilterFunction(ctx, fn_name, arg0, false);
+    return reportArgumentTypeMismatch(ctx, "color", arg0, "color");
 }
 
 pub fn color_alpha(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
@@ -4109,6 +4112,8 @@ fn color_invertImpl(ctx: *BuiltinContext, args: []const Value, arg_names: []cons
                 const id = try internString(ctx, text);
                 return Value.string(id, false);
             }
+            // Only a special function, such as var(), stands for CSS's amount.
+            if (!color_diagnose.isSpecial(ctx, color_arg)) return reportArgumentTypeMismatch(ctx, "color", color_arg, "color");
             const css = try valueToCssString(ctx, color_arg);
             defer ctx.allocator.free(css);
             const text = try ctx.allocator.print("invert({s})", .{css});
@@ -4304,7 +4309,8 @@ fn grayscaleImpl(ctx: *BuiltinContext, args: []const Value, mode: GrayscaleMode)
     }
     if (arg0.isString()) {
         if (mode == .module) return reportArgumentTypeMismatch(ctx, "color", arg0, "color");
-        if (arg0.stringQuoted(ctx.string_flags_pool.items)) return reportArgumentTypeMismatch(ctx, "color", arg0, "color");
+        // Only a special function, such as var(), stands for CSS's amount.
+        if (!color_diagnose.isSpecial(ctx, arg0)) return reportArgumentTypeMismatch(ctx, "color", arg0, "color");
         return serializeFilterFunction(ctx, "grayscale", arg0, false);
     }
     return reportArgumentTypeMismatch(ctx, "color", arg0, "color");

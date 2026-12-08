@@ -158,10 +158,17 @@ pub const MessageNumbers = struct {
 };
 
 /// Return value comes from `alloc`, caller is `alloc.free`.
-pub fn formatNumberCore(alloc: std.mem.Allocator, v: f64) std.mem.Allocator.Error![]u8 {
+pub fn formatNumberCore(alloc: std.mem.Allocator, v_in: f64) std.mem.Allocator.Error![]u8 {
     perf.note(.format_number);
+    var v = v_in;
     if (std.math.isNan(v)) return alloc.dupe(u8, "calc(NaN)");
     if (std.math.isInf(v)) return alloc.dupe(u8, if (v < 0) "calc(-infinity)" else "calc(infinity)");
+    // A message writes a number within Sass's epsilon of an integer as
+    // that integer.
+    if (message_numbers and v != @round(v) and @abs(v - @round(v)) < 1e-11) {
+        v = @round(v);
+        if (v == 0) return alloc.dupe(u8, "0");
+    }
     if (v == 0) return alloc.dupe(u8, if (std.math.signbit(v)) "-0" else "0");
 
     // A message writes an integer below 1e21 as a 64-bit integer, the

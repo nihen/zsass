@@ -147,6 +147,7 @@ const USAGE =
 const SourceMapMode = enum { off, file, @"inline", auto };
 
 fn cliErrPrint(comptime fmt: []const u8, args: anytype) void {
+    error_format.diagnostics_written = true;
     if (error_format.stderr_capture) |capture| {
         capture.writer.print(fmt, args) catch {};
         return;
@@ -396,13 +397,13 @@ fn resolveFrameInfoEx(
 fn noteCallableDecl(program_ptr: *compiler_mod.Program, entry_source: []const u8, entry_path: []const u8, decl: vm_mod.VM.CallableDeclError) void {
     const state = &error_format.error_state;
     if (decl.builtin_text.len != 0) {
-        const prefix = "@function ";
+        const prefix = if (std.mem.startsWith(u8, decl.builtin_text, "@mixin ")) "@mixin " else "@function ";
         var frame: error_format.ErrorTraceFrame = .{};
         if (decl.text_width != 0) {
             error_format.fillTraceFrame(&frame, decl.builtin_url, "", decl.text_line, decl.text_col, decl.text_line, decl.text_col + decl.text_width, decl.builtin_text);
         } else {
             const close = std.mem.lastIndexOf(u8, decl.builtin_text, " {") orelse return;
-            error_format.fillTraceFrame(&frame, decl.builtin_url, "", 1, prefix.len + 1, 1, @intCast(close + 1), decl.builtin_text);
+            error_format.fillTraceFrame(&frame, decl.builtin_url, "", 1, @intCast(prefix.len + 1), 1, @intCast(close + 1), decl.builtin_text);
         }
         state.secondary = frame;
         state.has_secondary = true;
@@ -2324,6 +2325,7 @@ fn runCompileOnlyWithLoadPaths(allocator: std.mem.Allocator, input_path: []const
 }
 
 fn writeStderrAll(io: std.Io, bytes: []const u8) !void {
+    error_format.diagnostics_written = true;
     var err_file = std.Io.File.stderr();
     var err_buf: [2048]u8 = undefined;
     // Streaming (write(2)) honors the kernel's stdio file position so
@@ -2772,6 +2774,7 @@ fn runEnd2EndWithBudget(
     cross_entry_states: ?*cross_entry_state_mod.CrossEntryModuleStates,
     budget: *resource_budget.ResourceBudget,
 ) !void {
+    error_format.diagnostics_written = false;
     // A report a previous entry wrote must not hide this entry's errors,
     // which can come before the error context is cleared (the CSS cache).
     error_format.error_state.reported = false;
@@ -3081,7 +3084,16 @@ fn runEnd2EndWithBudget(
             vm.importedErrorTrace(&error_format.error_state.error_stack_snapshot, ctx.file_id, ctx.span_start, ctx.span_end)
         else
             null;
-        if (vm.module_error_frames != 0) {
+        // The error is in text a function read: the trace starts there.
+        const text_placed = error_format.error_state.has_text_frame and error_format.error_state.text_frame_is_location and blk: {
+            const frames = &error_format.error_state.error_stack_snapshot;
+            const count = vm.buildDiagnosticTrace(frames);
+            if (!error_format.placeTextFrame(frames[0..count])) break :blk false;
+            error_format.error_state.error_stack_snapshot_len = count;
+            error_format.writeStackTrace(diag_alloc) catch {};
+            break :blk true;
+        };
+        if (text_placed) {} else if (vm.module_error_frames != 0) {
             // Placed in the module that raised it, while it ran.
             error_format.error_state.error_stack_snapshot_len = vm.module_error_frames;
             error_format.writeStackTrace(diag_alloc) catch {};
@@ -3105,7 +3117,8 @@ fn runEnd2EndWithBudget(
             }
             error_format.error_state.error_stack_snapshot_len = count;
             error_format.writeStackTrace(diag_alloc) catch {};
-        } else if (frame_info.has_frame and (call_count > 0 or !file_id_is_entry or error_format.error_state.has_secondary or error_format.error_state.callee_label_len > 0) and
+        } else if (frame_info.has_frame and (call_count > 0 or !file_id_is_entry or error_format.error_state.has_secondary or
+            error_format.error_state.callee_label_len > 0 or error_format.error_state.has_text_frame) and
             buildVmErrorTrace(program_ptr, frame_info.source.?, frame_info.path, ctx.span_start, ctx.span_end, module_path, call_sites[0..call_count], inner_ref, inner_name))
         {
             fillSnippetFrameSource(diag_alloc, program_ptr, source, module_path, call_sites[0..call_count]);
@@ -3357,6 +3370,12 @@ fn cssCacheEligible(input_path: []const u8, output_path: []const u8, opts: RunOp
     return true;
 }
 
+/// A hit writes only the CSS, so a compile that wrote or kept back a
+/// warning or a message must run again.
+fn cssCacheStorable(opts: RunOpts) bool {
+    return !error_format.diagnostics_written and !opts.deprecation.quiet and opts.deprecation.silenced.count() == 0;
+}
+
 fn cssCacheRoot(allocator: std.mem.Allocator) ![]const u8 {
     if (std.c.getenv("ZSASS_CSS_CACHE_DIR")) |raw_z| {
         const raw = std.mem.sliceTo(raw_z, 0);
@@ -3574,6 +3593,7 @@ fn storeCssCache(
     program: *const compiler_mod.Program,
 ) !void {
     if (!cssCacheEligible(input_path, output_path, opts)) return;
+    if (!cssCacheStorable(opts)) return;
     const paths = try cssCachePaths(allocator, input_path, opts);
     defer allocator.free(paths.root);
     defer allocator.free(paths.css);
@@ -4290,6 +4310,21 @@ test "currentLocalTimestamp reads the C library's clock and calendar" {
     try std.testing.expect(hour <= 23);
     try std.testing.expect(minute <= 59);
     try std.testing.expect(second <= 60);
+}
+
+test "css cache keeps no compile that wrote or kept back a diagnostic" {
+    const saved = error_format.diagnostics_written;
+    defer error_format.diagnostics_written = saved;
+    error_format.diagnostics_written = false;
+    try std.testing.expect(cssCacheStorable(.{}));
+    var quiet: RunOpts = .{};
+    quiet.deprecation.quiet = true;
+    try std.testing.expect(!cssCacheStorable(quiet));
+    var silenced: RunOpts = .{};
+    silenced.deprecation.silenced.insert(.import);
+    try std.testing.expect(!cssCacheStorable(silenced));
+    error_format.stderrPrint("{s}", .{""});
+    try std.testing.expect(!cssCacheStorable(.{}));
 }
 
 test "css cache key depends on the output style and on where paths lead" {

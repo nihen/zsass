@@ -4,6 +4,76 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+- A style rule's selector reports its first syntax error with the official
+  CLI's message and position, also in what an interpolation wrote; a
+  selector ends at the first `{`, even inside brackets.
+- Where declarations are not allowed (the top level, `@media`,
+  `@supports`), `a: {b: c}` is read as a selector, as the official CLI
+  reads it; a statement that starts with `{` is an error.
+- A selector with leading, trailing or repeated combinators warns of the
+  `bogus-combinators` deprecation when something other than a style rule
+  is put in its rule first.
+- The `result` of a CSS `@function` is written as a custom property's
+  value, and only `result` is.
+- A selector function's error in its argument's text shows that text, and
+  a top-level parent selector with a suffix is shown as itself.
+- Compound selectors with no whitespace between them, `[a]b`, warn of the
+  `adjacent-compounds` deprecation in a style rule, an `@extend` and a
+  selector function's argument.
+- An `@extend` of a complex or compound selector is reported at that
+  selector, and the compound error suggests the simple selectors to extend.
+- A keyframe selector that starts with no name or number reports
+  `Expected number.`.
+- A function only a built-in module defines, such as `div()`, `split()`
+  or `channel()`, is a plain CSS function when called without a
+  namespace, and a global function is found by a name written with `_`.
+- `meta.call()` of `meta.get-function("alpha")` passes Microsoft filter
+  syntax through; `meta.variable-exists()` sees a `sass:math` variable
+  `@use`d `as *` when the name is computed; setting such a variable with
+  `!global` in a flow block is an error; `meta.module-variables()` gives a
+  module's own variable in the place of the `sass:math` one it shadows; and
+  the members of a built-in module `@use`d `as *` in an imported file stay
+  in that file.
+- A built-in module has only the members the official CLI lists:
+  `list.list-separator()` or `color.rgb()` is undefined, and neither
+  `@use ... as *` nor `@forward` makes such a name available.
+- `meta.module-functions()` lists the functions of `sass:meta` forwarded
+  and every function of a module forwarded with a prefix, and
+  `meta.get-function()` names a forwarded function as its member.
+- A folded global call such as `function-exists("abs")` warns also under
+  `not` and in a CSS `if()` `sass()` condition.
+- A compile that writes a warning, a `@debug` message or a deprecation is
+  not served from the CSS cache, so running it again writes them again.
+- An absolute path in a trace is shown relative to the working directory
+  when that is shorter, as the official CLI shows it.
+- A built-in function checks its arguments as the official CLI does:
+  `rgb()`, `hsl()`, `color()` and the filter functions (`grayscale()`,
+  `invert()`, `opacity()`, `alpha()`) pass only CSS they accept through,
+  too many positional arguments are counted as Sass counts them, a map is
+  no selector, `meta.module-functions(null)` and
+  `meta.module-variables(null)` fail, and subtracting a map is an error.
+- Errors from `map.merge()`, `map.set()`, `math.clamp()`, `meta.call()`,
+  `meta.apply()`, the legacy `if()` and `@for` bounds have the official
+  CLI's messages, spans and declarations.
+- `function-exists()`, `variable-exists()` and `mixin-exists()` warn of
+  the global built-in deprecation when their result is known in advance,
+  and `feature-exists()` warns of its `feature-exists` deprecation.
+- `meta.module-functions()`, `meta.module-variables()` and
+  `meta.module-mixins()` list members in the official CLI's order and
+  only the members it lists; `meta.module-variables()` lists the
+  variables of `sass:math`.
+- `meta.inspect()`, `@debug`, `@error` and error messages write a number
+  within Sass's epsilon of an integer as that integer.
+- The variables of `sass:math` are available through `@use "sass:math" as
+  *`, through `@forward` (with its prefix, `show` and `hide`), and through
+  a module `@use`d `as *` or `@import`ed that forwards them; setting one
+  in the global scope is an error.
+- `meta.get-function(if)` returns the legacy `if()` function, and
+  `function-exists(if)` is true.
+
 ## 0.5.6 (2026-12-08)
 
 ### Fixed

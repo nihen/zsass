@@ -7,6 +7,7 @@ const Token = token_mod.Token;
 const lookupAtKeyword = token_mod.lookupAtKeyword;
 
 fn lexerStderrPrint(comptime fmt: []const u8, args: anytype) void {
+    error_format.diagnostics_written = true;
     var buf: [8192]u8 = undefined;
     var err_file = std.Io.File.stderr();
     var w = err_file.writer(zsass_io.io, buf[0..]);

@@ -14,6 +14,19 @@ pub const load_local_flag_unset_ok: u16 = 1;
 /// operation that follows it.
 pub const load_local_flag_own_span: u16 = 2;
 
+/// `emit_error` arg_a 4: the built-in whose declaration arg_b names.
+pub const StaticArgumentCallable = enum(u32) {
+    meta_call,
+    meta_apply,
+
+    pub fn declaration(self: StaticArgumentCallable) []const u8 {
+        return switch (self) {
+            .meta_call => "@function call($function, $args...) {",
+            .meta_apply => "@mixin apply($mixin, $args...) {",
+        };
+    }
+};
+
 pub const Opcode = enum(u8) {
     //-- stack / local ------------------------------
     nop = 0,

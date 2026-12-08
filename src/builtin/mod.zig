@@ -5,6 +5,7 @@ const math = @import("math.zig");
 const string = @import("string.zig");
 const selector = @import("selector.zig");
 const color = @import("color.zig");
+pub const isLegacyAlphaFilterSyntax = color.isLegacyAlphaFilterSyntax;
 const list = @import("list.zig");
 const map = @import("map.zig");
 const meta_dispatch_abi = @import("meta_dispatch_abi.zig");
@@ -100,6 +101,8 @@ pub fn addModuleToStarMap(
     for (table) |row| {
         if (!std.mem.eql(u8, row.m, module)) continue;
         if (isMixinOnlyId(row.id)) continue;
+        // Internal names such as `list-separator` are no members.
+        if (memberOrder(row.m, row.n) >= 1000) continue;
         if (out.contains(row.n)) continue;
         out.putAssumeCapacity(row.n, row.id);
     }
@@ -112,7 +115,7 @@ pub fn addModuleToStarMap(
     }
 }
 
-fn identifierEqSassCase(raw: []const u8, expected: []const u8) bool {
+pub fn identifierEqSassCase(raw: []const u8, expected: []const u8) bool {
     if (raw.len != expected.len) return false;
     for (raw, expected) |rc, ec| {
         if (rc == ec) continue;
@@ -158,6 +161,7 @@ fn resolveCssMathLegacyGlobal(name: []const u8) ?Id {
 /// `min()` and `max()` are functions as well (`round()` is found as the
 /// function it is); `clamp()`, `sqrt()` and the others are not.
 pub fn resolveGlobalFunctionReference(name: []const u8) ?Id {
+    if (std.mem.eql(u8, name, "if")) return legacy_if_id;
     if (resolveCssMathLegacyGlobal(name)) |id| {
         const functions = [_][]const u8{ "abs", "min", "max" };
         for (functions) |function| {
@@ -185,6 +189,15 @@ pub const global_hwb_id: Id = 191;
 pub const calc_value_check_id: Id = 192;
 /// Checks a `@for` bound: one argument is `from`, two are `from` and `to`.
 pub const for_bound_check_id: Id = 202;
+/// Its one argument, which is a value the resolver already knows: a global
+/// call so folded warns as the call would have.
+pub const known_value_id: Id = 203;
+
+/// How many folded global calls have been read: a condition that read one
+/// still runs for the warning the call gives.
+pub threadlocal var known_value_reads: u32 = 0;
+/// The legacy `if()` as a function value: `meta.get-function(if)`.
+pub const legacy_if_id: Id = 204;
 /// sass:color's stand-ins for the global color functions it lacks, which
 /// take their arguments and then say so: 193 through 201.
 pub const not_in_color_module_first_id: Id = 193;
@@ -233,7 +246,6 @@ pub fn resolveLegacyGlobal(name: []const u8) ?Id {
     if (shared.identifierEq(name, "unitless")) {
         return resolve("math", "is-unitless");
     }
-    if (shared.identifierEq(name, "math-div")) return resolve("math", "div");
     if (shared.identifierEq(name, "round")) return resolve("math", "math-round");
     if (shared.identifierEq(name, "map-get")) return resolve("map", "get");
     if (shared.identifierEq(name, "map-merge")) return resolve("map", "merge");
@@ -242,12 +254,10 @@ pub fn resolveLegacyGlobal(name: []const u8) ?Id {
     if (shared.identifierEq(name, "map-values")) return resolve("map", "values");
     if (shared.identifierEq(name, "map-has-key")) return resolve("map", "has-key");
     if (shared.identifierEq(name, "list-separator")) return resolve("list", "separator");
-    if (shared.identifierEq(name, "list-slash")) return resolve("list", "slash");
     if (shared.identifierEq(name, "str-slice")) return resolve("string", "slice");
     if (shared.identifierEq(name, "str-length")) return resolve("string", "length");
     if (shared.identifierEq(name, "str-insert")) return resolve("string", "insert");
     if (shared.identifierEq(name, "str-index")) return resolve("string", "index");
-    if (shared.identifierEq(name, "str-split")) return resolve("string", "split");
     if (shared.identifierEq(name, "selector-append")) return resolve("selector", "append");
     if (shared.identifierEq(name, "selector-nest")) return resolve("selector", "nest");
     if (shared.identifierEq(name, "selector-extend")) return resolve("selector", "extend");
@@ -256,16 +266,19 @@ pub fn resolveLegacyGlobal(name: []const u8) ?Id {
     if (shared.identifierEq(name, "selector-parse")) return resolve("selector", "parse");
     if (shared.identifierEq(name, "is-superselector")) return resolve("selector", "is-superselector");
     if (shared.identifierEq(name, "simple-selectors")) return resolve("selector", "simple-selectors");
-    if (shared.identifierEq(name, "color-space")) return resolve("color", "space");
-    if (shared.identifierEq(name, "color-channel")) return resolve("color", "channel");
-    if (shared.identifierEq(name, "color-is-missing")) return resolve("color", "is-missing");
 
     // Legacy global meta builtins are Sass identifiers: `_` and `-` are
     // equivalent, while ASCII case is significant. Keep `TYPE-OF()` as a
     // plain CSS function, but resolve `type_of()` like `type-of()`.
     for (meta_dispatch_abi.meta_builtin_specs) |spec| {
         if (isMixinOnlyId(spec.id)) continue;
-        if (identifierEqSassCase(name, spec.name)) return spec.id;
+        if (identifierEqSassCase(name, spec.name)) {
+            // Only in sass:meta.
+            for ([_][]const u8{ "calc-name", "calc-args", "accepts-content" }) |only| {
+                if (std.mem.eql(u8, spec.name, only)) return null;
+            }
+            return spec.id;
+        }
     }
 
     const order = [_][]const u8{
@@ -277,14 +290,38 @@ pub fn resolveLegacyGlobal(name: []const u8) ?Id {
         "meta",
         "selector",
     };
+    // Only the functions Sass also defines globally; `div()` or `split()`
+    // alone is a plain CSS function.
+    if (globalBuiltinRow(name) == 0 and !isUnwarnedGlobal(name)) return null;
+    // `_` and `-` are the same in a Sass name.
+    var hyphen_buf: [64]u8 = undefined;
+    const hyphenated: []const u8 = if (name.len <= hyphen_buf.len) blk: {
+        for (name, 0..) |c, i| hyphen_buf[i] = if (c == '_') '-' else c;
+        break :blk hyphen_buf[0..name.len];
+    } else name;
     for (order) |mod| {
-        if (resolveCaseSensitive(mod, name)) |id| {
+        if (resolveCaseSensitive(mod, hyphenated)) |id| {
             // Sass module-only functions (math.log/sin/...) do not resolve to legacy global.
             if (std.mem.eql(u8, mod, "math") and id >= 11 and id <= 21) continue;
             return id;
         }
     }
     return null;
+}
+
+/// Global functions that warn of no deprecation.
+fn isUnwarnedGlobal(name: []const u8) bool {
+    for ([_][]const u8{ "rgb", "rgba", "hsl", "hsla", "color", "lab", "lch", "oklab", "oklch", "ie-hex-str" }) |n| {
+        if (shared.identifierEq(name, n)) return true;
+    }
+    return false;
+}
+
+/// The member `name` of the built-in `module`, as `module.name` finds it:
+/// none of the internal names `resolve` also knows.
+pub fn resolveMember(module: []const u8, name: []const u8) ?Id {
+    if (memberOrder(module, name) >= 1000) return null;
+    return resolve(module, name);
 }
 
 /// A case-sensitive version of `resolve`. Legacy global lookup keeps CSS
@@ -331,7 +368,7 @@ pub fn reportSignatureMismatch(pool: anytype, id: Id, args_len: usize, arg_names
     }
     var buf: [160]u8 = undefined;
     if (row.max >= 0 and positional > @as(usize, @intCast(row.max))) {
-        const msg = error_format.formatTooManyArguments(&buf, @intCast(row.max), args_len) catch return;
+        const msg = error_format.formatTooManyPositional(&buf, @intCast(row.max), positional, positional != args_len) catch return;
         error_format.setContextMessage(msg);
         return;
     }
@@ -349,6 +386,21 @@ pub fn reportSignatureMismatch(pool: anytype, id: Id, args_len: usize, arg_names
         error_format.setContextMessage(msg);
         return;
     }
+}
+
+/// "Only 2 arguments allowed, but 3 were passed." for a call with more
+/// positional arguments than the signature takes, which the official CLI
+/// reports before the function runs.
+pub fn tooManyPositionalMessage(id: Id, arg_names: []const InternId, args_len: usize, buf: []u8) ?[]const u8 {
+    if (hasSpreadArgument(arg_names)) return null;
+    const row = signatureFor(id) orelse return null;
+    if (row.max < 0 or overloadsFor(row) != null) return null;
+    var positional: usize = 0;
+    for (0..args_len) |i| {
+        if (i >= arg_names.len or arg_names[i] == .none) positional += 1;
+    }
+    if (positional <= @as(usize, @intCast(row.max))) return null;
+    return error_format.formatTooManyPositional(buf, @intCast(row.max), positional, positional != args_len) catch null;
 }
 
 /// For a function every parameter of which is required, the signature
@@ -420,7 +472,7 @@ pub fn signatureFits(pool: anytype, id: Id, args_len: usize, arg_names: []const 
         if (!named) return false;
     }
     // A keyword the declaration has no parameter for does not fit.
-    if (declarationFor(id, args_len, false)) |decl| {
+    if (declarationFor(id, "", args_len, false)) |decl| {
         if (std.mem.indexOf(u8, decl.text, "...") == null) {
             for (arg_names) |name_id| {
                 if (name_id == .none) continue;
@@ -628,14 +680,19 @@ fn hasSpreadArgument(arg_names: []const InternId) bool {
 /// The declaration the official CLI shows beside an error in the
 /// arguments of a call that passes `positional` arguments by position, or,
 /// when `too_many`, more than the function takes.
-pub fn declarationFor(id: Id, positional: usize, too_many: bool) ?*const declarations.Row {
+pub fn declarationFor(id: Id, call_name: []const u8, positional: usize, too_many: bool) ?*const declarations.Row {
     if (id >= declaration_by_id.len or declaration_by_id[id] == no_signature) return null;
     const want: i8 = if (too_many or positional > 7) -1 else @intCast(positional);
-    const first = &declarations.rows[declaration_by_id[id]];
+    // A global name that shares its function with another is declared by
+    // the name it was called by.
+    const start: usize = for (declarations.rows, 0..) |row, i| {
+        if (call_name.len != 0 and row.module.len == 0 and std.mem.eql(u8, row.name, call_name)) break i;
+    } else declaration_by_id[id];
+    const first = &declarations.rows[start];
     // The row for the count, or else the one for the most arguments short
     // of it that the CLI was seen to show.
     var best: *const declarations.Row = first;
-    for (declarations.rows[declaration_by_id[id]..]) |*row| {
+    for (declarations.rows[start..]) |*row| {
         if (!std.mem.eql(u8, row.module, first.module) or !std.mem.eql(u8, row.name, first.name)) break;
         if (row.positional == want) return row;
         if (row.positional >= 0 and (want < 0 or row.positional <= want) and row.positional >= best.positional) best = row;
@@ -657,7 +714,7 @@ const declaration_by_id: [512]u16 = blk: {
     for (declarations.rows, 0..) |row, i| {
         if (row.module.len != 0) continue;
         if (i > 0 and declarations.rows[i - 1].module.len == 0 and std.mem.eql(u8, declarations.rows[i - 1].name, row.name)) continue;
-        const id = resolveLegacyGlobal(row.name) orelse continue;
+        const id = (if (std.mem.eql(u8, row.name, "if")) @as(?Id, legacy_if_id) else resolveLegacyGlobal(row.name)) orelse continue;
         if (id < table.len and table[id] == no_signature) table[id] = i;
     }
     break :blk table;
@@ -688,7 +745,7 @@ pub fn boundUnknownKeywordMessage(pool: anytype, id: Id, args_len: usize, arg_na
     if (overloadsFor(row) != null or row.max < 0) return null;
     if (positional > @as(usize, @intCast(row.max))) return null;
     // Overloads are told apart by how many arguments there are.
-    const decl = declarationFor(id, args_len, false) orelse return null;
+    const decl = declarationFor(id, "", args_len, false) orelse return null;
     if (std.mem.indexOf(u8, decl.text, "...") != null) return null;
     // A required parameter left out is reported first.
     for (row.required, 0..) |param, idx| {
@@ -778,7 +835,7 @@ const signature_by_id: [512]u16 = blk: {
     }
     for (signatures.rows, 0..) |row, i| {
         if (row.module.len != 0) continue;
-        const id = resolveLegacyGlobal(row.name) orelse continue;
+        const id = (if (std.mem.eql(u8, row.name, "if")) @as(?Id, legacy_if_id) else resolveLegacyGlobal(row.name)) orelse continue;
         if (id < table.len and table[id] == no_signature) table[id] = i;
     }
     break :blk table;
@@ -927,6 +984,8 @@ pub fn fillBuiltinFunctionNameToIdMap(
     for (table) |row| {
         if (!std.mem.eql(u8, row.m, module)) continue;
         if (isMixinOnlyId(row.id)) continue;
+        // Internal names such as `list-separator` are no members.
+        if (memberOrder(row.m, row.n) >= 1000) continue;
         if (out.contains(row.n)) continue;
         out.putAssumeCapacity(row.n, row.id);
     }
@@ -956,7 +1015,14 @@ pub fn fillBuiltinMixinNameToIdMap(
 
 /// Reverse lookup: builtin dispatch `Id`  ->  its registered name (for logging /
 /// error messages). Returns null for unknown ids.
+fn legacyIf(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
+    const b = try shared.bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &.{ "condition", "if-true", "if-false" }, 3);
+    const condition = b[0] orelse return error.BuiltinArity;
+    return (if (condition.isTruthy()) b[1] else b[2]) orelse error.BuiltinArity;
+}
+
 pub fn debugNameById(id: Id) ?[]const u8 {
+    if (id == legacy_if_id) return "if";
     const table = buildResolveTable();
     for (table) |row| {
         if (row.id == id) {
@@ -1101,6 +1167,11 @@ pub fn dispatch(ctx: *BuiltinContext, id: Id, args: []const Value, arg_names: []
         global_hwb_id => color.global_hwb(ctx, args, arg_names),
         calc_value_check_id => math.calcValueCheck(ctx, args),
         for_bound_check_id => math.forBoundCheck(ctx, args),
+        known_value_id => blk: {
+            known_value_reads += 1;
+            break :blk if (args.len == 1) args[0] else error.BuiltinArity;
+        },
+        legacy_if_id => legacyIf(ctx, args, arg_names),
         193...201 => color.notInColorModule(ctx, args, arg_names, not_in_color_module_names[id - not_in_color_module_first_id]),
         60 => list.list_append(ctx, args, arg_names),
         61 => list.list_index(ctx, args, arg_names),
@@ -1170,3 +1241,70 @@ test "resolveLegacyGlobal: meta names accept underscores but keep case-sensitive
     try testing.expectEqual(resolve("meta", "feature-exists"), resolveLegacyGlobal("feature_exists"));
     try testing.expectEqual(@as(?Id, null), resolveLegacyGlobal("TYPE-OF"));
 }
+
+/// The order the official CLI lists a built-in module's members in.
+const member_orders = [_]struct { module: []const u8, names: []const []const u8 }{
+    .{ .module = "math", .names = &.{ "abs", "acos", "asin", "atan", "atan2", "ceil", "clamp", "cos", "compatible", "floor", "hypot", "is-unitless", "log", "max", "min", "percentage", "pow", "random", "round", "sin", "sqrt", "tan", "unit", "div", "e", "pi", "epsilon", "max-safe-integer", "min-safe-integer", "max-number", "min-number" } },
+    .{ .module = "string", .names = &.{ "unquote", "quote", "to-upper-case", "to-lower-case", "length", "insert", "index", "slice", "unique-id", "split" } },
+    .{ .module = "list", .names = &.{ "length", "nth", "set-nth", "join", "append", "zip", "index", "is-bracketed", "separator", "slash" } },
+    .{ .module = "map", .names = &.{ "get", "set", "merge", "remove", "keys", "values", "has-key", "deep-merge", "deep-remove" } },
+    .{ .module = "selector", .names = &.{ "is-superselector", "simple-selectors", "parse", "nest", "append", "extend", "replace", "unify" } },
+    .{ .module = "color", .names = &.{ "red", "green", "blue", "mix", "invert", "hue", "saturation", "lightness", "adjust-hue", "lighten", "darken", "saturate", "desaturate", "grayscale", "hwb", "whiteness", "blackness", "opacify", "fade-in", "transparentize", "fade-out", "alpha", "opacity", "space", "to-space", "is-legacy", "is-missing", "is-in-gamut", "to-gamut", "channel", "same", "is-powerless", "complement", "adjust", "scale", "change", "ie-hex-str" } },
+    .{ .module = "meta", .names = &.{ "feature-exists", "inspect", "type-of", "keywords", "calc-name", "calc-args", "accepts-content", "global-variable-exists", "variable-exists", "function-exists", "mixin-exists", "content-exists", "module-variables", "module-functions", "module-mixins", "get-function", "get-mixin", "get-module", "load", "call", "css", "load-css", "apply" } },
+};
+
+/// A member's place in that order: in `module`, or in any module when
+/// `module` is empty. Unknown names come last.
+pub fn memberOrder(module: []const u8, name: []const u8) u32 {
+    for (member_orders) |row| {
+        if (module.len > 0 and !std.mem.eql(u8, row.module, module)) continue;
+        for (row.names, 0..) |n, i| {
+            if (n.len != name.len) continue;
+            var same = true;
+            for (n, name) |a, b| {
+                if (a != b and !((a == '-' and b == '_') or (a == '_' and b == '-'))) same = false;
+            }
+            if (same) return @intCast(i);
+        }
+        if (module.len > 0) break;
+    }
+    return 1000;
+}
+
+/// The member a forwarded built-in function is, by the name it is
+/// forwarded as: the longest member name `key` ends with. Null for a name
+/// the official CLI does not list.
+pub fn forwardedMember(id: Id, key: []const u8) ?struct { name: []const u8, order: u32 } {
+    const table = buildResolveTable();
+    var best: ?[]const u8 = null;
+    var best_module: []const u8 = "";
+    // The longest member name `key` ends with that the official CLI lists:
+    // an internal alias such as `list-slash` is no member.
+    for (table) |row| {
+        if (row.id != id or !std.mem.endsWith(u8, key, row.n)) continue;
+        if (memberOrder(row.m, row.n) >= 1000) continue;
+        if (best == null or row.n.len > best.?.len) {
+            best = row.n;
+            best_module = row.m;
+        }
+    }
+    for (meta_dispatch_abi.meta_builtin_specs) |spec| {
+        if (spec.id != id or !std.mem.endsWith(u8, key, spec.name)) continue;
+        if (memberOrder("meta", spec.name) >= 1000) continue;
+        if (best == null or spec.name.len > best.?.len) {
+            best = spec.name;
+            best_module = "meta";
+        }
+    }
+    const name = best orelse return null;
+    const order = memberOrder(best_module, name);
+    // Grouped by module; the order of the modules themselves is not kept.
+    var module_rank: u32 = 0;
+    for (member_orders, 0..) |row, i| {
+        if (std.mem.eql(u8, row.module, best_module)) module_rank = @intCast(i);
+    }
+    return .{ .name = name, .order = module_rank * 100 + order };
+}
+
+/// The variables of `sass:math`, in the order the official CLI lists them.
+pub const math_variable_names = [_][]const u8{ "e", "pi", "epsilon", "max-safe-integer", "min-safe-integer", "max-number", "min-number" };
