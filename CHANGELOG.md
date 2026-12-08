@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   built-in of that name; `mixin-exists()` and `function-exists()` are
   false; and an include with nothing else to use fails with `Undefined
   mixin.`, as the official CLI does.
+- An at-rule written directly in `@at-root` after a rule written there has
+  a blank line before it.
+- A file `@import`ed in a style rule two levels deep that `@use`s a module
+  and includes a mixin at its top level compiles, instead of failing.
 - `mixin-exists()` and `function-exists()` in top-level code are false
   for a mixin or function declared further on, as they are when the code
   runs.

@@ -12278,8 +12278,14 @@ pub const RuleIR = struct {
                     const name_id = self.extra.items[node.payload];
                     const prelude_id = self.extra.items[node.payload + 1];
                     const nest_depth: u32 = self.extra.items[node.payload + 2];
-                    const explicit_suppress = self.getSuppressLeadingBlankAt(i);
                     const is_at_root_hoist = self.getOriginAtRootHoistedAt(i);
+                    // After a style rule `@at-root` wrote, an at-rule it wrote
+                    // too is a top-level sibling, with a blank line before it.
+                    const explicit_suppress = self.getSuppressLeadingBlankAt(i) and
+                        !(emit_state.prev_visible_is_at_root_hoist and is_at_root_hoist and
+                            !emit_state.prev_visible_is_at_rule_block and nest_depth == 0 and
+                            // ... unless it bubbled out of that style rule.
+                            !self.getPreserveAtRuleBlockFollowingBlankAt(i));
                     const hoist_exit_force_blank = emit_state.prev_visible_is_at_root_hoist and
                         !is_at_root_hoist and emit_state.has_output and emit_state.indent_level == 0 and
                         !emit_state.prev_visible_is_comment and !emit_state.prev_visible_is_at_rule_block;

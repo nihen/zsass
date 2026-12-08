@@ -377,6 +377,9 @@ pub const ResolvedProgram = struct {
         /// The name it was called by when that is a global function's,
         /// for the `global-builtin` deprecation.
         global_name: InternId = .none,
+        /// A global a local declaration further on replaces: it does not
+        /// warn of the `global-builtin` deprecation.
+        quiet_global: bool = false,
         /// min(), max(), round(), or abs() called as a CSS calculation,
         /// which does not warn as the global Sass function does.
         calculation: bool = false,

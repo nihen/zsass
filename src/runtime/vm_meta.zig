@@ -157,7 +157,7 @@ fn moduleDeclaredVarExists(vm: *VM, module_id: u32, name: []const u8) bool {
 fn callableDeclarationPending(ctx: *BuiltinContext, kind: []const u8, name: []const u8) BuiltinError!bool {
     const vm = getVM(ctx);
     const mod = &vm.program.modules[vm.current_module];
-    const hidden = try std.fmt.allocPrint(ctx.allocator, "-zsass-declared-{s}-{s}", .{ kind, name });
+    const hidden = try std.fmt.allocPrint(ctx.allocator, "-\x00declared-{s}-{s}", .{ kind, name });
     defer ctx.allocator.free(hidden);
     const slot = lookupIdentifierId(&mod.global_slots, hidden) orelse return false;
     return !vm.isModuleGlobalDeclared(vm.current_module, slot.value);

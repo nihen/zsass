@@ -2772,6 +2772,8 @@ fn tryResolvePreboundMetaCallable(
             if (css) return out;
         }
         const fid = lookupIdentifierIdInsensitive(&ctx.prog.function_names, name) orelse return out;
+        // One declared further on is found when the call runs, if it has by then.
+        if (!lookupVoidFlagInsensitive(&ctx.seen_function_decls, name)) return out;
         out.kind = .function;
         out.id = fid;
         out.captures_callers_locals = functionCapturesCallersLocalsById(ctx, fid);
@@ -2780,6 +2782,7 @@ fn tryResolvePreboundMetaCallable(
     }
 
     const mid = lookupIdentifierIdInsensitive(&ctx.prog.mixin_names, name) orelse return out;
+    if (!lookupVoidFlagInsensitive(&ctx.seen_mixin_decls, name)) return out;
     out.kind = .mixin;
     out.id = mid;
     out.accepts_content = mixinAcceptsContentById(ctx, mid);
@@ -4723,11 +4726,19 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         };
     }
     var local_fid = lookupIdentifierIdInsensitive(&ctx.prog.function_names, lookup_name);
+    // A global a local declaration further on replaces does not warn.
+    var gated_top_level = false;
     // Top-level code runs in order: until a local declaration runs, a
     // star-imported function of that name is the one called.
     if (local_fid != null and !ctx.in_callable and
         !lookupVoidFlagInsensitive(&ctx.seen_function_decls, lookup_name) and
-        ctx.lookupStarFunction(lookup_name) != null) local_fid = null;
+        (ctx.lookupStarFunction(lookup_name) != null or
+            lookupIdentifierIdInsensitive(&ctx.star_builtin_fns, lookup_name) != null or
+            builtin_mod.resolveGlobalFunctionReference(lookup_name) != null))
+    {
+        gated_top_level = true;
+        local_fid = null;
+    }
     // A callable may run before a top-level declaration further on: the
     // local function is called only once that has run.
     var gated_fid: ?FunctionId = null;
@@ -4827,7 +4838,8 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
                     // abs() with a rest argument is no calculation, so text it
                     // is given is not passed on as CSS. A global that a local
                     // declaration further on replaces does not warn.
-                    .global_name = if (gated_fid != null) .none else try ctx.pool.intern(name_slice),
+                    .global_name = try ctx.pool.intern(name_slice),
+                    .quiet_global = gated_fid != null or gated_top_level,
                     .calculation = is_calculation_call and isCssCalculationFunctionName(name_slice) and
                         !isStrictCalculationFunctionName(name_slice) and !sass_fallback,
                     .sass_function = sass_fallback,
@@ -10266,8 +10278,8 @@ fn warnLegacyIfFunction(ast: *const ast_flat.Ast, ctx: *Ctx, call_extra: ExtraIn
 const CallableDeclKind = enum { function, mixin };
 
 fn callableDeclaredSlotName(ctx: *Ctx, kind: CallableDeclKind, name: []const u8) ResolveError!InternId {
-    // A private name no Sass code can write, so it is never seen as a variable.
-    const hidden = try std.fmt.allocPrint(ctx.a, "-zsass-declared-{s}-{s}", .{ @tagName(kind), name });
+    // A private name with a NUL in it, which no Sass code can write.
+    const hidden = try std.fmt.allocPrint(ctx.a, "-\x00declared-{s}-{s}", .{ @tagName(kind), name });
     defer ctx.a.free(hidden);
     return try ctx.pool.intern(hidden);
 }
@@ -10278,14 +10290,13 @@ fn callableDeclaredSlot(ctx: *Ctx, kind: CallableDeclKind, name: []const u8) Res
     return try ctx.declareGlobal(try callableDeclaredSlotName(ctx, kind, name));
 }
 
-/// A declaration runs where it is written: one referred to before sets its
-/// hidden global there.
+/// A top-level declaration runs where it is written: it sets its hidden
+/// global there, for what looks it up before.
 fn appendCallableDeclaredStmt(ctx: *Ctx, kind: CallableDeclKind, n: AstNode, span: Span) ResolveError!StmtIndex {
+    if (ctx.visiting_imports.items.len != 0 or !isFileRootStmt(ctx)) return try appendNoop(ctx, span);
     const raw_name = ctx.pool.get(@fromBackingInt(@intCast(ctx.ast.getExtraU32(n.payload))));
     const name = try css_utils.unescapeSassIdentifier(ctx.a, raw_name);
-    if (ctx.visiting_imports.items.len != 0) return try appendNoop(ctx, span);
-    const slot = lookupGlobalSlot(ctx.prog, ctx.pool.get(try callableDeclaredSlotName(ctx, kind, name))) orelse
-        return try appendNoop(ctx, span);
+    const slot = try callableDeclaredSlot(ctx, kind, name);
     const value_expr = try appendBoolLiteralExpr(ctx, true, span);
     const idx: StmtIndex = @intCast(ctx.prog.stmts.items.len);
     const aidx: u32 = @intCast(ctx.prog.assign_stmts.items.len);
