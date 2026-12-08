@@ -3071,7 +3071,14 @@ fn mergeStarUserModule(ctx: *Ctx, module_id: u32) !void {
         const name = e.key_ptr.*;
         const target = e.value_ptr.*;
         if (lookupIdentifierIdInsensitive(&ctx.prog.mixin_names, name) != null) {
-            // local mixin declarations shadow star-imported mixins.
+            // A local mixin declaration shadows star-imported mixins once it
+            // runs; until then an exists check still sees the import, so
+            // keep the first binding without reporting ambiguity.
+            if (lookupStarMixinMapInsensitive(ctx, name) == null) {
+                try ctx.recordMapMut(ctx.a, .star_mixins, name);
+                try ctx.star_mixins.put(ctx.a, name, target);
+                noteStarMixinMapKey(ctx, name);
+            }
             continue;
         }
         if (!mixins_fast) {
@@ -3100,7 +3107,14 @@ fn mergeStarUserModule(ctx: *Ctx, module_id: u32) !void {
         const name = e.key_ptr.*;
         const target = e.value_ptr.*;
         if (lookupIdentifierIdInsensitive(&ctx.prog.function_names, name) != null) {
-            // local function declarations shadow star-imported functions.
+            // A local function declaration shadows star-imported functions once it
+            // runs; until then an exists check still sees the import, so
+            // keep the first binding without reporting ambiguity.
+            if (lookupStarFunctionMapInsensitive(ctx, name) == null) {
+                try ctx.recordMapMut(ctx.a, .star_functions, name);
+                try ctx.star_functions.put(ctx.a, name, target);
+                noteStarFunctionMapKey(ctx, name);
+            }
             continue;
         }
         if (!functions_fast) {
@@ -3568,8 +3582,14 @@ fn tryFoldMetaBuiltinExists(
             break :blk try appendBoolLiteralExpr(ctx, false, span);
         },
         meta_function_exists_id => blk: {
+            // One declared further on exists only once that runs: not yet
+            // in top-level code, which runs in order. A built-in or imported
+            // member of that name may still exist meanwhile.
             if (lookupIdentifierIdInsensitive(&ctx.prog.function_names, query_name) != null) {
-                break :blk try appendBoolLiteralExpr(ctx, true, span);
+                if (lookupVoidFlagInsensitive(&ctx.seen_function_decls, query_name)) {
+                    break :blk try appendBoolLiteralExpr(ctx, true, span);
+                }
+                if (ctx.in_callable) return null;
             }
             if (lookupVoidFlagInsensitive(&ctx.ambiguous_star_functions, query_name)) {
                 error_format.setContextMessage(ambiguous_star_function_message);
@@ -3584,8 +3604,14 @@ fn tryFoldMetaBuiltinExists(
             break :blk try appendBoolLiteralExpr(ctx, false, span);
         },
         meta_mixin_exists_id => blk: {
+            // One declared further on exists only once that runs: not yet
+            // in top-level code, which runs in order. A built-in or imported
+            // member of that name may still exist meanwhile.
             if (lookupIdentifierIdInsensitive(&ctx.prog.mixin_names, query_name) != null) {
-                break :blk try appendBoolLiteralExpr(ctx, true, span);
+                if (lookupVoidFlagInsensitive(&ctx.seen_mixin_decls, query_name)) {
+                    break :blk try appendBoolLiteralExpr(ctx, true, span);
+                }
+                if (ctx.in_callable) return null;
             }
             if (lookupVoidFlagInsensitive(&ctx.ambiguous_star_mixins, query_name)) {
                 error_format.setContextMessage(ambiguous_star_mixin_message);

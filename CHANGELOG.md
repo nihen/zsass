@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- `mixin-exists()` and `function-exists()` in top-level code are false
+  for a mixin or function declared further on, as they are when the code
+  runs.
+- A module's own function or mixin shadows a built-in one of the same name
+  it forwards, in `module.name()` calls and in `meta.module-functions()`.
 - A style rule's selector reports its first syntax error with the official
   CLI's message and position, also in what an interpolation wrote; a
   selector ends at the first `{`, even inside brackets.

@@ -5852,6 +5852,31 @@ test "api: forwarded built-in modules list and find their members as the officia
     try expectCompileFails("@use \"sass:list\";\na {b: list.list-separator(a b)}\n", "/tmp/in.scss");
 }
 
+test "api: exists checks see only what top-level code has declared so far" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@use \"sass:meta\";\n@if not meta.mixin-exists(\"m\") { a { b: c } }\n@mixin m { x: y }\n", "a {\n  b: c;\n}\n");
+    try expectCompilesTo("@use \"sass:meta\";\na {b: meta.function-exists(\"abs\")}\n@function abs($x) { @return $x }\n", "a {\n  b: true;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_dep.scss", "@mixin m { x: y }\n@function g() { @return 1 }\n" }}, "@use \"sass:meta\";\n@use \"dep\" as *;\na {b: meta.mixin-exists(\"m\"); c: meta.function-exists(\"g\")}\n@mixin m {}\n@function g() { @return 2 }\n", "a {\n  b: true;\n  c: true;\n}\n");
+    try expectCompilesTo("@use \"sass:meta\";\n$x: meta.function-exists(\"f\");\n@function f() { @return 1 }\na {b: $x; c: meta.function-exists(\"f\")}\n", "a {\n  b: false;\n  c: true;\n}\n");
+}
+
+test "api: forwarded built-in conflicts fail even when the module shadows the name" {
+    const alloc = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try writeApiTmpFileAll(&tmp_dir, "_cf.scss", "@forward \"sass:list\" show length;\n@forward \"sass:string\" show length;\n@function length($x) { @return 0 }\n");
+    const tmp_path = try zsass_io.realPathAlloc(tmp_dir.dir, ".", alloc);
+    defer alloc.free(tmp_path);
+    const entry_path = try std.fs.path.join(alloc, &.{ tmp_path, "entry.scss" });
+    defer alloc.free(entry_path);
+    try expectCompileFails("@use \"cf\";\na {b: cf.length(1)}\n", entry_path);
+}
+
+test "api: a module's own function shadows a forwarded built-in one" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{.{ "_fd.scss", "@forward \"sass:math\";\n@function div($a, $b) { @return 0 }\n" }}, "@use \"sass:meta\";\n@use \"fd\";\na {b: fd.div(1, 2); c: fd.abs(-1); d: length(meta.module-functions(fd))}\n", "a {\n  b: 0;\n  c: 1;\n  d: 24;\n}\n");
+}
+
 test "api: a folded global exists call warns in a negated condition" {
     // Verified with the official CLI.
     try expectDeprecationCodes("@if not function-exists(\"abs\") { a { b: c } }\n", "global-builtin");

@@ -597,6 +597,20 @@ pub fn buildModuleExports(
         }
     }
 
+    // The module's own members shadow forwarded built-in ones, once the
+    // forwards have been checked for conflicts.
+    for ([_]struct { own: *const std.StringHashMapUnmanaged(u32), fwd: *std.StringHashMapUnmanaged(u32) }{
+        .{ .own = &prog.function_names, .fwd = &out.builtin_functions },
+        .{ .own = &prog.mixin_names, .fwd = &out.builtin_mixins },
+    }) |pair| {
+        var fwd_it = pair.fwd.iterator();
+        while (fwd_it.next()) |e| {
+            if (lookupIdentifierIdInsensitive(pair.own, e.key_ptr.*) == null) continue;
+            pair.fwd.removeByPtr(e.key_ptr);
+            fwd_it = pair.fwd.iterator();
+        }
+    }
+
     return out;
 }
 
