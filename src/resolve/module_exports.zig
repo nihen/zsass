@@ -450,6 +450,13 @@ pub fn buildModuleExports(
                     }
                     try out.builtin_mixins.put(meta_alloc, out_name, e.value_ptr.*);
                 }
+                if (std.mem.eql(u8, module_name, "math")) {
+                    for (builtin_mod.math_variable_names, 0..) |name, index| {
+                        const out_name = try withForwardPrefix(prog, fr.prefix, name);
+                        if (!forwardAllowsVar(out_name, fr.show, fr.hide)) continue;
+                        try out.builtin_vars.put(meta_alloc, out_name, @intCast(index));
+                    }
+                }
             },
             .user_module => |forward_module_id| {
                 const dep = try requireModuleExports(loader, forward_module_id);
@@ -554,6 +561,12 @@ pub fn buildModuleExports(
                         return error.SassError;
                     }
                     try out.builtin_functions.put(meta_alloc, out_name, e.value_ptr.*);
+                }
+                var bvit = dep.builtin_vars.iterator();
+                while (bvit.next()) |e| {
+                    const out_name = try withForwardPrefix(prog, fr.prefix, e.key_ptr.*);
+                    if (!forwardAllowsVar(out_name, fr.show, fr.hide)) continue;
+                    try out.builtin_vars.put(meta_alloc, out_name, e.value_ptr.*);
                 }
                 var bmit = dep.builtin_mixins.iterator();
                 while (bmit.next()) |e| {

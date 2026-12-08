@@ -566,6 +566,9 @@ pub const ResolvedProgram = struct {
     /// Function name that conflicted with `@use "...\" as *`. Converts to a SassError only when actually referenced.
     ambiguous_star_functions: std.StringHashMapUnmanaged(void) = .empty,
     star_builtin_fns: std.StringHashMapUnmanaged(u32) = .empty,
+    /// A `sass:math` variable in the global scope -> its index in
+    /// `builtin_mod.math_variable_names`.
+    star_builtin_vars: std.StringHashMapUnmanaged(u32) = .empty,
     exported_mixins: std.StringHashMapUnmanaged(CallableTarget) = .empty,
     /// `@forward` Conflicted mixin name in export. Generates SassError only during namespaced lookup.
     ambiguous_export_mixins: std.StringHashMapUnmanaged(void) = .empty,
@@ -573,6 +576,9 @@ pub const ResolvedProgram = struct {
     /// `@forward` Conflicted function name in export. Generates SassError only during namespaced lookup.
     ambiguous_export_functions: std.StringHashMapUnmanaged(void) = .empty,
     exported_builtin_fns: std.StringHashMapUnmanaged(u32) = .empty,
+    /// Export name of a `sass:math` variable this module forwards -> its
+    /// index in `builtin_mod.math_variable_names`.
+    exported_builtin_vars: std.StringHashMapUnmanaged(u32) = .empty,
     /// Public variable name that can be referenced from this module -> entity variable slot.
     /// (Public name base including `@forward`, reverse lookup possible with module_id/slot)
     exported_vars: std.StringHashMapUnmanaged(VarTarget) = .empty,
@@ -662,11 +668,13 @@ pub const ResolvedProgram = struct {
         self.star_functions.deinit(alloc);
         self.ambiguous_star_functions.deinit(alloc);
         self.star_builtin_fns.deinit(alloc);
+        self.star_builtin_vars.deinit(alloc);
         self.exported_mixins.deinit(alloc);
         self.ambiguous_export_mixins.deinit(alloc);
         self.exported_functions.deinit(alloc);
         self.ambiguous_export_functions.deinit(alloc);
         self.exported_builtin_fns.deinit(alloc);
+        self.exported_builtin_vars.deinit(alloc);
         self.exported_vars.deinit(alloc);
         self.ambiguous_export_vars.deinit(alloc);
         self.exported_default_vars.deinit(alloc);
@@ -957,6 +965,9 @@ pub const ModuleExports = struct {
     builtin_functions: std.StringHashMapUnmanaged(u32) = .empty,
     /// export name containing `@forward "sass:meta"` mixin-only builtins.
     builtin_mixins: std.StringHashMapUnmanaged(u32) = .empty,
+    /// export name of a forwarded `sass:math` variable -> its index in
+    /// `builtin_mod.math_variable_names`.
+    builtin_vars: std.StringHashMapUnmanaged(u32) = .empty,
     placeholders: std.StringHashMapUnmanaged(void) = .empty,
     /// Per-map: true once a stored key contains both `-` and `_`. While
     /// false, identifier-insensitive lookups against the map can skip the
@@ -986,6 +997,7 @@ pub const ModuleExports = struct {
         self.ambiguous_functions.deinit(alloc);
         self.builtin_functions.deinit(alloc);
         self.builtin_mixins.deinit(alloc);
+        self.builtin_vars.deinit(alloc);
         self.placeholders.deinit(alloc);
     }
 };

@@ -25,6 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   variables of `sass:math`.
 - `meta.inspect()`, `@debug`, `@error` and error messages write a number
   within Sass's epsilon of an integer as that integer.
+- The variables of `sass:math` are available through `@use "sass:math" as
+  *`, through `@forward` (with its prefix, `show` and `hide`), and through
+  a module `@use`d `as *` or `@import`ed that forwards them; setting one
+  in the global scope is an error.
+- `meta.get-function(if)` returns the legacy `if()` function, and
+  `function-exists(if)` is true.
 
 ## 0.5.6 (2026-12-08)
 

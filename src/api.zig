@@ -5819,3 +5819,55 @@ test "api: a message writes a number within epsilon of an integer as the integer
     try expectCompileErrorMessage("a {b: 1.000000000001px + 1em}\n", "/tmp/in.scss", "1px and 1em have incompatible units.");
     try expectCompilesTo("@use \"sass:meta\";\na {b: meta.inspect(1e-13 1e-11 -0.0)}\n", "a {\n  b: 0 0.00000000001 -0;\n}\n");
 }
+
+test "api: sass:math variables through @forward, @use as * and @import" {
+    // Verified with the official CLI.
+    const alloc = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try writeApiTmpFileAll(&tmp_dir, "_w.scss",
+        \\@function cc() {@return 1}
+        \\@function bb() {@return 1}
+    );
+    try writeApiTmpFileAll(&tmp_dir, "_u.scss",
+        \\@forward "w";
+        \\@forward "sass:math" as m-*;
+        \\@function zz() {@return 1}
+        \\@function aa() {@return 1}
+    );
+    const tmp_path = try zsass_io.realPathAlloc(tmp_dir.dir, ".", alloc);
+    defer alloc.free(tmp_path);
+    const entry_path = try std.fs.path.join(alloc, &.{ tmp_path, "entry.scss" });
+    defer alloc.free(entry_path);
+
+    const cases = [_]struct { source: []const u8, want: []const u8 }{
+        .{ .source = "@use \"u\"; a {b: u.$m-pi}\n", .want = "a {\n  b: 3.1415926536;\n}\n" },
+        .{ .source = "@use \"u\" as *; a {b: $m-e}\n", .want = "a {\n  b: 2.7182818285;\n}\n" },
+        .{ .source = "@import \"u\"; a {b: $m-pi}\n", .want = "a {\n  b: 3.1415926536;\n}\n" },
+        .{ .source = "@use \"sass:math\" as *; a {b: $pi}\n", .want = "a {\n  b: 3.1415926536;\n}\n" },
+        .{ .source = "@use \"sass:math\" as *; $pi: 1 !default; a {b: $pi}\n", .want = "a {\n  b: 3.1415926536;\n}\n" },
+        .{ .source = "@use \"sass:meta\"; @use \"u\"; a {b: meta.global-variable-exists(m-pi, u)}\n", .want = "a {\n  b: true;\n}\n" },
+        .{
+            .source = "@use \"sass:meta\"; @use \"sass:map\"; @use \"u\"; a {b: map.keys(meta.module-functions(u))}\n",
+            .want = "a {\n  b: \"cc\", \"bb\", \"m-abs\", \"m-acos\", \"m-asin\", \"m-atan\", \"m-atan2\", \"m-ceil\", \"m-clamp\", \"m-cos\", \"m-compatible\", \"m-floor\", \"m-hypot\", \"m-is-unitless\", \"m-log\", \"m-max\", \"m-min\", \"m-percentage\", \"m-pow\", \"m-random\", \"m-round\", \"m-sin\", \"m-sqrt\", \"m-tan\", \"m-unit\", \"m-div\", \"zz\", \"aa\";\n}\n",
+        },
+    };
+    for (cases) |case| {
+        const css = try compileSourceToCss(alloc, case.source, entry_path, &.{}, .{ .quiet = true });
+        defer alloc.free(css);
+        std.testing.expectEqualStrings(case.want, css) catch |err| {
+            std.debug.print("source: {s}", .{case.source});
+            return err;
+        };
+    }
+    try expectCompileErrorMessage("@use \"sass:math\" as *; $pi: 1;\n", "/tmp/in.scss", "Cannot modify built-in variable.");
+}
+
+test "api: the legacy if() as a function value" {
+    // Verified with the official CLI.
+    try expectCompilesTo(
+        "@use \"sass:meta\"; a {b: meta.call(meta.get-function(if), true, 1, 2); c: meta.call(meta.get-function(if), null, 1, 2); d: meta.inspect(meta.get-function(\"if\")); e: function-exists(if)}\n",
+        "a {\n  b: 1;\n  c: 2;\n  d: get-function(\"if\");\n  e: true;\n}\n",
+    );
+    try expectCompileErrorMessage("@use \"sass:meta\"; a {b: meta.call(meta.get-function(if), true, 1)}\n", "/tmp/in.scss", "Missing argument $if-false.");
+}

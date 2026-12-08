@@ -1198,6 +1198,7 @@ fn meta_global_variable_exists(ctx: *BuiltinContext, args: []const Value, arg_na
                 return if (moduleDeclaredVarExists(vm, vm.current_module, name)) Value.true_v else Value.false_v;
             },
             .user => |mid| {
+                if (mid < vm.program.modules.len and lookupIdentifierId(&vm.program.modules[mid].exported_builtin_vars, name) != null) return Value.true_v;
                 return if (moduleDeclaredVarExists(vm, mid, name)) Value.true_v else Value.false_v;
             },
             .builtin => |module_name| {
@@ -1210,6 +1211,7 @@ fn meta_global_variable_exists(ctx: *BuiltinContext, args: []const Value, arg_na
     const local_exists = moduleDeclaredVarExists(vm, vm.current_module, name);
     if (voidMapContainsIdentifier(&current_mod.ambiguous_star_vars, name) and !local_exists) return reportAmbiguousGlobal("variable");
     if (local_exists) return Value.true_v;
+    if (lookupIdentifierId(&current_mod.star_builtin_vars, name) != null) return Value.true_v;
     if (lookupIdentifierVarTarget(&current_mod.star_vars, name)) |target| {
         if (vm.isModuleGlobalDeclared(target.value.module_id, target.value.slot)) {
             return Value.true_v;
@@ -1475,11 +1477,20 @@ fn meta_module_variables(ctx: *BuiltinContext, args: []const Value, arg_names: [
                     });
                     try orders.append(ctx.allocator, memberTargetOrder(target.module_id, target.slot));
                 }
+                var bit = mod.exported_builtin_vars.iterator();
+                while (bit.next()) |entry| {
+                    const name = builtin_mod.math_variable_names[entry.value_ptr.*];
+                    const v = resolver.resolveBuiltinModuleVariableNumber("math", name) orelse continue;
+                    try pairs.append(ctx.allocator, .{
+                        .key = Value.string(try internDisplayIdentifier(ctx, entry.key_ptr.*), true),
+                        .value = Value.numberUnitless(v),
+                    });
+                    try orders.append(ctx.allocator, forwardedBuiltinOrder(mid, 23 + entry.value_ptr.*));
+                }
             }
         },
         .builtin => |bname| {
-            const math_names = [_][]const u8{ "e", "pi", "epsilon", "max-safe-integer", "min-safe-integer", "max-number", "min-number" };
-            if (std.mem.eql(u8, bname, "math")) for (math_names) |n| {
+            if (std.mem.eql(u8, bname, "math")) for (builtin_mod.math_variable_names) |n| {
                 const v = resolver.resolveBuiltinModuleVariableNumber("math", n) orelse continue;
                 try pairs.append(ctx.allocator, .{ .key = Value.string(try internString(ctx, n), true), .value = Value.numberUnitless(v) });
                 try orders.append(ctx.allocator, builtin_mod.memberOrder("math", n));

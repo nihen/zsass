@@ -67,6 +67,9 @@ pub fn resolveUseStmt(ctx: anytype, n: AstNode, span: Span, is_top_level_stmt: b
         if (as_star) {
             ctx.markScopeRestoreDirty();
             try builtin_mod.addModuleToStarMap(mod_path, &ctx.star_builtin_fns, ctx.a);
+            if (std.mem.eql(u8, mod_path, "math")) for (builtin_mod.math_variable_names, 0..) |name, index| {
+                try ctx.star_builtin_vars.put(ctx.a, name, @intCast(index));
+            };
         } else {
             const ns_key: []const u8 = if (namespace_id != .none)
                 ctx.pool.get(namespace_id)

@@ -440,6 +440,9 @@ const Ctx = struct {
     star_functions_have_mixed_alias_keys: bool = false,
     star_placeholders: std.StringHashMapUnmanaged(u32) = .empty,
     star_builtin_fns: std.StringHashMapUnmanaged(u32) = .empty,
+    /// A `sass:math` variable in the global scope -> its index in
+    /// `builtin_mod.math_variable_names`.
+    star_builtin_vars: std.StringHashMapUnmanaged(u32) = .empty,
     /// Var name exposed from `@forward` via `@import`.
     /// value=true means that the original variable comes from the `!default` declaration, and the top-level bare assign is
     /// Used to determine whether to treat it as a local shadow without write-through.
@@ -586,6 +589,7 @@ const Ctx = struct {
         self.ambiguous_star_functions.deinit(alloc);
         self.star_placeholders.deinit(alloc);
         self.star_builtin_fns.deinit(alloc);
+        self.star_builtin_vars.deinit(alloc);
         self.import_star_vars.deinit(alloc);
         self.forward_rules.deinit(alloc);
         for (self.undo_layers.items) |*layer| {
@@ -3133,6 +3137,8 @@ fn mergeStarUserModule(ctx: *Ctx, module_id: u32) !void {
             ctx.star_builtin_fns.putAssumeCapacity(name, target);
         }
     }
+    var bvit = ex.builtin_vars.iterator();
+    while (bvit.next()) |e| try ctx.star_builtin_vars.put(ctx.a, e.key_ptr.*, e.value_ptr.*);
 }
 
 fn rebindUnassignedGlobalVarRefsToCrossTarget(
@@ -3180,6 +3186,11 @@ fn mergeForwardRuleIntoImportScope(ctx: *Ctx, fr: ForwardRuleResolved, remove_lo
                 try ctx.recordMapMut(ctx.a, .star_builtin_fns, out_name);
                 try ctx.star_builtin_fns.put(ctx.a, out_name, entry.value_ptr.*);
             }
+            if (std.mem.eql(u8, module_name, "math")) for (builtin_mod.math_variable_names, 0..) |vname, index| {
+                const out_name = try withForwardPrefix(ctx.prog, fr.prefix, vname);
+                if (!forwardAllowsVar(out_name, fr.show, fr.hide)) continue;
+                try ctx.star_builtin_vars.put(ctx.a, out_name, @intCast(index));
+            };
         },
         .user_module => |module_id| {
             const loader = try requireModuleLoader(ctx);
@@ -3283,6 +3294,12 @@ fn mergeForwardRuleIntoImportScope(ctx: *Ctx, fr: ForwardRuleResolved, remove_lo
                 }
                 try ctx.recordMapMut(ctx.a, .star_builtin_fns, out_name);
                 try ctx.star_builtin_fns.put(ctx.a, out_name, entry.value_ptr.*);
+            }
+            var bvit = ex.builtin_vars.iterator();
+            while (bvit.next()) |e| {
+                const out_name = try withForwardPrefix(ctx.prog, fr.prefix, e.key_ptr.*);
+                if (!forwardAllowsVar(out_name, fr.show, fr.hide)) continue;
+                try ctx.star_builtin_vars.put(ctx.a, out_name, e.value_ptr.*);
             }
 
             var pit = ex.placeholders.iterator();
@@ -3515,7 +3532,9 @@ fn tryFoldMetaBuiltinExists(
                 error_format.setContextMessage(ambiguous_star_var_message);
                 return error.SassError;
             }
-            if (lookupConfigVarTargetInsensitive(&ctx.star_vars, query_name) != null) {
+            if (lookupConfigVarTargetInsensitive(&ctx.star_vars, query_name) != null or
+                lookupIdentifierIdInsensitive(&ctx.star_builtin_vars, query_name) != null)
+            {
                 break :blk try appendBoolLiteralExpr(ctx, true, span);
             }
             break :blk try appendBoolLiteralExpr(ctx, false, span);
@@ -3628,6 +3647,11 @@ fn resolveExprVariable(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
     if (lookupGlobalSlot(ctx.prog, raw_name)) |slot| {
         return try appendExpr(ctx.prog, ctx.a, .{ .kind = .var_ref, .payload = slot, .span = span });
     }
+    if (lookupIdentifierIdInsensitive(&ctx.star_builtin_vars, raw_name)) |index| {
+        if (resolveBuiltinModuleVariableNumber("math", builtin_mod.math_variable_names[index])) |num| {
+            return try appendNumberLiteral(ctx.prog, ctx.a, num, .none, span);
+        }
+    }
     if (ctx.in_callable or ctx.in_lazy_branch) {
         const slot = lookupGlobalSlot(ctx.prog, raw_name) orelse blk: {
             const new_slot = try ctx.declareGlobal(name_id);
@@ -3698,6 +3722,11 @@ fn resolveExprNamespacedVar(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, spa
                 return error.SassError;
             }
             const target = lookupExportsVarTarget(ex, ctx.pool.get(name_id)) orelse {
+                if (lookupIdentifierIdInsensitive(&ex.builtin_vars, ctx.pool.get(name_id))) |index| {
+                    if (resolveBuiltinModuleVariableNumber("math", builtin_mod.math_variable_names[index])) |num| {
+                        return try appendNumberLiteral(ctx.prog, ctx.a, num, .none, span);
+                    }
+                }
                 if (lazy_callable_error) return try appendSassErrorExpr(ctx, span);
                 return error.UnknownVar;
             };
@@ -6575,6 +6604,7 @@ fn parseSubExprAt(ctx: *Ctx, inner: []const u8, outer_span: Span, base: ?u32) Re
         .star_functions_have_mixed_alias_keys = ctx.star_functions_have_mixed_alias_keys,
         .star_placeholders = ctx.star_placeholders,
         .star_builtin_fns = ctx.star_builtin_fns,
+        .star_builtin_vars = ctx.star_builtin_vars,
         .forward_rules = ctx.forward_rules,
         .next_local_slot = ctx.next_local_slot,
         .in_callable = ctx.in_callable,
@@ -11392,6 +11422,7 @@ fn resolveDeclarationStmt(ctx: *Ctx, n: AstNode, span: Span, in_plain_css_module
                     // A module's own variable may not be set; another is
                     // undefined.
                     if (isBuiltinModuleVariable(module_name, namespaced.member)) {
+                        recordSpanWithoutSemicolon(ctx, span);
                         error_format.setContextMessage("Cannot modify built-in variable.");
                     }
                     return error.UnknownVar;
@@ -11535,6 +11566,13 @@ fn resolveDeclarationStmt(ctx: *Ctx, n: AstNode, span: Span, in_plain_css_module
     return idx;
 }
 
+/// A statement's span up to its semicolon, as the official CLI shows it.
+fn recordSpanWithoutSemicolon(ctx: *Ctx, span: Span) void {
+    var end = span.end;
+    if (end > span.start and end <= ctx.ast.source.len and ctx.ast.source[end - 1] == ';') end -= 1;
+    error_format.recordErrorSpan(span.start, end, 0);
+}
+
 fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
     const off: ExtraIndex = n.payload;
     const name_id: InternId = @fromBackingInt(@intCast(ctx.ast.getExtraU32(off)));
@@ -11552,6 +11590,28 @@ fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtI
         lookupBoolFlagInsensitive(&ctx.import_star_vars, name) == null)
     {
         error_format.setContextMessage(ambiguous_star_var_message);
+        return error.SassError;
+    }
+    // A built-in module's variable in the global scope may not be set.
+    if ((is_top_level_decl or is_global) and lookupGlobalSlot(ctx.prog, name) == null and
+        lookupIdentifierIdInsensitive(&ctx.star_builtin_vars, name) != null)
+    {
+        // It has a value, which `!default` keeps.
+        if (is_default) return appendNoop(ctx, span);
+        var end = span.end;
+        if (end > span.start and end <= ctx.ast.source.len and ctx.ast.source[end - 1] == ';') end -= 1;
+        if (ctx.in_callable) {
+            const idx: StmtIndex = @intCast(ctx.prog.stmts.items.len);
+            try ctx.prog.stmts.append(ctx.a, .{
+                .kind = .static_error,
+                .payload = @backingInt(try ctx.pool.intern("Cannot modify built-in variable.")),
+                .span = .{ .start = span.start, .end = end },
+                .origin_id = ctx.currentOrigin(),
+            });
+            return idx;
+        }
+        recordSpanWithoutSemicolon(ctx, span);
+        error_format.setContextMessage("Cannot modify built-in variable.");
         return error.SassError;
     }
     const star_target = ctx.lookupStarVar(name_id);
@@ -13791,11 +13851,13 @@ const preamble_prog_string_maps = .{
     .{ "star_functions", CallableTarget },
     .{ "ambiguous_star_functions", void },
     .{ "star_builtin_fns", u32 },
+    .{ "star_builtin_vars", u32 },
     .{ "exported_mixins", CallableTarget },
     .{ "ambiguous_export_mixins", void },
     .{ "exported_functions", CallableTarget },
     .{ "ambiguous_export_functions", void },
     .{ "exported_builtin_fns", u32 },
+    .{ "exported_builtin_vars", u32 },
     .{ "exported_vars", VarTarget },
     .{ "ambiguous_export_vars", void },
     .{ "exported_default_vars", VarTarget },
@@ -13878,6 +13940,7 @@ const preamble_ctx_string_maps = .{
     .{ "ambiguous_star_functions", void },
     .{ "star_placeholders", u32 },
     .{ "star_builtin_fns", u32 },
+    .{ "star_builtin_vars", u32 },
     .{ "import_star_vars", bool },
     .{ "seen_mixin_decls", void },
     .{ "seen_function_decls", void },
@@ -14652,6 +14715,7 @@ fn resolveSingleAst(
         try copyStringMapWithOwnedKeys(CrossCallableTarget, a2, &prog.star_functions, &ctx.star_functions);
         try copyStringSetWithOwnedKeys(a2, &prog.ambiguous_star_functions, &ctx.ambiguous_star_functions);
         try copyStringMapWithOwnedKeys(u32, a2, &prog.star_builtin_fns, &ctx.star_builtin_fns);
+        try copyStringMapWithOwnedKeys(u32, a2, &prog.star_builtin_vars, &ctx.star_builtin_vars);
     }
     const forward_rules = try ctx.forward_rules.toOwnedSlice(a2);
     ctx.deinitScopes(a2);
@@ -14740,6 +14804,7 @@ fn resolveParsedModule(self: *ModuleResolver, ast: *const ast_flat.Ast, module_p
         try copyStringMapWithOwnedKeys(CallableTarget, a, &tmp.prog.exported_functions, &exports.functions);
         try copyStringSetWithOwnedKeys(a, &tmp.prog.ambiguous_export_functions, &exports.ambiguous_functions);
         try copyStringMapWithOwnedKeys(u32, a, &tmp.prog.exported_builtin_fns, &exports.builtin_functions);
+        try copyStringMapWithOwnedKeys(u32, a, &tmp.prog.exported_builtin_vars, &exports.builtin_vars);
         try copyStringMapWithOwnedKeys(VarTarget, a, &tmp.prog.exported_vars, &exports.vars);
         try copyStringSetWithOwnedKeys(a, &tmp.prog.ambiguous_export_vars, &exports.ambiguous_vars);
         try copyStringMapWithOwnedKeys(VarTarget, a, &tmp.prog.exported_default_vars, &exports.default_vars);

@@ -159,6 +159,7 @@ fn resolveCssMathLegacyGlobal(name: []const u8) ?Id {
 /// `min()` and `max()` are functions as well (`round()` is found as the
 /// function it is); `clamp()`, `sqrt()` and the others are not.
 pub fn resolveGlobalFunctionReference(name: []const u8) ?Id {
+    if (std.mem.eql(u8, name, "if")) return legacy_if_id;
     if (resolveCssMathLegacyGlobal(name)) |id| {
         const functions = [_][]const u8{ "abs", "min", "max" };
         for (functions) |function| {
@@ -189,6 +190,8 @@ pub const for_bound_check_id: Id = 202;
 /// Its one argument, which is a value the resolver already knows: a global
 /// call so folded warns as the call would have.
 pub const known_value_id: Id = 203;
+/// The legacy `if()` as a function value: `meta.get-function(if)`.
+pub const legacy_if_id: Id = 204;
 /// sass:color's stand-ins for the global color functions it lacks, which
 /// take their arguments and then say so: 193 through 201.
 pub const not_in_color_module_first_id: Id = 193;
@@ -681,7 +684,7 @@ const declaration_by_id: [512]u16 = blk: {
     for (declarations.rows, 0..) |row, i| {
         if (row.module.len != 0) continue;
         if (i > 0 and declarations.rows[i - 1].module.len == 0 and std.mem.eql(u8, declarations.rows[i - 1].name, row.name)) continue;
-        const id = resolveLegacyGlobal(row.name) orelse continue;
+        const id = (if (std.mem.eql(u8, row.name, "if")) @as(?Id, legacy_if_id) else resolveLegacyGlobal(row.name)) orelse continue;
         if (id < table.len and table[id] == no_signature) table[id] = i;
     }
     break :blk table;
@@ -802,7 +805,7 @@ const signature_by_id: [512]u16 = blk: {
     }
     for (signatures.rows, 0..) |row, i| {
         if (row.module.len != 0) continue;
-        const id = resolveLegacyGlobal(row.name) orelse continue;
+        const id = (if (std.mem.eql(u8, row.name, "if")) @as(?Id, legacy_if_id) else resolveLegacyGlobal(row.name)) orelse continue;
         if (id < table.len and table[id] == no_signature) table[id] = i;
     }
     break :blk table;
@@ -980,7 +983,14 @@ pub fn fillBuiltinMixinNameToIdMap(
 
 /// Reverse lookup: builtin dispatch `Id`  ->  its registered name (for logging /
 /// error messages). Returns null for unknown ids.
+fn legacyIf(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
+    const b = try shared.bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &.{ "condition", "if-true", "if-false" }, 3);
+    const condition = b[0] orelse return error.BuiltinArity;
+    return (if (condition.isTruthy()) b[1] else b[2]) orelse error.BuiltinArity;
+}
+
 pub fn debugNameById(id: Id) ?[]const u8 {
+    if (id == legacy_if_id) return "if";
     const table = buildResolveTable();
     for (table) |row| {
         if (row.id == id) {
@@ -1126,6 +1136,7 @@ pub fn dispatch(ctx: *BuiltinContext, id: Id, args: []const Value, arg_names: []
         calc_value_check_id => math.calcValueCheck(ctx, args),
         for_bound_check_id => math.forBoundCheck(ctx, args),
         known_value_id => if (args.len == 1) args[0] else error.BuiltinArity,
+        legacy_if_id => legacyIf(ctx, args, arg_names),
         193...201 => color.notInColorModule(ctx, args, arg_names, not_in_color_module_names[id - not_in_color_module_first_id]),
         60 => list.list_append(ctx, args, arg_names),
         61 => list.list_index(ctx, args, arg_names),
@@ -1249,3 +1260,6 @@ pub fn forwardedMember(id: Id, key: []const u8) ?struct { name: []const u8, orde
     }
     return .{ .name = name, .order = module_rank * 100 + order };
 }
+
+/// The variables of `sass:math`, in the order the official CLI lists them.
+pub const math_variable_names = [_][]const u8{ "e", "pi", "epsilon", "max-safe-integer", "min-safe-integer", "max-number", "min-number" };
