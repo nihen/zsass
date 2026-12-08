@@ -9,6 +9,8 @@ const extend_specificity = @import("../selector/extend_specificity.zig");
 const shared = @import("shared.zig");
 const error_format = @import("../runtime/error_format.zig");
 const intern_pool_mod = @import("../runtime/intern_pool.zig");
+const selector_check = @import("../selector/selector_check.zig");
+const deprecation_mod = @import("../runtime/deprecation.zig");
 
 const Value = shared.Value;
 const InternId = shared.InternId;
@@ -109,13 +111,28 @@ fn selectorArgStringNamed(ctx: *BuiltinContext, value: Value, comptime param: []
 /// A selector parsed from an argument's text; text that ends too soon is
 /// reported as the official CLI does.
 fn parseSelectorArg(ctx: *BuiltinContext, text: []const u8, comptime param: []const u8) BuiltinError!SelectorList {
+    if (selector_check.checkText(text)) |problem| {
+        const prefix = if (param.len == 0) "" else "$" ++ param ++ ": ";
+        var buf: [256]u8 = undefined;
+        error_format.setContextMessage(std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, problem.message }) catch problem.message);
+        error_format.setTextFrame(text, problem.offset, 0);
+        return error.SassError;
+    }
+    try warnAdjacentCompounds(ctx, text);
     return selector_mod.parse(ctx.allocator, text) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         const prefix = if (param.len == 0) "" else "$" ++ param ++ ": ";
-        if (err == error.UnexpectedEnd) {
+        // The text is shown where reading it failed.
+        if (selector_check.checkText(text)) |problem| {
+            var buf: [256]u8 = undefined;
+            error_format.setContextMessage(std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, problem.message }) catch problem.message);
+            error_format.setTextFrame(text, problem.offset, 0);
+        } else if (err == error.UnexpectedEnd) {
             error_format.setContextMessage(prefix ++ "expected more input.");
-        } else if (hasInnerParentReference(text)) {
+            error_format.setTextFrame(text, text.len, 0);
+        } else if (innerParentReference(text)) |at| {
             error_format.setContextMessage(prefix ++ "\"&\" may only used at the beginning of a compound selector.");
+            error_format.setTextFrame(text, at, 1);
         } else {
             error_format.setContextMessage(prefix ++ "expected selector.");
         }
@@ -123,9 +140,82 @@ fn parseSelectorArg(ctx: *BuiltinContext, text: []const u8, comptime param: []co
     };
 }
 
-/// Whether a `&` in `text` follows part of a compound selector (`a&`),
+/// Where the selector `index` of the `count` of the list `text` is, its
+/// whitespace left out.
+fn listItemRange(text: []const u8, index: usize, count: usize) ?[2]usize {
+    var start: usize = 0;
+    var k: usize = 0;
+    var depth: u32 = 0;
+    var quote: u8 = 0;
+    var i: usize = 0;
+    while (i <= text.len) : (i += 1) {
+        if (i < text.len) {
+            const c = text[i];
+            if (c == '\\') {
+                i += 1;
+                continue;
+            }
+            if (quote != 0) {
+                if (c == quote) quote = 0;
+                continue;
+            }
+            switch (c) {
+                '"', '\'' => quote = c,
+                '(', '[' => depth += 1,
+                ')', ']' => depth -|= 1,
+                else => {},
+            }
+            if (c != ',' or depth != 0) continue;
+        }
+        if (k == index) {
+            var s = start;
+            var e = @min(i, text.len);
+            while (s < e and std.ascii.isWhitespace(text[s])) s += 1;
+            while (e > s and std.ascii.isWhitespace(text[e - 1])) e -= 1;
+            return .{ s, e };
+        }
+        k += 1;
+        start = i + 1;
+    }
+    _ = count;
+    return null;
+}
+
+/// Warns of compound selectors with no whitespace between them in `text`.
+fn warnAdjacentCompounds(ctx: *BuiltinContext, text: []const u8) BuiltinError!void {
+    const opts = ctx.deprecation_opts orelse return;
+    var found: [selector_check.max_adjacent]selector_check.Adjacent = undefined;
+    const n = selector_check.adjacentCompounds(text, &found);
+    for (found[0..n]) |adj| {
+        var buf: [1024]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "Adjacent compound selectors must be separated by whitespace. This will be an error in Dart Sass 2.0.0. Suggestion:\n\n{s} {s}\n\nMore info: https://sass-lang.com/d/adjacent-compounds", .{ text[adj.start..adj.split], text[adj.split..adj.end] }) catch continue;
+        deprecation_mod.emitDeprecation(opts, .adjacent_compounds, msg, "", 0, 0) catch |err| switch (err) {
+            error.FatalDeprecation => return error.SassError,
+            else => return error.SassError,
+        };
+    }
+}
+
+/// Where the first `&` in `text` is, outside quoted strings and escapes.
+fn firstParentReference(text: []const u8) ?usize {
+    var quote: u8 = 0;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        if (c == '\\') {
+            i += 1;
+        } else if (quote != 0) {
+            if (c == quote) quote = 0;
+        } else if (c == '"' or c == '\'') {
+            quote = c;
+        } else if (c == '&') return i;
+    }
+    return null;
+}
+
+/// Where a `&` in `text` follows part of a compound selector (`a&`),
 /// outside quoted strings and escapes.
-fn hasInnerParentReference(text: []const u8) bool {
+fn innerParentReference(text: []const u8) ?usize {
     var quote: u8 = 0;
     var i: usize = 0;
     while (i < text.len) : (i += 1) {
@@ -145,16 +235,17 @@ fn hasInnerParentReference(text: []const u8) bool {
         if (c != '&' or i == 0) continue;
         switch (text[i - 1]) {
             ' ', '\t', '\n', '\r', ',', '>', '+', '~', '(' => {},
-            else => return true,
+            else => return i,
         }
     }
-    return false;
+    return null;
 }
 
 /// "$extendee: Parent selectors aren't allowed here.", the parameter named
 /// unless it is selector.append()'s.
-fn parentNotAllowed(comptime param: []const u8) BuiltinError {
+fn parentNotAllowed(comptime param: []const u8, text: []const u8) BuiltinError {
     error_format.setContextMessage((if (param.len == 0) "" else "$" ++ param ++ ": ") ++ "Parent selectors aren't allowed here.");
+    if (firstParentReference(text)) |at| error_format.setTextFrame(text, at, 1);
     return error.BuiltinType;
 }
 
@@ -277,7 +368,7 @@ pub fn selector_parse(ctx: *BuiltinContext, args: []const Value, arg_names: []co
 
     var parsed = try parseSelectorArg(ctx, selector_str, "selector");
     defer parsed.deinit();
-    if (selector_mod.hasParentReference(&parsed)) return parentNotAllowed("selector");
+    if (selector_mod.hasParentReference(&parsed)) return parentNotAllowed("selector", selector_str);
     return selectorListToValue(ctx, &parsed);
 }
 
@@ -294,6 +385,13 @@ pub fn selector_nest(ctx: *BuiltinContext, args: []const Value) BuiltinError!Val
         if (hasParentSuffix(first_str)) {
             current.deinit();
             error_format.setContextMessage("A top-level selector may not contain a parent selector with a suffix.");
+            // Located at the parent selector with its suffix: `&c`.
+            if (firstParentReference(first_str)) |at| {
+                var end = at + 1;
+                while (end < first_str.len and (std.ascii.isAlphanumeric(first_str[end]) or first_str[end] == '-' or first_str[end] == '_' or first_str[end] >= 0x80)) end += 1;
+                error_format.setTextFrame(first_str, at, end - at);
+                error_format.setTextFrameIsLocation(true);
+            }
             return error.SassError;
         }
     }
@@ -330,17 +428,17 @@ pub fn selector_append(ctx: *BuiltinContext, args: []const Value) BuiltinError!V
     var current = try parseSelectorArg(ctx, first_str, "");
     if (selector_mod.hasParentReference(&current)) {
         current.deinit();
-        return parentNotAllowed("");
+        return parentNotAllowed("", first_str);
     }
     defer current.deinit();
 
-    for (args[1..]) |arg_val| {
+    for (args[1..], 0..) |arg_val, arg_i| {
         const suffix_str = try selectorArgStringNamed(ctx, arg_val, "");
         defer ctx.allocator.free(suffix_str);
         var suffix = try parseSelectorArg(ctx, suffix_str, "");
         defer suffix.deinit();
-        if (selector_mod.hasParentReference(&suffix)) return parentNotAllowed("");
-        try checkAppendable(ctx, &current, &suffix);
+        if (selector_mod.hasParentReference(&suffix)) return parentNotAllowed("", suffix_str);
+        try checkAppendable(ctx, &current, &suffix, if (arg_i == 0) first_str else null);
         const appended = selector_mod.selectorAppend(ctx.allocator, &current, &suffix) catch return error.SassError;
         current.deinit();
         current = appended;
@@ -378,11 +476,11 @@ pub fn selector_unify(ctx: *BuiltinContext, args: []const Value, arg_names: []co
 
     var sel1 = try parseSelectorArg(ctx, sel1_str, "selector1");
     defer sel1.deinit();
-    if (selector_mod.hasParentReference(&sel1)) return parentNotAllowed("selector1");
+    if (selector_mod.hasParentReference(&sel1)) return parentNotAllowed("selector1", sel1_str);
 
     var sel2 = try parseSelectorArg(ctx, sel2_str, "selector2");
     defer sel2.deinit();
-    if (selector_mod.hasParentReference(&sel2)) return parentNotAllowed("selector2");
+    if (selector_mod.hasParentReference(&sel2)) return parentNotAllowed("selector2", sel2_str);
 
     var result = SelectorList.init(ctx.allocator);
     errdefer result.deinit();
@@ -424,11 +522,11 @@ pub fn selector_is_super(ctx: *BuiltinContext, args: []const Value, arg_names: [
 
     var super_sel = try parseSelectorArg(ctx, super_str, "super");
     defer super_sel.deinit();
-    if (selector_mod.hasParentReference(&super_sel)) return parentNotAllowed("super");
+    if (selector_mod.hasParentReference(&super_sel)) return parentNotAllowed("super", super_str);
 
     var sub_sel = try parseSelectorArg(ctx, sub_str, "sub");
     defer sub_sel.deinit();
-    if (selector_mod.hasParentReference(&sub_sel)) return parentNotAllowed("sub");
+    if (selector_mod.hasParentReference(&sub_sel)) return parentNotAllowed("sub", sub_str);
 
     return boolValue(selector_mod.isSuperSelector(&super_sel, &sub_sel));
 }
@@ -546,18 +644,18 @@ fn selectorExtendCore(
 ) BuiltinError!Value {
     var sel = try parseSelectorArg(ctx, sel_str, "selector");
     defer sel.deinit();
-    if (selectorListHasShallowParentSelector(&sel)) return parentNotAllowed("selector");
+    if (selectorListHasShallowParentSelector(&sel)) return parentNotAllowed("selector", sel_str);
 
     var extendee = try parseSelectorArg(ctx, extendee_str, "extendee");
     defer extendee.deinit();
     for (extendee.selectors.items) |extendee_complex| {
-        if (complexHasShallowParentSelector(&extendee_complex)) return parentNotAllowed("extendee");
+        if (complexHasShallowParentSelector(&extendee_complex)) return parentNotAllowed("extendee", extendee_str);
         if (compoundCountInComplex(&extendee_complex) > 1) return cantExtendComplex(ctx, &extendee_complex, error.BuiltinType);
     }
 
     var extender = try parseSelectorArg(ctx, extender_str, "extender");
     defer extender.deinit();
-    if (selectorListHasShallowParentSelector(&extender)) return parentNotAllowed("extender");
+    if (selectorListHasShallowParentSelector(&extender)) return parentNotAllowed("extender", extender_str);
 
     if (selectorExtendSuppressedForBogusCombinators(&sel, &extender)) {
         return selectorListToValue(ctx, &sel);
@@ -634,18 +732,18 @@ fn selectorReplaceCore(
 ) BuiltinError!Value {
     var sel = try parseSelectorArg(ctx, sel_str, "selector");
     defer sel.deinit();
-    if (selectorListHasShallowParentSelector(&sel)) return parentNotAllowed("selector");
+    if (selectorListHasShallowParentSelector(&sel)) return parentNotAllowed("selector", sel_str);
 
     var original = try parseSelectorArg(ctx, original_str, "original");
     defer original.deinit();
     for (original.selectors.items) |original_complex| {
-        if (complexHasShallowParentSelector(&original_complex)) return parentNotAllowed("original");
+        if (complexHasShallowParentSelector(&original_complex)) return parentNotAllowed("original", original_str);
         if (compoundCountInComplex(&original_complex) > 1) return cantExtendComplex(ctx, &original_complex, error.SassError);
     }
 
     var replacement = try parseSelectorArg(ctx, replacement_str, "replacement");
     defer replacement.deinit();
-    if (selectorListHasShallowParentSelector(&replacement)) return parentNotAllowed("replacement");
+    if (selectorListHasShallowParentSelector(&replacement)) return parentNotAllowed("replacement", replacement_str);
 
     // The whole list at once: what one selector turns into can be dropped
     // for another selector of the list that covers it.
@@ -740,12 +838,19 @@ fn selectorToCssSingle(
 /// official CLI's error when not: a base ending in a combinator, a suffix
 /// starting with one or with `*` or a namespace, and a type selector
 /// joined to a selector that ends in `*` or an attribute.
-fn checkAppendable(ctx: *BuiltinContext, base: *const SelectorList, suffix: *const SelectorList) BuiltinError!void {
-    for (base.selectors.items) |*complex| {
+fn checkAppendable(ctx: *BuiltinContext, base: *const SelectorList, suffix: *const SelectorList, base_text: ?[]const u8) BuiltinError!void {
+    for (base.selectors.items, 0..) |*complex, index| {
         const n = complex.components.items.len;
         if (n == 0 or complex.components.items[n - 1] != .compound) {
             const css = try selector_mod.complexSelectorToCss(ctx.allocator, complex);
             defer ctx.allocator.free(css);
+            // Shown in the text it was read from, as the outer selector of
+            // the call.
+            if (base_text) |text| if (listItemRange(text, index, base.selectors.items.len)) |r| {
+                error_format.setTextFrame(text, r[0], r[1] - r[0]);
+                error_format.setTextFrameIsLocation(true);
+                error_format.setSpanLabels("outer selector", "parent selector");
+            };
             return reportSelectorError(ctx, "Selector \"{s}\" can't be used as a parent in a compound selector.", .{css});
         }
     }

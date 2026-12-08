@@ -2087,7 +2087,8 @@ pub const RuleIR = struct {
 
         const ext_id = try intern_pool.intern(extending_raw);
 
-        for (target_parts.items) |target_part| {
+        for (target_parts.items, 0..) |target_part, part_index| {
+            extend_error_part = part_index;
             try validateExtendTargetBranch(allocator, target_part);
             const target_id = try intern_pool.intern(target_part);
             try self.appendExtendEdge(allocator, .{
@@ -2128,7 +2129,8 @@ pub const RuleIR = struct {
         if (target_parts.items.len == 0) return;
 
         try out.ensureUnusedCapacity(allocator, target_parts.items.len);
-        for (target_parts.items) |target_part| {
+        for (target_parts.items, 0..) |target_part, part_index| {
+            extend_error_part = part_index;
             try validateExtendTargetBranch(allocator, target_part);
             const target_id = try intern_pool.intern(target_part);
             var found = false;
@@ -13154,6 +13156,10 @@ pub const RuleIR = struct {
         };
     }
 
+    /// The index in its selector list of the `@extend` target last checked,
+    /// the one an error is about.
+    pub var extend_error_part: usize = 0;
+
     fn validateExtendTargetBranch(allocator: std.mem.Allocator, target_branch: []const u8) !void {
         const trimmed = std.mem.trim(u8, target_branch, " \t\r\n");
         if (trimmed.len == 0) return error.SassError;
@@ -13176,7 +13182,15 @@ pub const RuleIR = struct {
                 return error.SassError;
             };
             if (target.simple_selectors.items.len != 1) {
-                error_format.setContextMessage("compound selectors may no longer be extended.");
+                var msg: std.ArrayList(u8) = .empty;
+                defer msg.deinit(allocator);
+                try msg.appendSlice(allocator, "compound selectors may no longer be extended.\nConsider `@extend ");
+                for (target.simple_selectors.items, 0..) |*simple, i| {
+                    if (i > 0) try msg.appendSlice(allocator, ", ");
+                    try selector_mod.writeSimpleSelector(&msg, allocator, simple);
+                }
+                try msg.appendSlice(allocator, "` instead.\nSee https://sass-lang.com/d/extend-compound for details.\n");
+                error_format.setContextMessage(msg.items);
                 return error.SassError;
             }
         }

@@ -497,6 +497,176 @@ fn scanToClosingParenFromInner(sel: []const u8, inner_start: usize) usize {
     return j;
 }
 
+/// How a complex selector misuses combinators, worst first.
+pub const BogusCombinators = enum { none, leading, trailing, repeated };
+
+/// The first complex selector of `list`, from the one at `from`, that
+/// misuses combinators, with whitespace around its combinators, and how it
+/// does. `index` is its position in `list` of `count`.
+pub const BogusReport = struct { kind: BogusCombinators, text: []u8, index: usize, count: usize };
+
+pub fn bogusCombinatorReport(allocator: std.mem.Allocator, list: []const u8, from: usize) !?BogusReport {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var worst: BogusCombinators = .none;
+    var first: usize = 0;
+    var index: usize = 0;
+    var start: usize = 0;
+    var i: usize = 0;
+    var depth: u32 = 0;
+    var quote: u8 = 0;
+    while (i <= list.len) : (i += 1) {
+        if (i < list.len) {
+            const c = list[i];
+            if (quote != 0) {
+                if (c == '\\') i += 1 else if (c == quote) quote = 0;
+                continue;
+            }
+            switch (c) {
+                '\\' => {
+                    i += 1;
+                    continue;
+                },
+                '"', '\'' => quote = c,
+                '(', '[' => depth += 1,
+                ')', ']' => depth -|= 1,
+                else => {},
+            }
+            if (c != ',' or depth != 0) continue;
+        }
+        const complex = list[start..@min(i, list.len)];
+        const kind = complexBogusCombinators(complex);
+        if (kind != .none and worst == .none and index >= from) {
+            first = index;
+            worst = kind;
+            try appendSpacedCombinators(allocator, &out, complex);
+        }
+        index += 1;
+        start = i + 1;
+    }
+    if (worst == .none) {
+        out.deinit(allocator);
+        return null;
+    }
+    return .{ .kind = worst, .text = try out.toOwnedSlice(allocator), .index = first, .count = index };
+}
+
+/// Walks the combinators of a complex selector outside brackets,
+/// parentheses and strings.
+fn complexBogusCombinators(complex: []const u8) BogusCombinators {
+    var run: u32 = 0;
+    var seen_compound = false;
+    var repeated = false;
+    var leading = false;
+    var depth: u32 = 0;
+    var quote: u8 = 0;
+    var i: usize = 0;
+    while (i < complex.len) : (i += 1) {
+        const c = complex[i];
+        if (quote != 0) {
+            if (c == '\\') i += 1 else if (c == quote) quote = 0;
+            continue;
+        }
+        if (depth > 0) {
+            switch (c) {
+                '(', '[' => depth += 1,
+                ')', ']' => depth -= 1,
+                '"', '\'' => quote = c,
+                '\\' => i += 1,
+                else => {},
+            }
+            continue;
+        }
+        switch (c) {
+            ' ', '\t', '\n', '\r', '\x0c' => {},
+            '>', '+', '~' => {
+                run += 1;
+                if (run >= 2) repeated = true;
+                if (!seen_compound) leading = true;
+            },
+            else => {
+                switch (c) {
+                    '(', '[' => depth += 1,
+                    '"', '\'' => quote = c,
+                    '\\' => i += 1,
+                    else => {},
+                }
+                run = 0;
+                seen_compound = true;
+            },
+        }
+    }
+    if (repeated) return .repeated;
+    if (run > 0) return if (seen_compound) .trailing else .repeated;
+    if (leading) return .leading;
+    return .none;
+}
+
+/// `complex` with one space around each combinator and between compounds.
+fn appendSpacedCombinators(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), complex: []const u8) !void {
+    const begin = out.items.len;
+    var depth: u32 = 0;
+    var quote: u8 = 0;
+    var space = false;
+    var i: usize = 0;
+    while (i < complex.len) : (i += 1) {
+        const c = complex[i];
+        if (quote == 0 and depth == 0) {
+            switch (c) {
+                ' ', '\t', '\n', '\r', '\x0c' => {
+                    space = true;
+                    continue;
+                },
+                '>', '+', '~' => {
+                    if (out.items.len > begin) try out.append(allocator, ' ');
+                    try out.append(allocator, c);
+                    space = true;
+                    continue;
+                },
+                else => {},
+            }
+        }
+        if (space and out.items.len > begin) try out.append(allocator, ' ');
+        space = false;
+        try out.append(allocator, c);
+        if (quote != 0) {
+            if (c == '\\' and i + 1 < complex.len) {
+                i += 1;
+                try out.append(allocator, complex[i]);
+            } else if (c == quote) quote = 0;
+            continue;
+        }
+        switch (c) {
+            '"', '\'' => quote = c,
+            '(', '[' => depth += 1,
+            ')', ']' => depth -|= 1,
+            '\\' => if (i + 1 < complex.len) {
+                i += 1;
+                try out.append(allocator, complex[i]);
+            },
+            else => {},
+        }
+    }
+}
+
+test "selector helpers: bogus combinator report" {
+    const a = std.testing.allocator;
+    const r1 = (try bogusCombinatorReport(a, "a, b >", 0)).?;
+    defer a.free(r1.text);
+    try std.testing.expectEqual(BogusCombinators.trailing, r1.kind);
+    try std.testing.expectEqualStrings("b >", r1.text);
+    try std.testing.expectEqual(@as(usize, 1), r1.index);
+    try std.testing.expect((try bogusCombinatorReport(a, "a, b >", 2)) == null);
+    const r2 = (try bogusCombinatorReport(a, "a >> b", 0)).?;
+    defer a.free(r2.text);
+    try std.testing.expectEqual(BogusCombinators.repeated, r2.kind);
+    try std.testing.expectEqualStrings("a > > b", r2.text);
+    const r3 = (try bogusCombinatorReport(a, "> a", 0)).?;
+    defer a.free(r3.text);
+    try std.testing.expectEqual(BogusCombinators.leading, r3.kind);
+    try std.testing.expect((try bogusCombinatorReport(a, "a > b, [c=\">\"]", 0)) == null);
+}
+
 /// Single leading combinator is OK (e.g., "> a" is valid CSS).
 pub fn hasBogusCombinatorsSimple(sel: []const u8) bool {
     if (sel.len == 0) return false;
@@ -1219,6 +1389,36 @@ pub fn interpolationWriting(written: []const u8, text: []const u8, offset: usize
     return null;
 }
 
+/// Where in `written` the character at `offset` of `text` is, when it is
+/// written there and not by an interpolation.
+pub fn literalWriting(written: []const u8, text: []const u8, offset: usize) ?usize {
+    var wi: usize = 0;
+    var ti: usize = 0;
+    while (wi < written.len) {
+        if (written[wi] == '#' and wi + 1 < written.len and written[wi + 1] == '{') {
+            const close = css_utils.interpolationEnd(written, wi + 2, 1) orelse return null;
+            const next_start = close + 1;
+            const next_end = std.mem.indexOfPos(u8, written, next_start, "#{") orelse written.len;
+            const literal = written[next_start..next_end];
+            const out_end = if (literal.len == 0)
+                text.len
+            else if (next_end == written.len)
+                (if (std.mem.endsWith(u8, text, literal) and text.len - literal.len >= ti) text.len - literal.len else return null)
+            else
+                std.mem.indexOfPos(u8, text, ti, literal) orelse return null;
+            if (offset >= ti and offset < out_end) return null;
+            ti = out_end;
+            wi = next_start;
+            continue;
+        }
+        if (ti >= text.len or written[wi] != text[ti]) return null;
+        if (ti == offset) return wi;
+        wi += 1;
+        ti += 1;
+    }
+    return if (ti == offset) wi else null;
+}
+
 /// A `/*` comment, outside strings, that does not end.
 pub fn hasUnterminatedComment(selector: []const u8) bool {
     var i: usize = 0;
@@ -1329,7 +1529,21 @@ pub fn keyframeSelectorProblem(selector: []const u8, part_out: *[]const u8, at_o
         if (i < part.len and (part[i] == '+' or part[i] == '-')) i += 1;
         const starts_number = i < part.len and (std.ascii.isDigit(part[i]) or
             (part[i] == '.' and i + 1 < part.len and std.ascii.isDigit(part[i + 1])));
-        if (!starts_number) return "Expected \"to\" or \"from\".";
+        if (!starts_number) {
+            // A name is read as a keyword; anything else, as a number.
+            const c0: u8 = if (part.len > 0) part[0] else 0;
+            const c1: u8 = if (part.len > 1) part[1] else 0;
+            const name_start = struct {
+                fn f(c: u8) bool {
+                    return std.ascii.isAlphabetic(c) or c == '_' or c == '\\' or c >= 0x80;
+                }
+            }.f;
+            const starts_name = name_start(c0) or (c0 == '-' and (name_start(c1) or c1 == '-'));
+            if (starts_name) return "Expected \"to\" or \"from\".";
+            // After a plus sign; a minus sign may start a name.
+            at_out.* = @intFromBool(c0 == '+');
+            return "Expected number.";
+        }
         while (i < part.len and std.ascii.isDigit(part[i])) i += 1;
         if (i + 1 < part.len and part[i] == '.' and std.ascii.isDigit(part[i + 1])) {
             i += 1;

@@ -363,8 +363,9 @@ pub fn collapseExpectedErrorSpan(message: []const u8) void {
     for ([_][]const u8{ " to have ", " to contain ", " to be " }) |phrase| {
         if (std.mem.indexOf(u8, message, phrase) != null) return;
     }
-    // One shown in text an interpolation wrote is at the interpolation.
-    if (error_state.custom_labels) return;
+    // One shown in text an interpolation wrote is at the interpolation;
+    // one in text a function read, at the call.
+    if (error_state.custom_labels or error_state.has_text_frame) return;
     error_state.last_error_ctx.span_end = error_state.last_error_ctx.span_start;
     const slen = error_state.error_stack_snapshot_len;
     if (slen == 0) return;
@@ -395,6 +396,8 @@ pub fn clearErrorContext() void {
     fallback_message = null;
     error_state.context_message_len = 0;
     error_state.reported = false;
+    error_state.has_text_frame = false;
+    error_state.text_frame_is_location = false;
 }
 
 /// CLI-FIX-E Step 2c+: dart compatible multi-level stack trace (`{inner} {l}:{c} @use\n {entry} {l}:{c} root stylesheet`)
@@ -480,7 +483,50 @@ pub const ErrorState = struct {
     custom_labels: bool = false,
     /// The labeled spans of one file are in one box all the same.
     shared_box: bool = false,
+    /// Text a function read, shown before the trace where it failed,
+    /// with a trace of its own: `- 1:2  root stylesheet`.
+    text_frame: ErrorTraceFrame = .{},
+    has_text_frame: bool = false,
+    /// The text frame is where the error is: it takes the place of the
+    /// innermost frame of the trace, the call then shown beside it when
+    /// spans are labeled.
+    text_frame_is_location: bool = false,
 };
+
+pub fn setTextFrameIsLocation(at: bool) void {
+    error_state.text_frame_is_location = at;
+}
+
+/// Puts the text frame in place of the innermost of `frames`, keeping its
+/// label; the call it replaces is the second labeled span when there are
+/// labels. False when there is no text frame to place so.
+pub fn placeTextFrame(frames: []ErrorTraceFrame) bool {
+    if (!error_state.has_text_frame or !error_state.text_frame_is_location or frames.len == 0) return false;
+    const inner = &frames[frames.len - 1];
+    const call = inner.*;
+    inner.* = error_state.text_frame;
+    inner.label_buf = call.label_buf;
+    inner.label_len = call.label_len;
+    if (error_state.custom_labels) {
+        error_state.secondary = call;
+        error_state.has_secondary = true;
+    }
+    error_state.has_text_frame = false;
+    error_state.text_frame_is_location = false;
+    return true;
+}
+
+/// Shows `text` before the trace of the current error, at `offset` for
+/// `width` bytes, as text a function failed to read.
+pub fn setTextFrame(text: []const u8, offset: usize, width: usize) void {
+    const at = @min(offset, text.len);
+    const line_start = lineStartBefore(text, at);
+    const line_end = lineTextEnd(text, at);
+    const line_no: u32 = @intCast(lineNumberAt(text, line_start));
+    const col: u32 = @intCast(at - line_start + 1);
+    fillTraceFrame(&error_state.text_frame, "-", "root stylesheet", line_no, col, line_no, col + @as(u32, @intCast(width)), text[line_start..line_end]);
+    error_state.has_text_frame = true;
+}
 
 /// The values a calculation error is about, and how its message writes
 /// them, for the caller to find where they were written.
@@ -973,14 +1019,30 @@ fn frameDisplayCol(f: *const ErrorTraceFrame) u32 {
 }
 
 /// A path as diagnostics show it: standard input is `-`.
+threadlocal var display_bufs: [8][1024]u8 = undefined;
+threadlocal var display_next: usize = 0;
+
+/// `path` as Sass shows it. The result lasts for eight more calls.
 pub fn displayPath(path: []const u8) []const u8 {
-    return if (std.mem.eql(u8, path, "<stdin>")) "-" else path;
+    if (std.mem.eql(u8, path, "<stdin>")) return "-";
+    const buf = &display_bufs[display_next];
+    display_next = (display_next + 1) % display_bufs.len;
+    return prettyPath(path, buf);
 }
 
 fn withoutDotSlash(path: []const u8) []const u8 {
     var p = path;
     while (std.mem.startsWith(u8, p, "./")) p = p[2..];
     return p;
+}
+
+/// Writes the excerpt of `frame` to stderr.
+pub fn writeFrameExcerpt(frame: *const ErrorTraceFrame) void {
+    var aw = std.Io.Writer.Allocating.init(std.heap.c_allocator);
+    defer aw.deinit();
+    const style: SnippetStyle = .{ .unicode = unicodeDiagnosticsEnabled(), .ansi = ansiDiagnosticsEnabled() };
+    writeFrameSnippet(&aw.writer, style, frame) catch return;
+    eprint("{s}", .{aw.written()});
 }
 
 /// Draws the excerpt of `frame`, with every line of its span when the
@@ -1087,6 +1149,16 @@ pub fn writeTraceFrames(allocator: std.mem.Allocator, frames: []const ErrorTrace
         if (pieces[idx].len > max_width) max_width = pieces[idx].len;
     }
 
+    // The text a function failed to read comes first, with its own trace.
+    if (with_snippet and error_state.has_text_frame) {
+        error_state.has_text_frame = false;
+        const tf = &error_state.text_frame;
+        var aw = std.Io.Writer.Allocating.init(allocator);
+        defer aw.deinit();
+        const style: SnippetStyle = .{ .unicode = unicodeDiagnosticsEnabled(), .ansi = ansiDiagnosticsEnabled() };
+        try writeFrameSnippet(&aw.writer, style, tf);
+        eprint("{s}{s}- {d}:{d}  root stylesheet\n", .{ aw.written(), indent, tf.line_no, tf.col_no });
+    }
     const labeled = with_snippet and error_state.has_secondary;
     defer if (labeled) {
         error_state.has_secondary = false;
@@ -1145,7 +1217,7 @@ const LabeledSpan = struct {
     }
 };
 
-fn writeLabeledCaret(w: *std.Io.Writer, style: SnippetStyle, span: LabeledSpan) !void {
+fn writeLabeledCaret(w: *std.Io.Writer, style: SnippetStyle, width: usize, span: LabeledSpan) !void {
     const f = span.frame;
     // The line text is cut short, so a column past it is at its end.
     const line_len: u32 = @intCast(f.line_text_len);
@@ -1166,10 +1238,21 @@ fn writeLabeledCaret(w: *std.Io.Writer, style: SnippetStyle, span: LabeledSpan) 
     const st = &error_state;
     const custom = if (span.primary) st.primary_label_buf[0..st.primary_label_len] else st.secondary_label_buf[0..st.secondary_label_len];
     if (st.custom_labels) {
-        if (style.ansi) try w.writeAll(color);
-        try w.writeByte(' ');
-        try w.writeAll(custom);
-        if (style.ansi) try w.writeAll(ansi_reset);
+        // Each further line of a label starts where its first did.
+        var lines = std.mem.splitScalar(u8, custom, '\n');
+        var first = true;
+        while (lines.next()) |label_line| {
+            if (!first) {
+                try w.writeByte('\n');
+                try writeSnippetGutter(w, style, width, null);
+                try w.splatByteAll(' ', shown_start + n);
+            }
+            first = false;
+            if (style.ansi) try w.writeAll(color);
+            try w.writeByte(' ');
+            try w.writeAll(label_line);
+            if (style.ansi) try w.writeAll(ansi_reset);
+        }
     } else {
         try writeColored(w, style.ansi, color, if (span.primary) " invocation" else " declaration");
     }
@@ -1229,7 +1312,7 @@ fn writeLabeledSnippets(w: *std.Io.Writer, style: SnippetStyle, primary: *const 
             }
             try writeLabeledSourceLine(w, style, width, span.frame, span.primary);
             try writeSnippetGutter(w, style, width, null);
-            try writeLabeledCaret(w, style, span);
+            try writeLabeledCaret(w, style, width, span);
             try writeSnippetBar(w, style, width, close);
         }
         return;
@@ -1239,9 +1322,9 @@ fn writeLabeledSnippets(w: *std.Io.Writer, style: SnippetStyle, primary: *const 
         try writeSnippetBar(w, style, width, if (style.unicode) "\u{2577}" else ",");
         try writeLabeledSourceLine(w, style, width, primary, true);
         try writeSnippetGutter(w, style, width, null);
-        try writeLabeledCaret(w, style, p);
+        try writeLabeledCaret(w, style, width, p);
         try writeSnippetGutter(w, style, width, null);
-        try writeLabeledCaret(w, style, s);
+        try writeLabeledCaret(w, style, width, s);
         try writeSnippetBar(w, style, width, close);
         return;
     }
@@ -1261,9 +1344,71 @@ fn writeLabeledSnippets(w: *std.Io.Writer, style: SnippetStyle, primary: *const 
         }
         try writeLabeledSourceLine(w, style, width, span.frame, span.primary);
         try writeSnippetGutter(w, style, width, null);
-        try writeLabeledCaret(w, style, span);
+        try writeLabeledCaret(w, style, width, span);
     }
     try writeSnippetBar(w, style, width, close);
+}
+
+threadlocal var cwd_buf: [4096]u8 = undefined;
+threadlocal var cwd_len: ?usize = null;
+
+/// An absolute `path` relative to the working directory when that is
+/// shorter, as Sass shows a path.
+pub fn prettyPath(path: []const u8, out: []u8) []const u8 {
+    if (path.len == 0 or path[0] != '/') return path;
+    const cwd = blk: {
+        if (cwd_len) |n| break :blk cwd_buf[0..n];
+        const real = zsass_io.realPathAlloc(std.Io.Dir.cwd(), ".", std.heap.c_allocator) catch return path;
+        defer std.heap.c_allocator.free(real);
+        if (real.len > cwd_buf.len) return path;
+        @memcpy(cwd_buf[0..real.len], real);
+        cwd_len = real.len;
+        break :blk cwd_buf[0..real.len];
+    };
+    return relativePath(cwd, path, out) orelse path;
+}
+
+/// `path` from the directory `from`, both absolute, when it is shorter.
+fn relativePath(from: []const u8, path: []const u8, out: []u8) ?[]const u8 {
+    var a = std.mem.tokenizeScalar(u8, from, '/');
+    var b = std.mem.tokenizeScalar(u8, path, '/');
+    while (true) {
+        const ia = a.index;
+        const ib = b.index;
+        const x = a.next() orelse {
+            b.index = ib;
+            break;
+        };
+        const y = b.next() orelse {
+            a.index = ia;
+            b.index = ib;
+            break;
+        };
+        if (!std.mem.eql(u8, x, y)) {
+            a.index = ia;
+            b.index = ib;
+            break;
+        }
+    }
+    var len: usize = 0;
+    while (a.next()) |_| {
+        if (len + 3 > out.len) return null;
+        @memcpy(out[len..][0..3], "../");
+        len += 3;
+    }
+    const rest = std.mem.trimStart(u8, path[b.index..], "/");
+    if (rest.len == 0 or len + rest.len > out.len) return null;
+    @memcpy(out[len..][0..rest.len], rest);
+    len += rest.len;
+    if (len >= path.len) return null;
+    return out[0..len];
+}
+
+test "error format: relative path when shorter" {
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("../selc/t.scss", relativePath("/a/b/p10", "/a/b/selc/t.scss", &buf).?);
+    try std.testing.expectEqualStrings("c/t.scss", relativePath("/a/b", "/a/b/c/t.scss", &buf).?);
+    try std.testing.expect(relativePath("/home/u", "/tmp/x.scss", &buf) == null);
 }
 
 /// Fills a trace frame.

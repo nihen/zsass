@@ -507,6 +507,8 @@ pub const Parser = struct {
             .comment => self.parseCommentStmt(ast),
             // A block's own `}` is consumed by its body loop.
             .rbrace => self.failExpectingHard("unmatched \"}\"."),
+            // A block no selector or at-rule opens.
+            .lbrace => if (self.is_indented_syntax) self.parseRuleOrDeclaration(ast) else self.failExpectingHard("expected end of rule."),
             .dollar_ident => self.parseVariableDeclStmt(ast),
             .at_return => if (self.in_function_body and !self.in_css_custom_function)
                 self.parseSimpleAtRuleValue(ast, .stmt_return)
@@ -542,6 +544,14 @@ pub const Parser = struct {
             => self.parseAtRule(ast),
             else => self.parseRuleOrDeclaration(ast),
         };
+    }
+
+    /// The colon at `pos` is followed by whitespace, as a declaration's is
+    /// and a pseudo-class's is not.
+    fn colonStartsValue(self: *const Parser, pos: usize) bool {
+        if (pos + 1 >= self.tokens.len) return false;
+        const next = self.tokens[pos + 1].tag;
+        return next == .whitespace or next == .newline;
     }
 
     fn isSassPlusIncludeStart(self: *const Parser) bool {
@@ -635,7 +645,8 @@ pub const Parser = struct {
         // property names (`#{result}: { ... }`) remain propset candidates
         // and fall through to the normal lookahead below.
         if (self.in_css_custom_function and self.pos < self.tokens.len and
-            self.tokens[self.pos].tag == .ident)
+            self.tokens[self.pos].tag == .ident and
+            std.ascii.eqlIgnoreCase(self.tokens[self.pos].slice(self.source), "result"))
         {
             var p = self.pos + 1;
             while (p < self.tokens.len) {
@@ -672,13 +683,19 @@ pub const Parser = struct {
             var scan_fp = self.pos;
             var depth_fp: u32 = 0;
             var found_brace_fp = false;
+            var decl_colon_fp = false;
             fp_loop: while (scan_fp < self.tokens.len) : (scan_fp += 1) {
                 const t = self.tokens[scan_fp].tag;
                 if (t == .eof) break;
+                if (t == .colon and depth_fp == 0 and self.colonStartsValue(scan_fp)) decl_colon_fp = true;
                 if (t == .lparen or t == .lbracket) {
                     depth_fp += 1;
                 } else if (t == .rparen or t == .rbracket) {
                     if (depth_fp > 0) depth_fp -= 1;
+                } else if (depth_fp > 0 and t == .lbrace and !decl_colon_fp) {
+                    // A selector ends at a brace in brackets: `a[ {`.
+                    found_brace_fp = true;
+                    break :fp_loop;
                 } else if (depth_fp == 0) {
                     if (t == .lbrace) {
                         found_brace_fp = true;
@@ -699,6 +716,7 @@ pub const Parser = struct {
         var depth: u32 = 0;
         var interp_depth: u32 = 0;
         var found_brace = false;
+        var decl_colon = false;
 
         while (scan < self.tokens.len) {
             const t = self.tokens[scan].tag;
@@ -729,7 +747,8 @@ pub const Parser = struct {
                 scan += 1;
                 continue;
             }
-            if (depth > 0) {
+            if (t == .colon and depth == 0 and self.colonStartsValue(scan)) decl_colon = true;
+            if (depth > 0 and !(t == .lbrace and !self.is_indented_syntax and !decl_colon)) {
                 scan += 1;
                 continue;
             }
@@ -1123,13 +1142,14 @@ pub const Parser = struct {
                 if (stack.items.len > 0) return self.failExpectingCloser(stack.items[stack.items.len - 1]);
                 return self.failUnexpectedInSelector("Unexpected \"]\".");
             }
+            // A selector ends at the first brace, even in brackets or
+            // parentheses: `a[ {` is `a[` and fails as a selector.
+            if (tok.tag == .lbrace) break;
             if (stack.items.len > 0) {
                 last_significant_end = tok.span.end;
                 self.advance();
                 continue;
             }
-
-            if (tok.tag == .lbrace) break;
             if (tok.tag == .eof) return self.failExpectingWeak("expected \"{\".");
 
             if (tok.tag != .whitespace and tok.tag != .newline and tok.tag != .comment) {
@@ -1153,14 +1173,6 @@ pub const Parser = struct {
     fn parseStyleRule(self: *Parser, ast: *Ast) ParseError!NodeIndex {
         const sel_span = try self.collectSelectorSpan();
         const sel_text = self.source[sel_span.start..sel_span.end];
-        // Reject a bare `%` placeholder selector -- Sass requires an
-        // identifier to follow (`%foo`, not `%`).  The trimmed span is
-        // checked against the single-byte `%` and against forms like
-        // `% ` where the `%` has no trailing ident at all.
-        {
-            const trimmed = std.mem.trim(u8, sel_text, " \t\n\r");
-            if (trimmed.len == 1 and trimmed[0] == '%') return self.failExpecting("Expected identifier.");
-        }
         try self.checkSelectorInterpolations(ast, sel_span.start, sel_span.end);
         const sel_id = try self.intern_pool.intern(sel_text);
 
@@ -1545,7 +1557,12 @@ pub const Parser = struct {
         const prev_in_variable_value = self.in_variable_value;
         self.in_variable_value = isNamespacedVariableName(prop_text);
         defer self.in_variable_value = prev_in_variable_value;
-        const value_node = if (is_custom)
+        // A CSS function's `result` is written as a custom property's value.
+        const is_result = !is_custom and !self.is_indented_syntax and self.in_css_custom_function and
+            std.ascii.eqlIgnoreCase(prop_text, "result");
+        const value_node = if (is_result)
+            try self.parseCustomPropertyValueRaw(ast)
+        else if (is_custom)
             if (self.is_indented_syntax)
                 try self.parseCustomPropertyValueRawAnchored(ast, prop_start)
             else

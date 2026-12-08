@@ -560,12 +560,12 @@ test "api: interpolation body ignores comment text that looks like nested interp
 test "api: plain css selector accepts escaped ampersand literal" {
     const alloc = std.testing.allocator;
     const src =
-        \\.\\[\\.component-button\\:hover_\\&\\]\\:u-opacity-100 { opacity: 1; }
+        \\.\[\.component-button\:hover_\&\]\:u-opacity-100 { opacity: 1; }
     ;
     const css = try compileSourceToCss(alloc, src, "/tmp/in.scss", &.{}, .{});
     defer alloc.free(css);
     try std.testing.expectEqualStrings(
-        \\.\\[\\.component-button\\:hover_\\&\\]\\:u-opacity-100 {
+        \\.\[\.component-button\:hover_\&\]\:u-opacity-100 {
         \\  opacity: 1;
         \\}
         \\
@@ -5757,6 +5757,79 @@ fn expectDeprecationCodes(source: []const u8, want: []const u8) !void {
         try codes.appendSlice(alloc, item.kind.kindName());
     }
     try std.testing.expectEqualStrings(want, codes.items);
+}
+
+test "api: selector syntax errors are reported where the official CLI reports them" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("a[ {b: c}\n", "/tmp/in.scss", "Expected identifier.");
+    try expectCompileErrorStart("a[ {b: c}\n", 3);
+    try expectCompileErrorMessage("a:not(b {c: d}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompileErrorMessage("a[b {c: d}}\n", "/tmp/in.scss", "unmatched \"}\".");
+    try expectCompileErrorMessage("% {b: c}\n", "/tmp/in.scss", "Expected identifier.");
+    try expectCompileErrorMessage("$x: \"%1 b\";\nc a#{$x}d e {b: c}\n", "/tmp/in.scss", "Expected identifier.");
+    try expectCompileErrorMessage("$x: \"a!b\";\n#{$x} {b: c}\n", "/tmp/in.scss", "expected selector.");
+    try expectCompileErrorMessage("$x: \", a\";\n#{$x} {b: c}\n", "/tmp/in.scss", "expected selector.");
+    try expectCompileErrorStart("$x: \" \";\n#{$x} {b: c}\n", 15);
+    try expectCompileErrorStart("&-x {b: c}\n", 0);
+    try expectCompileErrorStart("a, &-x {b: c}\n", 3);
+    // A declaration value with a brace is no selector.
+    try expectCompileErrorMessage("a {b: foo(a{b})}\n", "/tmp/in.scss", "expected \")\".");
+    try expectCompilesTo("a, , b {c: d}\n", "a, b {\n  c: d;\n}\n");
+}
+
+test "api: a nested property is a selector where declarations are not allowed" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("a: {b: c}\n", "/tmp/in.scss", "Expected identifier.");
+    try expectCompileErrorStart("a: {b: c}\n", 2);
+    try expectCompileErrorMessage("@media x { a: {b: c} }\n", "/tmp/in.scss", "Expected identifier.");
+    try expectCompileErrorMessage("--x: {a: b}\n", "/tmp/in.scss", "Expected identifier.");
+    try expectCompileErrorMessage("{b: c}\n", "/tmp/in.scss", "expected end of rule.");
+    try expectCompileErrorMessage("x { {b: c} }\n", "/tmp/in.scss", "expected end of rule.");
+    try expectCompilesTo("@foo { a: {b: c} }\n", "@foo {\n  a-b: c;\n}\n");
+    try expectCompilesTo("@mixin m { x { @content; } }\n@include m { a: {b: c} }\n", "x {\n  a-b: c;\n}\n");
+    try expectCompilesTo("@function --a() { a: {b: c}; }\n", "@function --a() {\n  a-b: c;\n}\n");
+    try expectCompilesTo("@function --a() { result: 1 + 2 }\n", "@function --a() {\n  result: 1 + 2 ;\n}\n");
+}
+
+test "api: selectors misusing combinators warn of bogus-combinators" {
+    // Verified with the official CLI.
+    try expectDeprecationCodes("a b c > {b: c}\n", "bogus-combinators");
+    try expectDeprecationCodes("a + + b {b: c}\n", "bogus-combinators");
+    try expectDeprecationCodes("> a {b: c}\n", "bogus-combinators");
+    try expectDeprecationCodes("x, y { a > {e: f} }\n", "bogus-combinators,bogus-combinators");
+    // Not when a style rule comes first, or the declaration is in an
+    // at-rule or a later copy of the rule.
+    try expectDeprecationCodes("a > { b {c: d} }\n", "");
+    try expectDeprecationCodes("a > { b {c: d} e: f; }\n", "");
+    try expectDeprecationCodes("a > { @media x { e: f; } }\n", "");
+    try expectDeprecationCodes("x { > a {b: c} }\n", "");
+}
+
+test "api: adjacent compound selectors warn of adjacent-compounds" {
+    // Verified with the official CLI.
+    try expectDeprecationCodes("[a]b {c: d}\n", "adjacent-compounds");
+    try expectDeprecationCodes(".a|b {c: d}\n", "adjacent-compounds");
+    try expectDeprecationCodes(":not([a]b) {c: d}\n", "adjacent-compounds");
+    try expectDeprecationCodes("x {@extend [a]b !optional;}\n", "adjacent-compounds");
+    try expectDeprecationCodes("@use \"sass:selector\";\na {b: selector.parse(\"[a]b\")}\n", "adjacent-compounds");
+    try expectDeprecationCodes(".a* {b: c}\n", "");
+    try expectDeprecationCodes("[a] b {c: d}\n", "");
+}
+
+test "api: extend and keyframe selector errors" {
+    // Verified with the official CLI.
+    try expectCompileErrorStart("x {@extend a, b c !optional;}\n", 14);
+    try expectCompileErrorStart("$t: \"a b\"; x {@extend c, #{$t};}\n", 27);
+    try expectCompileErrorMessage("x {@extend a.b:hover;}\n", "/tmp/in.scss", "compound selectors may no longer be extended.\nConsider `@extend a, .b, :hover` instead.\nSee https://sass-lang.com/d/extend-compound for details.\n");
+    try expectCompileErrorMessage("@keyframes k { [a] {c: d} }\n", "/tmp/in.scss", "Expected number.");
+    try expectCompileErrorMessage("@keyframes k { -a {c: d} }\n", "/tmp/in.scss", "Expected \"to\" or \"from\".");
+}
+
+test "api: selector function errors in their argument's text" {
+    // Verified with the official CLI.
+    try expectCompileErrorMessage("@use \"sass:selector\";\na {b: selector.parse(\"a{\")}\n", "/tmp/in.scss", "$selector: expected selector.");
+    try expectCompileErrorMessage("@use \"sass:selector\";\na {b: selector.parse(\"a[\")}\n", "/tmp/in.scss", "$selector: Expected identifier.");
+    try expectCompileErrorMessage("@use \"sass:selector\";\na {b: selector.parse(\", a\")}\n", "/tmp/in.scss", "$selector: expected selector.");
 }
 
 test "api: folded global exists functions and feature-exists still warn" {

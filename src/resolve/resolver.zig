@@ -501,6 +501,10 @@ const Ctx = struct {
     plain_css_style_rule_depth: u32 = 0,
     /// nested property-namespace depth (`foo: { ... }`).
     property_namespace_depth: u32 = 0,
+    /// enclosing `@include` content-block depth.
+    content_block_depth: u32 = 0,
+    /// enclosing at-rules that hold declarations of their own.
+    declaration_at_rule_depth: u32 = 0,
     /// function/mixin parameter default expressions that must be resolved after the
     /// full module (including `@import` inline expansion) is known.
     pending_callable_defaults: std.ArrayListUnmanaged(PendingCallableDefault) = .empty,
@@ -10534,6 +10538,9 @@ fn parsePropertyNamespaceSelector(
 ) ?struct { prefix: InternId, prefix_expr: ExprIndex, value_expr: ?ExprIndex, value_flags: u16 } {
     const trimmed = std.mem.trim(u8, selector_text, " \t\r\n");
     if (trimmed.len == 0) return null;
+    // Where declarations are not allowed, `a: {` is a selector.
+    if (ctx.style_rule_depth == 0 and !ctx.in_callable and ctx.content_block_depth == 0 and
+        ctx.declaration_at_rule_depth == 0 and ctx.property_namespace_depth == 0) return null;
 
     var i: usize = 0;
     while (i < trimmed.len) : (i += 1) {
@@ -10738,6 +10745,11 @@ fn appendDynamicTextExprParts(
 }
 
 fn validateResolvedLiteralSelector(selector: []const u8) bool {
+    if (@import("../selector/selector_check.zig").check(selector) != null) return false;
+    return validatePlainLiteralSelector(selector);
+}
+
+fn validatePlainLiteralSelector(selector: []const u8) bool {
     validateSelectorDelimiters(selector) catch return false;
     validateSelectorParentheses(selector) catch return false;
     validatePseudoClassArgs(selector) catch return false;
@@ -10747,7 +10759,9 @@ fn validateResolvedLiteralSelector(selector: []const u8) bool {
 fn resolvedLiteralSelectorSyntaxValid(ctx: *Ctx, literal_id: InternId) ResolveError!bool {
     const gop = try ctx.literal_selector_syntax_cache.getOrPut(ctx.a, literal_id);
     if (!gop.found_existing) {
-        gop.value_ptr.* = validateResolvedLiteralSelector(ctx.pool.get(literal_id));
+        const text = ctx.pool.get(literal_id);
+        // Plain CSS has selectors Sass's own do not allow: `.b&`.
+        gop.value_ptr.* = if (isPlainCssStylesheetPath(ctx.module_path)) validatePlainLiteralSelector(text) else validateResolvedLiteralSelector(text);
     }
     return gop.value_ptr.*;
 }
@@ -10767,11 +10781,6 @@ fn resolveSelectorRuleData(ctx: *Ctx, sel_node: NodeIndex, span: Span) ResolveEr
         stripped_selector_owned = stripped;
         break :blk stripped;
     };
-    // `/bar/` combinators are no longer supported.
-    if (containsReferenceCombinator(text)) {
-        error_format.setContextMessage("expected selector.");
-        return error.SassError;
-    }
     if (in_plain_css_module) {
         const plain_css_is_top_level = ctx.plain_css_style_rule_depth == 0;
         validatePlainCssSelector(text, plain_css_is_top_level) catch return error.SassError;
@@ -12302,6 +12311,8 @@ const resolverResolveExpr = resolveExpr;
 const resolverResolveStmt = resolveStmt;
 
 fn resolveContentBlock(ctx: *Ctx, using_extra: u32, body_extra: u32) ResolveError!u32 {
+    ctx.content_block_depth += 1;
+    defer ctx.content_block_depth -= 1;
     return stmt_content.resolveContentBlock(ctx, using_extra, body_extra, ContentStmtDeps);
 }
 
@@ -13907,6 +13918,8 @@ const preamble_ctx_default_only = [_][]const u8{
     "style_rule_depth",
     "plain_css_style_rule_depth",
     "property_namespace_depth",
+    "content_block_depth",
+    "declaration_at_rule_depth",
     "allow_unknown_var_literal",
     "calc_arg_mode",
     "in_calculation_args",

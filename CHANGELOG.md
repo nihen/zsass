@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- A style rule's selector reports its first syntax error with the official
+  CLI's message and position, also in what an interpolation wrote; a
+  selector ends at the first `{`, even inside brackets.
+- Where declarations are not allowed (the top level, `@media`,
+  `@supports`), `a: {b: c}` is read as a selector, as the official CLI
+  reads it; a statement that starts with `{` is an error.
+- A selector with leading, trailing or repeated combinators warns of the
+  `bogus-combinators` deprecation when something other than a style rule
+  is put in its rule first.
+- The `result` of a CSS `@function` is written as a custom property's
+  value, and only `result` is.
+- A selector function's error in its argument's text shows that text, and
+  a top-level parent selector with a suffix is shown as itself.
+- Compound selectors with no whitespace between them, `[a]b`, warn of the
+  `adjacent-compounds` deprecation in a style rule, an `@extend` and a
+  selector function's argument.
+- An `@extend` of a complex or compound selector is reported at that
+  selector, and the compound error suggests the simple selectors to extend.
+- A keyframe selector that starts with no name or number reports
+  `Expected number.`.
+- An absolute path in a trace is shown relative to the working directory
+  when that is shorter, as the official CLI shows it.
 - A built-in function checks its arguments as the official CLI does:
   `rgb()`, `hsl()`, `color()` and the filter functions (`grayscale()`,
   `invert()`, `opacity()`, `alpha()`) pass only CSS they accept through,

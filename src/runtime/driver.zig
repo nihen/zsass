@@ -3081,7 +3081,16 @@ fn runEnd2EndWithBudget(
             vm.importedErrorTrace(&error_format.error_state.error_stack_snapshot, ctx.file_id, ctx.span_start, ctx.span_end)
         else
             null;
-        if (vm.module_error_frames != 0) {
+        // The error is in text a function read: the trace starts there.
+        const text_placed = error_format.error_state.has_text_frame and error_format.error_state.text_frame_is_location and blk: {
+            const frames = &error_format.error_state.error_stack_snapshot;
+            const count = vm.buildDiagnosticTrace(frames);
+            if (!error_format.placeTextFrame(frames[0..count])) break :blk false;
+            error_format.error_state.error_stack_snapshot_len = count;
+            error_format.writeStackTrace(diag_alloc) catch {};
+            break :blk true;
+        };
+        if (text_placed) {} else if (vm.module_error_frames != 0) {
             // Placed in the module that raised it, while it ran.
             error_format.error_state.error_stack_snapshot_len = vm.module_error_frames;
             error_format.writeStackTrace(diag_alloc) catch {};
@@ -3105,7 +3114,8 @@ fn runEnd2EndWithBudget(
             }
             error_format.error_state.error_stack_snapshot_len = count;
             error_format.writeStackTrace(diag_alloc) catch {};
-        } else if (frame_info.has_frame and (call_count > 0 or !file_id_is_entry or error_format.error_state.has_secondary or error_format.error_state.callee_label_len > 0) and
+        } else if (frame_info.has_frame and (call_count > 0 or !file_id_is_entry or error_format.error_state.has_secondary or
+            error_format.error_state.callee_label_len > 0 or error_format.error_state.has_text_frame) and
             buildVmErrorTrace(program_ptr, frame_info.source.?, frame_info.path, ctx.span_start, ctx.span_end, module_path, call_sites[0..call_count], inner_ref, inner_name))
         {
             fillSnippetFrameSource(diag_alloc, program_ptr, source, module_path, call_sites[0..call_count]);
