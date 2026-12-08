@@ -5877,6 +5877,13 @@ test "api: top-level code calls a star-imported member until the local declarati
     try expectFilesCompileTo(&.{.{ "_dep.scss", "@mixin m { x: y }\n@function g() { @return 1 }\n" }}, "@use \"dep\" as *;\na {@include m; c: g()}\n@mixin m { q: r }\n@function g() { @return 2 }\nb {@include m; c: g()}\n", "a {\n  x: y;\n  c: 1;\n}\n\nb {\n  q: r;\n  c: 2;\n}\n");
 }
 
+test "api: a callable sees a top-level declaration further on only once it has run" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{.{ "_dep.scss", "@mixin m { x: y }\n@function g() { @return 1 }\n" }}, "@use \"dep\" as *;\n@mixin k { @include m; c: g(); .x-#{g()} { y: z } }\na {@include k}\n@mixin m { q: r }\n@function g() { @return 2 }\nb {@include k}\n", "a {\n  x: y;\n  c: 1;\n}\na .x-1 {\n  y: z;\n}\n\nb {\n  q: r;\n  c: 2;\n}\nb .x-2 {\n  y: z;\n}\n");
+    try expectCompilesTo("@function k() { @return abs(-3) function-exists(\"f\") }\na {c: k()}\n@function abs($x) { @return 2 }\n@function f() { @return 1 }\nb {c: k()}\n", "a {\n  c: 3 false;\n}\n\nb {\n  c: 2 true;\n}\n");
+    try expectCompileFails("@mixin k { @include m }\na {@include k}\n@mixin m { q: r }\n", "/tmp/in.scss");
+}
+
 test "api: a module's own function shadows a forwarded built-in one" {
     // Verified with the official CLI.
     try expectFilesCompileTo(&.{.{ "_fd.scss", "@forward \"sass:math\";\n@function div($a, $b) { @return 0 }\n" }}, "@use \"sass:meta\";\n@use \"fd\";\na {b: fd.div(1, 2); c: fd.abs(-1); d: length(meta.module-functions(fd))}\n", "a {\n  b: 0;\n  c: 1;\n  d: 24;\n}\n");
