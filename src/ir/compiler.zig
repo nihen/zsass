@@ -2383,6 +2383,15 @@ fn emitStaticError(ctx: CompileCtx, message: []const u8) CompileError!void {
     try ctx.cb.emit(.emit_error, 1, 0);
 }
 
+/// Fails at run time with `message` about the arguments of meta.call() or
+/// meta.apply(), beside the callable's declaration.
+fn emitStaticArgumentError(ctx: CompileCtx, message: []const u8, callable: opcode_mod.StaticArgumentCallable) CompileError!void {
+    const msg_id = try ctx.pool.intern(message);
+    const msg_idx = try ctx.cb.addConst(Value.string(msg_id, false));
+    try ctx.cb.emit(.load_const, 0, msg_idx);
+    try ctx.cb.emit(.emit_error, 4, @backingInt(callable));
+}
+
 fn emitForcedSassError(ctx: CompileCtx) CompileError!void {
     const nil_idx = try ctx.cb.addConst(Value.nil_v);
     try ctx.cb.emit(.load_const, 0, nil_idx);
@@ -2846,7 +2855,7 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
                     // The arguments are evaluated before the call fails.
                     var ai: u32 = 0;
                     while (ai < c.arg_count) : (ai += 1) try compileExpr(ctx, resolved.call_args.items[c.arg_start + ai]);
-                    try emitStaticError(ctx, "Missing argument $function.");
+                    try emitStaticArgumentError(ctx, "Missing argument $function.", .meta_call);
                     // The call's value, never reached.
                     const nil_idx = try ctx.cb.addConst(Value.nil_v);
                     return ctx.cb.emit(.load_const, 0, nil_idx);
@@ -4161,7 +4170,7 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
                         // The arguments are evaluated before the include fails.
                         var ai: u32 = 0;
                         while (ai < inc.arg_count) : (ai += 1) try compileExpr(ctx, resolved.call_args.items[inc.arg_start + ai]);
-                        return emitStaticError(ctx, "Missing argument $mixin.");
+                        return emitStaticArgumentError(ctx, "Missing argument $mixin.", .meta_apply);
                     };
                     try compileExpr(ctx, resolved.call_args.items[mixin_idx]);
                     var forwarded: std.ArrayListUnmanaged(u32) = .empty;

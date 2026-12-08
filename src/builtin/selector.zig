@@ -56,7 +56,7 @@ fn selectorValueToString(ctx: *BuiltinContext, value: Value, depth: u8) BuiltinE
         return ctx.allocator.dupe(u8, ctx.intern_pool.get(value.stringIntern())) catch error.OutOfMemory;
     }
     if (value.kind() == .list) {
-        if (value.listSlash(ctx.list_meta_pool.items)) return error.BuiltinType;
+        if (value.listSlash(ctx.list_meta_pool.items) or value.listIsMap(ctx.list_meta_pool.items)) return error.BuiltinType;
         if (depth >= 1 and value.listComma(ctx.list_meta_pool.items)) return error.BuiltinType;
 
         const items = ctx.list_pool.items[value.listHandle()];
@@ -473,6 +473,8 @@ pub fn selector_simple_selectors(ctx: *BuiltinContext, args: []const Value, arg_
         return error.SassError;
     }
 
+    // The value has to be one a selector can be read from.
+    ctx.allocator.free(try selectorArgStringNamed(ctx, selector_val, "selector"));
     const selector_str = try selectorArgCssString(ctx, selector_val);
     defer ctx.allocator.free(selector_str);
 

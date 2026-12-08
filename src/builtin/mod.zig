@@ -5,6 +5,7 @@ const math = @import("math.zig");
 const string = @import("string.zig");
 const selector = @import("selector.zig");
 const color = @import("color.zig");
+pub const isLegacyAlphaFilterSyntax = color.isLegacyAlphaFilterSyntax;
 const list = @import("list.zig");
 const map = @import("map.zig");
 const meta_dispatch_abi = @import("meta_dispatch_abi.zig");
@@ -185,6 +186,9 @@ pub const global_hwb_id: Id = 191;
 pub const calc_value_check_id: Id = 192;
 /// Checks a `@for` bound: one argument is `from`, two are `from` and `to`.
 pub const for_bound_check_id: Id = 202;
+/// Its one argument, which is a value the resolver already knows: a global
+/// call so folded warns as the call would have.
+pub const known_value_id: Id = 203;
 /// sass:color's stand-ins for the global color functions it lacks, which
 /// take their arguments and then say so: 193 through 201.
 pub const not_in_color_module_first_id: Id = 193;
@@ -331,7 +335,7 @@ pub fn reportSignatureMismatch(pool: anytype, id: Id, args_len: usize, arg_names
     }
     var buf: [160]u8 = undefined;
     if (row.max >= 0 and positional > @as(usize, @intCast(row.max))) {
-        const msg = error_format.formatTooManyArguments(&buf, @intCast(row.max), args_len) catch return;
+        const msg = error_format.formatTooManyPositional(&buf, @intCast(row.max), positional, positional != args_len) catch return;
         error_format.setContextMessage(msg);
         return;
     }
@@ -349,6 +353,21 @@ pub fn reportSignatureMismatch(pool: anytype, id: Id, args_len: usize, arg_names
         error_format.setContextMessage(msg);
         return;
     }
+}
+
+/// "Only 2 arguments allowed, but 3 were passed." for a call with more
+/// positional arguments than the signature takes, which the official CLI
+/// reports before the function runs.
+pub fn tooManyPositionalMessage(id: Id, arg_names: []const InternId, args_len: usize, buf: []u8) ?[]const u8 {
+    if (hasSpreadArgument(arg_names)) return null;
+    const row = signatureFor(id) orelse return null;
+    if (row.max < 0 or overloadsFor(row) != null) return null;
+    var positional: usize = 0;
+    for (0..args_len) |i| {
+        if (i >= arg_names.len or arg_names[i] == .none) positional += 1;
+    }
+    if (positional <= @as(usize, @intCast(row.max))) return null;
+    return error_format.formatTooManyPositional(buf, @intCast(row.max), positional, positional != args_len) catch null;
 }
 
 /// For a function every parameter of which is required, the signature
@@ -420,7 +439,7 @@ pub fn signatureFits(pool: anytype, id: Id, args_len: usize, arg_names: []const 
         if (!named) return false;
     }
     // A keyword the declaration has no parameter for does not fit.
-    if (declarationFor(id, args_len, false)) |decl| {
+    if (declarationFor(id, "", args_len, false)) |decl| {
         if (std.mem.indexOf(u8, decl.text, "...") == null) {
             for (arg_names) |name_id| {
                 if (name_id == .none) continue;
@@ -628,14 +647,19 @@ fn hasSpreadArgument(arg_names: []const InternId) bool {
 /// The declaration the official CLI shows beside an error in the
 /// arguments of a call that passes `positional` arguments by position, or,
 /// when `too_many`, more than the function takes.
-pub fn declarationFor(id: Id, positional: usize, too_many: bool) ?*const declarations.Row {
+pub fn declarationFor(id: Id, call_name: []const u8, positional: usize, too_many: bool) ?*const declarations.Row {
     if (id >= declaration_by_id.len or declaration_by_id[id] == no_signature) return null;
     const want: i8 = if (too_many or positional > 7) -1 else @intCast(positional);
-    const first = &declarations.rows[declaration_by_id[id]];
+    // A global name that shares its function with another is declared by
+    // the name it was called by.
+    const start: usize = for (declarations.rows, 0..) |row, i| {
+        if (call_name.len != 0 and row.module.len == 0 and std.mem.eql(u8, row.name, call_name)) break i;
+    } else declaration_by_id[id];
+    const first = &declarations.rows[start];
     // The row for the count, or else the one for the most arguments short
     // of it that the CLI was seen to show.
     var best: *const declarations.Row = first;
-    for (declarations.rows[declaration_by_id[id]..]) |*row| {
+    for (declarations.rows[start..]) |*row| {
         if (!std.mem.eql(u8, row.module, first.module) or !std.mem.eql(u8, row.name, first.name)) break;
         if (row.positional == want) return row;
         if (row.positional >= 0 and (want < 0 or row.positional <= want) and row.positional >= best.positional) best = row;
@@ -688,7 +712,7 @@ pub fn boundUnknownKeywordMessage(pool: anytype, id: Id, args_len: usize, arg_na
     if (overloadsFor(row) != null or row.max < 0) return null;
     if (positional > @as(usize, @intCast(row.max))) return null;
     // Overloads are told apart by how many arguments there are.
-    const decl = declarationFor(id, args_len, false) orelse return null;
+    const decl = declarationFor(id, "", args_len, false) orelse return null;
     if (std.mem.indexOf(u8, decl.text, "...") != null) return null;
     // A required parameter left out is reported first.
     for (row.required, 0..) |param, idx| {
@@ -1101,6 +1125,7 @@ pub fn dispatch(ctx: *BuiltinContext, id: Id, args: []const Value, arg_names: []
         global_hwb_id => color.global_hwb(ctx, args, arg_names),
         calc_value_check_id => math.calcValueCheck(ctx, args),
         for_bound_check_id => math.forBoundCheck(ctx, args),
+        known_value_id => if (args.len == 1) args[0] else error.BuiltinArity,
         193...201 => color.notInColorModule(ctx, args, arg_names, not_in_color_module_names[id - not_in_color_module_first_id]),
         60 => list.list_append(ctx, args, arg_names),
         61 => list.list_index(ctx, args, arg_names),

@@ -2499,12 +2499,25 @@ fn literalBoolValueWithConfigDefaults(ctx: *Ctx, e: ExprIndex, allow_configurabl
     // `if(sass(&): "&"; else: "")` must therefore stay dynamic even when the
     // resolver is currently at top level.
     if (exprMayDependOnParentSelector(ctx, e)) return null;
+    // A folded global call keeps its warning, not its value, at run time.
+    if (e < ctx.prog.exprs.items.len and ctx.prog.exprs.items[e].kind == .builtin_call) {
+        const p = ctx.prog.exprs.items[e].payload;
+        if (p < ctx.prog.builtin_calls.items.len and ctx.prog.builtin_calls.items[p].builtin_id == builtin_mod.known_value_id) {
+            return literalBoolValueWithConfigDefaults(ctx, ctx.prog.call_args.items[ctx.prog.builtin_calls.items[p].arg_start], allow_configurable_defaults);
+        }
+    }
     const value = tryStaticEvalValueWithConfigDefaults(ctx, e, allow_configurable_defaults) orelse return null;
     return value.isTruthy();
 }
 
 fn literalBoolValue(ctx: *Ctx, e: ExprIndex) ?bool {
     return literalBoolValueWithConfigDefaults(ctx, e, false);
+}
+
+fn isKnownValueCall(ctx: *Ctx, e: ExprIndex) bool {
+    if (e >= ctx.prog.exprs.items.len or ctx.prog.exprs.items[e].kind != .builtin_call) return false;
+    const p = ctx.prog.exprs.items[e].payload;
+    return p < ctx.prog.builtin_calls.items.len and ctx.prog.builtin_calls.items[p].builtin_id == builtin_mod.known_value_id;
 }
 
 fn literalBoolValueForFlowControl(ctx: *Ctx, e: ExprIndex) ?bool {
@@ -4655,7 +4668,18 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         const not_the_sass_function = sass_fallback and !std.mem.eql(u8, unescaped_name, name_slice);
         if (if (calc_passthrough or not_the_sass_function) null else globalBuiltinForCall(name_slice, sass_fallback)) |bid| {
             if (try tryFoldMetaBuiltinExists(ctx, bid, arg_buf.items, arg_name_buf.items, span)) |folded| {
-                return folded;
+                // The global name still warns when the call runs.
+                const fstart = try appendCallArgsWithNames(ctx.prog, ctx.a, &.{folded}, &.{.none});
+                const fidx: u32 = @intCast(ctx.prog.builtin_calls.items.len);
+                try ctx.prog.builtin_calls.append(ctx.a, .{
+                    .builtin_id = builtin_mod.known_value_id,
+                    .arg_start = fstart,
+                    .arg_count = 1,
+                    .span_start = span.start,
+                    .span_end = span.end,
+                    .global_name = try ctx.pool.intern(name_slice),
+                });
+                return try appendExpr(ctx.prog, ctx.a, .{ .kind = .builtin_call, .payload = fidx, .span = span });
             }
             try noteMetaLoadTarget(ctx, bid, arg_buf.items, arg_name_buf.items);
             const bidx: u32 = @intCast(ctx.prog.builtin_calls.items.len);
@@ -10114,10 +10138,24 @@ fn resolveLegacyIfBuiltinExpr(
 ) ResolveError!ExprIndex {
     if (args.len != arg_names.len) return error.SassError;
 
+    // Too many arguments by position are reported before any is bound.
+    var positional_count: usize = 0;
+    for (arg_names) |name| {
+        if (name == call_arg_splat_sentinel) break;
+        if (name == .none) positional_count += 1;
+    } else if (positional_count > 3) {
+        var buf: [96]u8 = undefined;
+        error_format.setContextMessage(error_format.formatTooManyPositional(&buf, 3, positional_count, positional_count != args.len) catch return error.SassError);
+        noteLegacyIfDeclaration();
+        return error.SassError;
+    }
+
     var condition_expr: ?ExprIndex = null;
     var if_true_expr: ?ExprIndex = null;
     var if_false_expr: ?ExprIndex = null;
     var positional_index: usize = 0;
+    var unknown: [8]InternId = undefined;
+    var unknown_count: usize = 0;
 
     const appendPositional = struct {
         fn append(
@@ -10203,7 +10241,10 @@ fn resolveLegacyIfBuiltinExpr(
             if_false_expr = expr;
             continue;
         }
-        return error.SassError;
+        // A name of no parameter is reported once a missing one is not.
+        if (unknown_count == unknown.len) return error.SassError;
+        unknown[unknown_count] = arg_name;
+        unknown_count += 1;
     }
 
     const missing: ?[]const u8 = if (condition_expr == null)
@@ -10216,6 +10257,20 @@ fn resolveLegacyIfBuiltinExpr(
         null;
     if (missing) |msg| {
         error_format.setContextMessage(msg);
+        noteLegacyIfDeclaration();
+        return error.SassError;
+    }
+    if (unknown_count != 0) {
+        var buf: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        w.writeAll(if (unknown_count == 1) "No parameter named " else "No parameters named ") catch {};
+        for (unknown[0..unknown_count], 0..) |name_id, i| {
+            if (i > 0) w.writeAll(if (i == unknown_count - 1) " or " else ", ") catch {};
+            const raw = ctx.pool.get(name_id);
+            w.print("${s}", .{if (raw.len > 0 and raw[0] == '$') raw[1..] else raw}) catch {};
+        }
+        w.writeAll(".") catch {};
+        error_format.setContextMessage(w.buffered());
         noteLegacyIfDeclaration();
         return error.SassError;
     }
@@ -11695,8 +11750,10 @@ fn resolveIfStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
                         .body_start = then_res.start,
                         .body_len = then_res.len,
                     });
-                } else if (stmtListContainsContentCall(ctx.ast, then_body)) {
-                    ctx.mixin_accepts_content = true;
+                } else {
+                    if (stmtListContainsContentCall(ctx.ast, then_body)) ctx.mixin_accepts_content = true;
+                    // The condition still runs for the warning it gives.
+                    if (isKnownValueCall(ctx, cond_e)) try own_branches.append(ctx.a, .{ .cond_expr = cond_e, .body_start = 0, .body_len = 0 });
                 }
             } else {
                 const then_res = try resolveStmtListInFlowControlScope(ctx, then_body);
@@ -11740,6 +11797,7 @@ fn resolveIfStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
             if (literalBoolValueForFlowControl(ctx, ec_e)) |cond| {
                 if (!cond) {
                     if (stmtListContainsContentCall(ctx.ast, eb)) ctx.mixin_accepts_content = true;
+                    if (isKnownValueCall(ctx, ec_e)) try own_branches.append(ctx.a, .{ .cond_expr = ec_e, .body_start = 0, .body_len = 0 });
                     continue;
                 }
                 const eb_res = try resolveStmtListInFlowControlScope(ctx, eb);
@@ -11809,10 +11867,12 @@ fn resolveForStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
     const step_slot = try ctx.declareLocal(try ctx.pool.intern("__zsass_for_step"));
     // The bounds are checked as the loop starts: `to` with `from`, which
     // is in the cursor by then.
+    // A bound's errors are shown at the bound as written, parentheses and
+    // all: each check is at its bound, and `from` is there in the second.
     const from_value = try resolveExpr(ctx.ast, ctx, from_n);
-    const fe = try wrapForBoundCheck(ctx, &.{from_value}, span);
-    const from_ref = try appendExpr(ctx.prog, ctx.a, .{ .kind = .var_ref, .payload = cursor_slot, .span = span });
-    const te = try wrapForBoundCheck(ctx, &.{ from_ref, try resolveExpr(ctx.ast, ctx, to_n) }, span);
+    const fe = try wrapForBoundCheck(ctx, &.{from_value}, nodeSpan(ctx.ast, from_n));
+    const from_ref = try appendExpr(ctx.prog, ctx.a, .{ .kind = .var_ref, .payload = cursor_slot, .span = nodeSpan(ctx.ast, from_n) });
+    const te = try wrapForBoundCheck(ctx, &.{ from_ref, try resolveExpr(ctx.ast, ctx, to_n) }, nodeSpan(ctx.ast, to_n));
     const body = try resolveStmtListInFlowControl(ctx, body_ex);
     const raw_for_body = readChildList(ctx.ast, body_ex);
     var fb_start = body.start;

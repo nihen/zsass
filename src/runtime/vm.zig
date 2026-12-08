@@ -6,6 +6,7 @@ const stack_guard = @import("stack_guard.zig");
 const resource_budget = @import("resource_budget.zig");
 const builtin = @import("builtin");
 const opcode_mod = @import("../ir/opcode.zig");
+const color_diagnose = @import("../builtin/color_diagnose.zig");
 const media_prelude = @import("../resolve/media_prelude.zig");
 const supports_prelude = @import("../resolve/supports_prelude.zig");
 const ast_cache_mod = @import("../resolve/ast_cache.zig");
@@ -5582,6 +5583,9 @@ pub const VM = struct {
                     error_format.setContextMessage(self.intern_pool.get(val.stringIntern()));
                     if (inst.arg_a == 2) {
                         self.callable_decl_error = .{ .module_id = 0, .start = 0, .end = 0, .name = "", .callee_frame = false, .builtin_url = "", .builtin_text = resolver_mod.legacy_if_declaration };
+                    } else if (inst.arg_a == 4) {
+                        const callable = std.enums.fromInt(opcode_mod.StaticArgumentCallable, inst.arg_b) orelse return error.BadJump;
+                        self.callable_decl_error = .{ .module_id = 0, .start = 0, .end = 0, .name = "", .callee_frame = false, .builtin_url = "sass:meta", .builtin_text = callable.declaration() };
                     } else if (inst.arg_a == 3) {
                         // A namespace taken again: the @use that took it.
                         const fid = self.diagnosticModuleIndex();
@@ -7591,11 +7595,17 @@ pub const VM = struct {
         if (!deprecation_mod.mayReport(&self.deprecation_opts, .global_builtin)) return;
         if (!builtin_mod.signatureFits(self.intern_pool, builtin_id, args.len, arg_names)) return;
         const replacement = builtin_mod.globalBuiltinReplacement(row);
-        const filter_names = [_][]const u8{ "grayscale", "invert", "saturate", "opacity", "alpha" };
+        const filter_names = [_][]const u8{ "grayscale", "invert", "opacity" };
         const name = builtin_mod.globalBuiltinName(row);
+        // A number or a special function such as var() makes it CSS's
+        // filter function, which is no Sass function to warn about.
         for (filter_names) |filter| {
-            if (std.mem.eql(u8, name, filter) and (args.len == 0 or !self.isColorArgument(args[0]))) return;
+            if (std.mem.eql(u8, name, filter) and (args.len == 0 or self.isCssFilterArgument(args[0]))) return;
         }
+        // saturate() with one argument is CSS's, whatever the argument.
+        if (std.mem.eql(u8, name, "saturate") and args.len <= 1) return;
+        // alpha(opacity=50) is Internet Explorer's filter.
+        if (std.mem.eql(u8, name, "alpha") and (args.len == 0 or self.isLegacyAlphaFilter(args[0]))) return;
         // abs() warns for a number only, and a percentage has its own
         // deprecation instead.
         if (std.mem.eql(u8, name, "abs")) {
@@ -7676,6 +7686,17 @@ pub const VM = struct {
         if (span.end <= span.start) return;
         self.failure_span = span;
         error_format.recordErrorSpan(span.start, span.end, span.file_id);
+    }
+
+    fn isCssFilterArgument(self: *const VM, v: Value) bool {
+        if (v.isNumber() or v.kind() == .calc_fragment or v.kind() == .interp_fragment) return true;
+        if (!v.isString() or v.stringQuoted(self.string_flags_pool.items)) return false;
+        return color_diagnose.isSpecialText(self.intern_pool.get(v.stringIntern()));
+    }
+
+    fn isLegacyAlphaFilter(self: *const VM, v: Value) bool {
+        if (!v.isString() or v.stringQuoted(self.string_flags_pool.items)) return false;
+        return builtin_mod.isLegacyAlphaFilterSyntax(std.mem.trim(u8, self.intern_pool.get(v.stringIntern()), " \t\n\r"));
     }
 
     fn isColorArgument(self: *const VM, v: Value) bool {
@@ -11405,6 +11426,8 @@ inline fn builtinSkipsSlashFreeCoercion(builtin_id: u32) bool {
         builtin_mod.global_hwb_id,
         // A calculation's values are checked as they are.
         builtin_mod.calc_value_check_id,
+        // A `@for` bound names a division as it is written.
+        builtin_mod.for_bound_check_id,
         92,
         93,
         94,
@@ -12164,6 +12187,9 @@ fn subValues(
     const rhs_marked = shouldMarkCalcString(pool, b) or shouldMarkCalcString(pool, rhs);
     const mark_result = lhs_marked or rhs_marked or preserve_css_math;
     if (colorArithmeticShouldError(pool, lhs, rhs)) {
+        return error.SassError;
+    }
+    if (listValueContainsMapRecursive(list_pool, lhs) or listValueContainsMapRecursive(list_pool, rhs)) {
         return error.SassError;
     }
 
@@ -17799,7 +17825,7 @@ test "vm: global round with SassScript modulo still follows builtin arity" {
     var vm = try VM.init(allocator, &r.pool, &r.color_pool, &rule_ir, &r.program);
     defer vm.deinit();
 
-    try std.testing.expectError(error.SassError, vm.runTop());
+    try std.testing.expectError(error.BuiltinArity, vm.runTop());
 }
 
 test "vm: round(strategy, number) preserves unresolved var() as css fallback" {

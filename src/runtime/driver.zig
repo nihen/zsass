@@ -396,13 +396,13 @@ fn resolveFrameInfoEx(
 fn noteCallableDecl(program_ptr: *compiler_mod.Program, entry_source: []const u8, entry_path: []const u8, decl: vm_mod.VM.CallableDeclError) void {
     const state = &error_format.error_state;
     if (decl.builtin_text.len != 0) {
-        const prefix = "@function ";
+        const prefix = if (std.mem.startsWith(u8, decl.builtin_text, "@mixin ")) "@mixin " else "@function ";
         var frame: error_format.ErrorTraceFrame = .{};
         if (decl.text_width != 0) {
             error_format.fillTraceFrame(&frame, decl.builtin_url, "", decl.text_line, decl.text_col, decl.text_line, decl.text_col + decl.text_width, decl.builtin_text);
         } else {
             const close = std.mem.lastIndexOf(u8, decl.builtin_text, " {") orelse return;
-            error_format.fillTraceFrame(&frame, decl.builtin_url, "", 1, prefix.len + 1, 1, @intCast(close + 1), decl.builtin_text);
+            error_format.fillTraceFrame(&frame, decl.builtin_url, "", 1, @intCast(prefix.len + 1), 1, @intCast(close + 1), decl.builtin_text);
         }
         state.secondary = frame;
         state.has_secondary = true;

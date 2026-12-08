@@ -119,7 +119,7 @@ fn explainChannels(ctx: *BuiltinContext, ctor: Constructor, value: Value, param:
     var space_ctor = ctor;
     if (ctor == .color) {
         const head = channels[0];
-        if (!head.isString()) return fail(ctx, "${s}: {s} is not a string.", .{ param, try inspect(ctx, head) });
+        if (!head.isString() or head.stringNamedColorLiteral(ctx.string_flags_pool.items)) return fail(ctx, "${s}: {s} is not a string.", .{ param, try inspect(ctx, head) });
         const name = ctx.intern_pool.get(head.stringIntern());
         if (head.stringQuoted(ctx.string_flags_pool.items)) return fail(ctx, "${s}: Expected \"{s}\" to be an unquoted string.", .{ param, name });
         if (!isPredefinedSpace(name)) return fail(ctx, "${s}: Unknown color space \"{s}\".", .{ param, name });
@@ -276,13 +276,13 @@ fn isChannelValue(ctx: *BuiltinContext, v: Value) bool {
     return isSpecialText(text);
 }
 
-fn isSpecial(ctx: *BuiltinContext, v: Value) bool {
+pub fn isSpecial(ctx: *BuiltinContext, v: Value) bool {
     if (v.kind() == .calc_fragment or v.kind() == .interp_fragment) return true;
     if (!v.isString() or v.stringQuoted(ctx.string_flags_pool.items)) return false;
     return isSpecialText(ctx.intern_pool.get(v.stringIntern()));
 }
 
-fn isSpecialText(text: []const u8) bool {
+pub fn isSpecialText(text: []const u8) bool {
     const t = std.mem.trimStart(u8, shared.stripCalcArgMarker(text), " \t\r\n");
     const prefixes = [_][]const u8{ "var(", "calc(", "env(", "attr(", "clamp(", "min(", "max(", "if(" };
     for (prefixes) |p| {

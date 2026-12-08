@@ -5738,3 +5738,62 @@ test "a source map points a value set by a global assignment in a mixin there" {
     try expectSourceMapMappings(source, .expanded, "AAKA;EACE,GAJI;EAKJ");
     try expectSourceMapMappings(source, .compressed, "AAKA,GACE,EAJI,IAKJ");
 }
+
+/// The deprecation codes a compilation warns of, in order, comma-separated.
+fn expectDeprecationCodes(source: []const u8, want: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var recorder: deprecation_mod.DeprecationRecorder = .{ .alloc = alloc };
+    defer recorder.deinit();
+    {
+        const prev = deprecation_mod.swapActiveRecorder(&recorder);
+        defer _ = deprecation_mod.swapActiveRecorder(prev);
+        const out = compileSourceToCss(alloc, source, "", &.{}, .{ .quiet = true }) catch "";
+        if (out.len > 0) alloc.free(out);
+    }
+    var codes: std.ArrayListUnmanaged(u8) = .empty;
+    defer codes.deinit(alloc);
+    for (recorder.items.items) |item| {
+        if (codes.items.len > 0) try codes.append(alloc, ',');
+        try codes.appendSlice(alloc, item.kind.kindName());
+    }
+    try std.testing.expectEqualStrings(want, codes.items);
+}
+
+test "api: folded global exists functions and feature-exists still warn" {
+    // Verified with the official CLI.
+    try expectDeprecationCodes("a {b: function-exists(a)}\n", "global-builtin");
+    try expectDeprecationCodes("@mixin m {} a {b: mixin-exists(m)}\n", "global-builtin");
+    try expectDeprecationCodes("@if variable-exists(y) {a {b: c}} @else if function-exists(g) {x {y: z}}\n", "global-builtin,global-builtin");
+    try expectCompilesTo("@if variable-exists(y) {a {b: c}} @else {d {e: f}}\n", "d {\n  e: f;\n}\n");
+    try expectDeprecationCodes("@use \"sass:meta\"; a {b: meta.feature-exists(at-error)}\n", "feature-exists");
+    try expectDeprecationCodes("@use \"sass:meta\"; a {b: meta.feature-exists(null)}\n", "feature-exists");
+}
+
+test "api: selector and module arguments of the wrong type" {
+    // Verified with the official CLI.
+    const sel = " is not a valid selector: it must be a string,\na list of strings, or a list of lists of strings.";
+    try expectCompileErrorMessage("@use \"sass:selector\"; a {b: selector.append((a: b))}\n", "/tmp/in.scss", "(a: b)" ++ sel);
+    try expectCompileErrorMessage("@use \"sass:selector\"; a {b: selector.parse((a: b))}\n", "/tmp/in.scss", "$selector: (a: b)" ++ sel);
+    try expectCompileErrorMessage("@use \"sass:selector\"; a {b: selector.simple-selectors((a: b))}\n", "/tmp/in.scss", "$selector: (a: b)" ++ sel);
+    try expectCompileErrorMessage("@use \"sass:meta\"; a {b: meta.module-functions(null)}\n", "/tmp/in.scss", "$module: null is neither a string nor a module reference.");
+    try expectCompileErrorMessage("@use \"sass:meta\"; a {b: meta.module-variables(null)}\n", "/tmp/in.scss", "$module: null is neither a string nor a module reference.");
+    try expectCompilesTo("a {b: alpha(c=d, e=f, g=h)}\n", "a {\n  b: alpha(c=d, e=f, g=h);\n}\n");
+}
+
+test "api: argument checks of color, map, math, meta and legacy if functions" {
+    // Verified with the official CLI.
+    const p = "/tmp/in.scss";
+    try expectCompileErrorMessage("a {b: rgba(red)}\n", p, "$channels: Expected red channel to be a number, was red.");
+    try expectCompileErrorMessage("a {b: hsl(red)}\n", p, "$channels: Expected hue channel to be a number, was red.");
+    try expectCompileErrorMessage("a {b: color(red)}\n", p, "$description: red is not a string.");
+    try expectCompileErrorMessage("a {b: 1 - (a: b)}\n", p, "(a: b) isn't a valid CSS value.");
+    try expectCompileErrorMessage("@use \"sass:map\"; a {b: map.merge(1, 2, 3)}\n", p, "$map1: 1 is not a map.");
+    try expectCompileErrorMessage("@use \"sass:color\"; a {b: color.adjust(red, 1, 2)}\n", p, "Only one positional argument is allowed. All other arguments must be passed by name.");
+    try expectCompileErrorMessage("@use \"sass:math\"; a {b: math.clamp(1, 2)}\n", p, "Missing argument $max.");
+    try expectCompileErrorMessage("a {b: if(true, 1, 2, 3)}\n", p, "Only 3 arguments allowed, but 4 were passed.");
+    try expectCompileErrorMessage("a {b: if(true, 1, 2, $x: 1)}\n", p, "No parameter named $x.");
+    try expectCompileErrorMessage("@use \"sass:meta\"; a {b: meta.call()}\n", p, "Missing argument $function.");
+    try expectCompileErrorMessage("a {b: grayscale(\"x\")}\n", p, "$color: \"x\" is not a color.");
+    try expectCompileErrorMessage("a {b: alpha(1)}\n", p, "$color: 1 is not a color.");
+    try expectCompileErrorMessage("@for $i from 1.5 through 3 {a {b: $i}}\n", p, "1.5 is not an int.");
+}

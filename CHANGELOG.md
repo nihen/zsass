@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+- A built-in function checks its arguments as the official CLI does:
+  `rgb()`, `hsl()`, `color()` and the filter functions (`grayscale()`,
+  `invert()`, `opacity()`, `alpha()`) pass only CSS they accept through,
+  too many positional arguments are counted as Sass counts them, a map is
+  no selector, `meta.module-functions(null)` and
+  `meta.module-variables(null)` fail, and subtracting a map is an error.
+- Errors from `map.merge()`, `map.set()`, `math.clamp()`, `meta.call()`,
+  `meta.apply()`, the legacy `if()` and `@for` bounds have the official
+  CLI's messages, spans and declarations.
+- `function-exists()`, `variable-exists()` and `mixin-exists()` warn of
+  the global built-in deprecation when their result is known in advance,
+  and `feature-exists()` warns of its `feature-exists` deprecation.
+
 ## 0.5.6 (2026-12-08)
 
 ### Fixed

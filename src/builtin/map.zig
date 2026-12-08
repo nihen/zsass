@@ -571,7 +571,11 @@ fn reportArgsLack(comptime what: []const u8) BuiltinError {
 
 pub fn map_merge(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
     if (args.len == 0) return shared.reportMissingArgument("map1");
-    if (args.len == 1) return reportArgsLack("key");
+    if (args.len == 1) {
+        // The map is checked before the keys are counted.
+        _ = try expectMapArg(ctx, "map1", args[0]);
+        return reportArgsLack("key");
+    }
 
     if (args.len == 2) {
         const first = try expectMapArg(ctx, "map1", args[0]);
@@ -679,8 +683,11 @@ pub fn map_deep_remove(ctx: *BuiltinContext, args: []const Value) BuiltinError!V
 
 pub fn map_set(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
     if (args.len == 0) return shared.reportMissingArgument("map");
-    if (args.len == 1) return reportArgsLack("key");
-    if (args.len == 2) return reportArgsLack("value");
+    if (args.len <= 2) {
+        // The map is checked before the keys are counted.
+        if (arg_names.len == 0 or arg_names[0] == .none or shared.argNameMatches(ctx, arg_names[0], "map")) _ = try expectMapArg(ctx, "map", args[0]);
+        return if (args.len == 1) reportArgsLack("key") else reportArgsLack("value");
+    }
 
     if (args.len == 3) {
         const bound = try bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &.{ "map", "key", "value" }, 3);

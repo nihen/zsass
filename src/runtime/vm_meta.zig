@@ -25,6 +25,7 @@ const reportArgumentTypeMismatch = shared.reportArgumentTypeMismatch;
 
 const VM = vm_mod.VM;
 const error_format = @import("error_format.zig");
+const deprecation_mod = @import("deprecation.zig");
 const vm_module_load = @import("vm_module_load.zig");
 
 fn getVM(ctx: *BuiltinContext) *VM {
@@ -1004,6 +1005,10 @@ fn meta_feature_exists(ctx: *BuiltinContext, args: []const Value, arg_names: []c
     const params = [_][]const u8{"feature"};
     const b = try shared.bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &params, 1);
     const feature_v = b[0] orelse return error.BuiltinArity;
+    // It warns once its argument is bound, whatever the argument is.
+    if (ctx.deprecation_opts) |opts| {
+        try deprecation_mod.emitDeprecation(opts, .feature_exists, "The feature-exists() function is deprecated.\n\nMore info: https://sass-lang.com/d/feature-exists", "", 0, 0);
+    }
     if (feature_v.kind() != .string) return reportArgumentTypeMismatch(ctx, "feature", feature_v, "string");
     const feature = ctx.intern_pool.get(feature_v.stringIntern());
     // feature-exists() does not equate dash/underscore (dash-sensitive).
@@ -1406,6 +1411,7 @@ fn meta_mixin_exists(ctx: *BuiltinContext, args: []const Value, arg_names: []con
 fn meta_module_variables(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
     const params = [_][]const u8{"module"};
     const b = try shared.bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &params, 1);
+    if (b[0]) |m| if (m.kind() == .nil) return reportModuleArgumentMismatch(ctx, m);
     const module_info = try findModule(ctx, b[0] orelse return error.BuiltinArity);
     const vm = getVM(ctx);
 
@@ -1454,6 +1460,7 @@ fn meta_module_variables(ctx: *BuiltinContext, args: []const Value, arg_names: [
 fn meta_module_functions(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
     const params = [_][]const u8{"module"};
     const b = try shared.bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &params, 1);
+    if (b[0]) |m| if (m.kind() == .nil) return reportModuleArgumentMismatch(ctx, m);
     const module_info = try findModule(ctx, b[0] orelse return error.BuiltinArity);
     const module_v = b[0] orelse return error.BuiltinArity;
     const module_name: ?[]const u8 = if (module_v.kind() == .string) ctx.intern_pool.get(module_v.stringIntern()) else null;

@@ -129,6 +129,15 @@ pub fn formatTooManyArguments(buf: []u8, expected: usize, got: usize) ![]u8 {
     return std.fmt.bufPrint(buf, "Only {d} {s} allowed, but {d} {s} passed.", .{ expected, arg_noun, got, verb });
 }
 
+/// The same for a call that also passes arguments by name, which counts
+/// only those passed by position.
+pub fn formatTooManyPositional(buf: []u8, expected: usize, positional: usize, named: bool) ![]u8 {
+    if (!named) return formatTooManyArguments(buf, expected, positional);
+    const arg_noun = if (expected == 1) "argument" else "arguments";
+    const verb = if (positional == 1) "was" else "were";
+    return std.fmt.bufPrint(buf, "Only {d} positional {s} allowed, but {d} {s} passed.", .{ expected, arg_noun, positional, verb });
+}
+
 /// Zig error tag  ->  official Sass CLI compatible user-facing message.
 /// tag that is not in table returns generic `An error occurred.`.
 /// Include the period (`.`) at the end to match dart.
@@ -349,6 +358,11 @@ pub fn recordErrorTag(err: anyerror) void {
 /// a missing expression after `#{` takes that in.
 pub fn collapseExpectedErrorSpan(message: []const u8) void {
     if (!std.ascii.startsWithIgnoreCase(message, "expected ") or std.mem.eql(u8, message, "Expected expression.")) return;
+    // "Expected 2s to have a length unit." says what a value should be;
+    // the value is there, so the error keeps its width.
+    for ([_][]const u8{ " to have ", " to contain ", " to be " }) |phrase| {
+        if (std.mem.indexOf(u8, message, phrase) != null) return;
+    }
     // One shown in text an interpolation wrote is at the interpolation.
     if (error_state.custom_labels) return;
     error_state.last_error_ctx.span_end = error_state.last_error_ctx.span_start;
