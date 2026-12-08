@@ -125,7 +125,10 @@ fn parseRoundStrategyValue(ctx: *BuiltinContext, value: Value) BuiltinError!?Rou
     if (value.isString()) {
         if (value.stringQuoted(ctx.string_flags_pool.items)) return null;
         const raw = ctx.intern_pool.get(value.stringIntern());
-        return parseRoundStrategyText(raw);
+        // An interpolation may give the strategy.
+        const plain = try calc_utils.textWithoutCalculationMarks(ctx.allocator, raw);
+        defer if (plain.ptr != raw.ptr) ctx.allocator.free(plain);
+        return parseRoundStrategyText(plain);
     }
     if (value.kind() == .calc_fragment or value.kind() == .interp_fragment) {
         const rendered = try valueToCssString(ctx, value);
@@ -479,11 +482,35 @@ fn randomUnitless(state: *u64) f64 {
     return mantissa / denominator;
 }
 
-fn ensureNoNamedArgs(args: []const Value, arg_names: []const InternId) BuiltinError!void {
+/// min(), max() and hypot() take numbers only by position. Names alone
+/// pass no number; with numbers, the numbers are checked first and the
+/// names are reported after them, as none of the parameters.
+fn positionalOnly(
+    ctx: *BuiltinContext,
+    args: []const Value,
+    arg_names: []const InternId,
+    comptime inner: fn (*BuiltinContext, []const Value, []const InternId) BuiltinError!Value,
+    /// What checks the numbers when a name is passed: a call with a name
+    /// is no calculation, so the global min() and max() are then the
+    /// functions of the module.
+    comptime named_inner: fn (*BuiltinContext, []const Value, []const InternId) BuiltinError!Value,
+) BuiltinError!Value {
     const named_len = @min(args.len, arg_names.len);
+    var positional: usize = 0;
+    var named = false;
     for (arg_names[0..named_len]) |name_id| {
-        if (name_id != .none) return error.BuiltinArity;
+        if (name_id != .none) {
+            named = true;
+            break;
+        }
+        positional += 1;
     }
+    if (!named) return inner(ctx, args, arg_names);
+    if (positional == 0) return atLeastOneArgument();
+    _ = try named_inner(ctx, args[0..positional], arg_names[0..positional]);
+    error_format.clearContextMessage();
+    shared.reportUnknownArgumentNames(ctx, arg_names[0..named_len], &.{}) catch {};
+    return error.SassError;
 }
 
 fn roundStrategyMayBeVar(ctx: *BuiltinContext, value: Value) BuiltinError!bool {
@@ -509,6 +536,8 @@ fn valueLooksLikeCssMathArg(ctx: *BuiltinContext, value: Value) bool {
         if (value.stringQuoted(ctx.string_flags_pool.items)) return false;
         const raw = ctx.intern_pool.get(value.stringIntern());
         if (std.mem.startsWith(u8, raw, calc_arg_marker)) return true;
+        // Text an interpolation gave is the browser's to read.
+        if (std.mem.indexOf(u8, raw, calc_utils.calc_interp_preserve_start) != null) return true;
         return std.mem.findScalar(u8, raw, '(') != null or
             std.mem.findScalar(u8, raw, '%') != null;
     }
@@ -517,6 +546,10 @@ fn valueLooksLikeCssMathArg(ctx: *BuiltinContext, value: Value) bool {
         if (value.listComma(ctx.list_meta_pool.items) or value.listBracketed(ctx.list_meta_pool.items)) return false;
         for (ctx.list_pool.items[value.listHandle()]) |item| {
             if (valueLooksLikeCssMathArg(ctx, item)) return true;
+            // Values side by side with text among them are the browser's
+            // to read: `max(a 2px, 3px)`.
+            if (item.isString() and !item.stringQuoted(ctx.string_flags_pool.items) and
+                ctx.intern_pool.get(item.stringIntern()).len != 0) return true;
         }
     }
     return false;
@@ -639,6 +672,7 @@ fn shouldPreserveCssMathCall(ctx: *BuiltinContext, args: []const Value) bool {
     for (args) |arg| {
         if (valueLooksLikeCssMathArg(ctx, arg)) return true;
         if (valueHasPercentUnit(ctx, arg)) return true;
+        if (textHasSingleEquals(ctx, arg)) return true;
     }
     return false;
 }
@@ -754,6 +788,7 @@ fn unwrapOuterParensForCssMathArg(ctx: *BuiltinContext, text: []const u8) Builti
     while (hasOuterWrappingParens(t)) {
         const inner = std.mem.trim(u8, t[1 .. t.len - 1], " \t\r\n");
         if (isSingleVarOrEnvCall(inner)) break;
+        if (calc_utils.parenthesizedTermKeepsParens(inner)) break;
         t = inner;
         changed = true;
     }
@@ -901,6 +936,16 @@ fn normalizeCssMathArgText(ctx: *BuiltinContext, text: []const u8) BuiltinError!
 }
 
 fn renderCssMathArg(ctx: *BuiltinContext, arg: Value) BuiltinError![]u8 {
+    // Text an interpolation is part of is written as it is.
+    if (arg.kind() == .string and !arg.stringQuoted(ctx.string_flags_pool.items)) {
+        const raw = shared.stripCalcArgMarker(ctx.intern_pool.get(arg.stringIntern()));
+        if (std.mem.indexOf(u8, raw, calc_utils.calc_interp_preserve_start) != null) {
+            if (try calc_utils.interpolationCalcAsOperand(ctx.allocator, raw)) |operand| return @constCast(operand);
+            const unwrapped = try unwrapCalcWrapperForMathArg(ctx.allocator, raw);
+            if (unwrapped.ptr != raw.ptr) return @constCast(unwrapped);
+            return try ctx.allocator.dupe(u8, raw);
+        }
+    }
     if (coerceMathNumberValue(ctx, arg)) |coerced| {
         const coerced_text = try valueToCssString(ctx, coerced);
         defer ctx.allocator.free(coerced_text);
@@ -988,10 +1033,43 @@ fn buildCssMathCall(ctx: *BuiltinContext, name: []const u8, args: []const Value)
 
     try text.appendSlice(ctx.allocator, name);
     try text.append(ctx.allocator, '(');
+    // These compare or combine their arguments as one kind of value, which
+    // a number with more than one unit, or one below the line, is not.
+    const same_kind_args = for ([_][]const u8{ "min", "max", "clamp", "mod", "rem", "hypot", "atan2" }) |n| {
+        if (std.ascii.eqlIgnoreCase(name, n)) break true;
+    } else false;
     for (args, 0..) |arg, i| {
         if (i != 0) try text.appendSlice(ctx.allocator, ", ");
-        const rendered = try renderCssMathArg(ctx, arg);
-        defer ctx.allocator.free(rendered);
+        if (arg.kind() == .number and arg.unitId(ctx.number_pool) != .none and
+            isGeneratedUnitDescription(ctx.intern_pool.get(arg.unitId(ctx.number_pool))))
+        {
+            const number_text = try numberTextForMessage(ctx, arg);
+            defer ctx.allocator.free(number_text);
+            if (same_kind_args) {
+                var buf: [256]u8 = undefined;
+                const msg = std.fmt.bufPrint(&buf, "Number {s} isn't compatible with CSS calculations.", .{number_text}) catch return error.SassError;
+                error_format.setContextMessage(msg);
+                return error.SassError;
+            }
+            const inner = if (std.mem.startsWith(u8, number_text, "calc(") and number_text[number_text.len - 1] == ')')
+                number_text[5 .. number_text.len - 1]
+            else
+                number_text;
+            try text.appendSlice(ctx.allocator, inner);
+            continue;
+        }
+        const rendered_raw = try renderCssMathArg(ctx, arg);
+        defer ctx.allocator.free(rendered_raw);
+        // A calculation an operation holds is written in parentheses there:
+        // `calc(2px + 1%) * 2` is `(2px + 1%) * 2`.
+        const flattened = if (arg.kind() == .string and !arg.stringQuoted(ctx.string_flags_pool.items) and
+            !arg.stringPreserveLiteralText(ctx.string_flags_pool.items) and
+            !(std.mem.startsWith(u8, rendered_raw, "calc(") and calc_utils.findMatchingParen(rendered_raw, 4) == rendered_raw.len - 1))
+            try calc_utils.flattenNestedCalc(ctx.allocator, rendered_raw)
+        else
+            rendered_raw;
+        defer if (flattened.ptr != rendered_raw.ptr) ctx.allocator.free(flattened);
+        const rendered = flattened;
         // A string an interpolation made, not a calculation kept as one.
         if (arg.kind() == .string and !arg.stringQuoted(ctx.string_flags_pool.items) and
             arg.stringPreserveLiteralText(ctx.string_flags_pool.items) and
@@ -1005,15 +1083,17 @@ fn buildCssMathCall(ctx: *BuiltinContext, name: []const u8, args: []const Value)
     try text.append(ctx.allocator, ')');
 
     const id = try internString(ctx, text.items);
-    if (text_arg_count != 0) {
+    // Text an interpolation gave within an argument says itself where it is.
+    const has_interpolation = std.mem.indexOf(u8, text.items, calc_utils.calc_interp_preserve_start) != null;
+    if (text_arg_count != 0 or has_interpolation) {
         if (ctx.calc_text_args_hook) |hook| {
             hook(ctx.vm, id, text.items, text_args[0..text_arg_count]) catch return error.OutOfMemory;
             // The record goes by the text; the flag keeps it to this
             // value, apart from a calculation that reads the same.
-            return Value.string(id, false).withPreserveLiteralText();
+            return Value.string(id, false).withPreserveLiteralText().withCalculation();
         }
     }
-    return Value.string(id, false);
+    return Value.string(id, false).withCalculation();
 }
 
 fn consumeNumberPrefix(text: []const u8) ?usize {
@@ -1176,14 +1256,14 @@ fn coerceMathNumberStringValue(ctx: *BuiltinContext, value: Value) BuiltinError!
     if (value.kind() != .string or value.stringQuoted(ctx.string_flags_pool.items)) return null;
 
     const raw = ctx.intern_pool.get(value.stringIntern());
+    // A function of sass:math called by its namespace takes numbers: a
+    // string that reads like one is a string. Text a calculation carries
+    // is marked as such.
+    if (!ctx.global_call and (raw.len == 0 or raw[0] != 0x01)) return null;
     const trimmed = std.mem.trim(u8, raw, " \t\n\r");
     if (trimmed.len == 0) return null;
     const token = std.mem.trim(u8, stripMatchingQuotes(trimmed), " \t\n\r");
     if (token.len == 0) return null;
-
-    if (parseCssMathConstantIdent(token)) |constant| {
-        return Value.numberUnitless(constant);
-    }
 
     const number_end = consumeNumberPrefix(token) orelse return null;
     const number_text = token[0..number_end];
@@ -1192,7 +1272,7 @@ fn coerceMathNumberStringValue(ctx: *BuiltinContext, value: Value) BuiltinError!
     const parsed = std.fmt.parseFloat(f64, number_text) catch return null;
     if (rest.len == 0) return Value.numberUnitless(parsed);
 
-    if (std.mem.findAny(u8, rest, " \t\n\r()*/+") != null) return null;
+    if (std.mem.findAny(u8, rest, " \t\n\r()*/+=") != null) return null;
     const unit_id = try internString(ctx, rest);
     return try Value.number(parsed, unit_id, ctx.number_pool, ctx.allocator);
 }
@@ -1875,6 +1955,7 @@ fn reportNotCalcCompatible(ctx: *BuiltinContext, number: Value) BuiltinError {
     var buf: [256]u8 = undefined;
     const msg = std.fmt.bufPrint(&buf, "Number {s} isn't compatible with CSS calculations.", .{text}) catch return error.SassError;
     error_format.setContextMessage(msg);
+    error_format.setCalcErrorValues(number.bits, null, "", "");
     return error.SassError;
 }
 
@@ -1887,6 +1968,7 @@ fn reportCalcIncompatible(ctx: *BuiltinContext, a: Value, b: Value) BuiltinError
     var buf: [256]u8 = undefined;
     const msg = std.fmt.bufPrint(&buf, "{s} and {s} are incompatible.", .{ sa, sb }) catch return error.SassError;
     error_format.setContextMessage(msg);
+    error_format.setCalcErrorValues(a.bits, b.bits, sa, sb);
     return error.SassError;
 }
 
@@ -1903,7 +1985,9 @@ fn reportIncompatibleUnits(ctx: *BuiltinContext, a: Value, b: Value) BuiltinErro
 
 /// A number as Sass shows it in a message: a compound unit as a calculation,
 /// `calc(1px * 1px)`.
-fn numberTextForMessage(ctx: *BuiltinContext, v: Value) BuiltinError![]const u8 {
+pub fn numberTextForMessage(ctx: *BuiltinContext, v: Value) BuiltinError![]const u8 {
+    const message_numbers = value_format.MessageNumbers.begin();
+    defer message_numbers.end();
     const unit = unitSlice(ctx, v.unitId(ctx.number_pool)) orelse return valueToCssString(ctx, v);
     if (!isGeneratedUnitDescription(unit)) return valueToCssString(ctx, v);
     var num: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -1947,17 +2031,28 @@ fn atLeastOneArgument() BuiltinError {
     return error.SassError;
 }
 
+/// Whether `v` is text with a `=` in it, as `a=b` in a call's arguments
+/// gives: no number, whatever it starts with.
+fn textHasSingleEquals(ctx: *BuiltinContext, v: Value) bool {
+    return v.isString() and std.mem.indexOfScalar(u8, ctx.intern_pool.get(v.stringIntern()), '=') != null;
+}
+
 fn minmaxVariadicMode(ctx: *BuiltinContext, args: []const Value, is_min: bool, css_name: []const u8, mode: MinMaxMode) BuiltinError!Value {
     if (args.len == 0) {
         if (mode == .module) return atLeastOneArgument();
         return badArity(1, args.len);
     }
-    const preserve_css = mode == .css and shouldPreserveCssMathCall(ctx, args);
+    // The Sass functions take numbers only: text that reads as one is text.
+    const sass_function = mode == .module or ctx.sass_function;
+    const preserve_css = !sass_function and shouldPreserveCssMathCall(ctx, args);
 
     const values = try ctx.allocator.alloc(Value, args.len);
     defer ctx.allocator.free(values);
     for (args, 0..) |arg, idx| {
-        values[idx] = (try coerceSimpleAddSubNumberExpression(ctx, arg)) orelse arg;
+        values[idx] = if (arg.isString() and (sass_function or textHasSingleEquals(ctx, arg)))
+            arg
+        else
+            (try coerceSimpleAddSubNumberExpression(ctx, arg)) orelse arg;
     }
 
     var first_unknown_unit: ?[]const u8 = null;
@@ -2053,7 +2148,6 @@ fn minmaxVariadicMode(ctx: *BuiltinContext, args: []const Value, is_min: bool, c
                 return reportNotCalcCompatible(ctx, if (best_compound) best else arg);
             };
             const converted = arg.asF64(ctx.number_pool) * factor;
-            if (std.math.isNan(converted)) return numberLike(ctx, std.math.nan(f64), arg.unitId(ctx.number_pool));
             if ((is_min and converted < best_converted) or (!is_min and converted > best_converted)) {
                 best = arg;
                 best_converted = best.asF64(ctx.number_pool);
@@ -2073,10 +2167,8 @@ fn minmaxVariadicMode(ctx: *BuiltinContext, args: []const Value, is_min: bool, c
             },
             else => return e,
         };
-        if (std.math.isNan(converted)) {
-            return numberLike(ctx, std.math.nan(f64), arg.unitId(ctx.number_pool));
-        }
-
+        // A NaN after the first argument compares as neither less nor
+        // greater, and is passed over.
         if ((is_min and converted < best_converted) or (!is_min and converted > best_converted)) {
             best = arg;
             best_converted = best.asF64(ctx.number_pool);
@@ -2102,6 +2194,31 @@ pub fn math_clamp_module(ctx: *BuiltinContext, args: []const Value, arg_names: [
         for (bound, param_names) |maybe, param| {
             const v = maybe orelse continue;
             if (v.kind() != .number) return reportArgumentTypeMismatch(ctx, param, v, "number");
+        }
+        // The number, then the maximum, has to convert to the minimum.
+        const min_value = bound[0] orelse return math_clamp(ctx, args, arg_names);
+        const min_unit = min_value.unitId(ctx.number_pool);
+        for ([_]usize{ 1, 2 }) |index| {
+            const other = bound[index] orelse continue;
+            const other_unit = other.unitId(ctx.number_pool);
+            const one_unitless = (min_unit == .none) != (other_unit == .none);
+            if (!one_unitless) {
+                if (min_unit == .none) continue;
+                if (convertNumberToTargetUnit(ctx, other, min_unit)) |_| continue else |_| {}
+            }
+            const other_text = try numberTextForMessage(ctx, other);
+            defer ctx.allocator.free(other_text);
+            const min_text = try numberTextForMessage(ctx, min_value);
+            defer ctx.allocator.free(min_text);
+            var buf: [512]u8 = undefined;
+            const msg = std.fmt.bufPrint(&buf, "${s}: {s} and $min: {s} have incompatible units{s}.", .{
+                param_names[index],
+                other_text,
+                min_text,
+                if (one_unitless) " (one has units and the other doesn't)" else "",
+            }) catch return error.SassError;
+            error_format.setContextMessage(msg);
+            return error.SassError;
         }
     }
     return math_clamp(ctx, args, arg_names);
@@ -2166,6 +2283,10 @@ pub fn math_ceil(ctx: *BuiltinContext, args: []const Value, arg_names: []const I
 
 pub fn math_round(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
     if (args.len == 0 or args.len > 3) return error.SassError;
+    // The Sass function takes a number: text that reads as one is text.
+    if (ctx.sass_function and args.len == 1 and (arg_names.len == 0 or arg_names[0] == .none) and args[0].isString()) {
+        return sassErrorTypeMismatch(ctx, "number", args[0]);
+    }
 
     var first_named: ?usize = null;
     var has_named = false;
@@ -2384,7 +2505,11 @@ pub fn math_round_namespaced(ctx: *BuiltinContext, args: []const Value, arg_name
 }
 
 pub fn math_min(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
-    ensureNoNamedArgs(args, arg_names) catch return error.SassError;
+    return positionalOnly(ctx, args, arg_names, mathMinPositional, mathMinModulePositional);
+}
+
+fn mathMinPositional(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
+    _ = arg_names;
     if (anyCssMathPassthrough(ctx, args)) {
         // The numbers among them must still be compatible.
         try checkCalcArgsKnownCompatible(ctx, args);
@@ -2398,7 +2523,11 @@ pub fn math_min(ctx: *BuiltinContext, args: []const Value, arg_names: []const In
 }
 
 pub fn math_max(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
-    ensureNoNamedArgs(args, arg_names) catch return error.SassError;
+    return positionalOnly(ctx, args, arg_names, mathMaxPositional, mathMaxModulePositional);
+}
+
+fn mathMaxPositional(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
+    _ = arg_names;
     if (anyCssMathPassthrough(ctx, args)) {
         // The numbers among them must still be compatible.
         try checkCalcArgsKnownCompatible(ctx, args);
@@ -2412,7 +2541,11 @@ pub fn math_max(ctx: *BuiltinContext, args: []const Value, arg_names: []const In
 }
 
 pub fn math_min_module(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
-    ensureNoNamedArgs(args, arg_names) catch return error.SassError;
+    return positionalOnly(ctx, args, arg_names, mathMinModulePositional, mathMinModulePositional);
+}
+
+fn mathMinModulePositional(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
+    _ = arg_names;
     return minmaxVariadicMode(ctx, args, true, "min", .module) catch |err| switch (err) {
         error.BuiltinArity => error.SassError,
         else => err,
@@ -2420,17 +2553,48 @@ pub fn math_min_module(ctx: *BuiltinContext, args: []const Value, arg_names: []c
 }
 
 pub fn math_max_module(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
-    ensureNoNamedArgs(args, arg_names) catch return error.SassError;
+    return positionalOnly(ctx, args, arg_names, mathMaxModulePositional, mathMaxModulePositional);
+}
+
+fn mathMaxModulePositional(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
+    _ = arg_names;
     return minmaxVariadicMode(ctx, args, false, "max", .module) catch |err| switch (err) {
         error.BuiltinArity => error.SassError,
         else => err,
     };
 }
 
+/// An operand of `/` that is no number, as the division writes it: null
+/// is nothing, and a quoted string keeps its quotes.
+fn slashOperandText(ctx: *BuiltinContext, v: Value) BuiltinError![]const u8 {
+    if (v.kind() == .nil) return ctx.allocator.dupe(u8, "");
+    const text = try valueToCssString(ctx, v);
+    if (v.kind() != .string or !v.stringQuoted(ctx.string_flags_pool.items)) return text;
+    defer ctx.allocator.free(text);
+    // Double quotes unless only single ones are free; the quote and
+    // backslashes inside are escaped.
+    const q: u8 = if (std.mem.indexOfScalar(u8, text, '"') != null and std.mem.indexOfScalar(u8, text, '\'') == null) '\'' else '"';
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(ctx.allocator);
+    try out.append(ctx.allocator, q);
+    for (text) |c| {
+        if (c == q or c == '\\') try out.append(ctx.allocator, '\\');
+        try out.append(ctx.allocator, c);
+    }
+    try out.append(ctx.allocator, q);
+    return out.toOwnedSlice(ctx.allocator);
+}
+
 pub fn math_div(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
     const bound = try bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &.{ "number1", "number2" }, 2);
     const lhs = bound[0].?;
     const rhs = bound[1].?;
+
+    if (lhs.kind() != .number or rhs.kind() != .number) {
+        if (ctx.deprecation_opts) |opts| {
+            try deprecation_mod.emitBuiltinWarning(opts, "math.div() will only support number arguments in a future release.\nUse list.slash() instead for a slash separator.");
+        }
+    }
 
     if (lhs.kind() == .number and rhs.kind() == .number) {
         const a = lhs.asF64(ctx.number_pool);
@@ -2479,13 +2643,31 @@ pub fn math_div(ctx: *BuiltinContext, args: []const Value, arg_names: []const In
         const value = try numberLike(ctx, numerator / b, out_unit);
         return normalizeGeneratedNumberUnit(ctx, value);
     }
-    const sa = try valueToCssString(ctx, lhs);
+    // Otherwise it divides as `/` does: a color is divided by no number
+    // or color, and null is written as nothing.
+    const lhs_color = lhs.kind() == .color or (lhs.kind() == .string and lhs.stringNamedColorLiteral(ctx.string_flags_pool.items));
+    const rhs_color = rhs.kind() == .color or (rhs.kind() == .string and rhs.stringNamedColorLiteral(ctx.string_flags_pool.items));
+    if (lhs_color and (rhs.kind() == .number or rhs_color)) {
+        const la = try valueToCssString(ctx, lhs);
+        defer ctx.allocator.free(la);
+        const lb = try valueToCssString(ctx, rhs);
+        defer ctx.allocator.free(lb);
+        var buf: [256]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "Undefined operation \"{s} / {s}\".", .{ la, lb }) catch return error.SassError;
+        error_format.setContextMessage(msg);
+        return error.SassError;
+    }
+    const sa = try slashOperandText(ctx, lhs);
     defer ctx.allocator.free(sa);
-    const sb = try valueToCssString(ctx, rhs);
+    const sb = try slashOperandText(ctx, rhs);
     defer ctx.allocator.free(sb);
     const text = try ctx.allocator.print("{s}/{s}", .{ sa, sb });
     defer ctx.allocator.free(text);
     const id = try internString(ctx, text);
+    // A quoted operand is written already: its escapes are not escaped again.
+    const quoted = (lhs.kind() == .string and lhs.stringQuoted(ctx.string_flags_pool.items)) or
+        (rhs.kind() == .string and rhs.stringQuoted(ctx.string_flags_pool.items));
+    if (quoted) return Value.string(id, false).withPreserveLiteralText();
     return Value.string(id, false);
 }
 
@@ -2502,8 +2684,17 @@ pub fn math_percentage(ctx: *BuiltinContext, args: []const Value) BuiltinError!V
     return try Value.number(n * 100.0, pct, ctx.number_pool, ctx.allocator);
 }
 
+/// A function of sass:math called by its namespace takes a number, not a
+/// string that reads like one.
+fn isNumberForModuleCall(ctx: *BuiltinContext, value: Value) bool {
+    if (ctx.global_call or value.kind() != .string) return true;
+    const raw = ctx.intern_pool.get(value.stringIntern());
+    return raw.len != 0 and raw[0] == 0x01;
+}
+
 pub fn math_unit(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
     try expectArity(args, 1);
+    if (!isNumberForModuleCall(ctx, args[0])) return reportArgumentTypeMismatch(ctx, "number", args[0], "number");
     const desc = unitDescriptionFromValue(ctx, args[0]) catch |err| switch (err) {
         error.BuiltinType => return reportArgumentTypeMismatch(ctx, "number", args[0], "number"),
         else => return err,
@@ -2515,6 +2706,7 @@ pub fn math_unit(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
 
 pub fn math_is_unitless(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
     try expectArity(args, 1);
+    if (!isNumberForModuleCall(ctx, args[0])) return reportArgumentTypeMismatch(ctx, "number", args[0], "number");
     const desc = unitDescriptionFromValue(ctx, args[0]) catch |err| switch (err) {
         error.BuiltinType => return reportArgumentTypeMismatch(ctx, "number", args[0], "number"),
         else => return err,
@@ -3074,8 +3266,21 @@ fn reportForBound(comptime fmt: []const u8, args: anytype) BuiltinError {
 /// A value a calculation is given: a number, a calculation, or text; else
 /// the official CLI's error, which shows a list in parentheses.
 pub fn calcValueCheck(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
-    if (args.len != 1) return error.BuiltinArity;
+    if (args.len != 1 and args.len != 2) return error.BuiltinArity;
     const v = args[0];
+    if (args.len == 2) {
+        // Values written side by side: text among them is the browser's
+        // to read, numbers alone lack an operator.
+        if (v.kind() != .list or v.listComma(ctx.list_meta_pool.items) or v.listBracketed(ctx.list_meta_pool.items) or
+            v.listSlash(ctx.list_meta_pool.items)) return v;
+        const items = ctx.list_pool.items[v.listHandle()];
+        if (items.len < 2) return v;
+        for (items) |item| {
+            if (item.kind() != .number) return v;
+        }
+        error_format.setContextMessage("Missing math operator.");
+        return error.SassError;
+    }
     switch (v.kind()) {
         .number, .calc_fragment, .interp_fragment => return v,
         else => {},
@@ -3298,7 +3503,11 @@ pub fn math_atan2(ctx: *BuiltinContext, args: []const Value, arg_names: []const 
 }
 
 pub fn math_hypot(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
-    ensureNoNamedArgs(args, arg_names) catch return error.SassError;
+    return positionalOnly(ctx, args, arg_names, mathHypotPositional, mathHypotPositional);
+}
+
+fn mathHypotPositional(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
+    _ = arg_names;
     if (args.len == 0) return atLeastOneArgument();
 
     var preserve_css = shouldPreserveCssMathCall(ctx, args);
@@ -3311,9 +3520,10 @@ pub fn math_hypot(ctx: *BuiltinContext, args: []const Value, arg_names: []const 
 
         const number = coerceMathNumberValue(ctx, arg) catch |err| switch (err) {
             error.BuiltinType => {
-                if (preserve_css or valueLooksLikeCssMathArg(ctx, arg) or
+                // Only the global hypot() is a CSS function too.
+                if (ctx.global_call and (preserve_css or valueLooksLikeCssMathArg(ctx, arg) or
                     arg.kind() == .list or
-                    (arg.kind() == .string and !arg.stringQuoted(ctx.string_flags_pool.items)))
+                    (arg.kind() == .string and !arg.stringQuoted(ctx.string_flags_pool.items))))
                 {
                     return buildCssMathCall(ctx, "hypot", args);
                 }
@@ -3499,15 +3709,14 @@ test "math.round up strategy keeps negative-zero sign with infinite step" {
     try testing.expect(std.math.signbit(result.asF64(ctx.number_pool)));
 }
 
-test "math.mod parses infinity identifier" {
+test "math.mod takes infinity as the number the calculation read" {
     var harness = try MathTestHarness.init(testing.allocator);
     defer harness.deinit();
 
     var ctx = harness.context();
-    const infinity_id = try internString(&ctx, "infinity");
     const args = [_]Value{
         Value.numberUnitless(-10),
-        Value.string(infinity_id, false),
+        Value.numberUnitless(std.math.inf(f64)),
     };
     const names = [_]InternId{ .none, .none };
     const result = try math_mod(&ctx, &args, &names);
@@ -3515,15 +3724,14 @@ test "math.mod parses infinity identifier" {
     try testing.expect(std.math.isNan(result.asF64(ctx.number_pool)));
 }
 
-test "math.rem parses negative infinity identifier" {
+test "math.rem takes negative infinity as the number the calculation read" {
     var harness = try MathTestHarness.init(testing.allocator);
     defer harness.deinit();
 
     var ctx = harness.context();
-    const neg_infinity_id = try internString(&ctx, "-infinity");
     const args = [_]Value{
         Value.numberUnitless(10),
-        Value.string(neg_infinity_id, false),
+        Value.numberUnitless(-std.math.inf(f64)),
     };
     const names = [_]InternId{ .none, .none };
     const result = try math_rem(&ctx, &args, &names);
@@ -3705,13 +3913,12 @@ test "math.abs keeps named-argument type errors for css-like values" {
     try testing.expectError(error.BuiltinType, math_abs(&ctx, &args, &names));
 }
 
-test "math.sign supports NaN identifier and preserves units" {
+test "math.sign takes NaN and preserves units" {
     var harness = try MathTestHarness.init(testing.allocator);
     defer harness.deinit();
 
     var ctx = harness.context();
-    const nan_id = try internString(&ctx, "NaN");
-    const nan_args = [_]Value{Value.string(nan_id, false)};
+    const nan_args = [_]Value{Value.numberUnitless(std.math.nan(f64))};
     const nan_result = try math_sign(&ctx, &nan_args);
     try testing.expectEqual(.number, nan_result.kind());
     try testing.expect(std.math.isNan(nan_result.asF64(ctx.number_pool)));

@@ -1158,7 +1158,8 @@ fn isCssSpecialFuncName(name: []const u8) bool {
     if (base.len >= 7 and std.ascii.eqlIgnoreCase(base[0..6], "progid") and base[6] == ':') {
         return true;
     }
-    const special_names = [_][]const u8{ "calc", "element", "expression", "progid" };
+    // `progid` is special only before its colon, which is checked above.
+    const special_names = [_][]const u8{ "calc", "element", "expression" };
     for (special_names) |sn| {
         if (std.ascii.eqlIgnoreCase(base, sn)) return true;
     }

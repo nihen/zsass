@@ -62,7 +62,7 @@ pub fn canonicalizeKeywords(allocator: std.mem.Allocator, text: []const u8) Erro
                     const close = std.mem.indexOfPos(u8, text, i + 2, "*/") orelse break;
                     i = close + 1;
                 } else if (i + 1 < text.len and text[i + 1] == '/') {
-                    i = std.mem.indexOfScalarPos(u8, text, i + 2, '\n') orelse break;
+                    i = std.mem.indexOfAnyPos(u8, text, i + 2, "\n\r\x0c") orelse break;
                 },
                 '}' => {
                     interp_depth -= 1;
@@ -81,7 +81,7 @@ pub fn canonicalizeKeywords(allocator: std.mem.Allocator, text: []const u8) Erro
         }
         const in_condition = if (depth == 0) top_is_condition else (depth <= conditions.len and conditions[depth - 1]);
         if (c == '/' and i + 1 < text.len and text[i + 1] == '/') {
-            i = std.mem.indexOfScalarPos(u8, text, i + 2, '\n') orelse break;
+            i = std.mem.indexOfAnyPos(u8, text, i + 2, "\n\r\x0c") orelse break;
             continue;
         }
         switch (c) {

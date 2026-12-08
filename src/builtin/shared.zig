@@ -9,6 +9,7 @@ const deprecation_mod = @import("../runtime/deprecation.zig");
 const value_eq = @import("../runtime/value_eq.zig");
 const value_format = @import("../runtime/value_format.zig");
 const value_inspect = @import("../runtime/value_inspect.zig");
+const calc_utils = @import("../runtime/calc_utils.zig");
 const color_format = @import("../color/color_format.zig");
 const error_format = @import("../runtime/error_format.zig");
 const calc_arg_marker = "\x01zsass-calc-arg:";
@@ -50,6 +51,9 @@ pub const BuiltinContext = struct {
     /// Whether it was called by a global name rather than a module's, which
     /// some errors are worded after.
     global_call: bool = false,
+    /// min(), max(), round(), or abs() called as the Sass function its
+    /// arguments make it.
+    sass_function: bool = false,
     allocator: std.mem.Allocator,
     intern_pool: *InternPool,
     list_pool: *std.ArrayListUnmanaged([]Value),
@@ -291,8 +295,14 @@ pub fn valueToInspectionString(ctx: *BuiltinContext, v: Value) BuiltinError![]co
         .list_meta_pool = ctx.list_meta_pool,
         .color_pool = ctx.color_pool,
         .callable_payload_pool = ctx.callable_payload_pool,
+        .slash_list_preserve = ctx.slash_list_preserve,
     };
-    return value_inspect.formatValueForArgMismatch(&inspect_ctx, v) catch error.OutOfMemory;
+    const text = value_inspect.formatValueForArgMismatch(&inspect_ctx, v) catch return error.OutOfMemory;
+    // The marks a calculation's text is carried with are no part of it.
+    const plain = calc_utils.textWithoutCalculationMarks(ctx.allocator, text) catch return error.OutOfMemory;
+    if (plain.ptr == text.ptr) return text;
+    ctx.allocator.free(text);
+    return @constCast(plain);
 }
 
 pub fn expectNumber(ctx: *BuiltinContext, v: Value) BuiltinError!f64 {
@@ -553,8 +563,8 @@ fn reportArity(comptime msg: []const u8) BuiltinError {
 }
 
 /// `No parameter named $a.`, or `No parameters named $a, $b or $c.`
-fn reportUnknownArgumentNames(ctx: *BuiltinContext, arg_names: []const InternId, comptime names: []const []const u8) BuiltinError!void {
-    var unknown: [8][]const u8 = undefined;
+pub fn reportUnknownArgumentNames(ctx: *BuiltinContext, arg_names: []const InternId, comptime names: []const []const u8) BuiltinError!void {
+    var unknown: [32][]const u8 = undefined;
     var n_unknown: usize = 0;
     for (arg_names) |name_id| {
         if (name_id == .none) continue;
@@ -568,12 +578,14 @@ fn reportUnknownArgumentNames(ctx: *BuiltinContext, arg_names: []const InternId,
         n_unknown += 1;
     }
     if (n_unknown == 0) return;
-    var buf: [256]u8 = undefined;
+    var buf: [2048]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     w.writeAll(if (n_unknown == 1) "No parameter named " else "No parameters named ") catch return error.BuiltinArity;
     for (unknown[0..n_unknown], 0..) |u, i| {
         if (i > 0) w.writeAll(if (i == n_unknown - 1) " or " else ", ") catch return error.BuiltinArity;
-        w.print("${s}", .{u}) catch return error.BuiltinArity;
+        // A name is shown with its underscores as hyphens.
+        w.writeByte('$') catch return error.BuiltinArity;
+        for (u) |c| w.writeByte(if (c == '_') '-' else c) catch return error.BuiltinArity;
     }
     w.writeAll(".") catch return error.BuiltinArity;
     error_format.setContextMessage(w.buffered());

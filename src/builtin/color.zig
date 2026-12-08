@@ -1114,6 +1114,53 @@ fn serializeModernConstructorFallback(ctx: *BuiltinContext, name: []const u8, ar
     return serializeConstructorListFallback(ctx, name, args, false);
 }
 
+/// The `function-units` deprecation for a hue that is no angle, or a
+/// saturation or lightness that is no percentage: Sass takes the number
+/// as it is today, and will not.
+fn warnHslChannelUnit(ctx: *BuiltinContext, comptime param: []const u8, v: Value, comptime is_hue: bool) BuiltinError!void {
+    if (v.kind() != .number) return;
+    const opts = ctx.deprecation_opts orelse return;
+    const unit_id = v.unitId(ctx.number_pool);
+    const unit: []const u8 = if (unit_id == .none) "" else ctx.intern_pool.get(unit_id);
+    if (is_hue) {
+        if (unit.len == 0 or isAngleUnit(unit)) return;
+    } else if (std.mem.eql(u8, unit, "%")) return;
+    const compound = if (unit.len != 0) (value_format.formatCompoundUnitNumber(ctx.allocator, v.asF64(ctx.number_pool), unit) catch return error.OutOfMemory) else null;
+    const shown = compound orelse (value_format.formatNumberWithUnit(ctx.allocator, v.asF64(ctx.number_pool), if (unit.len == 0) null else unit) catch return error.OutOfMemory);
+    defer ctx.allocator.free(shown);
+    // The calculation that drops the unit: divided by each numerator unit,
+    // multiplied by each denominator one.
+    var undo: std.ArrayListUnmanaged(u8) = .empty;
+    defer undo.deinit(ctx.allocator);
+    var num_text: []const u8 = unit;
+    var den_text: []const u8 = "";
+    if (std.mem.endsWith(u8, unit, "^-1")) {
+        num_text = "";
+        den_text = unit[0 .. unit.len - 3];
+    } else if (std.mem.indexOfScalar(u8, unit, '/')) |slash| {
+        num_text = unit[0..slash];
+        den_text = unit[slash + 1 ..];
+    }
+    if (den_text.len >= 2 and den_text[0] == '(' and den_text[den_text.len - 1] == ')') den_text = den_text[1 .. den_text.len - 1];
+    if (num_text.len != 0) {
+        var it = std.mem.splitScalar(u8, num_text, '*');
+        while (it.next()) |f| try undo.print(ctx.allocator, " / 1{s}", .{f});
+    }
+    if (den_text.len != 0) {
+        var it = std.mem.splitScalar(u8, den_text, '*');
+        while (it.next()) |f| try undo.print(ctx.allocator, " * 1{s}", .{f});
+    }
+    const more_info = "\n\nMore info: https://sass-lang.com/d/function-units";
+    const msg = if (is_hue)
+        try std.fmt.allocPrint(ctx.allocator, "$" ++ param ++ ": Passing a unit other than deg ({s}) is deprecated.\n\nTo preserve current behavior: calc($" ++ param ++ "{s})\n\nSee https://sass-lang.com/d/function-units", .{ shown, undo.items })
+    else if (unit.len == 0)
+        try std.fmt.allocPrint(ctx.allocator, "$" ++ param ++ ": Passing a number without unit % ({s}) is deprecated.\n\nTo preserve current behavior: $" ++ param ++ " * 1%" ++ more_info, .{shown})
+    else
+        try std.fmt.allocPrint(ctx.allocator, "$" ++ param ++ ": Passing a number without unit % ({s}) is deprecated.\n\nTo preserve current behavior: calc($" ++ param ++ "{s} * 1%)" ++ more_info, .{ shown, undo.items });
+    defer ctx.allocator.free(msg);
+    try deprecation_mod.emitDeprecation(opts, .function_units, msg, "", 0, 0);
+}
+
 fn color_hslImpl(
     ctx: *BuiltinContext,
     args: []const Value,
@@ -1132,22 +1179,6 @@ fn color_hslImpl(
         return serializeLegacyConstructorFallback(ctx, fallback_name, args);
     }
 
-    var named_saturation = false;
-    var named_lightness = false;
-    for (arg_names) |name_id| {
-        if (name_id == .none) continue;
-        if (argNameMatches(ctx, name_id, "saturation")) named_saturation = true;
-        if (argNameMatches(ctx, name_id, "lightness")) named_lightness = true;
-    }
-    if (named_saturation and bound.values[1].?.kind() == .number) {
-        const unit_id = bound.values[1].?.unitId(ctx.number_pool);
-        if (unit_id == .none or !std.ascii.eqlIgnoreCase(ctx.intern_pool.get(unit_id), "%")) return error.BuiltinType;
-    }
-    if (named_lightness and bound.values[2].?.kind() == .number) {
-        const unit_id = bound.values[2].?.unitId(ctx.number_pool);
-        if (unit_id == .none or !std.ascii.eqlIgnoreCase(ctx.intern_pool.get(unit_id), "%")) return error.BuiltinType;
-    }
-
     const h = parseLegacyHueOrMissing(ctx, bound.values[0].?) orelse {
         if (shouldSerializeConstructorFallback(ctx, args)) return serializeLegacyConstructorFallback(ctx, fallback_name, args);
         return error.BuiltinType;
@@ -1164,6 +1195,9 @@ fn color_hslImpl(
         if (shouldSerializeConstructorFallback(ctx, args)) return serializeLegacyConstructorFallback(ctx, fallback_name, args);
         return error.BuiltinType;
     };
+    try warnHslChannelUnit(ctx, "hue", bound.values[0].?, true);
+    try warnHslChannelUnit(ctx, "saturation", bound.values[1].?, false);
+    try warnHslChannelUnit(ctx, "lightness", bound.values[2].?, false);
 
     var missing: ColorMissingMask = 0;
     if (h.missing) missing |= 0x1;
@@ -1690,15 +1724,12 @@ fn hslAdjustedColor(ctx: *BuiltinContext, c: Value, dh: f64, ds: f64, dl: f64) B
     return out;
 }
 
+/// The amount of lighten() and the like: a number of any unit within 0
+/// and 100, which the error says in that unit.
 fn parseLegacyPercentAmount(ctx: *BuiltinContext, arg: Value) BuiltinError!f64 {
     if (arg.kind() != .number) return error.BuiltinType;
-    const unit_id = arg.unitId(ctx.number_pool);
-    if (unit_id != .none) {
-        const unit_name = ctx.intern_pool.get(unit_id);
-        if (!std.ascii.eqlIgnoreCase(unit_name, "%")) return error.BuiltinType;
-    }
     const value = arg.asF64(ctx.number_pool);
-    if (std.math.isNan(value) or value < 0.0 or value > 100.0) return error.BuiltinType;
+    if (std.math.isNan(value) or value < 0.0 or value > 100.0) return reportNotWithin(ctx, "amount", arg, "0", "100", true);
     return value;
 }
 
@@ -1830,10 +1861,7 @@ pub fn color_lighten(ctx: *BuiltinContext, args: []const Value) BuiltinError!Val
     const c = tryCoerceColorArg(ctx, args[0]) orelse return reportArgumentTypeMismatch(ctx, "color", args[0], "color");
     if (args[1].kind() != .number) return reportArgumentTypeMismatch(ctx, "amount", args[1], "number");
     try requireLegacyColor(ctx, c, "lighten");
-    const amt = parseLegacyPercentAmount(ctx, args[1]) catch |err| switch (err) {
-        error.BuiltinType => return reportArgumentTypeMismatch(ctx, "amount", args[1], "number"),
-        else => return err,
-    };
+    const amt = try parseLegacyPercentAmount(ctx, args[1]);
     try emitColorFunctionDeprecation(ctx, "lighten", .lighten, c, amt);
     return hslAdjustedColor(ctx, c, 0.0, 0.0, amt);
 }
@@ -1843,10 +1871,7 @@ pub fn color_darken(ctx: *BuiltinContext, args: []const Value) BuiltinError!Valu
     const c = tryCoerceColorArg(ctx, args[0]) orelse return reportArgumentTypeMismatch(ctx, "color", args[0], "color");
     if (args[1].kind() != .number) return reportArgumentTypeMismatch(ctx, "amount", args[1], "number");
     try requireLegacyColor(ctx, c, "darken");
-    const amt = parseLegacyPercentAmount(ctx, args[1]) catch |err| switch (err) {
-        error.BuiltinType => return reportArgumentTypeMismatch(ctx, "amount", args[1], "number"),
-        else => return err,
-    };
+    const amt = try parseLegacyPercentAmount(ctx, args[1]);
     try emitColorFunctionDeprecation(ctx, "darken", .darken, c, amt);
     return hslAdjustedColor(ctx, c, 0.0, 0.0, -amt);
 }
@@ -1884,10 +1909,7 @@ pub fn color_saturate(ctx: *BuiltinContext, args: []const Value) BuiltinError!Va
     const c = tryCoerceColorArg(ctx, args[0]) orelse return reportArgumentTypeMismatch(ctx, "color", args[0], "color");
     if (args[1].kind() != .number) return reportArgumentTypeMismatch(ctx, "amount", args[1], "number");
     try requireLegacyColor(ctx, c, "saturate");
-    const amt = parseLegacyPercentAmount(ctx, args[1]) catch |err| switch (err) {
-        error.BuiltinType => return reportArgumentTypeMismatch(ctx, "amount", args[1], "number"),
-        else => return err,
-    };
+    const amt = try parseLegacyPercentAmount(ctx, args[1]);
     try emitColorFunctionDeprecation(ctx, "saturate", .saturate, c, amt);
     return hslAdjustedColor(ctx, c, 0.0, amt, 0.0);
 }
@@ -1897,10 +1919,7 @@ pub fn color_desaturate(ctx: *BuiltinContext, args: []const Value) BuiltinError!
     const c = tryCoerceColorArg(ctx, args[0]) orelse return reportArgumentTypeMismatch(ctx, "color", args[0], "color");
     if (args[1].kind() != .number) return reportArgumentTypeMismatch(ctx, "amount", args[1], "number");
     try requireLegacyColor(ctx, c, "desaturate");
-    const amt = parseLegacyPercentAmount(ctx, args[1]) catch |err| switch (err) {
-        error.BuiltinType => return reportArgumentTypeMismatch(ctx, "amount", args[1], "number"),
-        else => return err,
-    };
+    const amt = try parseLegacyPercentAmount(ctx, args[1]);
     try emitColorFunctionDeprecation(ctx, "desaturate", .desaturate, c, amt);
     return hslAdjustedColor(ctx, c, 0.0, -amt, 0.0);
 }
@@ -1912,6 +1931,7 @@ pub fn color_adjust_hue(ctx: *BuiltinContext, args: []const Value) BuiltinError!
     if (parsed_delta.missing) return reportArgumentTypeMismatch(ctx, "degrees", args[1], "number");
     const delta = parsed_delta.value;
     try requireLegacyColor(ctx, c, "adjust-hue");
+    try warnHslChannelUnit(ctx, "degrees", args[1], true);
     try emitColorFunctionDeprecation(ctx, "adjust-hue", .adjust_hue, c, delta);
     return hslAdjustedColor(ctx, c, delta, 0.0, 0.0);
 }
@@ -2350,6 +2370,7 @@ fn validateColorOpNumber(
             return raw / 100.0;
         }
         if (kind == .adjust) {
+            try shared.warnIgnoredUnit(ctx, "alpha", number);
             return raw;
         }
         const percent = unit != null and std.mem.eql(u8, unit.?, "%");
@@ -2373,12 +2394,18 @@ fn validateColorOpNumber(
             return colorOpSemanticError();
         }
         if (unit) |u| {
-            if (std.mem.eql(u8, u, "%")) return colorOpChannelError(ctx, key, number, "Expected {s} to have an angle unit (deg, grad, rad, turn).");
+            if (!isAngleUnit(u)) {
+                // A legacy space takes it as degrees, which is deprecated.
+                if (family == .lch) return colorOpChannelError(ctx, key, number, "Expected {s} to have an angle unit (deg, grad, rad, turn).");
+                try warnHslChannelUnit(ctx, "hue", number, true);
+                return raw;
+            }
         }
         return color_mod.convertAngleToDeg(raw, unit);
     }
 
     if (kind != .scale and family == .hsl and idx != 0) {
+        if (idx == 1) try warnHslChannelUnit(ctx, "saturation", number, false) else try warnHslChannelUnit(ctx, "lightness", number, false);
         return raw;
     }
 

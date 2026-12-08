@@ -30,11 +30,13 @@ pub fn isPlainCssStylesheetPath(path: []const u8) bool {
 fn resolveUserModulePathWithPolicy(
     alloc: std.mem.Allocator,
     from_path: []const u8,
-    url: []const u8,
+    url_text: []const u8,
     load_paths: []const []const u8,
     allow_plain_css: bool,
     resolve_opts: module_mod.ResolveOptions,
 ) !?[]const u8 {
+    // The URL's query and fragment name no part of the file.
+    const url = url_text[0 .. std.mem.indexOfAny(u8, url_text, "?#") orelse url_text.len];
     // Use `module.zig::resolveUrl()` as a single resolution path.
     // `<stdin>` call + synthetic load-path overlay of explicit relative (`../x`)
     // Absorb zsass-specific edges here.

@@ -20,6 +20,7 @@ const ast_cache_mod = @import("../resolve/ast_cache.zig");
 const persistent_resolver_mod = @import("../resolve/persistent_resolver.zig");
 const cross_entry_state_mod = @import("cross_entry_state.zig");
 const source_map_mod = @import("../ir/source_map.zig");
+const value_origin_resolver = @import("../resolve/resolver.zig");
 const syntax_override_mod = @import("syntax_override.zig");
 const resource_budget = @import("resource_budget.zig");
 const stack_guard = @import("stack_guard.zig");
@@ -146,6 +147,10 @@ const USAGE =
 const SourceMapMode = enum { off, file, @"inline", auto };
 
 fn cliErrPrint(comptime fmt: []const u8, args: anytype) void {
+    if (error_format.stderr_capture) |capture| {
+        capture.writer.print(fmt, args) catch {};
+        return;
+    }
     var buf: [65536]u8 = undefined;
     var err_file = std.Io.File.stderr();
     // See `writeStderrAll` for why streaming is required: positional
@@ -251,11 +256,9 @@ fn printUserFacingError(err: anyerror, input_path: []const u8) void {
         return;
     }
     const msg = error_format.errorToUserMessageWithContext(err);
-    if (error_format.ansiDiagnosticsEnabled()) {
-        cliErrPrint("\x1b[31mError:\x1b[0m {s}\n", .{msg});
-    } else {
-        cliErrPrint("Error: {s}\n", .{msg});
-    }
+    error_format.collapseExpectedErrorSpan(msg);
+    // The official CLI writes the word uncolored, `--color` or not.
+    cliErrPrint("Error: {s}\n", .{msg});
 
     // CLI-FIX-E Step 2c+: If there is a snapshot stack, draw a multi-stage trace (resolver-time error route).
     // The snapshot is finalized at the time recordErrorSpan is called and is retained until the driver catch path is reached.
@@ -268,6 +271,18 @@ fn printUserFacingError(err: anyerror, input_path: []const u8) void {
     }
 
     const ctx = error_format.error_state.last_error_ctx;
+    if (ctx.has_value and ctx.file_id == 0) {
+        if (error_format.snippetEntrySourceFor(input_path)) |entry_source| {
+            const allocator = std.heap.c_allocator;
+            const line_starts = computeLineStarts(allocator, entry_source) catch {
+                cliErrPrint("  {s}\n", .{error_format.displayPath(input_path)});
+                return;
+            };
+            defer allocator.free(line_starts);
+            error_format.writeSourceFrame(entry_source, line_starts, ctx.span_start, ctx.span_end, input_path);
+            return;
+        }
+    }
     if (ctx.has_value and ctx.file_id == 0 and !std.mem.eql(u8, input_path, "<stdin>")) {
         // error in entry module: frame is constructed by reloading file. line_starts is recalculated.
         const allocator = std.heap.c_allocator;
@@ -285,6 +300,24 @@ fn printUserFacingError(err: anyerror, input_path: []const u8) void {
     } else {
         cliErrPrint("  {s}\n", .{input_path});
     }
+}
+
+/// An error found once the run is done, such as an @extend that extends
+/// nothing, is placed where its code is written, as its file's root.
+fn placeAfterRunError(vm: *vm_mod.VM) void {
+    const origin = error_format.error_origin orelse return;
+    const ctx = error_format.error_state.last_error_ctx;
+    if (!ctx.has_value) return;
+    vm.current_origin = @fromBackingInt(origin);
+    vm.current_source_span = .{ .start = ctx.span_start, .end = ctx.span_end, .file_id = ctx.file_id };
+    const frames = &error_format.error_state.error_stack_snapshot;
+    const n = vm.buildDiagnosticTrace(frames);
+    if (n == 0 or frames[n - 1].line_text_len == 0) return;
+    frames[0] = frames[n - 1];
+    const label = "root stylesheet";
+    @memcpy(frames[0].label_buf[0..label.len], label);
+    frames[0].label_len = label.len;
+    error_format.error_state.error_stack_snapshot_len = 1;
 }
 
 /// CLI-FIX-E Step 2c: Look at file_id in error context and resolve source/line_starts/path for drawing frame.
@@ -358,6 +391,56 @@ fn resolveFrameInfoEx(
 /// mixin it is in, then each call that led there, out to the root
 /// stylesheet. False when a frame cannot be placed; the caller then draws
 /// the single frame.
+/// Sets the declaration an error at a call shows beside it, and the frame
+/// the trace has for the callable.
+fn noteCallableDecl(program_ptr: *compiler_mod.Program, entry_source: []const u8, entry_path: []const u8, decl: vm_mod.VM.CallableDeclError) void {
+    const state = &error_format.error_state;
+    if (decl.builtin_text.len != 0) {
+        const prefix = "@function ";
+        var frame: error_format.ErrorTraceFrame = .{};
+        if (decl.text_width != 0) {
+            error_format.fillTraceFrame(&frame, decl.builtin_url, "", decl.text_line, decl.text_col, decl.text_line, decl.text_col + decl.text_width, decl.builtin_text);
+        } else {
+            const close = std.mem.lastIndexOf(u8, decl.builtin_text, " {") orelse return;
+            error_format.fillTraceFrame(&frame, decl.builtin_url, "", 1, prefix.len + 1, 1, @intCast(close + 1), decl.builtin_text);
+        }
+        state.secondary = frame;
+        state.has_secondary = true;
+        state.callee_label_len = 0;
+        return;
+    }
+    if (decl.frame_only) {
+        const label = std.fmt.bufPrint(&state.callee_label_buf, "{s}()", .{decl.name}) catch return;
+        state.callee_label_len = label.len;
+        return;
+    }
+    if (decl.module_id >= program_ptr.modules.len) return;
+    const m = &program_ptr.modules[decl.module_id];
+    const is_entry = decl.path.len == 0 and decl.module_id == program_ptr.root_index;
+    const path = if (decl.path.len != 0) decl.path else if (is_entry) entry_path else m.module_path;
+    var owned: ?[]u8 = null;
+    defer if (owned) |o| std.heap.c_allocator.free(o);
+    // A module's own source may be gone by now; it is read again.
+    const src: []const u8 = if (is_entry) entry_source else blk: {
+        owned = std.Io.Dir.cwd().readFileAlloc(zsass_io_mod.io, path, std.heap.c_allocator, .limited(64 << 20)) catch return;
+        break :blk owned.?;
+    };
+    if (decl.end > src.len) return;
+    var frame: error_format.ErrorTraceFrame = .{};
+    const start = computeLineColInline(src, decl.start);
+    const end = computeLineColInline(src, decl.end);
+    // A declaration over several lines is not drawn.
+    if (start.line != end.line) return;
+    error_format.fillTraceFrame(&frame, path, "", start.line + 1, start.col + 1, end.line + 1, end.col + 1, extractLineInline(src, start.line));
+    state.secondary = frame;
+    state.has_secondary = true;
+    state.callee_label_len = 0;
+    if (decl.callee_frame) {
+        const label = std.fmt.bufPrint(&state.callee_label_buf, "{s}()", .{decl.name}) catch return;
+        state.callee_label_len = label.len;
+    }
+}
+
 fn buildVmErrorTrace(
     program_ptr: *compiler_mod.Program,
     inner_source: []const u8,
@@ -562,13 +645,19 @@ fn buildVmErrorSnapshotV3(
 
 const InlineLineCol = struct { line: u32, col: u32 };
 
+/// Whether a line ends at `i`: a line feed, or a carriage return not
+/// before one, as Sass counts lines.
+fn endsLineAt(source: []const u8, i: usize) bool {
+    return source[i] == '\n' or (source[i] == '\r' and (i + 1 >= source.len or source[i + 1] != '\n'));
+}
+
 fn computeLineColInline(source: []const u8, offset: u32) InlineLineCol {
     var line: u32 = 0;
     var col_base: u32 = 0;
     var i: u32 = 0;
     const limit = if (offset > source.len) @as(u32, @intCast(source.len)) else offset;
     while (i < limit) : (i += 1) {
-        if (source[i] == '\n') {
+        if (endsLineAt(source, i)) {
             line += 1;
             col_base = i + 1;
         }
@@ -581,14 +670,15 @@ fn extractLineInline(source: []const u8, line: u32) []const u8 {
     var line_start: usize = 0;
     var i: usize = 0;
     while (i < source.len and current_line < line) : (i += 1) {
-        if (source[i] == '\n') {
+        if (endsLineAt(source, i)) {
             current_line += 1;
             line_start = i + 1;
         }
     }
+    // A line is shown with the carriage return that ends it.
     var line_end: usize = line_start;
-    while (line_end < source.len and source[line_end] != '\n') : (line_end += 1) {}
-    if (line_end > line_start and source[line_end - 1] == '\r') line_end -= 1;
+    while (line_end < source.len and !endsLineAt(source, line_end)) : (line_end += 1) {}
+    if (line_end < source.len and source[line_end] == '\r') line_end += 1;
     return source[line_start..line_end];
 }
 
@@ -620,9 +710,20 @@ fn writeErrorCssIfNeeded(
     opts: RunOpts,
     source_hint: ?[]const u8,
     line_starts_hint: ?[]const u32,
+    /// The report as written to stderr, when it was kept.
+    report: ?[]const u8,
 ) void {
     if (!opts.error_css_enabled) return;
     if (std.mem.eql(u8, output_path, "-")) return;
+    if (report) |text| {
+        const plain = stripAnsi(allocator, text);
+        defer if (plain) |p| allocator.free(p);
+        if (error_format.formatErrorCssFromDiagnosticAlloc(allocator, plain orelse text)) |css| {
+            defer allocator.free(css);
+            writeFileAtomic(output_path, css) catch {};
+            return;
+        }
+    }
 
     // Resolve source / line_starts: use hint if present, reread entry if not.
     var source_owned: ?[]const u8 = null;
@@ -673,6 +774,39 @@ fn writeErrorCssIfNeeded(
         switch (write_err) {
             else => {},
         }
+    };
+}
+
+/// The error report of the current compile as written to stderr, which its
+/// error CSS shows.
+threadlocal var last_error_report: ?[]u8 = null;
+
+fn keepErrorReport(text: ?[]const u8) void {
+    if (last_error_report) |old| std.heap.c_allocator.free(old);
+    last_error_report = null;
+    if (text) |t| last_error_report = std.heap.c_allocator.dupe(u8, t) catch null;
+}
+
+/// `text` without its ANSI color sequences, owned by the caller.
+fn stripAnsi(allocator: std.mem.Allocator, text: []const u8) ?[]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == 0x1b and i + 1 < text.len and text[i + 1] == '[') {
+            i += 2;
+            while (i < text.len and !(text[i] >= 0x40 and text[i] <= 0x7e)) i += 1;
+            i += 1;
+            continue;
+        }
+        out.append(allocator, text[i]) catch {
+            out.deinit(allocator);
+            return null;
+        };
+        i += 1;
+    }
+    return out.toOwnedSlice(allocator) catch {
+        out.deinit(allocator);
+        return null;
     };
 }
 
@@ -947,7 +1081,10 @@ const RunOpts = struct {
     /// Include `sourcesContent` in emitted `.map` JSON (`--embed-sources`).
     embed_sources: bool = false,
     /// ANSI color in user-facing diagnostics (`--color` / `--no-color`).
-    diagnostic_ansi: bool = true,
+    diagnostic_ansi: bool = false,
+    /// `--color` or `--no-color` was given; without either, color follows
+    /// whether standard error is a terminal.
+    diagnostic_ansi_set: bool = false,
     /// Unicode box-drawing in source frames (`--unicode` / `--no-unicode`).
     diagnostic_unicode: bool = true,
     /// Print user-facing diagnostics when compilation fails.
@@ -1066,6 +1203,10 @@ const WeightedJob = struct {
 /// CLI entry: parse args, compile a single SCSS input, and write CSS to stdout
 /// or the `-o` path. Supports `--source-map`, `--load-path`, `--trace-diff`,
 /// and `--opcode-histogram`. Exits the process with non-zero on error.
+fn stderrIsTty() bool {
+    return std.Io.File.stderr().isTty(zsass_io_mod.io) catch false;
+}
+
 pub fn main(init: std.process.Init) !void {
     zsass_io_mod.io = init.io;
     const allocator = std.heap.c_allocator;
@@ -1383,8 +1524,10 @@ pub fn main(init: std.process.Init) !void {
             opts.deprecation.trace_deprecation = false;
         } else if (std.mem.eql(u8, a, "--color") or std.mem.eql(u8, a, "-c")) {
             opts.diagnostic_ansi = true;
+            opts.diagnostic_ansi_set = true;
         } else if (std.mem.eql(u8, a, "--no-color")) {
             opts.diagnostic_ansi = false;
+            opts.diagnostic_ansi_set = true;
         } else if (std.mem.eql(u8, a, "--unicode")) {
             opts.diagnostic_unicode = true;
         } else if (std.mem.eql(u8, a, "--no-unicode")) {
@@ -2535,7 +2678,7 @@ fn runInteractive(allocator: std.mem.Allocator, load_paths: []const []const u8) 
             else => |e| return e,
         };
         const line_inclusive = line_raw orelse break;
-        const line = std.mem.trimEnd(u8, line_inclusive, "\r");
+        const line = line_inclusive;
         if (line.len == 0) continue;
 
         wrapped.clearRetainingCapacity();
@@ -2546,6 +2689,7 @@ fn runInteractive(allocator: std.mem.Allocator, load_paths: []const []const u8) 
         );
 
         const css = api_mod.compileSourceToCss(allocator, wrapped.items, "<repl>", load_paths, .{}) catch |err| {
+            error_format.collapseExpectedErrorSpan(error_format.errorToUserMessageWithContext(err));
             cliErrPrint("Error: {s}\n", .{error_format.errorToUserMessageWithContext(err)});
             continue;
         };
@@ -2648,7 +2792,8 @@ fn runEnd2EndWithBudget(
     // CLI-FIX-E Step 2: 1 Clear error context before starting compile. The top thread is
     // Avoid referencing the remains of the previous compile.
     error_format.clearErrorContext();
-    error_format.setCliDiagnostics(opts.diagnostic_ansi, opts.diagnostic_unicode);
+    keepErrorReport(null);
+    error_format.setCliDiagnostics(if (opts.diagnostic_ansi_set) opts.diagnostic_ansi else stderrIsTty(), opts.diagnostic_unicode);
 
     var deprecation_opts = opts.deprecation;
 
@@ -2660,6 +2805,7 @@ fn runEnd2EndWithBudget(
         break :blk .{ file_source, input_path, true };
     };
     defer if (source_owned) allocator.free(source);
+    error_format.setSnippetEntrySource(module_path, source);
 
     // CLI-FIX-E Step 3 (C-6): Exit runEnd2EndWithPool error CSS template with error path
     //Write to the output file (if file output mode and --no-error-css are not specified).
@@ -2671,10 +2817,24 @@ fn runEnd2EndWithBudget(
     // CSS payload and only want to surface a mismatch upstream.
     var suppress_error_css = false;
     errdefer if (phase_aggregator == null and !suppress_error_css) {
+        // The report is written now, so that the error CSS shows it.
+        if (last_error_report == null and opts.error_css_enabled and !std.mem.eql(u8, output_path, "-") and
+            !error_format.error_state.reported and error_format.stderr_capture == null)
+        {
+            var report: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
+            defer report.deinit();
+            error_format.stderr_capture = &report;
+            printUserFacingError(error_format.lastErrorOr(error.CompileFailed), input_path);
+            error_format.stderr_capture = null;
+            if (opts.diagnostics_enabled) cliErrPrint("{s}", .{report.written()});
+            keepErrorReport(report.written());
+            error_format.error_state.reported = true;
+        }
         const tag = error_format.lastErrorOr(error.CompileFailed);
         const ctx_for_css = error_format.error_state.last_error_ctx;
         const css_source: ?[]const u8 = if (ctx_for_css.has_value and ctx_for_css.file_id != 0) null else source;
-        writeErrorCssIfNeeded(allocator, output_path, tag, module_path, opts, css_source, null);
+        defer keepErrorReport(null);
+        writeErrorCssIfNeeded(allocator, output_path, tag, module_path, opts, css_source, null, last_error_report);
     };
 
     var phase_timer: observe_mod.PhaseTimer = .{};
@@ -2688,12 +2848,17 @@ fn runEnd2EndWithBudget(
     var color_pool_ptr: *value_mod.ColorPool = undefined;
     // SAFETY: Assigned from shared or owned compile result before any use.
     var program_ptr: *compiler_mod.Program = undefined;
+    // A source map tells where values come from, which chunks then note.
+    const maps_values = resolveSourceMapMode(opts.source_map_mode, std.mem.eql(u8, output_path, "-")) != .off;
+    const saved_note_value_origins = value_origin_resolver.note_value_origins;
+    value_origin_resolver.note_value_origins = maps_values;
+    defer value_origin_resolver.note_value_origins = saved_note_value_origins;
     if (shared_pool) |pool| {
         const persistent_ctx: ?compiler_mod.PersistentCompileContext = if (persistent_state) |ps| ps.contextFor(source) else null;
         // Import-preamble checkpoints serve exactly the entries the persistent
         // opt-out leaves cold (kill switch: ZSASS_PREAMBLE_CHECKPOINT=0).
         const preamble_store: ?*persistent_resolver_mod.PersistentResolverState.PreambleStore = if (persistent_state) |ps|
-            if (persistent_ctx == null and !envFlagDisabled("ZSASS_PREAMBLE_CHECKPOINT")) &ps.preamble_checkpoints else null
+            if (persistent_ctx == null and !maps_values and !envFlagDisabled("ZSASS_PREAMBLE_CHECKPOINT")) &ps.preamble_checkpoints else null
         else
             null;
         borrowed_result = try compiler_mod.parseResolveCompileWithPoolPhaseTimerCachesAndPersistent(allocator, source, module_path, opts.load_paths, phase_timer_ptr, pool, source_cache, ast_cache, persistent_ctx, &deprecation_opts, preamble_store, budget);
@@ -2786,6 +2951,7 @@ fn runEnd2EndWithBudget(
     defer rule_ir.deinit(allocator);
 
     var vm = try vm_mod.VM.init(allocator, pool_ptr, color_pool_ptr, &rule_ir, program_ptr);
+    vm.track_value_origins = maps_values;
     vm.error_sink_fd = api_mod.compileErrorSinkFd();
     vm.budget = budget;
     defer vm.deinit();
@@ -2852,6 +3018,12 @@ fn runEnd2EndWithBudget(
         if (error_format.verboseErrorsEnabled()) {
             cliErrPrint("zsass: VM error: {}\n", .{err});
         }
+        error_format.collapseExpectedErrorSpan(vm.error_message_full orelse error_format.errorToUserMessageWithContext(err));
+        // The report is kept to write the error CSS from, as it reads.
+        var report: std.Io.Writer.Allocating = .init(diag_alloc);
+        defer report.deinit();
+        const outer_capture = error_format.stderr_capture;
+        if (outer_capture == null) error_format.stderr_capture = &report;
         cliErrPrint("Error: {s}\n", .{vm.error_message_full orelse error_format.errorToUserMessageWithContext(err)});
         // CLI-FIX-E Step 2/2c: Output source frame from span recorded by VM step.
         // file_id == root_index uses entry source, != root_index is program.modules[file_id]
@@ -2861,6 +3033,10 @@ fn runEnd2EndWithBudget(
         var call_count = vm.callSites(&call_sites);
         var inner_ref = vm.innerMostChunkRef();
         var inner_name = vm.innerMostChunkName();
+        if (vm.error_outside_calls) {
+            call_count = 0;
+            inner_ref = .top;
+        }
         var at_call_site = false;
         const in_content_block = inner_ref == .content;
         if (vm.error_at_call_site and call_count > 0) {
@@ -2889,6 +3065,7 @@ fn runEnd2EndWithBudget(
         }
         const root_idx: u32 = program_ptr.root_index;
         const file_id_is_entry = (ctx.file_id == root_idx);
+        if (vm.callable_decl_error) |decl| noteCallableDecl(program_ptr, source, module_path, decl);
         const frame_info = resolveFrameInfoEx(diag_alloc, program_ptr, ctx, source, module_path, file_id_is_entry);
         defer if (frame_info.source_owned) |s| diag_alloc.free(s);
 
@@ -2898,11 +3075,23 @@ fn runEnd2EndWithBudget(
         // Reflect the function/mixin name in the inner frame label.
         // Code an @import brought in is placed in the imported file, reached
         // through each @import.
-        const imported_frames = if (ctx.has_value and !(at_call_site and vm.current_origin == .invalid))
+        const imported_frames = if (vm.module_error_frames != 0)
+            null
+        else if (ctx.has_value and !(at_call_site and vm.current_origin == .invalid))
             vm.importedErrorTrace(&error_format.error_state.error_stack_snapshot, ctx.file_id, ctx.span_start, ctx.span_end)
         else
             null;
-        if (imported_frames) |found| {
+        if (vm.module_error_frames != 0) {
+            // Placed in the module that raised it, while it ran.
+            error_format.error_state.error_stack_snapshot_len = vm.module_error_frames;
+            error_format.writeStackTrace(diag_alloc) catch {};
+        } else if (vm.evaluated_text_diag != null) {
+            // The error is in text an expression gave: the trace shows
+            // that text in place of the source.
+            const count = vm.buildDiagnosticTrace(&error_format.error_state.error_stack_snapshot);
+            error_format.error_state.error_stack_snapshot_len = count;
+            error_format.writeStackTrace(diag_alloc) catch {};
+        } else if (imported_frames) |found| {
             var count = found;
             if (at_call_site and found > 1) {
                 // The call reported in its place is named by the chunk it
@@ -2916,7 +3105,7 @@ fn runEnd2EndWithBudget(
             }
             error_format.error_state.error_stack_snapshot_len = count;
             error_format.writeStackTrace(diag_alloc) catch {};
-        } else if (frame_info.has_frame and (call_count > 0 or !file_id_is_entry) and
+        } else if (frame_info.has_frame and (call_count > 0 or !file_id_is_entry or error_format.error_state.has_secondary or error_format.error_state.callee_label_len > 0) and
             buildVmErrorTrace(program_ptr, frame_info.source.?, frame_info.path, ctx.span_start, ctx.span_end, module_path, call_sites[0..call_count], inner_ref, inner_name))
         {
             fillSnippetFrameSource(diag_alloc, program_ptr, source, module_path, call_sites[0..call_count]);
@@ -2929,6 +3118,11 @@ fn runEnd2EndWithBudget(
             cliErrPrint("  {s}\n", .{frame_info.path});
         }
         error_format.error_state.reported = true;
+        if (outer_capture == null) {
+            error_format.stderr_capture = null;
+            cliErrPrint("{s}", .{report.written()});
+            keepErrorReport(report.written());
+        }
         // CLI-FIX-E Step 3 (C-6): Write error CSS template to out.css in file output mode.
         writeErrorCssIfNeeded(
             diag_alloc,
@@ -2938,6 +3132,7 @@ fn runEnd2EndWithBudget(
             opts,
             if (frame_info.has_frame) frame_info.source else null,
             if (frame_info.has_frame) frame_info.line_starts else null,
+            last_error_report,
         );
         // Worker thread must not call std.process.exit; let the caller
         // (single-entry top-level / batch coordinator) decide the exit code
@@ -2975,14 +3170,7 @@ fn runEnd2EndWithBudget(
     // Always pass line_starts even when source-map is off.
     var source_locations: []rule_ir_mod.SourceLocation = &.{};
     defer if (source_locations.len != 0) allocator.free(source_locations);
-    source_locations = try allocator.alloc(rule_ir_mod.SourceLocation, program_ptr.modules.len);
-    for (program_ptr.modules, 0..) |mod, idx| {
-        source_locations[idx] = .{
-            .source_path = mod.module_path,
-            .line_starts = mod.line_starts,
-            .source_len = mod.source_len,
-        };
-    }
+    source_locations = try vm_mod.sourceMapLocationsAlloc(allocator, program_ptr);
     var source_map: ?source_map_mod.SourceMap = null;
     if (resolved_sm_mode != .off) {
         source_map = source_map_mod.SourceMap.init(allocator);
@@ -3018,6 +3206,7 @@ fn runEnd2EndWithBudget(
         var tw = TrackingWriter.init(&limited.interface);
         if (source_map) |*sm| {
             rule_ir.writeToWithSourceMap(&tw.writer, pool_ptr, sm, source_locations, opts.output_style, write_sm_opts) catch |err| {
+                placeAfterRunError(&vm);
                 if (error_format.verboseErrorsEnabled()) cliErrPrint("zsass-check phase=writeTo-sm err={}\n", .{err});
                 return err;
             };
@@ -3027,6 +3216,7 @@ fn runEnd2EndWithBudget(
             };
         } else {
             rule_ir.writeToWithSourceMap(&tw.writer, pool_ptr, null, source_locations, opts.output_style, write_sm_opts) catch |err| {
+                placeAfterRunError(&vm);
                 if (error_format.verboseErrorsEnabled()) cliErrPrint("zsass-check phase=writeTo err={}\n", .{err});
                 return err;
             };
@@ -3052,7 +3242,7 @@ fn runEnd2EndWithBudget(
             if (source_map) |*sm| {
                 try rule_ir.writeToWithSourceMap(&tw.writer, pool_ptr, sm, source_locations, opts.output_style, write_sm_opts);
                 if (opts.embed_sources) try sm.populateEmbedContents(allocator, module_path, source);
-                try appendSourceMapTrailer(&tw, allocator, sm, resolved_sm_mode, output_path, opts.source_map_file, opts.source_map_url);
+                try appendSourceMapTrailer(&tw, allocator, sm, resolved_sm_mode, output_path, opts.source_map_file, opts.source_map_url, opts.output_style == .compressed);
             } else {
                 try rule_ir.writeToWithSourceMap(&tw.writer, pool_ptr, null, source_locations, opts.output_style, write_sm_opts);
             }
@@ -3104,6 +3294,7 @@ fn runEnd2EndWithBudget(
         var tw = TrackingWriter.init(&limited.interface);
         if (source_map) |*sm| {
             rule_ir.writeToWithSourceMap(&tw.writer, pool_ptr, sm, source_locations, opts.output_style, write_sm_opts) catch |err| {
+                placeAfterRunError(&vm);
                 if (error_format.verboseErrorsEnabled()) cliErrPrint("zsass-emit phase=writeTo-sm err={}\n", .{err});
                 return err;
             };
@@ -3111,9 +3302,10 @@ fn runEnd2EndWithBudget(
                 if (error_format.verboseErrorsEnabled()) cliErrPrint("zsass-emit phase=embed-sources err={}\n", .{err});
                 return err;
             };
-            try appendSourceMapTrailer(&tw, allocator, sm, resolved_sm_mode, output_path, opts.source_map_file, opts.source_map_url);
+            try appendSourceMapTrailer(&tw, allocator, sm, resolved_sm_mode, output_path, opts.source_map_file, opts.source_map_url, opts.output_style == .compressed);
         } else {
             rule_ir.writeToWithSourceMap(&tw.writer, pool_ptr, null, source_locations, opts.output_style, write_sm_opts) catch |err| {
+                placeAfterRunError(&vm);
                 if (error_format.verboseErrorsEnabled()) cliErrPrint("zsass-emit phase=writeTo err={}\n", .{err});
                 return err;
             };
@@ -3548,13 +3740,15 @@ fn appendSourceMapTrailer(
     output_path: []const u8,
     source_map_file: ?[]const u8,
     source_map_url_override: ?[]const u8,
+    compressed: bool,
 ) !void {
+    if (!std.mem.eql(u8, output_path, "-") and output_path.len != 0) try source_map.setFile(output_path);
     switch (mode) {
         .off, .auto => {},
         .@"inline" => {
             const inline_comment = try source_map.toInlineCommentAlloc(allocator);
             defer allocator.free(inline_comment);
-            try appendCssComment(out, inline_comment);
+            try appendSourceMapComment(out, inline_comment, compressed);
         },
         .file => {
             const map_path = if (source_map_file) |smf|
@@ -3563,8 +3757,11 @@ fn appendSourceMapTrailer(
                 try inferSourceMapPath(allocator, output_path);
             defer allocator.free(map_path);
 
-            const map_url: []const u8 = if (source_map_url_override) |u| u else std.fs.path.basename(map_path);
-            try appendSourceMapUrlComment(out, allocator, map_url);
+            const map_url: []const u8 = if (source_map_url_override) |u| u else try source_map_mod.encodeUrlPath(allocator, std.fs.path.basename(map_path));
+            defer if (source_map_url_override == null) allocator.free(map_url);
+            const comment = try allocator.print("/*# sourceMappingURL={s} */", .{map_url});
+            defer allocator.free(comment);
+            try appendSourceMapComment(out, comment, compressed);
 
             const json = try source_map.toJsonAlloc(allocator);
             defer allocator.free(json);
@@ -3573,18 +3770,25 @@ fn appendSourceMapTrailer(
     }
 }
 
-fn appendCssComment(out: *TrackingWriter, comment: []const u8) !void {
-    if (out.bytes_written == 0 or out.last_byte != '\n') {
+/// The comment pointing at a source map, as Sass ends the CSS with it:
+/// after a blank line, or right after compressed CSS.
+fn appendSourceMapComment(out: *TrackingWriter, comment: []const u8, compressed: bool) !void {
+    // Expanded output puts a blank line before the comment, even after
+    // no CSS at all.
+    if (!compressed) {
+        if (out.bytes_written == 0 or out.last_byte != '\n') try out.writeAll("\n");
         try out.writeAll("\n");
     }
     try out.writeAll(comment);
     try out.writeAll("\n");
 }
 
-fn appendSourceMapUrlComment(out: *TrackingWriter, allocator: std.mem.Allocator, map_url: []const u8) !void {
-    const comment = try allocator.print("/*# sourceMappingURL={s} */", .{map_url});
-    defer allocator.free(comment);
-    try appendCssComment(out, comment);
+fn appendCssComment(out: *TrackingWriter, comment: []const u8) !void {
+    if (out.bytes_written == 0 or out.last_byte != '\n') {
+        try out.writeAll("\n");
+    }
+    try out.writeAll(comment);
+    try out.writeAll("\n");
 }
 
 fn writeSourceMapFile(path: []const u8, json: []const u8) !void {
@@ -3679,7 +3883,9 @@ fn buildExpectedCssWithTrailer(
         .file => {
             const map_path = try inferSourceMapPath(allocator, output_path);
             defer allocator.free(map_path);
-            try appendSourceMapUrlComment(&tw, allocator, std.fs.path.basename(map_path));
+            const comment = try allocator.print("/*# sourceMappingURL={s} */", .{std.fs.path.basename(map_path)});
+            defer allocator.free(comment);
+            try appendSourceMapComment(&tw, comment, false);
         },
         .@"inline" => {
             const encoded = try source_map_mod.percentEncode(allocator, source_map_json);
@@ -3689,12 +3895,63 @@ fn buildExpectedCssWithTrailer(
                 .{encoded},
             );
             defer allocator.free(inline_comment);
-            try appendCssComment(&tw, inline_comment);
+            try appendSourceMapComment(&tw, inline_comment, false);
         },
     }
     try tw.flush();
     out = aw.toArrayList();
     return try out.toOwnedSlice(allocator);
+}
+
+test "an error while a loaded module runs is placed in that module" {
+    var threaded = std.Io.Threaded.init(std.heap.c_allocator, .{});
+    defer threaded.deinit();
+    const saved_io = zsass_io_mod.io;
+    defer zsass_io_mod.io = saved_io;
+    zsass_io_mod.io = threaded.io();
+    const allocator = std.testing.allocator;
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    const sub = td.sub_path[0..];
+    const Case = struct { entry: []const u8, want: []const []const u8 };
+    const cases = [_]Case{
+        .{ .entry = "@use \"e\";\n", .want = &.{ "1px + 1em", "_e.scss 1:7  @use" } },
+        .{ .entry = "@use \"sass:meta\";\na {@include meta.load-css(\"e\");}\n", .want = &.{ "1px + 1em", "_e.scss 1:7  load-css()" } },
+        .{ .entry = "@use \"f\";\n", .want = &.{ "a {b: f()}", "_f.scss 2:7  @use" } },
+        .{ .entry = "@use \"c\";\n", .want = &.{ "a {@include m {@error", "_c.scss 1:11  m()", "_c.scss 2:4   @use" } },
+        .{ .entry = "@use \"theme\";\n@use \"other\" as theme;\n", .want = &.{ "original @use", "new @use" } },
+        // Columns count UTF-16 code units: the emoji is two.
+        .{ .entry = "/* \u{1F600} */ a {c: $x}\n", .want = &.{ "in.scss 1:16  root stylesheet", "content: \"Error: Undefined variable." } },
+    };
+    const files = [_][2][]const u8{
+        .{ "_e.scss", "a {b: 1px + 1em}\n" },
+        .{ "_f.scss", "@function f() {@error \"w\";}\na {b: f()}\n" },
+        .{ "_c.scss", "@mixin m {@content;}\na {@include m {@error \"c\";}}\n" },
+        .{ "_theme.scss", "$c: red;\n" },
+        .{ "_other.scss", "$c: 1;\n" },
+    };
+    for (files) |f| {
+        const path = try allocator.print(".zig-cache/tmp/{s}/{s}", .{ sub, f[0] });
+        defer allocator.free(path);
+        try writeFileAll(path, f[1]);
+    }
+    for (cases) |c| {
+        const input_path = try allocator.print(".zig-cache/tmp/{s}/in.scss", .{sub});
+        defer allocator.free(input_path);
+        try writeFileAll(input_path, c.entry);
+        const output_path = try allocator.print(".zig-cache/tmp/{s}/out.css", .{sub});
+        defer allocator.free(output_path);
+        const jobs = [_]FileJob{.{ .input_path = input_path, .output_path = output_path, .opts = .{ .source_map_mode = .off, .diagnostics_enabled = false } }};
+        if (compileFiles(allocator, &jobs)) |_| return error.TestUnexpectedResult else |_| {}
+        const got = try readFileToStringAlloc(allocator, output_path);
+        defer allocator.free(got);
+        for (c.want) |w| {
+            if (std.mem.indexOf(u8, got, w) == null) {
+                std.debug.print("missing {s} in:\n{s}\n", .{ w, got });
+                return error.TestExpectedEqual;
+            }
+        }
+    }
 }
 
 test "runEnd2End output matches API for source map off/file/inline" {

@@ -27,6 +27,8 @@ const argNameMatches = shared.argNameMatches;
 fn plainStringKeyBytes(pool: *InternPool, v: Value) ?[]const u8 {
     if (v.kind() != .string) return null;
     if (v.stringNamedColorLiteral(value_mod.empty_string_flags_pool)) return null;
+    // A calculation is no string with the same text.
+    if (v.stringIsCalculation()) return null;
     const id = v.stringIntern();
     if (pool.hasCalcMarkerPrefix(id)) return null;
     if (v.stringQuoted(value_mod.empty_string_flags_pool) and pool.hasBackslash(id)) return null;
@@ -106,6 +108,8 @@ fn scanPairsForKey(ctx: *BuiltinContext, pairs: []const Value, len: usize, key: 
             // Same named-color-literal flag ordering as valueEqInner: flag
             // mismatch is unequal even for an identical intern id.
             if (cand.stringNamedColorLiteral(value_mod.empty_string_flags_pool)) continue;
+            // A calculation is no string, whatever the string reads.
+            if (cand.stringIsCalculation() != key.stringIsCalculation()) continue;
             const cid = cand.stringIntern();
             if (cid == needle.id) return i;
             if ((ctx.intern_pool.calcMetaByte(cid) & calc_meta_mask) != 0 or

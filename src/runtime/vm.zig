@@ -269,8 +269,13 @@ const ParamDefaultCtx = struct {
     declared: []const bool,
 };
 
+const no_rest_arglist = std.math.maxInt(u32);
+
 pub const Frame = struct {
     locals: []Value,
+    /// The handle of the argument list the callable's rest parameter
+    /// holds, whose keywords must be read before it returns.
+    rest_arglist: u32 = no_rest_arglist,
     declared: []bool = &.{},
     /// Global-prefix slots that should be propagated back to module/caller on return.
     global_writeback: []bool = &.{},
@@ -349,17 +354,54 @@ const SavedAtRootSelectorFrame = struct {
     /// The `@extend` counts noted for the scopes set aside.
     extend_counts: []ScopeExtendCount,
     keep_len: usize,
+    /// Kept the whole selector stack: what is written in it nests under
+    /// the innermost selector.
+    nests_under_kept: bool = false,
     parent: ?InternId,
 };
 
 const AtRootBubbleFrame = struct {
     start_idx: usize,
-    mask: u8,
+    mask: u32,
+    rule: rule_ir_mod.AtRootRulePlace,
+};
+
+const AtRootQueryFrame = struct {
+    scoped: bool,
+    bubbled: bool,
+    /// A declaration written directly in the block has no place: the
+    /// query left the style rule, or with none the at-rule it was in.
+    decl_forbidden: bool,
+    /// An at-rule that holds declarations is around the block's own
+    /// declarations.
+    decl_holder: bool,
+    /// The block is written in a style rule or such an at-rule, so that a
+    /// declaration in it is read as one.
+    decl_lexical: bool,
+    /// The kinds of at-rules the query leaves.
+    mask: u32,
+    /// The keyframes depth to restore: a query that leaves @keyframes is
+    /// written outside it.
+    saved_keyframes_depth: ?u32 = null,
+    /// The keyframe block is written outside @keyframes around the block,
+    /// with the style rules in it nested.
+    keyframe_block_wrapper: bool = false,
+    /// How deep the selectors and the open at-rules are in the block
+    /// itself.
+    selector_len: usize,
+    at_rule_len: usize,
+};
+
+const EvaluatedTextDiag = struct {
+    text: []const u8,
+    offset: usize,
 };
 
 const OpenAtRuleBubbleFrame = struct {
     node_idx: usize,
-    type_mask: u8,
+    /// The at-rule's name with its `@`: the bit of its kind is looked up
+    /// when it is needed, since a later query can give the name its own.
+    name_id: InternId,
 };
 
 /// Frame stacked at emit_at_rule_begin and popped by emit_at_rule_end.
@@ -392,11 +434,14 @@ const KeyframeNestedAtRuleFrame = struct {
     is_keyframes: bool = false,
 };
 
-fn atRuleBubbleTypeMask(raw_name: []const u8) u8 {
-    if (std.mem.eql(u8, raw_name, "media")) return rule_ir_mod.at_root_bubble_media_mask;
-    if (std.mem.eql(u8, raw_name, "supports")) return rule_ir_mod.at_root_bubble_supports_mask;
-    if (std.mem.eql(u8, raw_name, "layer")) return rule_ir_mod.at_root_bubble_layer_mask;
-    return 0;
+/// Whether a declaration can be written directly in the at-rule: one
+/// whose name Sass does not know, and not a conditional one.
+fn atRuleHoldsDeclarations(raw_name: []const u8) bool {
+    const conditional = [_][]const u8{ "media", "supports", "layer", "container", "scope", "starting-style" };
+    for (conditional) |name| {
+        if (std.ascii.eqlIgnoreCase(raw_name, name)) return false;
+    }
+    return !std.ascii.endsWithIgnoreCase(raw_name, "keyframes");
 }
 
 fn atRuleAllowsDirectDeclarations(raw_name: []const u8) bool {
@@ -449,6 +494,28 @@ const ScopeExtendCount = struct {
     count: u32,
 };
 
+/// Where a value was written, as a source map shows it.
+pub const ValueOrigin = struct { file_id: u32, start: u32 };
+
+fn originKey(module: u32, slot_raw: u32) u64 {
+    if (resolver_mod.decodeCrossAssignSlot(slot_raw)) |target| return (@as(u64, target.module_id) << 32) | target.slot;
+    return (@as(u64, module) << 32) | slot_raw;
+}
+
+/// The note of `chunk` for instruction `pc` and argument `arg`.
+fn findValueOrigin(chunk: *const Chunk, pc: u32, arg: u32) ?Chunk.ValueOrigin {
+    const notes = chunk.value_origins;
+    var lo: usize = 0;
+    var hi: usize = notes.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const n = notes[mid];
+        if (n.pc < pc or (n.pc == pc and n.arg < arg)) lo = mid + 1 else hi = mid;
+    }
+    if (lo < notes.len and notes[lo].pc == pc and notes[lo].arg == arg) return notes[lo];
+    return null;
+}
+
 pub const VM = struct {
     stack: std.ArrayListUnmanaged(Value) = .empty,
     stack_source_spans: std.ArrayListUnmanaged(Span) = .empty,
@@ -469,8 +536,46 @@ pub const VM = struct {
     flow_saved_slots: std.ArrayListUnmanaged(FlowSavedSlot) = .empty,
     list_pool: std.ArrayListUnmanaged([]Value) = .empty,
     list_source_shapes: std.AutoHashMapUnmanaged(u32, ListSourceShape) = .empty,
+    /// Where a list holding a division as written was written, by its
+    /// handle: what taking that division out warns at.
+    list_written_spans: std.AutoHashMapUnmanaged(u32, Span) = .empty,
+    /// Whether source maps follow where a variable's value comes from.
+    track_value_origins: bool = false,
+    /// Where the style rule last opened with each selector is written, for
+    /// a source map.
+    rule_spans_by_selector: std.AutoHashMapUnmanaged(u32, Span) = .empty,
+    /// The file a style rule whose selector is pushed before its block is
+    /// opened is written in, by selector, for a source map.
+    rule_files_by_selector: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// What the two maps above held for a selector before a rule with the
+    /// same text was entered: given back when that rule's scope ends.
+    shadowed_rule_maps: std.ArrayListUnmanaged(ShadowedRuleMap) = .empty,
+    /// Where the text of the selector joined last starts, for a source map.
+    selector_text_start: ?u32 = null,
+    /// Where each variable's value comes from, by module and slot.
+    var_origins: std.AutoHashMapUnmanaged(u64, ValueOrigin) = .empty,
+    /// Where the value of a local of a running callable or content block
+    /// comes from, by its frame's storage and slot: two frames alive at once
+    /// use the same slots.
+    frame_origins: std.AutoHashMapUnmanaged(FrameSlotKey, ValueOrigin) = .empty,
+    /// The storage of the frame whose arguments are being bound.
+    bind_locals: ?[*]Value = null,
+    /// Which use of a frame's storage `frame_origins` entries belong to:
+    /// storage is reused by later frames.
+    frame_origin_gens: std.AutoHashMapUnmanaged(usize, u32) = .empty,
+    /// A content block's frame began before its arguments are bound.
+    content_origins_begun: bool = false,
+    next_frame_origin_gen: u32 = 0,
+    /// The frame a parameter default is read in while its origin is found.
+    default_origin_frame: ?struct { locals: [*]Value, global_slot_base: u32 } = null,
+    /// The call whose arguments are being bound, for their origins.
+    bind_origin_call: ?struct { chunk: *const Chunk, pc: u32, callee_module: u32 } = null,
     /// arglist positional list handle -> keyword map list handle.
     arglist_keyword_lists: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// Argument lists whose keywords were read, by positional handle.
+    arglist_keywords_read: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// The argument list the last bound callable's rest parameter holds.
+    last_bound_rest_arglist: u32 = no_rest_arglist,
     /// A collection of handles to avoid coercion of slash-list to slash-free number.
     slash_list_preserve: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// For a calculation written with interpolation, stored as a string:
@@ -509,11 +614,19 @@ pub const VM = struct {
     /// The global name of the built-in being called, when called by one.
     current_builtin_call_name: []const u8 = "",
     current_builtin_global_call: bool = false,
+    current_builtin_sass_function: bool = false,
+    /// The arguments a call with a rest argument was written with, for a
+    /// plain CSS function, and the expanded arguments they belong to.
+    css_call_written_args: ?struct { expanded: [*]const Value, args: []const Value, arg_names: []const InternId } = null,
     /// The module the code at `current_source_span` belongs to.
     current_source_module: u32 = 0,
     /// The `@use`/`@forward` that is running each module running now,
     /// outermost first: in which module and where, for warnings' traces.
     module_run_sites: std.ArrayListUnmanaged(ModuleRunSite) = .empty,
+    /// The trace of an error raised while a `@use`d or `@forward`ed module
+    /// ran, taken there before the rule's state is restored; its length in
+    /// `error_format.error_state.error_stack_snapshot`.
+    module_error_frames: usize = 0,
     /// Legacy global builtin lookup cache for Indirect CSS/string callable fallback.
     /// value=maxInt(u32) is miss sentinel.
     legacy_global_builtin_cache: std.AutoHashMapUnmanaged(InternId, u32) = .empty,
@@ -521,10 +634,20 @@ pub const VM = struct {
     deprecation_opts: deprecation_mod.DeprecationOpts = .{},
     /// Suppress direct VM diagnostics for tests that intentionally exercise
     /// user-facing failures. CLI/API callers keep the default false.
+    /// The error the step fails with was kept by the resolver, with its place.
+    deferred_error_raised: bool = false,
     suppress_diagnostics: bool = builtin.is_test,
     /// An @error in a function or mixin is reported at the call that ran
     /// it, as the official CLI reports it.
     error_at_call_site: bool = false,
+    /// The declaration of a user-defined callable whose arguments or
+    /// content block its call got wrong, shown beside the call.
+    callable_decl_error: ?CallableDeclError = null,
+    /// Text an interpolation wrote that an error is shown in.
+    interpolated_error_text: ?[]u8 = null,
+    /// The error is found once the CSS is written, so its trace has no
+    /// calls: only where it is.
+    error_outside_calls: bool = false,
     /// An @error message longer than the context buffer, whole, for the
     /// CLI to print.
     error_message_full: ?[]u8 = null,
@@ -583,6 +706,14 @@ pub const VM = struct {
     at_root_selector_context_stack: std.ArrayListUnmanaged(bool) = .empty,
     at_rule_media_stack: std.ArrayListUnmanaged(bool) = .empty,
     at_rule_decl_container_stack: std.ArrayListUnmanaged(bool) = .empty,
+    /// Per open at-rule: whether it holds its declarations itself, not in
+    /// a copy of the style rule around it (@font-face).
+    at_rule_own_decls_stack: std.ArrayListUnmanaged(bool) = .empty,
+    /// Where the error being reported is, when not at the current span.
+    failure_span: ?Span = null,
+    /// Per open at-rule that holds its own declarations: the depth of the
+    /// selector stack when it opened.
+    at_rule_own_decls_selector_depth: std.ArrayListUnmanaged(usize) = .empty,
     open_at_rule_bubble_stack: std.ArrayListUnmanaged(OpenAtRuleBubbleFrame) = .empty,
     /// See KeyframeNestedAtRuleFrame for details. Push with emit_at_rule_begin
     /// and pop at emit_at_rule_end in parallel with `open_at_rule_bubble_stack`.
@@ -598,6 +729,11 @@ pub const VM = struct {
     at_root_selector_context_depth: u32 = 0,
     media_query_depth: u32 = 0,
     at_root_bubble_stack: std.ArrayListUnmanaged(AtRootBubbleFrame) = .empty,
+    /// What each running `@at-root` query set aside, undone when it ends.
+    at_root_query_stack: std.ArrayListUnmanaged(AtRootQueryFrame) = .empty,
+    /// Text an expression gave that is no valid syntax, and where: the
+    /// error is reported in that text instead of the source.
+    evaluated_text_diag: ?EvaluatedTextDiag = null,
     /// Correspondence management of `emit_rule_begin_current_maybe` / `emit_rule_end_maybe`.
     maybe_current_rule_stack: std.ArrayListUnmanaged(MaybeCurrentRuleState) = .empty,
     /// The most recent selector that was once popped by source-order split. Used for reopening in subsequent declaration.
@@ -680,6 +816,8 @@ pub const VM = struct {
     pending_content_capture: []const Value = &.{},
     pending_content_capture_declared: []const bool = &.{},
     current_builtin_local_slot_hint: u32 = no_local_slot_hint,
+    /// Where the arguments of the built-in call running are written.
+    current_builtin_arg_spans: []const [2]u32 = &.{},
     next_extend_relation_id: u32 = 0,
     rerun_shadow_owner_module: ?u32 = null,
     rerun_shadow_source_file: ?u32 = null,
@@ -760,6 +898,8 @@ pub const VM = struct {
             at_root_selector_context_stack: std.ArrayListUnmanaged(bool),
             at_rule_media_stack: std.ArrayListUnmanaged(bool),
             at_rule_decl_container_stack: std.ArrayListUnmanaged(bool),
+            at_rule_own_decls_stack: std.ArrayListUnmanaged(bool),
+            at_rule_own_decls_selector_depth: std.ArrayListUnmanaged(usize),
             open_at_rule_bubble_stack: std.ArrayListUnmanaged(OpenAtRuleBubbleFrame),
             keyframe_nested_at_rule_stack: std.ArrayListUnmanaged(KeyframeNestedAtRuleFrame),
             at_root_bubble_stack: std.ArrayListUnmanaged(AtRootBubbleFrame),
@@ -850,6 +990,7 @@ pub const VM = struct {
 
     pub fn deinit(self: *VM) void {
         if (self.error_message_full) |m| self.allocator.free(m);
+        if (self.interpolated_error_text) |t| self.allocator.free(t);
         self.module_run_sites.deinit(self.allocator);
         {
             var it = self.diag_sources.iterator();
@@ -873,7 +1014,15 @@ pub const VM = struct {
         self.list_meta_pool.deinit(self.allocator);
         self.string_flags_pool.deinit(self.allocator);
         self.list_source_shapes.deinit(self.allocator);
+        self.list_written_spans.deinit(self.allocator);
+        self.var_origins.deinit(self.allocator);
+        self.frame_origins.deinit(self.allocator);
+        self.frame_origin_gens.deinit(self.allocator);
+        self.rule_spans_by_selector.deinit(self.allocator);
+        self.rule_files_by_selector.deinit(self.allocator);
+        self.shadowed_rule_maps.deinit(self.allocator);
         self.arglist_keyword_lists.deinit(self.allocator);
+        self.arglist_keywords_read.deinit(self.allocator);
         self.slash_list_preserve.deinit(self.allocator);
         self.calc_zero_forms.deinit(self.allocator);
         self.list_parent_sel_none.deinit(self.allocator);
@@ -898,9 +1047,12 @@ pub const VM = struct {
         self.at_root_selector_context_stack.deinit(self.allocator);
         self.at_rule_media_stack.deinit(self.allocator);
         self.at_rule_decl_container_stack.deinit(self.allocator);
+        self.at_rule_own_decls_stack.deinit(self.allocator);
+        self.at_rule_own_decls_selector_depth.deinit(self.allocator);
         self.open_at_rule_bubble_stack.deinit(self.allocator);
         self.keyframe_nested_at_rule_stack.deinit(self.allocator);
         self.at_root_bubble_stack.deinit(self.allocator);
+        self.at_root_query_stack.deinit(self.allocator);
         self.maybe_current_rule_stack.deinit(self.allocator);
         self.clearSavedAtRootSelectorFrames();
         self.at_root_saved_selector_frames.deinit(self.allocator);
@@ -2031,6 +2183,11 @@ pub const VM = struct {
             const row = self.mod_globals_bufs[seed.module_id];
             if (seed.slot >= row.len) return error.InternalError;
             row[seed.slot] = seed.value;
+            // Set only while a source map is written; this runs before the
+            // VM is told so.
+            if (seed.origin) |o| {
+                self.setVarOrigin(seed.module_id, seed.slot, .{ .file_id = o.module_id, .start = o.start });
+            }
         }
 
         for (self.load_css_seed_bindings) |seed| {
@@ -2301,9 +2458,13 @@ pub const VM = struct {
         self.open_rule_selector_depth_stack.clearRetainingCapacity();
         self.at_rule_media_stack.clearRetainingCapacity();
         self.at_rule_decl_container_stack.clearRetainingCapacity();
+        self.at_rule_own_decls_stack.clearRetainingCapacity();
+        self.at_rule_own_decls_selector_depth.clearRetainingCapacity();
         self.open_at_rule_bubble_stack.clearRetainingCapacity();
         self.keyframe_nested_at_rule_stack.clearRetainingCapacity();
         self.at_root_bubble_stack.clearRetainingCapacity();
+        self.at_root_query_stack.clearRetainingCapacity();
+        self.evaluated_text_diag = null;
         self.at_root_selector_context_depth = 0;
         self.media_query_depth = 0;
         self.in_keyframes_block_depth = 0;
@@ -2327,6 +2488,7 @@ pub const VM = struct {
         self.resetOwnedLoadCssSavedStates();
         self.resetOwnedLoadCssVisibleModules();
         self.arglist_keyword_lists.clearRetainingCapacity();
+        self.arglist_keywords_read.clearRetainingCapacity();
         // pre-size hot ArrayLists to avoid repeated realloc during execution
         try self.stack.ensureTotalCapacity(self.allocator, 4096);
         try self.frame_stack.ensureTotalCapacity(self.allocator, 64);
@@ -2428,6 +2590,7 @@ pub const VM = struct {
         if (self.pc >= code.len) return error.BadJump;
         if (chunk.code_origin.len == code.len) {
             self.current_origin = chunk.code_origin[self.pc];
+            if (self.track_value_origins) try self.noteMapFile();
         }
         const inst = code[self.pc];
         self.pc += 1;
@@ -2624,13 +2787,15 @@ pub const VM = struct {
     }
 
     fn recordStepFailure(self: *VM, err: VMError, chunk: *const Chunk, inst: Instruction) VMError {
+        // A kept error has its place already.
+        if (self.deferred_error_raised) return err;
+        // So has one raised while a loaded module ran.
+        if (self.module_error_frames != 0) return err;
         // CLI-FIX-E Step 2: To build source frame in driver's catch path,
         // Record the span where the most recent error occurred in the thread-local context.
-        error_format.recordErrorSpan(
-            self.current_source_span.start,
-            self.current_source_span.end,
-            self.current_source_span.file_id,
-        );
+        const span = self.failure_span orelse self.current_source_span;
+        self.failure_span = null;
+        error_format.recordErrorSpan(span.start, span.end, span.file_id);
         error_format.recordErrorTag(err);
         if (error_format.verboseErrorsEnabled()) {
             if (err == error.SassError) {
@@ -2654,6 +2819,7 @@ pub const VM = struct {
         if (self.pc >= chunk.code.len) return error.BadJump;
         if (chunk.code_origin.len == chunk.code.len) {
             self.current_origin = chunk.code_origin[self.pc];
+            if (self.track_value_origins) try self.noteMapFile();
         }
 
         const inst = chunk.code[self.pc];
@@ -2703,8 +2869,52 @@ pub const VM = struct {
     /// with a unit (`calc()`, `clamp()`, not `min()` or `max()`).
     fn checkStrictCalculationSum(self: *VM, chunk: *const Chunk, a: Value, b: Value) VMError!void {
         if (self.pc == 0 or self.pc > chunk.code.len) return;
-        if ((chunk.code[self.pc - 1].flags & opcode_mod.instruction_flag_strict_calculation_sum) == 0) return;
+        const inst = chunk.code[self.pc - 1];
+        // Only a plain sum carries these bits; a fused one's arg_b is a
+        // constant index (fusion skips sums that have them).
+        const plain = inst.opcode() == .add or inst.opcode() == .sub;
+        const fallback: u32 = if (plain) (inst.arg_b >> 4) & 7 else 0;
+        if (fallback != 0) try self.warnFallbackCalculationSum(fallback, a, b);
+        if ((inst.flags & opcode_mod.instruction_flag_strict_calculation_sum) == 0) return;
         try self.checkStrictSumValues(a, b);
+    }
+
+    /// The global round() of one number with a unit is the Sass function,
+    /// which the CSS calculation will not be.
+    fn warnRoundWithUnit(self: *VM, builtin_id: u32, arg: Value) VMError!void {
+        const round_id = builtin_mod.resolveLegacyGlobal("round") orelse return;
+        if (builtin_id != round_id) return;
+        if (!deprecation_mod.mayReport(&self.deprecation_opts, .global_builtin)) return;
+        if (arg.kind() != .number or arg.unitId(&self.number_pool) == .none) return;
+        const fid: usize = self.diagnosticModuleIndex();
+        if (fid >= self.program.modules.len) return;
+        const mod = &self.program.modules[fid];
+        const pos = self.diagnosticLineCol(@intCast(fid), mod, self.current_source_span.start) orelse return;
+        try deprecation_mod.emitDeprecation(&self.deprecation_opts, .global_builtin, "In future versions of Sass, round() will be interpreted as a CSS round() calculation. This requires an explicit modulus when rounding numbers with units. If you want to use the Sass function, call math.round() instead.\n\nSee https://sass-lang.com/d/import", mod.module_path, pos.line, pos.col);
+    }
+
+    /// A sum of numbers with and without a unit in `min()`, `max()`,
+    /// `round()`, or `abs()` makes it the Sass function, which is
+    /// deprecated as a global.
+    fn warnFallbackCalculationSum(self: *VM, fallback: u32, a: Value, b: Value) VMError!void {
+        if (!deprecation_mod.mayReport(&self.deprecation_opts, .global_builtin)) return;
+        const lhs = (try coerceSlashListToNumberish(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, a)) orelse a;
+        const rhs = (try coerceSlashListToNumberish(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, b)) orelse b;
+        if (lhs.kind() != .number or rhs.kind() != .number) return;
+        if ((lhs.unitId(&self.number_pool) == .none) == (rhs.unitId(&self.number_pool) == .none)) return;
+        const name: []const u8 = switch (fallback) {
+            1 => "min",
+            2 => "max",
+            3 => "round",
+            else => "abs",
+        };
+        const fid: usize = self.diagnosticModuleIndex();
+        if (fid >= self.program.modules.len) return;
+        const mod = &self.program.modules[fid];
+        const pos = self.diagnosticLineCol(@intCast(fid), mod, self.current_source_span.start) orelse return;
+        var buf: [512]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "In future versions of Sass, {s}() will be interpreted as the CSS {s}() calculation. This doesn't allow unitless numbers to be mixed with numbers with units. If you want to use the Sass function, call math.{s}() instead.\n\nSee https://sass-lang.com/d/import", .{ name, name, name }) catch return;
+        try deprecation_mod.emitDeprecation(&self.deprecation_opts, .global_builtin, msg, mod.module_path, pos.line, pos.col);
     }
 
     fn checkStrictSumValues(self: *VM, a: Value, b: Value) VMError!void {
@@ -2712,6 +2922,88 @@ pub const VM = struct {
         const lhs = if (a.kind() == .list) try coerceCalcStringToNumberish(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, a) else a;
         const rhs = if (b.kind() == .list) try coerceCalcStringToNumberish(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, b) else b;
         try checkCalculationSumOperands(self.intern_pool, &self.number_pool, self.allocator, lhs, rhs);
+    }
+
+    /// The value of parentheses written in a calculation. Text that is no
+    /// operation and no calculation keeps them: `calc((x))`,
+    /// `min((var(--a)), 1)`.
+    /// Whether `text` is one identifier with a hyphen before a digit in
+    /// it, which reads like a subtraction written without whitespace.
+    fn calcTextIsOneIdentifier(text: []const u8) bool {
+        if (text.len == 0 or std.ascii.isDigit(text[0])) return false;
+        var hyphen_digit = false;
+        for (text, 0..) |c, i| {
+            if (!(std.ascii.isAlphanumeric(c) or c == '-' or c == '_')) return false;
+            if (c == '-' and i > 0 and i + 1 < text.len and std.ascii.isDigit(text[i + 1])) hyphen_digit = true;
+        }
+        if (text[0] == '-' and (text.len < 2 or std.ascii.isDigit(text[1]))) return false;
+        return hyphen_digit;
+    }
+
+    /// An operation of a calculation that is an element of a space-separated
+    /// list is written in parentheses, with spaces around each operator.
+    fn calcListParenValue(self: *VM, value: Value) VMError!Value {
+        if (value.kind() != .string or value.stringQuoted(value_mod.empty_string_flags_pool)) return value;
+        const text = std.mem.trim(u8, calc_utils.stripCalcArgMarker(self.intern_pool.get(value.stringIntern())), " \t\r\n");
+        if (text.len == 0 or text[0] == '(') return value;
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        defer out.deinit(self.allocator);
+        try out.append(self.allocator, '(');
+        var depth: usize = 0;
+        var quote: u8 = 0;
+        var operation = false;
+        for (text, 0..) |c, i| {
+            if (quote != 0) {
+                if (c == quote) quote = 0;
+            } else switch (c) {
+                '"', '\'' => quote = c,
+                '(' => depth += 1,
+                ')' => depth -|= 1,
+                '*', '/' => if (depth == 0) {
+                    operation = true;
+                    if (out.items.len > 1 and out.items[out.items.len - 1] != ' ') try out.append(self.allocator, ' ');
+                    try out.append(self.allocator, c);
+                    if (i + 1 < text.len and text[i + 1] != ' ') try out.append(self.allocator, ' ');
+                    continue;
+                },
+                '+', '-' => if (depth == 0 and i > 0 and text[i - 1] == ' ' and i + 1 < text.len and text[i + 1] == ' ') {
+                    operation = true;
+                },
+                else => {},
+            }
+            try out.append(self.allocator, c);
+        }
+        if (!operation) return value;
+        try out.append(self.allocator, ')');
+        return Value.string(try internGeneratedString(self.intern_pool, out.items), false).withPreserveLiteralText();
+    }
+
+    fn calcParenValue(self: *VM, value: Value) VMError!Value {
+        // A space-separated list in parentheses keeps them.
+        if (value.kind() == .list and !value.listBracketed(self.list_meta_pool.items) and
+            self.list_pool.items[value.listHandle()].len > 1 and self.calcSpaceListNeedsPassthrough(value))
+        {
+            const id = try valueToInternIdDecl(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, value, false);
+            const kept = try std.fmt.allocPrint(self.allocator, "({s})", .{self.intern_pool.get(id)});
+            defer self.allocator.free(kept);
+            return Value.string(try internGeneratedString(self.intern_pool, kept), false).withPreserveLiteralText();
+        }
+        if (value.kind() != .string or value.stringQuoted(value_mod.empty_string_flags_pool)) return value;
+        const raw = self.intern_pool.get(value.stringIntern());
+        // What one interpolation gave is text, whatever it reads as.
+        const unmarked = calc_utils.stripCalcArgMarker(raw);
+        if (calc_utils.interpolationTextEnd(unmarked, 0) == unmarked.len) {
+            const kept = try std.fmt.allocPrint(self.allocator, "({s})", .{unmarked});
+            defer self.allocator.free(kept);
+            return Value.string(try internGeneratedString(self.intern_pool, kept), false).withPreserveLiteralText();
+        }
+        {
+            if (raw.len == 0 or std.mem.startsWith(u8, raw, calc_arg_marker) or css_utils.containsCalcFunction(raw)) return value;
+            if (self.isSingleCssMathFunctionCallText(std.mem.trim(u8, raw, " \t\r\n"))) return value;
+        }
+        const text = try std.fmt.allocPrint(self.allocator, "({s})", .{raw});
+        defer self.allocator.free(text);
+        return Value.string(try internGeneratedString(self.intern_pool, text), false).withPreserveLiteralText();
     }
 
     fn pendingCssMathCallPreserveContext(self: *VM, chunk: *const Chunk) bool {
@@ -2841,6 +3133,10 @@ pub const VM = struct {
             .div => {
                 const b = try self.maybeResolveParentSelectorValue(try self.pop());
                 const a = try self.maybeResolveParentSelectorValue(try self.pop());
+                // `/` joins what it cannot divide as text: a map or an empty
+                // list there is not CSS.
+                try self.ensureCssDeclarationValue(a, false);
+                try self.ensureCssDeclarationValue(b, false);
                 const slash_dep: ?deprecation_mod.SlashDivDeprecationSite = blk: {
                     // A calculation's `/` is not deprecated.
                     if ((inst.arg_b & 2) != 0) break :blk null;
@@ -2849,10 +3145,12 @@ pub const VM = struct {
                     const mod = &self.program.modules[fid];
                     if (mod.module_path.len == 0) break :blk null;
                     const pos = self.diagnosticLineCol(@intCast(fid), mod, self.current_source_span.start) orelse break :blk null;
-                    const message = if (a.kind() == .number and b.kind() == .number and deprecation_mod.mayReport(&self.deprecation_opts, .slash_div))
-                        self.slashDivMessage(@intCast(fid), mod.module_path, (inst.arg_b & 1) != 0)
+                    const message = if (!((try self.dividesAsNumber(a)) and (try self.dividesAsNumber(b)) and deprecation_mod.mayReport(&self.deprecation_opts, .slash_div)))
+                        null
+                    else if ((inst.arg_b & 4) != 0)
+                        try self.boundSlashDivMessage(a, b)
                     else
-                        null;
+                        self.slashDivMessage(@intCast(fid), mod.module_path, (inst.arg_b & 1) != 0);
                     break :blk .{
                         .opts = &self.deprecation_opts,
                         .path = mod.module_path,
@@ -2888,7 +3186,7 @@ pub const VM = struct {
                 // A division written with a slash is its quotient here.
                 const a = try self.coerceInterpolatedSlashListValue(try self.maybeResolveParentSelectorValue(try self.pop()));
                 if (a.kind() == .number) {
-                    try self.push(try Value.number(-a.asF64(&self.number_pool), a.unitId(&self.number_pool), &self.number_pool, self.allocator));
+                    try self.push(try self.negateNumber(a));
                 } else {
                     const result = unaryPrefixValue(self, "-", a, .require_non_calc) catch |e| return self.undefinedUnaryOperation(e, a, "-");
                     try self.push(result);
@@ -2909,9 +3207,16 @@ pub const VM = struct {
                 try self.push(result);
             },
             .not_op => try self.opNotOp(),
+            .calc_paren => try self.push(try self.calcParenValue(try self.pop())),
+            .calc_list_paren => try self.push(try self.calcListParenValue(try self.pop())),
             .css_text => {
                 const a = try self.maybeResolveParentSelectorValue(try self.pop());
                 try self.ensureCssDeclarationValue(a, false);
+                // Only checked: the value stays as it is.
+                if (inst.arg_a == 1) {
+                    try self.push(a);
+                    return .continue_exec;
+                }
                 const id = try valueToInternIdDecl(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, a, false);
                 try self.push(Value.string(id, false));
             },
@@ -2937,6 +3242,7 @@ pub const VM = struct {
 
             .and_op => try self.opAndOp(),
             .or_op => try self.opOrOp(),
+            .single_eq => try self.opSingleEq(),
 
             .jmp => self.opJmp(inst),
             .jmp_if_false => try self.opJmpIfFalse(inst),
@@ -2996,6 +3302,8 @@ pub const VM = struct {
             .emit_comment_dynamic,
             .emit_error,
             .emit_debug,
+            .emit_stderr_text,
+            .raise_deferred_error,
             .emit_warn,
             .emit_stmt_gap,
             .emit_fragment,
@@ -3024,6 +3332,8 @@ pub const VM = struct {
             .pop_at_root_scope,
             .push_at_root_bubble,
             .pop_at_root_bubble,
+            .push_at_root_query,
+            .pop_at_root_query,
             .emit_decl_dynamic,
             .push_prop_namespace,
             .pop_prop_namespace,
@@ -3117,8 +3427,9 @@ pub const VM = struct {
             const row = self.mod_globals_bufs[target.module_id];
             const target_slot: usize = @intCast(target.slot);
             if (target_slot >= row.len) return error.BadJump;
-            row[target_slot] = try self.pop();
+            row[target_slot] = try self.coerceInterpolatedSlashListValue(try self.pop());
             self.markGlobalDeclared(target.module_id, target.slot);
+            if (self.track_value_origins) self.noteStoredOrigin(slot_raw);
             if (self.trace_slot == target.slot and self.trace_slot != std.math.maxInt(u32)) {
                 vmStderrPrint(
                     "zsass-slot-trace STORE_CROSS slot={d} mod={d} pc={d} kind={s}\n",
@@ -3132,7 +3443,15 @@ pub const VM = struct {
         if (slot >= fr.locals.len) return error.BadJump;
         if (slot >= fr.declared.len) return error.BadJump;
         if (!writeback) try self.snapshotFlowScopeSlot(slot, fr);
-        const stored_value = try self.pop();
+        const popped = try self.popWithSpan();
+        // A list taken from a variable warns where the variable got it.
+        if (self.track_stack_source_spans and popped.value.kind() == .list) {
+            if (self.list_written_spans.getPtr(popped.value.listHandle())) |written| {
+                if (popped.span.file_id == written.file_id and popped.span.end > popped.span.start) written.* = popped.span;
+            }
+        }
+        // A variable holds what a division gives, not how it was written.
+        const stored_value = try self.coerceInterpolatedSlashListValue(popped.value);
         fr.locals[slot] = stored_value;
         fr.declared[slot] = true;
         if (writeback) {
@@ -3140,12 +3459,196 @@ pub const VM = struct {
             self.writeGlobalSlotImmediate(self.current_module, slot_raw, stored_value);
         }
         self.markGlobalDeclared(self.current_module, slot_raw);
+        if (self.track_value_origins) self.noteStoredOrigin(slot_raw);
         if (self.trace_slot == slot_raw) {
             vmStderrPrint(
                 "zsass-slot-trace STORE slot={d} mod={d} pc={d} kind={s}\n",
                 .{ slot_raw, self.current_module, self.pc - 1, @tagName(fr.locals[slot].kind()) },
             );
         }
+    }
+
+    /// What the variable at `slot_raw` now comes from, as the instruction
+    /// that stored it notes.
+    fn noteStoredOrigin(self: *VM, slot_raw: u32) void {
+        if (self.pc == 0) return;
+        const chunk = self.getChunk(self.current_module, self.current_chunk);
+        const note = findValueOrigin(chunk, @intCast(self.pc - 1), 0);
+        if (note) |n| if (n.kind == .keep) return;
+        self.setVarOrigin(self.current_module, slot_raw, if (note) |n| self.resolveValueOrigin(n) else null);
+    }
+
+    /// Notes for a source map which file the CSS written now comes from:
+    /// a module, or a stylesheet `@import` inlines, numbered as
+    /// `sourceMapLocationsAlloc` lists them.
+    pub fn noteMapFile(self: *VM) VMError!void {
+        self.rule_ir.noteMapFile(self.allocator, self.currentMapFile()) catch return error.OutOfMemory;
+    }
+
+    fn currentMapFile(self: *const VM) u32 {
+        const origin = @backingInt(self.current_origin);
+        return if (origin == 0) self.current_module else origin - 1;
+    }
+
+    /// Notes where the text of a selector joined from `parts` starts: at the
+    /// first part with any text.
+    fn noteSelectorTextStart(self: *VM, parts: []const Value) void {
+        self.selector_text_start = null;
+        if (self.pc == 0) return;
+        const chunk = self.getChunk(self.current_module, self.current_chunk);
+        for (parts, 0..) |part, i| {
+            const n = findValueOrigin(chunk, @intCast(self.pc - 1), @intCast(i)) orelse return;
+            if (part.kind() == .string and self.intern_pool.get(part.stringIntern()).len == 0) continue;
+            if (part.kind() == .nil) continue;
+            self.selector_text_start = n.start;
+            return;
+        }
+    }
+
+    /// The storage of the running frame when it is a callable's or content
+    /// block's, whose locals are its own.
+    fn callableFrameLocals(self: *VM, slot: u32) ?[*]Value {
+        _ = slot;
+        // A default reads the parameters bound before it.
+        if (self.default_origin_frame) |fr| return fr.locals;
+        if (self.current_chunk == .top or self.frame_stack.items.len == 0) return null;
+        const locals = self.frame_stack.items[self.frame_stack.items.len - 1].locals;
+        return if (locals.len == 0) null else locals.ptr;
+    }
+
+    fn frameSlotKey(self: *const VM, locals: [*]const Value, slot: u32) FrameSlotKey {
+        const ptr = @intFromPtr(locals);
+        return .{ .locals = ptr, .gen = self.frame_origin_gens.get(ptr) orelse 0, .slot = slot };
+    }
+
+    /// Starts a new frame on `locals`: the origins earlier frames noted there
+    /// no longer apply.
+    fn beginFrameOrigins(self: *VM, locals: []Value) void {
+        if (!self.track_value_origins or locals.len == 0) return;
+        self.next_frame_origin_gen += 1;
+        self.frame_origin_gens.put(self.allocator, @intFromPtr(locals.ptr), self.next_frame_origin_gen) catch {};
+    }
+
+    fn setFrameOrigin(self: *VM, locals: [*]Value, slot: u32, origin: ?ValueOrigin) void {
+        const key = self.frameSlotKey(locals, slot);
+        if (origin) |o| {
+            self.frame_origins.put(self.allocator, key, o) catch {};
+        } else {
+            _ = self.frame_origins.remove(key);
+        }
+    }
+
+    /// Where the value of a variable comes from now: a local of the running
+    /// callable, else a module's variable.
+    fn getVarOrigin(self: *VM, module: u32, slot_raw: u32) ?ValueOrigin {
+        // Another module's variable is never a local of the running frame.
+        if (module == self.current_module and resolver_mod.decodeCrossAssignSlot(slot_raw) == null) {
+            if (self.callableFrameLocals(slot_raw)) |locals| {
+                if (self.frame_origins.get(self.frameSlotKey(locals, slot_raw))) |o| return o;
+                // An undeclared slot reads its fallback, as `readFrameLocalWithFallback` does.
+                const fr = &self.frame_stack.items[self.frame_stack.items.len - 1];
+                if (self.default_origin_frame == null and slot_raw < fr.declared.len and !fr.declared[slot_raw] and module < self.program.modules.len) {
+                    const fallbacks = self.program.modules[module].local_fallback_slots;
+                    if (slot_raw < fallbacks.len and fallbacks[slot_raw] != std.math.maxInt(u32)) {
+                        const fallback = fallbacks[slot_raw];
+                        if (self.frame_origins.get(self.frameSlotKey(locals, fallback))) |o| return o;
+                        return self.var_origins.get(originKey(module, fallback));
+                    }
+                }
+            }
+        }
+        return self.var_origins.get(originKey(module, slot_raw));
+    }
+
+    /// Carries the origins of a content block's captured locals over to the
+    /// frame it runs in, slot `from` to slot `to`.
+    /// A top-level frame's variables are noted by module.
+    fn copyFrameOrigin(self: *VM, module: u32, from: [*]const Value, from_slot: usize, to: [*]Value, to_slot: usize) void {
+        const o = self.frame_origins.get(self.frameSlotKey(from, @intCast(from_slot))) orelse
+            self.var_origins.get(originKey(module, @intCast(from_slot)));
+        self.setFrameOrigin(to, @intCast(to_slot), o);
+    }
+
+    /// Keeps what the source-map maps hold for `id` before a rule at
+    /// selector depth `depth` replaces it.
+    fn shadowRuleMaps(self: *VM, id: u32, depth: usize) VMError!void {
+        try self.shadowed_rule_maps.append(self.allocator, .{
+            .id = id,
+            .depth = depth,
+            .span = self.rule_spans_by_selector.get(id),
+            .file = self.rule_files_by_selector.get(id),
+        });
+    }
+
+    /// The rule whose scope ends now gives back what it replaced.
+    fn restoreShadowedRuleMaps(self: *VM) void {
+        const depth = self.selector_stack.items.len;
+        if (depth == 0 or self.shadowed_rule_maps.items.len == 0) return;
+        const top = self.shadowed_rule_maps.items[self.shadowed_rule_maps.items.len - 1];
+        if (top.depth != depth or top.id != @backingInt(self.selector_stack.items[depth - 1])) return;
+        _ = self.shadowed_rule_maps.pop();
+        if (top.span) |span| {
+            self.rule_spans_by_selector.put(self.allocator, top.id, span) catch {};
+        } else _ = self.rule_spans_by_selector.remove(top.id);
+        if (top.file) |file| {
+            self.rule_files_by_selector.put(self.allocator, top.id, file) catch {};
+        } else _ = self.rule_files_by_selector.remove(top.id);
+    }
+
+    fn setVarOrigin(self: *VM, module: u32, slot_raw: u32, origin: ?ValueOrigin) void {
+        if (resolver_mod.decodeCrossAssignSlot(slot_raw) == null) {
+            if (self.callableFrameLocals(slot_raw)) |locals| {
+                self.setFrameOrigin(locals, slot_raw, origin);
+                // A slot below the callable's first local is a module variable.
+                if (self.default_origin_frame != null or slot_raw >= self.getChunk(self.current_module, self.current_chunk).global_slot_base) return;
+            }
+        }
+        const key = originKey(module, slot_raw);
+        if (origin) |o| {
+            self.var_origins.put(self.allocator, key, o) catch {};
+        } else {
+            _ = self.var_origins.remove(key);
+        }
+    }
+
+    /// Where the value a note describes comes from now.
+    fn resolveValueOrigin(self: *VM, note: Chunk.ValueOrigin) ?ValueOrigin {
+        // A stylesheet `@import` inlines keeps its own file.
+        const own_file = if (note.file < self.program.modules.len) self.load_css_module_tag_override orelse note.file else note.file;
+        const own: ValueOrigin = .{ .file_id = own_file, .start = note.start };
+        return switch (note.kind) {
+            .span => own,
+            .variable => self.getVarOrigin(note.module, note.slot) orelse own,
+            .copy_slot => self.getVarOrigin(self.current_module, note.slot),
+            .keep => null,
+        };
+    }
+
+    /// A parameter bound to argument `arg` of the call being made, or to
+    /// its default, comes from where they do.
+    fn noteParamOrigin(self: *VM, callee: *const Chunk, arg: ?usize, param: usize) void {
+        const call = self.bind_origin_call orelse return;
+        const slot: u32 = @intCast(callee.arg_base + param);
+        var origin: ?ValueOrigin = null;
+        if (arg) |i| {
+            const note = findValueOrigin(call.chunk, call.pc, @intCast(i)) orelse
+                findValueOrigin(call.chunk, call.pc, compiler_mod.splat_origin_arg);
+            if (note) |n| origin = self.resolveValueOrigin(n);
+        } else if (param < callee.param_default_origins.len) {
+            const n = callee.param_default_origins[param];
+            if (n.kind != .keep) {
+                // A default is written in the callee's module.
+                const saved = self.current_module;
+                defer self.current_module = saved;
+                self.current_module = call.callee_module;
+                const saved_frame = self.default_origin_frame;
+                defer self.default_origin_frame = saved_frame;
+                self.default_origin_frame = if (self.bind_locals) |locals| .{ .locals = locals, .global_slot_base = callee.global_slot_base } else null;
+                origin = self.resolveValueOrigin(n);
+            }
+        }
+        if (self.bind_locals) |locals| return self.setFrameOrigin(locals, slot, origin);
+        self.setVarOrigin(call.callee_module, slot, origin);
     }
 
     inline fn opStoreConstLocal(self: *VM, inst: Instruction, chunk: *const Chunk) VMError!void {
@@ -3156,7 +3659,7 @@ pub const VM = struct {
         const fr = &self.frame_stack.items[self.frame_stack.items.len - 1];
         if (slot >= fr.locals.len or slot >= fr.declared.len) return error.BadJump;
         try self.snapshotFlowScopeSlot(slot, fr);
-        fr.locals[slot] = chunk.const_pool[idx];
+        fr.locals[slot] = try self.coerceInterpolatedSlashListValue(chunk.const_pool[idx]);
         fr.declared[slot] = true;
         self.markGlobalDeclared(self.current_module, inst.arg_a);
         if (self.trace_slot == @as(u32, inst.arg_a)) {
@@ -3252,6 +3755,23 @@ pub const VM = struct {
         try self.push(if (a.isTruthy() and b.isTruthy()) Value.true_v else Value.false_v);
     }
 
+    /// `a=b`: both values as CSS writes them, with `=` between.
+    fn opSingleEq(self: *VM) VMError!void {
+        const b = try self.coerceSlashFreeValue(try self.maybeResolveParentSelectorValue(try self.pop()));
+        const a = try self.coerceSlashFreeValue(try self.maybeResolveParentSelectorValue(try self.pop()));
+        var acc: std.ArrayListUnmanaged(u8) = .empty;
+        defer acc.deinit(self.allocator);
+        for ([_]Value{ a, b }, 0..) |v, i| {
+            if (i != 0) try acc.append(self.allocator, '=');
+            if (v.kind() == .nil) continue;
+            try self.ensureCssDeclarationValue(v, false);
+            const id = try valueToInternIdDecl(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, v, false);
+            try acc.appendSlice(self.allocator, self.intern_pool.get(id));
+        }
+        const id = self.intern_pool.intern(acc.items) catch return error.OutOfMemory;
+        try self.push(Value.string(id, false));
+    }
+
     inline fn opOrOp(self: *VM) VMError!void {
         const b = try self.maybeResolveParentSelectorValue(try self.pop());
         const a = try self.maybeResolveParentSelectorValue(try self.pop());
@@ -3303,6 +3823,7 @@ pub const VM = struct {
             fr.locals[meta.var_slot] = cursor;
             fr.declared[meta.var_slot] = true;
             self.markGlobalDeclared(self.current_module, meta.var_slot);
+            if (self.track_value_origins) self.setVarOrigin(self.current_module, meta.var_slot, self.getVarOrigin(self.current_module, meta.cursor_slot));
         } else {
             const off: i32 = @bitCast(inst.arg_b);
             self.pc = @intCast(@as(i64, @intCast(self.pc)) + @as(i64, off));
@@ -3385,12 +3906,25 @@ pub const VM = struct {
         }
         try self.stepListItem();
         const item = try self.pop();
+        {
+            const list = self.frame_stack.items[self.frame_stack.items.len - 1].locals[meta.list_slot];
+            if (list.kind() == .list and self.isWrittenDivision(item)) {
+                // At the list, where it was written.
+                const saved_span = self.current_source_span;
+                defer self.current_source_span = saved_span;
+                if (inst.arg_b == 1) if (self.list_written_spans.get(list.listHandle())) |written| {
+                    if (written.file_id == saved_span.file_id) self.current_source_span = written;
+                };
+                try self.warnBoundDivision(item);
+            }
+        }
         const fr = &self.frame_stack.items[self.frame_stack.items.len - 1];
         const slot: usize = @intCast(meta.var_slot);
         try self.snapshotFlowScopeSlot(slot, fr);
         fr.locals[slot] = item;
         fr.declared[slot] = true;
         self.markGlobalDeclared(self.current_module, meta.var_slot);
+        if (self.track_value_origins) self.setVarOrigin(self.current_module, meta.var_slot, self.getVarOrigin(self.current_module, meta.list_slot));
     }
 
     fn opEachStep(self: *VM, inst: Instruction, chunk: *const Chunk) VMError!void {
@@ -3435,8 +3969,15 @@ pub const VM = struct {
             const a_res = try self.maybeResolveParentSelectorValue(raw_a);
             const b_co = try self.coerceSlashFreeValue(b_res);
             const a_co = try self.coerceSlashFreeValue(a_res);
-            if (a_co.kind() != .number or b_co.kind() != .number) return error.SassError;
-            const pair = try comparableNumbers(self.intern_pool, &self.number_pool, self.allocator, a_co, b_co);
+            const op_text: []const u8 = switch (meta.op) {
+                .lt => "<",
+                .gt => ">",
+                .le => "<=",
+                .ge => ">=",
+            };
+            if (a_co.kind() != .number or b_co.kind() != .number) return self.undefinedOperation(error.SassError, .{ a_res, b_res }, op_text);
+            const pair = comparableNumbers(self.intern_pool, &self.number_pool, self.allocator, a_co, b_co) catch |e|
+                return self.undefinedOperation(e, .{ a_res, b_res }, op_text);
             const ord = fuzzyNumberOrder(pair.a, pair.b);
             break :blk switch (meta.op) {
                 .lt => ord == .lt,
@@ -3480,9 +4021,9 @@ pub const VM = struct {
             const preserve = self.pendingCssMathCallPreserveContext(chunk);
             if (meta.op == .add or meta.op == .sub) try self.checkStrictCalculationSum(chunk, a_res, b_res);
             break :blk switch (meta.op) {
-                .add => try addValues(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.callable_payload_pool, a_res, b_res, preserve),
-                .sub => try subValues(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, a_res, b_res, preserve),
-                .mul => try mulValues(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, a_res, b_res, preserve),
+                .add => addValues(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.callable_payload_pool, a_res, b_res, preserve) catch |e| return self.undefinedOperation(e, .{ a_res, b_res }, "+"),
+                .sub => subValues(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, a_res, b_res, preserve) catch |e| return self.undefinedOperation(e, .{ a_res, b_res }, "-"),
+                .mul => mulValues(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, a_res, b_res, preserve) catch |e| return self.undefinedOperation(e, .{ a_res, b_res }, "*"),
             };
         };
         const slot: usize = @intCast(meta.dst_slot);
@@ -3510,7 +4051,8 @@ pub const VM = struct {
                 break :blk Value.numberUnitless(raw_a.asF64(&self.number_pool) + c.asF64(&self.number_pool));
             }
             const a_res = try self.maybeResolveParentSelectorValue(raw_a);
-            break :blk try addValues(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.callable_payload_pool, a_res, c, self.pendingCssMathCallPreserveContext(chunk));
+            break :blk addValues(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.callable_payload_pool, a_res, c, self.pendingCssMathCallPreserveContext(chunk)) catch |e|
+                return self.undefinedOperation(e, .{ a_res, c }, "+");
         };
         try self.snapshotFlowScopeSlot(slot, fr);
         fr.locals[slot] = result;
@@ -3526,7 +4068,7 @@ pub const VM = struct {
         const l = try self.maybeResolveParentSelectorValue(try self.readFrameLocalChecked(&fr, slot));
         const c = chunk.const_pool[idx];
         try self.checkStrictCalculationSum(chunk, l, c);
-        try self.push(try addValues(
+        try self.push(addValues(
             self.intern_pool,
             &self.number_pool,
             self.allocator,
@@ -3536,7 +4078,7 @@ pub const VM = struct {
             l,
             c,
             self.pendingCssMathCallPreserveContext(chunk),
-        ));
+        ) catch |e| return self.undefinedOperation(e, .{ l, c }, "+"));
     }
 
     fn opLoadLocalMulConst(self: *VM, inst: Instruction, chunk: *const Chunk) VMError!void {
@@ -3565,12 +4107,7 @@ pub const VM = struct {
             l,
             c,
             preserve_css_math,
-        ) catch |err| {
-            if (err == error.SassError) {
-                self.printLoadLocalMulConstDiagnostic(slot, idx, l, c, preserve_css_math);
-            }
-            return err;
-        };
+        ) catch |err| return self.undefinedOperation(err, .{ l, c }, "*");
         try self.push(out);
     }
 
@@ -3583,7 +4120,7 @@ pub const VM = struct {
         const raw_const = chunk.const_pool[idx];
         const local_val = try self.coerceSlashFreeValue(raw_local);
         const const_val = try self.coerceSlashFreeValue(raw_const);
-        if (local_val.kind() != .number or const_val.kind() != .number) return error.SassError;
+        if (local_val.kind() != .number or const_val.kind() != .number) return self.undefinedOperation(error.SassError, .{ raw_local, raw_const }, ">=");
         const pair = try comparableNumbers(self.intern_pool, &self.number_pool, self.allocator, local_val, const_val);
         const ord = fuzzyNumberOrder(pair.a, pair.b);
         try self.push(if (ord == .gt or ord == .eq) Value.true_v else Value.false_v);
@@ -3597,7 +4134,7 @@ pub const VM = struct {
         const c = chunk.const_pool[idx];
         const l = try self.maybeResolveParentSelectorValue(try self.readFrameLocalChecked(&fr, slot));
         try self.checkStrictCalculationSum(chunk, c, l);
-        try self.push(try addValues(
+        try self.push(addValues(
             self.intern_pool,
             &self.number_pool,
             self.allocator,
@@ -3607,7 +4144,7 @@ pub const VM = struct {
             c,
             l,
             self.pendingCssMathCallPreserveContext(chunk),
-        ));
+        ) catch |e| return self.undefinedOperation(e, .{ c, l }, "+"));
     }
 
     inline fn opLoadModGlobal(self: *VM, inst: Instruction) VMError!void {
@@ -3668,6 +4205,11 @@ pub const VM = struct {
                 }
                 const h: u32 = @intCast(self.list_pool.items.len);
                 try self.list_pool.append(self.allocator, items);
+                for (items) |item| {
+                    if (!self.isWrittenDivision(item)) continue;
+                    try self.list_written_spans.put(self.allocator, h, self.current_source_span);
+                    break;
+                }
                 if (self.track_stack_source_spans) {
                     var shape: ListSourceShape = .{};
                     if (len > 0 and item_spans[0].start > self.current_source_span.start) {
@@ -3686,6 +4228,15 @@ pub const VM = struct {
                     Value.unpackListSlashCoerce(flags),
                 );
                 if (list_parent_selector_none) list_value = list_value.withListParentSelectorNone();
+                // A calculation divided is no number: the slash and its
+                // operands are text.
+                if (Value.unpackListSeparator(flags) == .slash and Value.unpackListSlashCoerce(flags) and
+                    !Value.unpackListBracketed(flags) and slashOperandIsCalculation(items))
+                {
+                    const id = try valueToInternIdDecl(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, list_value, false);
+                    try self.push(Value.string(id, false));
+                    return .continue_exec;
+                }
                 try self.push(list_value);
             },
             .make_bool => {
@@ -3695,6 +4246,7 @@ pub const VM = struct {
                 const n: usize = @intCast(inst.arg_a);
                 if (self.stack.items.len < n) return error.StackUnderflow;
                 const base = self.stack.items.len - n;
+                if (self.track_value_origins) self.noteSelectorTextStart(self.stack.items[base..]);
                 var acc: std.ArrayListUnmanaged(u8) = .empty;
                 defer acc.deinit(self.allocator);
                 const interpolation_context = (inst.arg_b & opcode_mod.make_selector_flag_interpolation_context) != 0;
@@ -3716,6 +4268,11 @@ pub const VM = struct {
                 var i: usize = 0;
                 var preserved_parent_marker = false;
                 var calc_interp_marked = false;
+                // The text of an interpolation in a calculation comes
+                // with its marks around it.
+                const first_part = self.stack.items[base];
+                const calculation_text = n == 3 and first_part.kind() == .string and
+                    std.mem.eql(u8, self.intern_pool.get(first_part.stringIntern()), calc_interp_preserve_start);
                 // Where in `acc` the values of interpolations are.
                 var value_spans: [16][2]usize = undefined;
                 var value_span_count: usize = 0;
@@ -3795,11 +4352,21 @@ pub const VM = struct {
                     const part_text = self.intern_pool.get(id);
                     // An unquoted string spells a private-use character as an
                     // escape; inside a quoted string it is the character.
-                    const s = if (quoted_result and part.kind() == .string and
-                        !part.stringQuoted(self.string_flags_pool.items))
-                        try css_utils.decodePrivateUseEscapes(self.allocator, part_text)
-                    else
-                        part_text;
+                    // What an interpolation gives a calculation is one text:
+                    // the marks of a calculation it came from are gone.
+                    const s = blk: {
+                        const unmarked = if (calculation_text and (i == 0 or i == 2))
+                            part_text
+                        else
+                            try calc_utils.textWithoutCalculationMarks(self.allocator, part_text);
+                        if (!(quoted_result and part.kind() == .string and !part.stringQuoted(self.string_flags_pool.items))) break :blk unmarked;
+                        const decoded = css_utils.decodePrivateUseEscapes(self.allocator, unmarked) catch |err| {
+                            if (unmarked.ptr != part_text.ptr) self.allocator.free(unmarked);
+                            return err;
+                        };
+                        if (decoded.ptr != unmarked.ptr and unmarked.ptr != part_text.ptr) self.allocator.free(unmarked);
+                        break :blk decoded;
+                    };
                     defer if (s.ptr != part_text.ptr) self.allocator.free(s);
                     if (s.len == 0) {
                         if (!preserve_empty_seps and acc.items.len > 0) {
@@ -3821,9 +4388,11 @@ pub const VM = struct {
                         part.kind() == .list and
                         css_utils.containsCalcFunction(s);
                     if (protect_interpolated_calc_list) calc_interp_marked = true;
+                    // Text that already says what is kept in it is not marked again.
                     const protect_interpolated_calc =
-                        protect_interpolated_calc_list or
-                        self.shouldProtectInterpolatedCalcString(part, s, interpolation_context, source_has_interp, part_preserve_literal_calc);
+                        !calculation_text and !quoted_result and std.mem.indexOf(u8, s, calc_interp_preserve_start) == null and
+                        (protect_interpolated_calc_list or
+                            self.shouldProtectInterpolatedCalcString(part, s, interpolation_context, source_has_interp, part_preserve_literal_calc));
                     if (protect_interpolated_calc) try acc.appendSlice(self.allocator, calc_interp_preserve_start);
                     if (interpolation_context and (part.kind() != .string or part.stringQuoted(self.string_flags_pool.items) or
                         part.stringPreserveLiteralText(self.string_flags_pool.items)))
@@ -4055,6 +4624,9 @@ pub const VM = struct {
                 const arg_names = chunk.builtin_call_arg_names[names_start..names_end];
                 const names_seen = scanCallArgNames(arg_names);
                 if (names_seen.named) try self.validateCallArgOrdering(arg_names);
+                const prev_arg_spans = self.current_builtin_arg_spans;
+                self.current_builtin_arg_spans = if (names_end <= chunk.builtin_call_arg_spans.len and !names_seen.splat) chunk.builtin_call_arg_spans[names_start..names_end] else &.{};
+                defer self.current_builtin_arg_spans = prev_arg_spans;
                 var args_buf: [64]Value = undefined;
                 const args = if (argc <= args_buf.len)
                     args_buf[0..argc]
@@ -4090,6 +4662,9 @@ pub const VM = struct {
                 } else {
                     const expanded = try self.expandCallArgsWithSplat(args, arg_names);
                     defer self.freeExpandedCallArgs(expanded);
+                    const saved_written = self.css_call_written_args;
+                    self.css_call_written_args = .{ .expanded = expanded.args.ptr, .args = args, .arg_names = arg_names };
+                    defer self.css_call_written_args = saved_written;
                     if (try self.invokeCallable(inst.arg_a != 0, target_v, expanded.args, expanded.arg_names, expanded.last_spread_separator)) |out| {
                         if (inst.arg_a == 0) try self.push(out);
                     }
@@ -4158,18 +4733,25 @@ pub const VM = struct {
         }
         // Spread arguments are bound once expanded, below.
         if (meta.global_replacement != 0 and !names_seen.splat) try self.warnGlobalBuiltin(builtin_id, meta.global_replacement, args, arg_names);
+        if (meta.calculation_call and argc == 1 and !names_seen.splat and !names_seen.named) try self.warnRoundWithUnit(builtin_id, args[0]);
         const saved_call_name = self.current_builtin_call_name;
         self.current_builtin_call_name = if (meta.global_replacement != 0) builtin_mod.globalBuiltinName(meta.global_replacement) else "";
         defer self.current_builtin_call_name = saved_call_name;
         const saved_global_call = self.current_builtin_global_call;
         self.current_builtin_global_call = meta.global_call and !meta.sass_function;
         defer self.current_builtin_global_call = saved_global_call;
+        const saved_sass_function = self.current_builtin_sass_function;
+        self.current_builtin_sass_function = meta.sass_function;
+        defer self.current_builtin_sass_function = saved_sass_function;
         const prev_slot_hint = self.current_builtin_local_slot_hint;
         self.current_builtin_local_slot_hint = meta.local_slot_hint;
         defer self.current_builtin_local_slot_hint = prev_slot_hint;
+        const prev_arg_spans = self.current_builtin_arg_spans;
+        self.current_builtin_arg_spans = if (names_end <= chunk.builtin_call_arg_spans.len and !names_seen.splat) chunk.builtin_call_arg_spans[names_start..names_end] else &.{};
+        defer self.current_builtin_arg_spans = prev_arg_spans;
         if (!names_seen.splat) {
             const out = try self.dispatchBuiltinArgs(builtin_id, args, arg_names);
-            try self.push(out);
+            try self.push(if (meta.calculation_call) self.markCalculationCall(out) else out);
         } else {
             const expanded = try self.expandCallArgsWithSplat(args, arg_names);
             defer self.freeExpandedCallArgs(expanded);
@@ -4182,11 +4764,40 @@ pub const VM = struct {
     }
 
     fn stepInnerEmit(self: *VM, inst: Instruction, chunk: *const Chunk) VMError!StepResult {
-        _ = chunk;
+        const op = inst.opcode();
+        if (!self.track_value_origins or (op != .emit_decl and op != .emit_raw_decl and op != .emit_decl_raw and op != .emit_decl_dynamic)) return self.stepInnerEmitBody(inst);
+        const before = self.rule_ir.nodes.items.len;
+        const result = try self.stepInnerEmitBody(inst);
+        const nodes = self.rule_ir.nodes.items;
+        if (nodes.len > before and (nodes[nodes.len - 1].kind == .decl or nodes[nodes.len - 1].kind == .decl_raw)) {
+            // A custom property's value is not mapped apart.
+            // A dynamic name is noted only when it is no custom property.
+            const prop = if (op == .emit_decl_dynamic) "" else self.intern_pool.get(@fromBackingInt(@intCast(inst.arg_b)));
+            if (!std.mem.startsWith(u8, prop, "--")) {
+                if (findValueOrigin(chunk, @intCast(self.pc - 1), 0)) |n| if (self.resolveValueOrigin(n)) |o| {
+                    try self.rule_ir.setDeclValueOrigin(self.allocator, nodes[nodes.len - 1].payload, .{ .start = o.start, .end = o.start, .file_id = o.file_id });
+                };
+            }
+        }
+        return result;
+    }
+
+    fn stepInnerEmitBody(self: *VM, inst: Instruction) VMError!StepResult {
         switch (inst.opcode()) {
             .record_extend => {
                 if (self.selector_stack.items.len == 0) {
                     error_format.setContextMessage("@extend may only be used within style rules.");
+                    // Outside a mixin: the name and the whitespace after it.
+                    var span = self.currentSourceSpan();
+                    if (self.innerMostChunkRef() != .top) return error.SassError;
+                    const fid: usize = self.diagnosticModuleIndex();
+                    const src = if (fid < self.program.modules.len) self.program.modules[fid].source else "";
+                    if (span.start + "@extend".len <= src.len and std.mem.startsWith(u8, src[span.start..], "@extend")) {
+                        var end: usize = span.start + "@extend".len;
+                        while (end < src.len and std.ascii.isWhitespace(src[end])) end += 1;
+                        span.end = @intCast(end);
+                        self.failure_span = span;
+                    }
                     return error.SassError;
                 }
                 const extending_selector = self.selector_stack.items[self.selector_stack.items.len - 1];
@@ -4212,6 +4823,9 @@ pub const VM = struct {
                     relation_id,
                     try self.currentMediaContext(),
                 );
+                const extend_span = self.currentSourceSpan();
+                self.rule_ir.extend_source_span = .{ extend_span.start, extend_span.end, extend_span.file_id, @backingInt(self.current_origin) };
+                defer self.rule_ir.extend_source_span = null;
                 if (self.load_css_module_tag_override) |_| {
                     const group_start = self.extendModuleGroupStartOrder(source_module, self.current_module);
                     try self.rule_ir.appendExtendRelationScoped(
@@ -4281,6 +4895,11 @@ pub const VM = struct {
             },
             .emit_rule_begin_current_maybe => {
                 try self.closeOpenMaybeCurrentRuleBeforeBoundary();
+                // @font-face holds its declarations itself.
+                if (self.open_rule_depth == 0 and self.atRuleHoldsOwnDeclarations()) {
+                    try self.maybe_current_rule_stack.append(self.allocator, .inactive);
+                    return .continue_exec;
+                }
                 try self.openCurrentRuleBlock(true, inst.arg_a != 0);
             },
             .push_selector_scope => {
@@ -4298,6 +4917,7 @@ pub const VM = struct {
             },
             .emit_rule_end_pop => {
                 try self.closeRuleBlock();
+                self.restoreShadowedRuleMaps();
                 self.recent_popped_selector = self.selector_stack.pop();
                 self.recent_popped_selector_owner = self.selector_owner_stack.pop() orelse self.currentEmitModuleTag();
                 self.suppressParentReopenMergeAfterSameSelectorChild();
@@ -4305,6 +4925,7 @@ pub const VM = struct {
             },
             .pop_rule_scope => {
                 try self.closeOpenMaybeCurrentRuleBeforeBoundary();
+                self.restoreShadowedRuleMaps();
                 self.recent_popped_selector = self.selector_stack.pop();
                 self.recent_popped_selector_owner = self.selector_owner_stack.pop() orelse self.currentEmitModuleTag();
                 self.suppressParentReopenMergeAfterSameSelectorChild();
@@ -4769,7 +5390,6 @@ pub const VM = struct {
                 const is_media = std.mem.eql(u8, raw_name, "media");
                 const is_supports = std.mem.eql(u8, raw_name, "supports");
                 const is_layer = std.mem.eql(u8, raw_name, "layer");
-                const is_container = std.mem.eql(u8, raw_name, "container");
                 const is_keyframes = rule_ir_mod.isKeyframesAtRuleName(raw_name);
                 // @supports/@media/@layer inside a keyframe step remain nested
                 // and wrap body declarations with the outer non-keyframe selector.
@@ -4826,8 +5446,8 @@ pub const VM = struct {
                 // an at_rule_begin issued from an at-rule block that is already open).
                 // Targeted by hoist (= kept blank after block ends) in normalizeNestedMediaRuleIR.
                 // Add flag to begin node to achieve blank retention after hoist from writer.
-                const is_bubbling_terminal = rule_ir_mod.isBubblingTerminalAtRuleName(raw_name);
-                if ((is_media or is_supports or is_bubbling_terminal or is_container or is_layer) and self.selector_stack.items.len > 0) {
+                // Every at-rule with a block bubbles out of a style rule.
+                if (self.selector_stack.items.len > 0) {
                     // @media emitted from the context of parent style_rule is
                     // hoisted outside parent with normalizeNestedMediaRuleIR. The
                     // official Sass CLI keeps blank after @media block exits after hoist.
@@ -4853,14 +5473,17 @@ pub const VM = struct {
                 }
                 try self.open_at_rule_bubble_stack.append(self.allocator, .{
                     .node_idx = at_rule_node_idx,
-                    .type_mask = atRuleBubbleTypeMask(raw_name),
+                    .name_id = name_id,
                 });
                 try self.keyframe_nested_at_rule_stack.append(self.allocator, kf_frame);
                 if (is_keyframes) self.in_keyframes_block_depth += 1;
                 const has_selector_context = atRootPreludeActsLikeSelector(self.intern_pool, name_id, prelude_id);
                 try self.at_root_selector_context_stack.append(self.allocator, has_selector_context);
                 try self.at_rule_media_stack.append(self.allocator, is_media);
-                try self.at_rule_decl_container_stack.append(self.allocator, atRuleAllowsDirectDeclarations(raw_name));
+                // Only @media and @supports need a style rule around a declaration.
+                try self.at_rule_decl_container_stack.append(self.allocator, !std.mem.eql(u8, raw_name, "media") and !std.mem.eql(u8, raw_name, "supports"));
+                try self.at_rule_own_decls_stack.append(self.allocator, std.ascii.eqlIgnoreCase(raw_name, "font-face"));
+                try self.at_rule_own_decls_selector_depth.append(self.allocator, self.selector_stack.items.len);
                 if (has_selector_context) self.at_root_selector_context_depth += 1;
                 if (is_media) self.media_query_depth += 1;
                 self.open_block_depth += 1;
@@ -4898,6 +5521,12 @@ pub const VM = struct {
                 }
                 if (self.at_rule_decl_container_stack.items.len > 0) {
                     _ = self.at_rule_decl_container_stack.pop();
+                }
+                if (self.at_rule_own_decls_stack.items.len > 0) {
+                    _ = self.at_rule_own_decls_stack.pop();
+                }
+                if (self.at_rule_own_decls_selector_depth.items.len > 0) {
+                    _ = self.at_rule_own_decls_selector_depth.pop();
                 }
                 if (self.open_at_rule_bubble_stack.items.len > 0) {
                     _ = self.open_at_rule_bubble_stack.pop();
@@ -4949,11 +5578,30 @@ pub const VM = struct {
             .emit_error => {
                 const val = try self.pop();
                 // An error the compiler knew of, reported as any other is.
-                if (inst.arg_a == 1 and val.isString()) {
+                if (inst.arg_a != 0 and val.isString()) {
                     error_format.setContextMessage(self.intern_pool.get(val.stringIntern()));
+                    if (inst.arg_a == 2) {
+                        self.callable_decl_error = .{ .module_id = 0, .start = 0, .end = 0, .name = "", .callee_frame = false, .builtin_url = "", .builtin_text = resolver_mod.legacy_if_declaration };
+                    } else if (inst.arg_a == 3) {
+                        // A namespace taken again: the @use that took it.
+                        const fid = self.diagnosticModuleIndex();
+                        if (fid < self.program.modules.len and inst.arg_b < self.program.modules[fid].static_error_spans.len) {
+                            const taken = self.program.modules[fid].static_error_spans[inst.arg_b].span;
+                            self.callable_decl_error = .{ .module_id = @intCast(fid), .start = taken.start, .end = taken.end, .name = "", .callee_frame = false, .path = vm_dispatch.importedFilePath(self) };
+                            error_format.setSpanLabelsSharedBox("new @use", "original @use");
+                        }
+                    }
                     return error.SassError;
                 }
-                const rendered_msg = try self.valueToDiagnosticMessage(val, true);
+                // A value that is no string is written as an argument in a
+                // message is: a number in full, a list in parentheses.
+                const rendered_msg = if (val.isString()) try self.valueToDiagnosticMessage(val, true) else blk: {
+                    const message_numbers = value_format.MessageNumbers.begin();
+                    defer message_numbers.end();
+                    const text = try formatInspectionValueForArgMessage(self, val);
+                    defer self.allocator.free(text);
+                    break :blk self.intern_pool.get(try self.intern_pool.intern(text));
+                };
                 const msg = try css_utils.escapePrivateUseCodePoints(self.allocator, rendered_msg);
                 defer if (msg.ptr != rendered_msg.ptr) self.allocator.free(msg);
                 // Reported with the rule's span and trace, as any error is.
@@ -4965,6 +5613,14 @@ pub const VM = struct {
                 self.error_at_call_site = true;
                 return error.SassError;
             },
+            .raise_deferred_error => {
+                if (error_format.restoreDeferredError()) self.deferred_error_raised = true;
+                return error.SassError;
+            },
+            .emit_stderr_text => {
+                if (self.suppress_diagnostics) return .continue_exec;
+                error_format.stderrPrint("{s}", .{self.intern_pool.get(@fromBackingInt(inst.arg_b))});
+            },
             .emit_debug => {
                 if (self.deprecation_opts.quiet) return .continue_exec;
                 if (self.suppress_diagnostics) return .continue_exec;
@@ -4975,10 +5631,22 @@ pub const VM = struct {
                 const file_id: usize = self.diagnosticModuleIndex();
                 if (file_id < self.program.modules.len) {
                     const module = self.program.modules[file_id];
-                    const pos = sourceOffsetToLineColVm(module.line_starts, module.source_len, self.current_source_span.start);
-                    vmStderrPrint("{s}:{d} DEBUG: {s}\n", .{ module.module_path, pos.line + 1, msg });
+                    // Code an @import brought in was written in the imported file.
+                    var path = module.module_path;
+                    var line_starts: []const u32 = module.line_starts;
+                    const origin_index: usize = @backingInt(self.current_origin);
+                    if (self.current_origin != .invalid and origin_index < self.program.origins.len and
+                        self.program.origins[origin_index].kind == .import_stylesheet and
+                        self.program.origins[origin_index].source_path.len != 0)
+                    {
+                        path = self.program.origins[origin_index].source_path;
+                        line_starts = self.program.origins[origin_index].line_starts;
+                    }
+                    var line: usize = 0;
+                    while (line + 1 < line_starts.len and line_starts[line + 1] <= self.current_source_span.start) line += 1;
+                    vmStderrPrint("{s}:{d} {s}: {s}\n", .{ error_format.displayPath(path), line + 1, error_format.debugHeading(), msg });
                 } else {
-                    vmStderrPrint("DEBUG: {s}\n", .{msg});
+                    vmStderrPrint("{s}: {s}\n", .{ error_format.debugHeading(), msg });
                 }
             },
             .emit_warn => {
@@ -4987,7 +5655,7 @@ pub const VM = struct {
                 const val = try self.pop();
                 const msg = try self.valueToDiagnosticMessage(val, false);
                 // The message, then the trace of calls that led here.
-                vmStderrPrint("WARNING: {s}\n", .{msg});
+                vmStderrPrint("{s}: {s}\n", .{ error_format.warningHeading(), msg });
                 var frames: [error_format.max_error_stack]error_format.ErrorTraceFrame = undefined;
                 const frame_count = self.buildDiagnosticTrace(&frames);
                 if (frame_count > 0) {
@@ -5071,8 +5739,10 @@ pub const VM = struct {
             },
             .push_at_root_scope => try self.pushAtRootScope(inst.arg_a == 0),
             .pop_at_root_scope => try self.popAtRootScope(),
-            .push_at_root_bubble => try self.pushAtRootBubble(@truncate(inst.arg_a)),
-            .pop_at_root_bubble => self.popAtRootBubble(),
+            .push_at_root_bubble => try self.pushAtRootBubble(inst.arg_b),
+            .pop_at_root_bubble => try self.popAtRootBubble(),
+            .push_at_root_query => try self.pushAtRootQuery(),
+            .pop_at_root_query => try self.popAtRootQuery(),
             .emit_decl_dynamic => {
                 const val = try self.maybeResolveParentSelectorValue(try self.pop());
                 const propv = try self.maybeResolveParentSelectorValue(try self.pop());
@@ -5452,8 +6122,11 @@ pub const VM = struct {
             self.in_keyframe_nested_at_rule_depth == 0 and self.selector_stack.items.len == 0;
         if (in_keyframes_step and !dynamic) {
             const selector = self.intern_pool.get(@fromBackingInt(@intCast(inst.arg_b)));
-            if (selector_helpers_mod.keyframeSelectorMessage(selector)) |message| {
+            var part: []const u8 = "";
+            var part_at: usize = 0;
+            if (selector_helpers_mod.keyframeSelectorProblem(selector, &part, &part_at)) |message| {
                 error_format.setContextMessage(message);
+                self.recordKeyframePart(part, part_at);
                 return error.SassError;
             }
         } else if (!dynamic and (inst.arg_a & rule_flag_selector_validation_failed) != 0) {
@@ -5469,13 +6142,19 @@ pub const VM = struct {
                 const raw = self.intern_pool.get(raw_id);
                 const stripped = try selector_helpers_mod.stripSelectorComments(self.allocator, raw);
                 defer if (stripped.ptr != raw.ptr) self.allocator.free(stripped);
-                if (selector_helpers_mod.keyframeSelectorMessage(stripped)) |message| {
+                var part: []const u8 = "";
+                var part_at: usize = 0;
+                if (selector_helpers_mod.keyframeSelectorProblem(stripped, &part, &part_at)) |message| {
                     error_format.setContextMessage(message);
+                    self.recordKeyframePart(part, part_at);
                     return error.SassError;
                 }
                 break :blk try self.intern_pool.intern(stripped);
             }
-            break :blk try self.internDynamicSelectorValueWithMode(v, mode);
+            break :blk self.internDynamicSelectorValueWithMode(v, mode) catch |err| {
+                if (err == error.SassError) self.noteInterpolatedSelectorError(v);
+                return err;
+            };
         } else try self.resolveSelectorInternForStackWithMode(inst.arg_b, mode);
         if (emit_rule) {
             // nest_depth on Rule IR is "selector_stack depth just before pushing itself" = "number of parent scopes".
@@ -5489,10 +6168,19 @@ pub const VM = struct {
             try self.noteScopeExtendCount(out_id);
             try self.selector_owner_stack.append(self.allocator, owner_module);
             try self.scope_push_ir_lens.append(self.allocator, self.rule_ir.nodes.items.len);
+            try self.noteRuleEntered();
             var span = self.current_source_span;
             span.file_id = owner_module;
+            if (self.selector_text_start) |start| span.start = start;
+            self.selector_text_start = null;
+            if (self.track_value_origins) {
+                try self.shadowRuleMaps(@backingInt(out_id), self.selector_stack.items.len);
+                try self.rule_spans_by_selector.put(self.allocator, @backingInt(out_id), span);
+                try self.rule_files_by_selector.put(self.allocator, @backingInt(out_id), self.currentMapFile());
+            }
             try self.rule_ir.appendRuleBegin(self.allocator, @backingInt(out_id), nest_depth, span);
             const new_idx = self.rule_ir.nodes.items.len - 1;
+            try self.noteRuleBeginEntry(new_idx);
             self.applyPendingSuppressNextRuleBeginBlank(new_idx);
             // Rule_begin emitted within @at-root scope is treated as hoisted.
             if (self.at_root_saved_selector_frames.items.len > 0) {
@@ -5503,15 +6191,55 @@ pub const VM = struct {
             try self.open_rule_selector_depth_stack.append(self.allocator, @intCast(self.selector_stack.items.len));
             self.open_block_depth += 1;
         } else {
+            if (self.track_value_origins) {
+                try self.shadowRuleMaps(@backingInt(out_id), self.selector_stack.items.len + 1);
+                try self.rule_files_by_selector.put(self.allocator, @backingInt(out_id), self.currentMapFile());
+                var span = self.current_source_span;
+                if (self.selector_text_start) |start| span.start = start;
+                self.selector_text_start = null;
+                try self.rule_spans_by_selector.put(self.allocator, @backingInt(out_id), span);
+            }
             try self.selector_stack.append(self.allocator, out_id);
             try self.noteScopeExtendCount(out_id);
             try self.selector_owner_stack.append(self.allocator, self.currentSelectorPushOwnerModuleTag());
             try self.scope_push_ir_lens.append(self.allocator, self.rule_ir.nodes.items.len);
+            try self.noteRuleEntered();
         }
     }
 
-    fn pushAtRootScope(self: *VM, keep_prefix: bool) VMError!void {
-        const keep_len: usize = if (keep_prefix)
+    /// Whether the rules written here are in the innermost at-rule around
+    /// them: not inside an `@at-root`, written in it, that leaves some.
+    fn rulesStayInOpenAtRules(self: *const VM) bool {
+        const innermost = self.open_at_rule_bubble_stack.getLastOrNull() orelse return false;
+        // An `@at-root` around that at-rule does not take them out of it.
+        for (self.at_root_bubble_stack.items) |frame| {
+            if (frame.start_idx > innermost.node_idx) return false;
+        }
+        return true;
+    }
+
+    /// A style rule is entered inside an at-rule: it is in that at-rule
+    /// as it is now, whatever is put after the at-rule later.
+    fn noteRuleEntered(self: *VM) VMError!void {
+        if (!self.rulesStayInOpenAtRules()) return;
+        try self.rule_ir.rule_entries.append(self.allocator, @intCast(self.rule_ir.nodes.items.len));
+    }
+
+    pub fn noteRuleBeginEntry(self: *VM, node_idx: usize) VMError!void {
+        if (!self.rulesStayInOpenAtRules()) return;
+        if (self.scope_push_ir_lens.items.len != self.selector_stack.items.len) return;
+        const entry = self.scope_push_ir_lens.getLastOrNull() orelse return;
+        try self.rule_ir.rule_entry_of.put(self.allocator, self.rule_ir.nodes.items[node_idx].payload, @intCast(entry));
+    }
+
+    fn pushAtRootScope(self: *VM, keep_prefix_arg: bool) VMError!void {
+        // Right in an at-rule that holds its own declarations, the style
+        // rule around it is a selector to nest under, not a rule to leave.
+        const keep_all = keep_prefix_arg and self.ownDeclarationsAtRuleRightHere();
+        const keep_prefix = keep_prefix_arg;
+        const keep_len: usize = if (keep_all)
+            self.selector_stack.items.len
+        else if (keep_prefix)
             @min(self.selector_prefix_depth, self.selector_stack.items.len)
         else
             0;
@@ -5536,6 +6264,7 @@ pub const VM = struct {
             .extend_counts = saved_counts,
             .keep_len = keep_len,
             .parent = parent,
+            .nests_under_kept = keep_all,
         });
         self.selector_stack.items.len = keep_len;
         self.selector_owner_stack.items.len = keep_len;
@@ -5570,37 +6299,183 @@ pub const VM = struct {
         try self.scope_push_ir_lens.appendSlice(self.allocator, frame.push_ir_lens);
     }
 
-    fn pushAtRootBubble(self: *VM, mask: u8) VMError!void {
-        if (mask == 0) return;
-        try self.at_root_bubble_stack.append(self.allocator, .{
-            .start_idx = self.rule_ir.nodes.items.len,
+    /// Read the query text on the stack and leave what it excludes: the
+    /// style rules when it excludes them, and the at-rules of the kinds it
+    /// excludes for what the block writes.
+    fn pushAtRootQuery(self: *VM) VMError!void {
+        const value = try self.pop();
+        const text_id = if (value.isString())
+            value.stringIntern()
+        else
+            try self.valueToInternIdRawForSelectorResolve(value);
+        const text = self.intern_pool.get(text_id);
+        var names: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer {
+            for (names.items) |name| self.allocator.free(name);
+            names.deinit(self.allocator);
+        }
+        const query = switch (try css_utils.parseAtRootQueryText(self.allocator, text, &names)) {
+            .query => |q| q,
+            .failure => |f| {
+                self.evaluated_text_diag = .{ .text = text, .offset = f.offset };
+                error_format.setContextMessage(f.message);
+                return error.SassError;
+            },
+        };
+        var named: u32 = 0;
+        for (names.items) |name| {
+            const known = self.rule_ir.atRootBubbleMaskForName(self.intern_pool, name);
+            if (known != rule_ir_mod.at_root_bubble_other_mask) {
+                named |= known;
+                continue;
+            }
+            // A name needs a bit of its own only for an at-rule the block
+            // is in: no other one is left or kept by this query.
+            if (!self.openAtRuleIsNamed(name)) continue;
+            named |= (try self.rule_ir.atRootBubbleMaskForQueryName(self.allocator, self.intern_pool, name)) orelse {
+                error_format.setContextMessage("Too many kinds of at-rules are named by @at-root queries.");
+                return error.SassError;
+            };
+        }
+        const all = rule_ir_mod.at_root_bubble_all_mask;
+        const mask: u32 = if (query.all)
+            (if (query.include) 0 else all)
+        else if (query.include) all & ~named else named;
+        const keeps_rule_named = if (query.all) query.include else query.include == query.rule;
+        // Right in an at-rule that holds its own declarations, the style
+        // rule around it stays a selector to nest under while the query
+        // keeps that at-rule.
+        const keeps_rule = keeps_rule_named or (self.ownDeclarationsAtRuleRightHere() and
+            (self.rule_ir.atRootBubbleMaskForName(self.intern_pool, "font-face") & mask) == 0);
+
+        // A declaration written directly in the block needs a style rule
+        // around it, or an at-rule that holds declarations and is written
+        // anew: one the query keeps under something it leaves. A query
+        // that leaves nothing changes neither.
+        const prev = self.at_root_query_stack.getLastOrNull();
+        const selector_len = self.selector_stack.items.len;
+        var any_excluded = selector_len > 0 and !keeps_rule;
+        var excluded_above = false;
+        var kept_holder = false;
+        var holder_before = if (prev) |p| p.decl_holder else false;
+        var decl_lexical = selector_len > 0 or self.atRootInsideStyleRule();
+        for (self.open_at_rule_bubble_stack.items, 0..) |entry, k| {
+            const full_name = self.intern_pool.get(entry.name_id);
+            const raw_name = if (full_name.len > 0 and full_name[0] == '@') full_name[1..] else full_name;
+            const entry_mask = self.rule_ir.atRootBubbleMaskForName(self.intern_pool, raw_name);
+            const holds = atRuleHoldsDeclarations(raw_name);
+            if (holds) decl_lexical = true;
+            var hidden = false;
+            for (self.at_root_query_stack.items) |outer| {
+                if (k < outer.at_rule_len and (entry_mask & outer.mask) != 0) hidden = true;
+            }
+            if (hidden) continue;
+            if (holds and (prev == null or k >= prev.?.at_rule_len)) holder_before = true;
+            if ((entry_mask & mask) != 0) {
+                any_excluded = true;
+                excluded_above = true;
+                continue;
+            }
+            // A style rule is written inside the at-rules around it, so
+            // only an at-rule can be above this one.
+            if (holds and excluded_above) kept_holder = true;
+        }
+        const decl_holder = if (any_excluded) kept_holder else holder_before;
+        const decl_in_rule = selector_len > 0 and (keeps_rule or !any_excluded);
+        const decl_forbidden = if (!any_excluded and prev == null) false else !(decl_in_rule or decl_holder);
+
+        if (!keeps_rule) try self.pushAtRootScope(false);
+        try self.pushAtRootBubble(mask);
+        var saved_keyframes_depth: ?u32 = null;
+        if (self.in_keyframes_block_depth > 0 and
+            (self.rule_ir.atRootBubbleMaskForName(self.intern_pool, "keyframes") & mask) != 0)
+        {
+            saved_keyframes_depth = self.in_keyframes_block_depth;
+            self.in_keyframes_block_depth = 0;
+        }
+        // Kept, the keyframe block it is in is written outside @keyframes
+        // as it is, and the style rules in it nest under the selectors
+        // around @keyframes.
+        var wrapper = false;
+        var scoped = !keeps_rule;
+        var forbidden = decl_forbidden;
+        if (saved_keyframes_depth != null and keeps_rule and self.selector_stack.items.len > 0 and
+            self.at_root_saved_selector_frames.items.len > 0)
+        {
+            const step_id = self.selector_stack.items[self.selector_stack.items.len - 1];
+            const outer = self.at_root_saved_selector_frames.items[self.at_root_saved_selector_frames.items.len - 1];
+            try self.pushAtRootScope(false);
+            scoped = true;
+            for (outer.selectors, 0..) |sel, i| {
+                try self.selector_stack.append(self.allocator, sel);
+                try self.selector_owner_stack.append(self.allocator, if (i < outer.owner_modules.len) outer.owner_modules[i] else self.currentEmitModuleTag());
+                try self.scope_push_ir_lens.append(self.allocator, self.rule_ir.nodes.items.len);
+            }
+            try self.rule_ir.appendAtRuleBegin(self.allocator, step_id, null, 0, false, self.currentSourceSpan());
+            try self.rule_ir.markBareBlockNameAt(self.allocator, self.rule_ir.nodes.items.len - 1);
+            self.open_block_depth += 1;
+            wrapper = true;
+            forbidden = true;
+        }
+        try self.at_root_query_stack.append(self.allocator, .{
+            .saved_keyframes_depth = saved_keyframes_depth,
+            .keyframe_block_wrapper = wrapper,
+            .scoped = scoped,
+            .bubbled = mask != 0,
+            .decl_forbidden = forbidden,
+            .decl_holder = decl_holder,
+            .decl_lexical = decl_lexical,
             .mask = mask,
+            .selector_len = self.selector_stack.items.len,
+            .at_rule_len = self.open_at_rule_bubble_stack.items.len,
         });
     }
 
-    fn popAtRootBubble(self: *VM) void {
+    fn openAtRuleIsNamed(self: *const VM, name: []const u8) bool {
+        for (self.open_at_rule_bubble_stack.items) |entry| {
+            const full_name = self.intern_pool.get(entry.name_id);
+            const raw_name = if (full_name.len > 0 and full_name[0] == '@') full_name[1..] else full_name;
+            if (std.ascii.eqlIgnoreCase(raw_name, name)) return true;
+        }
+        return false;
+    }
+
+    fn popAtRootQuery(self: *VM) VMError!void {
+        const frame = self.at_root_query_stack.pop() orelse return;
+        if (frame.saved_keyframes_depth) |depth| self.in_keyframes_block_depth = depth;
+        if (frame.keyframe_block_wrapper) {
+            try self.closeRuleBlockIfOpen();
+            try self.rule_ir.appendAtRuleEnd(self.allocator, self.currentSourceSpan());
+            if (self.open_block_depth > 0) self.open_block_depth -= 1;
+        }
+        if (frame.bubbled) try self.popAtRootBubble();
+        if (frame.scoped) try self.popAtRootScope();
+    }
+
+    fn pushAtRootBubble(self: *VM, mask: u32) VMError!void {
+        if (mask == 0) return;
+        // A query that leaves the style rule has put its selectors away.
+        const rule: rule_ir_mod.AtRootRulePlace = if (self.selector_stack.items.len == 0 or
+            self.open_at_rule_bubble_stack.items.len == 0 or
+            self.scope_push_ir_lens.items.len != self.selector_stack.items.len)
+            .none
+        else if (self.scope_push_ir_lens.getLast() > self.open_at_rule_bubble_stack.items[0].node_idx)
+            .inside
+        else
+            .outside;
+        try self.at_root_bubble_stack.append(self.allocator, .{
+            .start_idx = self.rule_ir.nodes.items.len,
+            .mask = mask,
+            .rule = rule,
+        });
+    }
+
+    fn popAtRootBubble(self: *VM) VMError!void {
         if (self.at_root_bubble_stack.items.len == 0) return;
         const frame = self.at_root_bubble_stack.pop().?;
         const end_idx = self.rule_ir.nodes.items.len;
         if (frame.start_idx >= end_idx) return;
-        self.rule_ir.markTopLevelRangeBubbleFlags(frame.start_idx, end_idx, frame.mask);
-
-        var outer_bubble_mask: u8 = 0;
-        var wrapper_node_idx: ?usize = null;
-        for (self.open_at_rule_bubble_stack.items) |entry| {
-            const matched = entry.type_mask & frame.mask;
-            if (matched != 0) {
-                outer_bubble_mask |= matched;
-                continue;
-            }
-            if (outer_bubble_mask != 0) {
-                wrapper_node_idx = entry.node_idx;
-                break;
-            }
-        }
-        if (wrapper_node_idx) |node_idx| {
-            self.rule_ir.addBubbleMaskAt(node_idx, outer_bubble_mask);
-        }
+        try self.rule_ir.markTopLevelRangeBubbleFlags(self.allocator, frame.start_idx, end_idx, frame.mask, frame.rule);
     }
 
     fn applyPropertyNamespace(self: *VM, prop_id: InternId) VMError!InternId {
@@ -5617,6 +6492,11 @@ pub const VM = struct {
     pub fn currentAtRootParentSelector(self: *const VM) ?InternId {
         if (self.at_root_saved_selector_frames.items.len == 0) return null;
         return self.at_root_saved_selector_frames.items[self.at_root_saved_selector_frames.items.len - 1].parent;
+    }
+
+    pub fn currentAtRootNestsUnderKept(self: *const VM) bool {
+        if (self.at_root_saved_selector_frames.items.len == 0) return false;
+        return self.at_root_saved_selector_frames.items[self.at_root_saved_selector_frames.items.len - 1].nests_under_kept;
     }
 
     pub fn currentAtRootKeepLen(self: *const VM) ?usize {
@@ -5649,9 +6529,26 @@ pub const VM = struct {
         return context;
     }
 
+    /// The innermost open at-rule holds its declarations itself, and no
+    /// style rule has opened in it.
+    fn ownDeclarationsAtRuleRightHere(self: *const VM) bool {
+        return self.atRuleHoldsOwnDeclarations() and self.at_rule_own_decls_selector_depth.items.len != 0 and
+            self.at_rule_own_decls_selector_depth.items[self.at_rule_own_decls_selector_depth.items.len - 1] == self.selector_stack.items.len;
+    }
+
+    /// The innermost open at-rule holds its declarations itself.
+    pub fn atRuleHoldsOwnDeclarations(self: *const VM) bool {
+        return self.at_rule_own_decls_stack.items.len != 0 and
+            self.at_rule_own_decls_stack.items[self.at_rule_own_decls_stack.items.len - 1];
+    }
+
+    /// An at-rule other than @media and @supports is open around the
+    /// statement, so a declaration in it is read as one.
     fn declarationAtRuleActive(self: *const VM) bool {
-        return self.at_rule_decl_container_stack.items.len != 0 and
-            self.at_rule_decl_container_stack.items[self.at_rule_decl_container_stack.items.len - 1];
+        for (self.at_rule_decl_container_stack.items) |holds| {
+            if (holds) return true;
+        }
+        return false;
     }
 
     fn internExtendTargetValue(self: *VM, v: Value) VMError!InternId {
@@ -5784,32 +6681,6 @@ pub const VM = struct {
         );
     }
 
-    fn printLoadLocalMulConstDiagnostic(
-        self: *VM,
-        slot: usize,
-        const_idx: usize,
-        lhs: Value,
-        rhs: Value,
-        preserve_css_math: bool,
-    ) void {
-        const lhs_text = self.allocValueDiagnosticText(lhs) catch return;
-        defer self.allocator.free(lhs_text);
-        const rhs_text = self.allocValueDiagnosticText(rhs) catch return;
-        defer self.allocator.free(rhs_text);
-        vmStderrPrint(
-            "zsass mul-local-const slot={d} const_idx={d} lhs_kind={s} rhs_kind={s} preserve_css_math={any} lhs={s} rhs={s}\n",
-            .{
-                slot,
-                const_idx,
-                @tagName(lhs.kind()),
-                @tagName(rhs.kind()),
-                preserve_css_math,
-                lhs_text,
-                rhs_text,
-            },
-        );
-    }
-
     fn allocValueDiagnosticText(self: *VM, v: Value) VMError![]const u8 {
         return valueToOpString(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.callable_payload_pool, v) catch
             self.allocator.print("<{s}>", .{@tagName(v.kind())}) catch error.OutOfMemory;
@@ -5851,15 +6722,21 @@ pub const VM = struct {
         var quote: u8 = 0;
         var depth: usize = 0;
         var text_depth: usize = 0;
+        var in_interpolation = false;
         while (at < text.len) : (at += 1) {
             while (span < value_spans.len and value_spans[span][1] <= at) span += 1;
-            const in_value = span < value_spans.len and value_spans[span][0] <= at;
             if (std.mem.startsWith(u8, text[at..], calc_interp_preserve_start)) {
                 at += calc_interp_preserve_start.len - 1;
+                in_interpolation = true;
                 continue;
             }
             const ch = text[at];
-            if (ch == calc_interp_preserve_end[0]) continue;
+            if (ch == calc_interp_preserve_end[0]) {
+                in_interpolation = false;
+                continue;
+            }
+            // What an interpolation gave is written as it is.
+            const in_value = in_interpolation or (span < value_spans.len and value_spans[span][0] <= at);
             if (quote != 0) {
                 if (ch == '\\' and at + 1 < text.len) {
                     short.appendAssumeCapacity(ch);
@@ -5995,7 +6872,9 @@ pub const VM = struct {
                     const short = self.calc_zero_forms.get(val.stringIntern());
                     if (short == .none) return;
                     // The declaration has the calculation on one line.
-                    const single_line = try singleLineCalcText(self.allocator, text);
+                    const plain = try calc_utils.textWithoutCalculationMarks(self.allocator, text);
+                    defer if (plain.ptr != text.ptr) self.allocator.free(plain);
+                    const single_line = try singleLineCalcText(self.allocator, plain);
                     defer self.allocator.free(single_line);
                     if (std.mem.indexOfAny(u8, single_line, &.{ 0x01, 0x02, 0x03 }) != null) return;
                     var replacement: std.ArrayListUnmanaged(u8) = .empty;
@@ -6102,6 +6981,7 @@ pub const VM = struct {
     fn ensureCurrentRuleOpenForDeclaration(self: *VM) VMError!void {
         if (self.selector_stack.items.len == 0) return;
         if (self.open_rule_depth != 0) return;
+        if (self.atRuleHoldsOwnDeclarations()) return;
         // A declaration that resumes the current parent rule immediately after
         // a nested child rule (`.a { &::after {...} color: red; }`) is a
         // source-order split of one nested block, not a fresh top-level
@@ -6677,6 +7557,8 @@ pub const VM = struct {
                 self.ensureCssDeclarationValue(operand, false) catch |css_err| return css_err;
             }
         }
+        const message_numbers = value_format.MessageNumbers.begin();
+        defer message_numbers.end();
         const lhs = self.inspectForMessage(operands[0]) catch return err;
         const rhs = self.inspectForMessage(operands[1]) catch return err;
         var buf: [512]u8 = undefined;
@@ -6690,7 +7572,9 @@ pub const VM = struct {
     fn undefinedUnaryOperation(self: *VM, err: VMError, operand: Value, op: []const u8) VMError {
         if (err != error.SassError or error_format.currentContextMessage() != null) return err;
         const text = self.inspectForMessage(operand) catch return err;
-        const parens = std.mem.eql(u8, op, "-") and !std.mem.startsWith(u8, text, "calc(");
+        const open_paren = std.mem.indexOfScalar(u8, text, '(');
+        const is_calculation = open_paren != null and open_paren.? > 0 and css_utils.containsCalcFunction(text[0 .. open_paren.? + 1]);
+        const parens = std.mem.eql(u8, op, "-") and !is_calculation;
         var buf: [512]u8 = undefined;
         const msg = (if (parens)
             std.fmt.bufPrint(&buf, "Undefined operation \"-({s})\".", .{text})
@@ -6738,27 +7622,60 @@ pub const VM = struct {
     }
 
     fn ensureDeclarationInStyleRule(self: *VM) VMError!void {
-        if (self.open_block_depth == 0 or (self.load_css_strict_top_level and self.open_rule_depth == 0) or
-            (self.mediaQueryActive() and self.open_rule_depth == 0 and !self.declarationAtRuleActive()))
+        var unread = false;
+        if (self.at_root_query_stack.getLastOrNull()) |frame| {
+            if (self.selector_stack.items.len == frame.selector_len and
+                self.open_at_rule_bubble_stack.items.len == frame.at_rule_len)
+            {
+                if (frame.decl_forbidden and frame.decl_lexical) {
+                    error_format.setContextMessage("Declarations may only be used within style rules.");
+                    self.recordDeclarationSpan();
+                    return error.SassError;
+                }
+                // Written outside every style rule, it is no declaration
+                // to begin with.
+                unread = frame.decl_forbidden;
+                // The at-rule the query kept holds it.
+                if (!frame.decl_forbidden and frame.decl_holder) return;
+            }
+        }
+        if (unread or self.open_block_depth == 0 or (self.load_css_strict_top_level and self.open_rule_depth == 0) or
+            (self.at_rule_decl_container_stack.items.len != 0 and self.open_rule_depth == 0 and !self.declarationAtRuleActive()))
         {
             // Written there, it reads as a selector missing its block. The
             // indented syntax reads its indentation first, which is not
             // checked here.
             // Inside an @at-root in a style rule it is written in that rule
             // all the same.
-            if (self.innerMostChunkRef() == .top and !self.atRootInsideStyleRule()) {
+            if (unread or (self.innerMostChunkRef() == .top and !self.atRootInsideStyleRule())) {
                 const fid: usize = self.diagnosticModuleIndex();
                 if (fid < self.program.modules.len and std.ascii.endsWithIgnoreCase(self.program.modules[fid].module_path, ".sass")) {
                     return error.SassError;
                 }
                 error_format.setContextMessage("expected \"{\".");
-                const end = self.current_source_span.end;
-                error_format.recordErrorSpan(end, end + 1, self.current_source_span.file_id);
+                // The `{` it lacks is looked for where it ends.
+                var at_end = self.current_source_span;
+                at_end.start = error_format.missingBraceOffset(if (fid < self.program.modules.len) self.program.modules[fid].source else "", at_end.end);
+                at_end.end = at_end.start + 1;
+                self.failure_span = at_end;
+                error_format.recordErrorSpan(at_end.start, at_end.end, at_end.file_id);
                 return error.SassError;
             }
             error_format.setContextMessage("Declarations may only be used within style rules.");
+            self.recordDeclarationSpan();
             return error.SassError;
         }
+    }
+
+    /// A declaration's error covers it up to its `;` or the `}` after it.
+    fn recordDeclarationSpan(self: *VM) void {
+        const fid: usize = self.diagnosticModuleIndex();
+        if (fid >= self.program.modules.len) return;
+        var span = self.current_source_span;
+        span.end = error_format.declarationEndOffset(self.spanSource(fid), span.end);
+        if (span.end <= span.start) return;
+        self.failure_span = span;
+        error_format.recordErrorSpan(span.start, span.end, span.file_id);
     }
 
     fn isColorArgument(self: *const VM, v: Value) bool {
@@ -6780,12 +7697,135 @@ pub const VM = struct {
     fn ensureCssDeclarationValue(self: *VM, value: Value, custom_property: bool) VMError!void {
         if (custom_property) return;
         if (!declarationValueNeedsCssError(&self.list_pool, value)) return;
-        const offending = firstMapInValue(&self.list_pool, value) orelse value;
+        const offending = firstNonCssInValue(&self.list_pool, value) orelse value;
+        const message_numbers = value_format.MessageNumbers.begin();
+        defer message_numbers.end();
         const text = self.inspectForMessage(offending) catch return error.SassError;
         var buf: [512]u8 = undefined;
         const msg = std.fmt.bufPrint(&buf, "{s} isn't a valid CSS value.", .{text}) catch return error.SassError;
         error_format.setContextMessage(msg);
         return error.SassError;
+    }
+
+    /// A selector an interpolation wrote that is none: the error is shown in
+    /// that text, beside the interpolation it is in.
+    fn noteInterpolatedSelectorError(self: *VM, v: Value) void {
+        const msg = error_format.currentContextMessage() orelse return;
+        const unterminated = std.mem.eql(u8, msg, "expected more input.");
+        if (!unterminated and !std.mem.eql(u8, msg, "expected selector.")) return;
+        if (!v.isString()) return;
+        const out = self.intern_pool.get(v.stringIntern());
+        const fid: usize = self.diagnosticModuleIndex();
+        if (fid >= self.program.modules.len) return;
+        const source = self.spanSource(fid);
+        const span = self.current_source_span;
+        if (span.end > source.len or span.start >= span.end) return;
+        // The selector as written runs up to its block.
+        var src_start: usize = span.start;
+        if (source[src_start] == '@') {
+            src_start += 1;
+            while (src_start < span.end and (std.ascii.isAlphanumeric(source[src_start]) or source[src_start] == '-')) src_start += 1;
+            while (src_start < span.end and std.ascii.isWhitespace(source[src_start])) src_start += 1;
+        }
+        const brace = selector_helpers_mod.selectorBlockStart(source, src_start, span.end) orelse return;
+        // A comment left open runs to where the block starts.
+        if (unterminated) {
+            self.failure_span = .{ .start = @intCast(brace), .end = @intCast(brace), .file_id = span.file_id };
+            error_format.recordErrorSpan(@intCast(brace), @intCast(brace), span.file_id);
+            return;
+        }
+        const written = source[src_start..brace];
+        const trailing = written.len - std.mem.trimEnd(u8, written, " \t\r\n").len;
+        var text_buf: [512]u8 = undefined;
+        if (out.len + trailing > text_buf.len) return;
+        @memcpy(text_buf[0..out.len], out);
+        @memcpy(text_buf[out.len..][0..trailing], written[written.len - trailing ..]);
+        const text = self.allocator.dupe(u8, text_buf[0 .. out.len + trailing]) catch return;
+        const offset = selector_helpers_mod.selectorErrorOffset(text) orelse {
+            self.allocator.free(text);
+            return;
+        };
+        // The interpolation that wrote what is there.
+        const at = selector_helpers_mod.selectorErrorOffsetRaw(text) orelse offset;
+        const inner = selector_helpers_mod.interpolationWriting(written, text, at) orelse {
+            self.allocator.free(text);
+            return;
+        };
+        const start: u32 = @intCast(src_start + inner[0]);
+        const end: u32 = @intCast(src_start + inner[1]);
+        self.failure_span = .{ .start = start, .end = end, .file_id = span.file_id };
+        error_format.recordErrorSpan(start, end, span.file_id);
+        if (self.interpolated_error_text) |old| self.allocator.free(old);
+        self.interpolated_error_text = text;
+        // The text is shown by the line the error is on.
+        var line_no: u32 = 1;
+        var line_start: usize = 0;
+        for (text[0..offset], 0..) |_, i| if (error_format.endsLineAt(text, i)) {
+            line_no += 1;
+            line_start = i + 1;
+        };
+        // A line ended by a carriage return or form feed shows it.
+        const line_end = if (std.mem.indexOfAnyPos(u8, text, offset, "\n\r\x0c")) |e|
+            (if (text[e] == '\n') e else e + 1)
+        else
+            text.len;
+        self.callable_decl_error = .{ .module_id = 0, .start = 0, .end = 0, .name = "", .callee_frame = false, .builtin_text = text[line_start..line_end], .text_line = line_no, .text_col = @intCast(offset - line_start + 1), .text_width = 1 };
+        error_format.setSpanLabels("", "error in interpolated output");
+    }
+
+    /// What is expected is missing where the part of a keyframe selector
+    /// that is not one starts.
+    fn recordKeyframePart(self: *VM, part: []const u8, offset: usize) void {
+        if (part.len == 0) return;
+        const fid: usize = self.diagnosticModuleIndex();
+        if (fid >= self.program.modules.len) return;
+        const source = self.spanSource(fid);
+        const span = self.current_source_span;
+        if (span.end > source.len or span.start >= span.end) return;
+        var p: usize = span.start;
+        if (source[p] == '@') {
+            p += 1;
+            while (p < span.end and (std.ascii.isAlphanumeric(source[p]) or source[p] == '-')) p += 1;
+        }
+        const at = (std.mem.indexOfPos(u8, source[0..span.end], p, part) orelse return) + offset;
+        self.failure_span = .{ .start = @intCast(at), .end = @intCast(at), .file_id = span.file_id };
+        error_format.recordErrorSpan(@intCast(at), @intCast(at), span.file_id);
+    }
+
+    /// The text spans in module `fid` are offsets into.
+    fn spanSource(self: *VM, fid: usize) []const u8 {
+        const m = &self.program.modules[fid];
+        return self.diagnosticSource(@intCast(fid), m.module_path) orelse m.source;
+    }
+
+    /// The error is at the declaration's value, from after its `:` to its
+    /// end.
+    fn recordDeclarationValueSpan(self: *VM) void {
+        const fid: usize = self.diagnosticModuleIndex();
+        if (fid >= self.program.modules.len) return;
+        const source = self.spanSource(fid);
+        var span = self.current_source_span;
+        if (span.end > source.len or span.start >= span.end) return;
+        var depth: u32 = 0;
+        var i: usize = span.start;
+        while (i < span.end) : (i += 1) {
+            switch (source[i]) {
+                '{', '(' => depth += 1,
+                '}', ')' => depth -|= 1,
+                ':' => if (depth == 0) break,
+                else => {},
+            }
+        }
+        if (i >= span.end) return;
+        i += 1;
+        while (i < span.end and std.ascii.isWhitespace(source[i])) i += 1;
+        var end: usize = span.end;
+        while (end > i and (std.ascii.isWhitespace(source[end - 1]) or source[end - 1] == ';')) end -= 1;
+        if (end <= i) return;
+        span.start = @intCast(i);
+        span.end = @intCast(end);
+        self.failure_span = span;
+        error_format.recordErrorSpan(span.start, span.end, span.file_id);
     }
 
     fn valueToDiagnosticMessage(self: *VM, v: Value, comptime prefer_css_decl_render: bool) VMError![]const u8 {
@@ -6806,7 +7846,11 @@ pub const VM = struct {
                 break :blk self.intern_pool.intern(fallback) catch return error.OutOfMemory;
             },
         };
-        return self.intern_pool.get(msg_id);
+        const text = self.intern_pool.get(msg_id);
+        const plain = try calc_utils.textWithoutCalculationMarks(self.allocator, text);
+        if (plain.ptr == text.ptr) return text;
+        defer self.allocator.free(plain);
+        return self.intern_pool.get(self.intern_pool.intern(plain) catch return error.OutOfMemory);
     }
 
     /// When Resolver's `!global` alias slot is not propagated on the VM side, set `nil` callable target.
@@ -6835,6 +7879,7 @@ pub const VM = struct {
 
     fn doRetValue(self: *VM, v: Value) VMError!StepResult {
         const callee_module_id = self.current_module;
+        const callee_chunk = self.getChunk(self.current_module, self.current_chunk);
         self.unwindFlowScopesForCurrentFrame();
         const fr = self.frame_stack.pop() orelse return error.InternalError;
         if (fr.auto_close_current_rule_on_return) {
@@ -6852,11 +7897,26 @@ pub const VM = struct {
         self.pc = fr.return_pc;
         self.current_chunk = decodeChunkRef(fr.return_chunk);
         self.current_module = fr.caller_module_id;
+        try self.checkRestKeywordsRead(fr, callee_module_id, callee_chunk);
+        self.noteListReturnedAt(v);
         return .continue_exec;
+    }
+
+    /// A list holding a division as written that a call returns is
+    /// written, for what takes it out later, where the call is.
+    fn noteListReturnedAt(self: *VM, v: Value) void {
+        if (v.kind() != .list or self.pc == 0) return;
+        const written = self.list_written_spans.getPtr(v.listHandle()) orelse return;
+        const chunk = self.getChunk(self.current_module, self.current_chunk);
+        if (chunk.source_locs.len != chunk.code.len or self.pc > chunk.code.len) return;
+        const loc = chunk.source_locs[self.pc - 1];
+        if (loc.end <= loc.start) return;
+        written.* = .{ .start = loc.start, .end = loc.end, .file_id = self.load_css_module_tag_override orelse loc.module_id };
     }
 
     fn doRetVoid(self: *VM) VMError!StepResult {
         const callee_module_id = self.current_module;
+        const callee_chunk = self.getChunk(self.current_module, self.current_chunk);
         self.unwindFlowScopesForCurrentFrame();
         const fr = self.frame_stack.pop() orelse return error.InternalError;
         if (fr.auto_close_current_rule_on_return) {
@@ -6873,6 +7933,7 @@ pub const VM = struct {
         self.pc = fr.return_pc;
         self.current_chunk = decodeChunkRef(fr.return_chunk);
         self.current_module = fr.caller_module_id;
+        try self.checkRestKeywordsRead(fr, callee_module_id, callee_chunk);
         return .continue_exec;
     }
 
@@ -6976,13 +8037,37 @@ pub const VM = struct {
         return self.slash_list_preserve.contains(value.listHandle());
     }
 
+    /// `-` before a number. One with more than one unit, or one below the
+    /// line, has no CSS form to negate: `-` is written before its text.
+    fn negateNumber(self: *VM, a: Value) VMError!Value {
+        const unit = a.unitId(&self.number_pool);
+        if (unit == .none or !unitTextLooksComposite(self.intern_pool.get(unit))) {
+            return Value.number(-a.asF64(&self.number_pool), unit, &self.number_pool, self.allocator);
+        }
+        const text = try formatNumberValue(self.intern_pool, &self.number_pool, self.allocator, a);
+        defer self.allocator.free(text);
+        const joined = try std.fmt.allocPrint(self.allocator, "-{s}", .{text});
+        defer self.allocator.free(joined);
+        return Value.string(try internGeneratedString(self.intern_pool, joined), false);
+    }
+
+    /// What a calculation function gives as its CSS call is a calculation.
+    fn markCalculationCall(self: *VM, v: Value) Value {
+        if (v.kind() != .string or v.stringQuoted(self.string_flags_pool.items)) return v;
+        const text = calc_utils.stripCalcArgMarker(self.intern_pool.get(v.stringIntern()));
+        return if (css_utils.isCalculationCallText(text)) v.withCalculation() else v;
+    }
+
     fn coerceSlashFreeValue(self: *VM, value: Value) VMError!Value {
         // Only unquoted strings and slash lists can be coerced; every other
         // kind passes through both checks below unchanged.
         const k = value.kind();
         if (k != .string and k != .list) return value;
         if (self.isSlashListPreserved(value)) return value;
-        return coerceCalcStringToNumberish(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, value);
+        const coerced = try coerceCalcStringToNumberish(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, value);
+        // A calculation stays one whatever text it is written as.
+        if (k == .string and value.stringIsCalculation() and coerced.kind() == .string) return coerced.withCalculation();
+        return coerced;
     }
 
     fn coerceSlashFreeValueForUserCallArg(self: *VM, value: Value) VMError!Value {
@@ -7074,8 +8159,45 @@ pub const VM = struct {
         }
     }
 
-    pub fn lookupArglistKeywordHandle(self: *const VM, positional_list_handle: u32) ?u32 {
-        return self.arglist_keyword_lists.get(positional_list_handle);
+    /// The keywords of an argument list, which counts as reading them.
+    pub fn lookupArglistKeywordHandle(self: *VM, positional_list_handle: u32) ?u32 {
+        const kw = self.arglist_keyword_lists.get(positional_list_handle) orelse return null;
+        self.arglist_keywords_read.put(self.allocator, positional_list_handle, {}) catch {};
+        return kw;
+    }
+
+    /// A callable returning without reading the keywords its rest
+    /// parameter took: they name no parameter. Called once the caller's
+    /// position is restored, with the callable's chunk.
+    fn checkRestKeywordsRead(self: *VM, fr: Frame, callee_module_id: u32, callee: *const Chunk) VMError!void {
+        if (fr.rest_arglist == no_rest_arglist) return;
+        if (self.arglist_keywords_read.contains(fr.rest_arglist)) return;
+        const kw_handle = self.arglist_keyword_lists.get(fr.rest_arglist) orelse return;
+        if (kw_handle >= self.list_pool.items.len) return;
+        const pairs = self.list_pool.items[kw_handle];
+        if (pairs.len < 2) return;
+        const n = pairs.len / 2;
+        var buf: [512]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        w.writeAll(if (n == 1) "No parameter named " else "No parameters named ") catch {};
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            if (i > 0) w.writeAll(if (i == n - 1) " or " else ", ") catch {};
+            const key = pairs[i * 2];
+            if (key.isString()) w.print("${s}", .{self.intern_pool.get(key.stringIntern())}) catch {};
+        }
+        w.writeAll(".") catch {};
+        error_format.setContextMessage(w.buffered());
+        if (self.pc > 0) {
+            const chunk = self.getChunk(self.current_module, self.current_chunk);
+            if (chunk.source_locs.len == chunk.code.len and self.pc <= chunk.code.len) {
+                const loc = chunk.source_locs[self.pc - 1];
+                self.current_source_span = .{ .start = loc.start, .end = loc.end, .file_id = self.load_css_module_tag_override orelse loc.module_id };
+                self.current_source_module = loc.module_id;
+            }
+        }
+        self.noteCallableDeclError(callee_module_id, callee, true);
+        return error.BuiltinArity;
     }
 
     fn setArglistKeywordHandle(self: *VM, positional_list_handle: u32, keyword_list_handle: u32) VMError!void {
@@ -7436,7 +8558,7 @@ pub const VM = struct {
                 const value = try self.coerceSlashFreeValue(raw);
                 break :blk switch (unary.op) {
                     .neg => if (value.kind() == .number)
-                        try Value.number(-value.asF64(&self.number_pool), value.unitId(&self.number_pool), &self.number_pool, self.allocator)
+                        try self.negateNumber(value)
                     else
                         try unaryPrefixValue(self, "-", value, .require_non_calc),
                     .pos => if (value.kind() == .number)
@@ -7445,7 +8567,9 @@ pub const VM = struct {
                         try unaryPrefixValue(self, "+", value, .require_non_calc),
                     .slash_prefix => try unaryPrefixValue(self, "/", value, .allow_calc),
                     .not_op => if (value.isTruthy()) Value.false_v else Value.true_v,
-                    .css_text => return error.InternalError,
+                    .css_text, .css_check => return error.InternalError,
+                    .calc_paren => try self.calcParenValue(value),
+                    .calc_list_paren => try self.calcListParenValue(value),
                 };
             },
         };
@@ -7686,6 +8810,11 @@ pub const VM = struct {
     ) VMError!void {
         if (arg_names.len != 0 and arg_names.len != args.len) return error.InternalError;
         if (declared.len < locals.len) return error.InternalError;
+        const saved_bind_locals = self.bind_locals;
+        defer self.bind_locals = saved_bind_locals;
+        self.bind_locals = if (locals.len != 0) locals.ptr else null;
+        if (!self.content_origins_begun) self.beginFrameOrigins(locals);
+        self.content_origins_begun = false;
 
         const arg_base: usize = callee.arg_base;
         if (arg_base + callee.argc > callee.local_count) return error.InternalError;
@@ -7725,14 +8854,17 @@ pub const VM = struct {
         var unknown_names: [8]InternId = undefined;
         var unknown_count: usize = 0;
         var next_pos: usize = 0;
-        for (args, 0..) |arg, i| {
+        // Positional arguments are bound before named ones.
+        for (0..2) |pass| for (args, 0..) |arg, i| {
             const name_id = if (arg_names.len == 0) InternId.none else arg_names[i];
+            if ((pass == 0) != (name_id == .none)) continue;
             if (name_id == .none) {
                 while (next_pos < fixed_argc and bound[next_pos]) : (next_pos += 1) {}
                 if (next_pos < fixed_argc) {
                     locals[arg_base + next_pos] = arg;
                     declared[arg_base + next_pos] = true;
                     bound[next_pos] = true;
+                    if (self.track_value_origins) self.noteParamOrigin(callee, i, next_pos);
                     next_pos += 1;
                 } else if (has_rest) {
                     try rest_positional.append(self.allocator, arg);
@@ -7767,6 +8899,7 @@ pub const VM = struct {
                 locals[arg_base + slot_idx] = arg;
                 declared[arg_base + slot_idx] = true;
                 bound[slot_idx] = true;
+                if (self.track_value_origins) self.noteParamOrigin(callee, i, slot_idx);
                 continue;
             }
             if (!has_rest) {
@@ -7777,7 +8910,7 @@ pub const VM = struct {
             const norm_name = try self.internNormalizedKeywordName(name_id);
             try rest_keywords.append(self.allocator, Value.string(norm_name, false));
             try rest_keywords.append(self.allocator, arg);
-        }
+        };
 
         // A missing argument, then a name no parameter has, before any
         // default is evaluated.
@@ -7812,6 +8945,7 @@ pub const VM = struct {
                 if (try self.evalParamDefault(callee.param_defaults[pi], locals)) |dv| {
                     locals[arg_base + pi] = dv;
                     declared[arg_base + pi] = true;
+                    if (self.track_value_origins) self.noteParamOrigin(callee, null, pi);
                     continue;
                 }
             }
@@ -7822,12 +8956,54 @@ pub const VM = struct {
         if (has_rest) {
             const rest_val = try self.buildRestListValue(rest_positional.items, rest_separator_override);
             locals[arg_base + fixed_argc] = rest_val;
+            // Sass points a rest argument at the call that passes it.
+            if (self.track_value_origins) if (self.bind_origin_call) |call| {
+                const o: ValueOrigin = .{ .file_id = self.currentMapFile(), .start = self.current_source_span.start };
+                self.setFrameOrigin(locals.ptr, @intCast(arg_base + fixed_argc), o);
+                _ = call;
+            };
             declared[arg_base + fixed_argc] = true;
             // So that keywords() can determine whether it is an arglist or not,
             //Always record positional-handle -> map-handle even if keyword is empty.
             const kw_val = try self.buildKeywordMapListValue(rest_keywords.items);
             try self.setArglistKeywordHandle(rest_val.listHandle(), kw_val.listHandle());
+            self.last_bound_rest_arglist = rest_val.listHandle();
         }
+    }
+
+    pub const CallableDeclError = struct {
+        module_id: u32,
+        start: u32,
+        end: u32,
+        name: []const u8,
+        /// The trace has a frame for the callable, at its call.
+        callee_frame: bool,
+        /// A built-in function's declaration, as the official CLI shows
+        /// it, and the URL its excerpt is headed by.
+        builtin_url: []const u8 = "",
+        builtin_text: []const u8 = "",
+        /// Where in `builtin_text` to point, when it is text an
+        /// interpolation wrote: its column, from 1, and width.
+        text_col: u32 = 0,
+        text_width: u32 = 0,
+        /// The line of the text `builtin_text` is, from 1.
+        text_line: u32 = 1,
+        /// Only the callable's frame is shown, not its declaration.
+        frame_only: bool = false,
+        /// The file the span is in, when an `@import` brought the code
+        /// into the module from another file.
+        path: []const u8 = "",
+    };
+
+    fn noteCallableDeclError(self: *VM, module_id: u32, callee: *const Chunk, callee_frame: bool) void {
+        if (callee.decl_end <= callee.decl_start) return;
+        self.callable_decl_error = .{
+            .module_id = module_id,
+            .start = callee.decl_start,
+            .end = callee.decl_end,
+            .name = callee.name,
+            .callee_frame = callee_frame,
+        };
     }
 
     fn setTooManyArgumentsError(expected: usize, got: usize) VMError {
@@ -7884,15 +9060,36 @@ pub const VM = struct {
         const saved_default_ctx = self.param_default_ctx;
         self.param_default_ctx = .{ .module_id = target_module, .declared = declared };
         defer self.param_default_ctx = saved_default_ctx;
-        try self.bindCallableArgs(callee, locals, declared, args, arg_names, rest_separator_override);
+        // A content block the mixin cannot take is reported before its
+        // arguments are.
         const has_pending_content = self.pending_content_chunk != content_none_sentinel;
         if (has_pending_content and switch (target) {
             .mixin => !callee.has_content,
             else => false,
         }) {
             error_format.setContextMessage("Mixin doesn't accept a content block.");
+            self.noteCallableDeclError(target_module, callee, false);
             return error.SassError;
         }
+        self.last_bound_rest_arglist = no_rest_arglist;
+        const saved_bind_call = self.bind_origin_call;
+        defer self.bind_origin_call = saved_bind_call;
+        self.bind_origin_call = if (self.track_value_origins and self.pc > 0) .{
+            .chunk = self.getChunk(caller_mod, self.current_chunk),
+            .pc = @intCast(self.pc - 1),
+            .callee_module = target_module,
+        } else null;
+        self.bindCallableArgs(callee, locals, declared, args, arg_names, rest_separator_override) catch |err| {
+            if (err == error.BuiltinArity) {
+                self.noteCallableDeclError(target_module, callee, true);
+                // An argument given twice is shown at the call alone.
+                const msg = error_format.currentContextMessage() orelse "";
+                if (std.mem.endsWith(u8, msg, " was passed both by position and by name.")) {
+                    if (self.callable_decl_error) |*d| d.frame_only = true;
+                }
+            }
+            return err;
+        };
         const attach_content = switch (target) {
             .mixin => has_pending_content,
             else => false,
@@ -7903,6 +9100,7 @@ pub const VM = struct {
             null;
         try self.frame_stack.append(self.allocator, .{
             .locals = locals,
+            .rest_arglist = self.last_bound_rest_arglist,
             .declared = declared,
             .global_writeback = global_writeback,
             .return_pc = ret_pc,
@@ -8093,6 +9291,7 @@ pub const VM = struct {
         if (shift_bias == 0) {
             const n: usize = @min(capture_locals.len, locals.len);
             if (n > 0) @memcpy(locals[0..n], capture_locals[0..n]);
+            if (self.track_value_origins) for (0..n) |i| self.copyFrameOrigin(target_module, capture_locals.ptr, i, locals.ptr, i);
             const dn: usize = @min(capture_declared.len, declared.len);
             if (dn > 0) @memcpy(declared[0..dn], capture_declared[0..dn]);
             return;
@@ -8101,6 +9300,7 @@ pub const VM = struct {
         const same_n: usize = @min(shift_base, @min(capture_locals.len, locals.len));
         if (same_n > 0) {
             @memcpy(locals[0..same_n], capture_locals[0..same_n]);
+            if (self.track_value_origins) for (0..same_n) |i| self.copyFrameOrigin(target_module, capture_locals.ptr, i, locals.ptr, i);
         }
 
         var src: usize = shift_base;
@@ -8108,8 +9308,10 @@ pub const VM = struct {
             const shifted_dst = src + shift_bias;
             if (shifted_dst < locals.len) {
                 locals[shifted_dst] = capture_locals[src];
+                if (self.track_value_origins) self.copyFrameOrigin(target_module, capture_locals.ptr, src, locals.ptr, shifted_dst);
             } else if (allow_direct_overflow_fallback and capture_locals.len == locals.len and src < locals.len) {
                 locals[src] = capture_locals[src];
+                if (self.track_value_origins) self.copyFrameOrigin(target_module, capture_locals.ptr, src, locals.ptr, src);
             } else {
                 break;
             }
@@ -8148,6 +9350,7 @@ pub const VM = struct {
                 if (!capture_declared[direct]) continue;
                 locals[direct] = capture_locals[direct];
                 declared[direct] = true;
+                if (self.track_value_origins) self.copyFrameOrigin(target_module, capture_locals.ptr, direct, locals.ptr, direct);
             }
         }
     }
@@ -8229,6 +9432,8 @@ pub const VM = struct {
             fr.content_parent_chunk_id != content_none_sentinel
         else
             false;
+        self.beginFrameOrigins(locals);
+        self.content_origins_begun = true;
         if (capture_locals.len > 0) {
             self.copyCapturedContentLocals(target_module, callee, capture_locals, capture_declared, locals, declared, allow_direct_capture_fallback);
         }
@@ -8386,6 +9591,11 @@ pub const VM = struct {
             if (item.isString()) {
                 if (item.stringQuoted(self.string_flags_pool.items)) return false;
                 const raw = calc_utils.stripCalcArgMarker(self.intern_pool.get(item.stringIntern()));
+                // What an interpolation gave is text, also when it is empty.
+                if (std.mem.indexOf(u8, raw, calc_interp_preserve_start) != null) {
+                    saw_special_text = true;
+                    continue;
+                }
                 if (raw.len == 0) continue;
                 const t = std.mem.trim(u8, raw, " \t\r\n");
                 if (t.len == 0) continue;
@@ -8395,6 +9605,9 @@ pub const VM = struct {
                 // An identifier or a call of a function that is no
                 // calculation is text the browser reads: calc(a b).
                 if (calcTextIsOpaqueIdentifier(t)) saw_special_text = true;
+                // So is text in parentheses that reads as no number.
+                if (t[0] == '(' and item.stringPreserveLiteralText(self.string_flags_pool.items) and
+                    std.mem.indexOfAny(u8, t, "+*/") == null) saw_special_text = true;
                 const head = t[0];
                 const tail = t[t.len - 1];
                 if (head == '+' or head == '-' or head == '*' or head == '/' or
@@ -8476,6 +9689,21 @@ pub const VM = struct {
     }
 
     fn buildCalcCallableResult(self: *VM, args: []const Value) VMError!Value {
+        const result = try self.buildCalcCallableText(args);
+        if (result.isString()) {
+            const text = self.intern_pool.get(result.stringIntern());
+            if (std.mem.indexOf(u8, text, calc_interp_preserve_start) != null) {
+                // Compressed output writes what an interpolation gave as
+                // it is; the flag says the record is this value's.
+                try self.noteCalcZeroForm(result.stringIntern(), calc_utils.stripCalcArgMarker(text), &.{});
+                return result.withPreserveLiteralText().withCalculation();
+            }
+            return result.withCalculation();
+        }
+        return result;
+    }
+
+    fn buildCalcCallableText(self: *VM, args: []const Value) VMError!Value {
         if (args.len != 1) return error.SassError;
 
         const source_arg = args[0];
@@ -8486,7 +9714,9 @@ pub const VM = struct {
         if (source_arg.kind() == .number) return source_arg;
 
         const source_marked = shouldMarkCalcString(self.intern_pool, source_arg);
-        const source_interp_marked = shouldMarkCalcInterpString(self.intern_pool, source_arg);
+        // Text an interpolation gave is written as it is.
+        const source_interp_marked = shouldMarkCalcInterpString(self.intern_pool, source_arg) or
+            (source_arg.kind() == .string and std.mem.indexOf(u8, self.intern_pool.get(source_arg.stringIntern()), calc_utils.calc_interp_preserve_start) != null);
         if (source_arg.kind() == .string) {
             if (source_arg.stringQuoted(self.string_flags_pool.items)) return error.SassError;
             // A color's name written as one is a color; text such as
@@ -8499,12 +9729,23 @@ pub const VM = struct {
             calc_utils.stripCalcArgMarker(self.intern_pool.get(source_arg.stringIntern()))
         else
             raw_owned.?;
-        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        const nested_interpolation = try calc_utils.interpolationCalcAsOperand(self.allocator, raw);
+        defer if (nested_interpolation) |owned| self.allocator.free(owned);
+        const trimmed = std.mem.trim(u8, nested_interpolation orelse raw, " \t\r\n");
         if (trimmed.len == 0) return error.SassError;
-        if (self.hasTopLevelCommaInCalcText(trimmed)) return error.SassError;
+        // Each pass below reads the whole text again: a calculation grown
+        // term by term in a loop costs the square of its length.
+        if (!stack_guard.chargeWork(2 * trimmed.len)) return error.OutOfMemory;
+        if (!source_interp_marked and self.hasTopLevelCommaInCalcText(trimmed)) return error.SassError;
         // Text the browser reads keeps its signs as written: calc(a -1).
-        const opaque_list = self.calcSpaceListNeedsPassthrough(source_arg);
-        if (!opaque_list and calc_utils.calcHasBadWhitespace(trimmed)) return error.SassError;
+        // One identifier is itself, hyphens and all: calc(pi-1).
+        const one_identifier = source_arg.kind() == .string and !source_arg.stringQuoted(self.string_flags_pool.items) and
+            calcTextIsOneIdentifier(trimmed);
+        if (one_identifier) {
+            const kept = try std.fmt.allocPrint(self.allocator, "calc({s})", .{trimmed});
+            defer self.allocator.free(kept);
+            return Value.string(try internGeneratedString(self.intern_pool, kept), false).withPreserveLiteralText();
+        }
         if (calcTextComplexNestedCalcAddend(trimmed)) |number| {
             var msg_buf: [256]u8 = undefined;
             if (std.fmt.bufPrint(&msg_buf, "Number {s} isn't compatible with CSS calculations.", .{number})) |msg| {
@@ -8524,7 +9765,7 @@ pub const VM = struct {
             source_arg.kind() == .string and
             hasOuterWrappingParensVm(trimmed) and
             std.mem.indexOfAny(u8, trimmed, "+-*/") != null;
-        const list_passthrough = opaque_list;
+        const list_passthrough = self.calcSpaceListNeedsPassthrough(source_arg);
         const needs_passthrough =
             source_interp_marked or has_special_var_call or marked_outer_parens or string_outer_parens_with_op or list_passthrough;
         if (needs_passthrough) {
@@ -8543,7 +9784,9 @@ pub const VM = struct {
             var normalized_owned = !source_interp_marked or !calc_utils.sameSliceStorage(normalized, trimmed);
             defer if (normalized_owned) self.allocator.free(normalized);
 
-            if (source_interp_marked and hasOuterWrappingParensVm(normalized)) {
+            // Parentheses the source has around what the arithmetic took
+            // stay; those a calculation in it became do not.
+            if (shouldMarkCalcInterpString(self.intern_pool, source_arg) and nested_interpolation == null and hasOuterWrappingParensVm(normalized)) {
                 const close = findMatchingParenInDeclText(normalized, 0) orelse normalized.len;
                 if (close == normalized.len - 1) {
                     const inner = std.mem.trim(u8, normalized[1..close], " \t\r\n");
@@ -8588,6 +9831,17 @@ pub const VM = struct {
             return try self.preserveUnparsedCalcText(trimmed);
         }
 
+        // What the arithmetic kept is written as it is: adding its
+        // numbers up again would join those of a sum in parentheses
+        // (`1px + (2px + 1%)` is `1px + 2px + 1%`).
+        // So is a function the calculation does not know: its arguments
+        // are its own, not the calculation's.
+        if ((source_marked or calcTextContainsUnknownFunctionLike(trimmed)) and !calc_utils.hasCalcOutsideUnknownCalls(trimmed)) {
+            const kept = try self.allocator.print("calc({s})", .{trimmed});
+            defer self.allocator.free(kept);
+            return Value.string(try self.intern_pool.intern(kept), false);
+        }
+
         const flattened_calc_arg = try calc_utils.flattenNestedCalc(self.allocator, trimmed);
         defer if (!calc_utils.sameSliceStorage(flattened_calc_arg, trimmed)) self.allocator.free(flattened_calc_arg);
         const parsed = calculation_mod.parseCalc(self.allocator, flattened_calc_arg) catch |parse_err| {
@@ -8599,6 +9853,14 @@ pub const VM = struct {
             // a custom CSS calculation into a Sass error.
             if (calcTextContainsUnknownFunctionLike(trimmed)) {
                 return try self.preserveUnparsedCalcText(trimmed);
+            }
+            // A space-separated list in parentheses is written as it is.
+            if (source_arg.kind() == .string and source_arg.stringPreserveLiteralText(self.string_flags_pool.items) and
+                hasOuterWrappingParensVm(trimmed) and std.mem.indexOfScalar(u8, trimmed, ' ') != null)
+            {
+                const kept = try self.allocator.print("calc({s})", .{trimmed});
+                defer self.allocator.free(kept);
+                return Value.string(try self.intern_pool.intern(kept), false);
             }
             // Two values with no operator between them.
             if (parse_err == error.TrailingTokens and !source_interp_marked) error_format.setContextMessage("Missing math operator.");
@@ -8665,7 +9927,13 @@ pub const VM = struct {
             while (j < text.len and (text[j] == ' ' or text[j] == '\t' or text[j] == '\n' or text[j] == '\r')) : (j += 1) {}
             if (j + 5 <= text.len and std.ascii.eqlIgnoreCase(text[j .. j + 5], "calc(")) {
                 const end = findMatchingParenText(text, j + 4) orelse return text[j..];
-                if (calcInnerLooksComplexUnit(text[j + 5 .. end])) return text[j .. end + 1];
+                const inner = text[j + 5 .. end];
+                // A degenerate number with a unit is written the same way
+                // (`calc(infinity * 1%)`) and is a calculation's own.
+                const degenerate = std.ascii.startsWithIgnoreCase(inner, "infinity") or
+                    std.ascii.startsWithIgnoreCase(inner, "-infinity") or std.ascii.startsWithIgnoreCase(inner, "nan");
+                const one_unit = std.mem.count(u8, inner, " * ") == 1 and std.mem.indexOf(u8, inner, " / ") == null;
+                if (!(degenerate and one_unit) and calcInnerLooksComplexUnit(inner)) return text[j .. end + 1];
             }
         }
         return null;
@@ -8867,13 +10135,87 @@ pub const VM = struct {
         const restore_plain = try calc_utils.replaceAllLiteral(self.allocator, restore_var, "__zsass_calc_size__", "size");
         defer self.allocator.free(restore_plain);
 
-        const out = try self.allocator.print("calc-size({s}, {s})", .{ arg0_text, restore_plain });
+        // A number with more than one unit is written as its product.
+        const second = if (simplified.* == .number and std.mem.startsWith(u8, restore_plain, "calc(") and restore_plain[restore_plain.len - 1] == ')')
+            restore_plain[5 .. restore_plain.len - 1]
+        else
+            restore_plain;
+        const out = try self.allocator.print("calc-size({s}, {s})", .{ arg0_text, second });
         defer self.allocator.free(out);
         const id_two = try self.intern_pool.intern(out);
         return Value.string(id_two, false);
     }
 
+    /// A plain CSS function is given a rest argument as one value, written
+    /// as it is; only a list with commas is one argument for each element.
+    fn buildCssCallableResultWithRest(self: *VM, name: []const u8, args: []const Value, arg_names: []const InternId) VMError!Value {
+        var acc: std.ArrayListUnmanaged(u8) = .empty;
+        defer acc.deinit(self.allocator);
+        try acc.appendSlice(self.allocator, name);
+        try acc.append(self.allocator, '(');
+        var saw_rest = false;
+        var written: usize = 0;
+        for (args, arg_names) |arg, arg_name| {
+            if (arg_name != call_arg_splat_sentinel) {
+                if (arg_name != .none) {
+                    error_format.setContextMessage("Plain CSS functions don't support keyword arguments.");
+                    return error.SassError;
+                }
+                try self.appendCssCallArgument(&acc, arg, &written);
+                continue;
+            }
+            if (saw_rest) {
+                error_format.setContextMessage("Plain CSS functions don't support keyword arguments.");
+                return error.SassError;
+            }
+            saw_rest = true;
+            if (arg.kind() == .nil) continue;
+            const meta = self.list_meta_pool.items;
+            if (arg.kind() == .list and !arg.listIsMap(meta) and !arg.listBracketed(meta) and arg.listSeparator(meta) == .comma) {
+                const items = try self.listItemsAt(arg.listHandle());
+                if (items.len != 0) {
+                    for (items) |item| try self.appendCssCallArgument(&acc, item, &written);
+                    continue;
+                }
+            }
+            // A division kept with its slash is its quotient here.
+            const kept_division = arg.kind() == .list and arg.listSlash(meta) and arg.listCoerceSlash(meta) and !arg.listFromBuiltinSlash();
+            const rest = if (arg.kind() != .list or kept_division) try self.coerceSlashFreeValue(arg) else arg;
+            try self.appendCssCallArgument(&acc, rest, &written);
+        }
+        try acc.append(self.allocator, ')');
+        const id = self.intern_pool.intern(acc.items) catch return error.OutOfMemory;
+        return self.markCalculationCall(Value.string(id, false).withPreserveLiteralText());
+    }
+
+    /// A value of a plain CSS function's argument that is not CSS is shown
+    /// at the argument, beside the call.
+    fn noteCssCallArgument(self: *VM, arg_span: [2]u32) void {
+        if (arg_span[1] <= arg_span[0]) return;
+        const call = self.current_source_span;
+        if (call.end <= call.start) return;
+        const fid = self.diagnosticModuleIndex();
+        self.failure_span = .{ .start = arg_span[0], .end = arg_span[1], .file_id = call.file_id };
+        error_format.recordErrorSpan(arg_span[0], arg_span[1], call.file_id);
+        self.callable_decl_error = .{ .module_id = @intCast(fid), .start = call.start, .end = call.end, .name = "", .callee_frame = false, .path = vm_dispatch.importedFilePath(self) };
+        error_format.setSpanLabelsSharedBox("value", "unknown function treated as plain CSS");
+    }
+
+    fn appendCssCallArgument(self: *VM, acc: *std.ArrayListUnmanaged(u8), arg: Value, written: *usize) VMError!void {
+        if (written.* != 0) try acc.appendSlice(self.allocator, ", ");
+        written.* += 1;
+        try self.ensureCssDeclarationValue(arg, false);
+        const arg_id = try valueToInternIdDecl(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, arg, false);
+        try acc.appendSlice(self.allocator, self.intern_pool.get(arg_id));
+    }
+
     pub fn buildCssCallableResult(self: *VM, name_id: InternId, args: []const Value, arg_names: []const InternId) VMError!Value {
+        if (self.css_call_written_args) |w| {
+            const css_name = self.intern_pool.get(name_id);
+            if (w.expanded == args.ptr and !identifierEq(css_name, "calc") and !identifierEq(css_name, "calc-size")) {
+                return self.buildCssCallableResultWithRest(css_name, w.args, w.arg_names);
+            }
+        }
         if (arg_names.len != 0) {
             for (arg_names) |arg_name| {
                 if (arg_name != .none) {
@@ -8884,7 +10226,10 @@ pub const VM = struct {
         }
         const name = self.intern_pool.get(name_id);
         if (identifierEq(name, "calc")) return self.buildCalcCallableResult(args);
-        if (identifierEq(name, "calc-size")) return self.buildCalcSizeCallableResult(args);
+        if (identifierEq(name, "calc-size")) {
+            const result = try self.buildCalcSizeCallableResult(args);
+            return if (result.isString()) result.withCalculation() else result;
+        }
 
         var acc: std.ArrayListUnmanaged(u8) = .empty;
         defer acc.deinit(self.allocator);
@@ -8898,7 +10243,10 @@ pub const VM = struct {
                 try acc.appendSlice(self.allocator, raw);
                 try acc.appendSlice(self.allocator, ": ");
             }
-            try self.ensureCssDeclarationValue(arg, false);
+            self.ensureCssDeclarationValue(arg, false) catch |err| {
+                if (err == error.SassError and self.current_builtin_arg_spans.len == args.len) self.noteCssCallArgument(self.current_builtin_arg_spans[i]);
+                return err;
+            };
             const arg_id = try valueToInternIdDecl(
                 self.intern_pool,
                 &self.number_pool,
@@ -8913,7 +10261,7 @@ pub const VM = struct {
         }
         try acc.append(self.allocator, ')');
         const id = self.intern_pool.intern(acc.items) catch return error.OutOfMemory;
-        return Value.string(id, false).withPreserveLiteralText();
+        return self.markCalculationCall(Value.string(id, false).withPreserveLiteralText());
     }
 
     pub fn invokeCallableFromBuiltinSync(
@@ -8970,7 +10318,15 @@ pub const VM = struct {
     /// surface only once the CSS is emitted.
     fn skipInvalidDeferredDeclValue(self: *VM, val: Value, is_custom_property: bool) VMError!bool {
         if (!self.css_output_deferred) {
-            try self.ensureCssDeclarationValue(val, is_custom_property);
+            self.ensureCssDeclarationValue(val, is_custom_property) catch |err| {
+                // Sass finds it once the CSS is written: at the value, with
+                // no call in the trace.
+                if (err == error.SassError) {
+                    self.recordDeclarationValueSpan();
+                    self.error_outside_calls = true;
+                }
+                return err;
+            };
             return false;
         }
         if (is_custom_property) return false;
@@ -9166,6 +10522,67 @@ pub const VM = struct {
         return n;
     }
 
+    /// Take the trace of an error raised while a loaded module runs, at
+    /// the innermost module, while its rule and calls are still in place.
+    pub fn noteModuleRunError(self: *VM) void {
+        if (self.module_error_frames != 0 or self.deferred_error_raised) return;
+        const ctx = error_format.error_state.last_error_ctx;
+        if (!ctx.has_value) return;
+        const saved = self.current_source_span;
+        defer self.current_source_span = saved;
+        self.current_source_span = .{ .start = ctx.span_start, .end = ctx.span_end, .file_id = ctx.file_id };
+        // An @error is reported at the call of the callable it is in; one
+        // in a content block, at the @include that passed the block.
+        var all: [error_format.max_error_stack]CallSite = undefined;
+        const count = self.callSites(&all);
+        const at_call = self.error_at_call_site and !self.error_outside_calls and count > 0;
+        var snippet_site: ?CallSite = null;
+        var from_end: usize = 0;
+        if (at_call) {
+            const call = all[count - 1];
+            self.current_source_span = .{ .start = call.span_start, .end = call.span_end, .file_id = call.module_id };
+            if (self.innerMostChunkRef() == .content and count > 1) {
+                from_end = 1;
+                var i = count - 1;
+                while (i > 0 and all[i].chunk == .content) : (i -= 1) from_end += 1;
+                if (from_end < count) snippet_site = all[count - 1 - from_end];
+            }
+        }
+        const frames = &error_format.error_state.error_stack_snapshot;
+        var n = self.buildDiagnosticTrace(frames);
+        if (n == 0 or frames[n - 1].line_text_len == 0) return;
+        if (at_call and n > 1) {
+            // The call's frame takes the place of the callable's.
+            const caller = frames[n - 2];
+            frames[n - 2] = frames[n - 1];
+            frames[n - 2].label_buf = caller.label_buf;
+            frames[n - 2].label_len = caller.label_len;
+            n -= 1;
+        }
+        if (snippet_site) |site| {
+            if (from_end < n and site.module_id < self.program.modules.len) {
+                const src = self.program.modules[site.module_id].source;
+                const frame = &frames[n - 1 - from_end];
+                if (site.span_start <= src.len and frame.line_text_len == 0) {
+                    const line_start = error_format.lineStartBefore(src, site.span_start);
+                    const text = src[line_start..error_format.lineTextEnd(src, line_start)];
+                    const len = @min(text.len, frame.line_text_buf.len);
+                    @memcpy(frame.line_text_buf[0..len], text[0..len]);
+                    frame.line_text_len = len;
+                    // The snippet covers the call, on its line.
+                    const line_end = line_start + text.len;
+                    if (site.span_end > site.span_start and site.span_end <= line_end) {
+                        frame.end_line_no = frame.line_no;
+                        frame.end_col_no = @intCast(site.span_end - line_start + 1);
+                    }
+                    error_format.error_state.snippet_frame_from_end = from_end;
+                }
+            }
+        }
+        error_format.error_state.error_stack_snapshot_len = n;
+        self.module_error_frames = n;
+    }
+
     pub fn buildDiagnosticTrace(self: *VM, out: []error_format.ErrorTraceFrame) usize {
         if (out.len == 0) return 0;
         const fid: usize = self.diagnosticModuleIndex();
@@ -9243,6 +10660,16 @@ pub const VM = struct {
             (if (imported and site_count == 0) "@import" else top_label)
         else
             diagnosticCallLabel(inner_ref, self.innerMostChunkName(), &label_buf);
+        if (self.evaluated_text_diag) |diag| {
+            const at = @min(diag.offset, diag.text.len);
+            const line_start = error_format.lineStartBefore(diag.text, at);
+            const line_end = error_format.lineTextEnd(diag.text, at);
+            const line_no: u32 = @intCast(error_format.lineNumberAt(diag.text, line_start));
+            const col_no: u32 = @intCast(at - line_start + 1);
+            // Sass points at the place it stopped reading, an empty span.
+            error_format.fillTraceFrame(&out[n], "-", inner_label, line_no, col_no, line_no, col_no, diag.text[line_start..line_end]);
+            return n + 1;
+        }
         const source = self.diagnosticSource(module_id, path) orelse {
             // No source to show: the position alone, from the module's line
             // table when the code is the module's own.
@@ -9254,16 +10681,114 @@ pub const VM = struct {
         };
         const span_start: usize = @min(@as(usize, self.current_source_span.start), source.len);
         const span_end: usize = @min(@max(@as(usize, self.current_source_span.end), span_start), source.len);
-        const line_start = if (std.mem.lastIndexOfScalar(u8, source[0..span_start], '\n')) |nl| nl + 1 else 0;
-        const line_end = std.mem.indexOfScalarPos(u8, source, span_start, '\n') orelse source.len;
-        const line_no: u32 = @intCast(std.mem.count(u8, source[0..line_start], "\n") + 1);
+        const line_start = error_format.lineStartBefore(source, span_start);
+        const line_end = error_format.lineTextEnd(source, span_start);
+        const line_no: u32 = @intCast(error_format.lineNumberAt(source, line_start));
         const col_no: u32 = @intCast(span_start - line_start + 1);
-        const end_on_line = @min(span_end, line_end);
-        const end_col: u32 = @intCast(end_on_line - line_start + 1);
-        const line_text = std.mem.trimEnd(u8, source[line_start..line_end], "\r");
-        error_format.fillTraceFrame(&out[n], path, inner_label, line_no, col_no, line_no, end_col, line_text);
+        const end_pos = sourceLineCol(source, @intCast(span_end));
+        const line_text = source[line_start..line_end];
+        error_format.fillTraceFrame(&out[n], path, inner_label, line_no, col_no, end_pos.line, end_pos.col, line_text);
         n += 1;
         return n;
+    }
+
+    /// The slash-div warning for numbers written with a slash between them
+    /// whose value is bound: math.div() of their values.
+    fn boundSlashDivMessage(self: *VM, a: Value, b: Value) VMError![]u8 {
+        var aw = std.Io.Writer.Allocating.init(self.allocator);
+        defer aw.deinit();
+        const w = &aw.writer;
+        w.writeAll("Using / for division is deprecated and will be removed in Dart Sass 2.0.0.\n\nRecommendation: ") catch return error.OutOfMemory;
+        try self.writeMathDivOfValues(w, a, b);
+        w.writeAll("\n\nMore info and automated migrator: https://sass-lang.com/d/slash-div") catch return error.OutOfMemory;
+        return aw.toOwnedSlice() catch error.OutOfMemory;
+    }
+
+    /// Numbers with slashes between them as written, not `list.slash()`.
+    fn isWrittenDivision(self: *VM, item: Value) bool {
+        const meta = self.list_meta_pool.items;
+        if (item.kind() != .list or !item.listSlash(meta) or item.listBracketed(meta) or item.listIsMap(meta) or item.listFromBuiltinSlash()) return false;
+        const items = self.list_pool.items[item.listHandle()];
+        if (items.len < 2) return false;
+        for (items) |v| if (v.kind() != .number) return false;
+        return true;
+    }
+
+    /// The slash-div warning for such a division taken out of a list, at
+    /// the current span.
+    fn warnBoundDivision(self: *VM, item: Value) VMError!void {
+        if (!deprecation_mod.mayReport(&self.deprecation_opts, .slash_div)) return;
+        const fid: usize = self.diagnosticModuleIndex();
+        if (fid >= self.program.modules.len) return;
+        const mod = &self.program.modules[fid];
+        if (mod.module_path.len == 0) return;
+        const pos = self.diagnosticLineCol(@intCast(fid), mod, self.current_source_span.start) orelse return;
+        const items = self.list_pool.items[item.listHandle()];
+        var aw = std.Io.Writer.Allocating.init(self.allocator);
+        defer aw.deinit();
+        const w = &aw.writer;
+        w.writeAll("Using / for division is deprecated and will be removed in Dart Sass 2.0.0.\n\nRecommendation: ") catch return error.OutOfMemory;
+        try self.writeMathDivOfSlashItems(w, items);
+        w.writeAll("\n\nMore info and automated migrator: https://sass-lang.com/d/slash-div") catch return error.OutOfMemory;
+        deprecation_mod.emitDeprecation(&self.deprecation_opts, .slash_div, aw.written(), mod.module_path, pos.line, pos.col) catch return error.SassError;
+    }
+
+    fn writeMathDivOfValues(self: *VM, w: *std.Io.Writer, a: Value, b: Value) VMError!void {
+        w.writeAll("math.div(") catch return error.OutOfMemory;
+        if (a.kind() == .list and a.listSlash(value_mod.empty_list_meta_pool)) {
+            const items = self.list_pool.items[a.listHandle()];
+            if (items.len >= 2) {
+                // Numbers before the last are divided first.
+                try self.writeMathDivOfSlashItems(w, items);
+            } else try self.writeOperandValue(w, a);
+        } else try self.writeOperandValue(w, a);
+        w.writeAll(", ") catch return error.OutOfMemory;
+        try self.writeOperandValue(w, b);
+        w.writeAll(")") catch return error.OutOfMemory;
+    }
+
+    fn writeMathDivOfSlashItems(self: *VM, w: *std.Io.Writer, items: []const Value) VMError!void {
+        if (items.len == 1) return self.writeOperandValue(w, items[0]);
+        w.writeAll("math.div(") catch return error.OutOfMemory;
+        try self.writeMathDivOfSlashItems(w, items[0 .. items.len - 1]);
+        w.writeAll(", ") catch return error.OutOfMemory;
+        try self.writeOperandValue(w, items[items.len - 1]);
+        w.writeAll(")") catch return error.OutOfMemory;
+    }
+
+    fn writeOperandValue(self: *VM, w: *std.Io.Writer, v: Value) VMError!void {
+        const coerced = (try coerceSlashListToNumberish(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, v)) orelse
+            try coerceCalcStringToNumberish(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, v);
+        const text = try valueToArithmeticOperandText(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, coerced);
+        defer self.allocator.free(text);
+        if (coerced.kind() == .number) {
+            const x = coerced.asF64(&self.number_pool);
+            const mag = @abs(x);
+            const digits = std.mem.indexOfNone(u8, text, "-0123456789") orelse text.len;
+            // An integer as large as 2^63 is the largest 64-bit one, and
+            // one larger but short of 1e21 is written with ".0", as Sass
+            // writes these numbers here.
+            if (mag == 9223372036854775808.0) {
+                if (x < 0) w.writeByte('-') catch return error.OutOfMemory;
+                w.writeAll("9223372036854775807") catch return error.OutOfMemory;
+                w.writeAll(text[digits..]) catch return error.OutOfMemory;
+                return;
+            }
+            if (mag > 9223372036854775808.0 and mag < 1e21 and @floor(x) == x and digits > 0) {
+                w.writeAll(text[0..digits]) catch return error.OutOfMemory;
+                w.writeAll(".0") catch return error.OutOfMemory;
+                w.writeAll(text[digits..]) catch return error.OutOfMemory;
+                return;
+            }
+        }
+        w.writeAll(text) catch return error.OutOfMemory;
+    }
+
+    /// A number, or numbers with slashes between them, which a division
+    /// divides as one.
+    fn dividesAsNumber(self: *VM, v: Value) VMError!bool {
+        if (v.kind() == .number) return true;
+        return (try coerceSlashListToNumberish(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, v)) != null;
     }
 
     /// The slash-div warning for the division at the current position,
@@ -9286,8 +10811,8 @@ pub const VM = struct {
 
     fn sourceLineCol(source: []const u8, offset: u32) struct { line: u32, col: u32 } {
         const end = @min(@as(usize, offset), source.len);
-        const line_start = if (std.mem.lastIndexOfScalar(u8, source[0..end], '\n')) |nl| nl + 1 else 0;
-        return .{ .line = @intCast(std.mem.count(u8, source[0..line_start], "\n") + 1), .col = @intCast(end - line_start + 1) };
+        const line_start = error_format.lineStartBefore(source, end);
+        return .{ .line = @intCast(error_format.lineNumberAt(source, line_start)), .col = @intCast(end - line_start + 1) };
     }
 
     /// The frames of the @import rules that brought in the code of
@@ -9315,8 +10840,8 @@ pub const VM = struct {
             const file_source = (if (is_outermost) self.diagnosticSource(module_id, file_path) else self.diagnosticSource(null, file_path)) orelse return start;
             if (origin.import_offset == std.math.maxInt(u32)) return start;
             const end = @min(@as(usize, origin.import_offset), file_source.len);
-            const line_start = if (std.mem.lastIndexOfScalar(u8, file_source[0..end], '\n')) |nl| nl + 1 else 0;
-            const line_no: u32 = @intCast(std.mem.count(u8, file_source[0..line_start], "\n") + 1);
+            const line_start = error_format.lineStartBefore(file_source, end);
+            const line_no: u32 = @intCast(error_format.lineNumberAt(file_source, line_start));
             const col_no: u32 = @intCast(end - line_start + 1);
             const label = if (is_outermost) module_label else "@import";
             error_format.fillTraceFrame(&out[n], file_path, label, line_no, col_no, line_no, col_no, "");
@@ -9331,15 +10856,15 @@ pub const VM = struct {
 
     /// 1-based line and column of `offset` in module `module_id`, from its
     /// line table or, without one, its source.
-    fn diagnosticLineCol(self: *VM, module_id: u32, m: anytype, offset: u32) ?struct { line: u32, col: u32 } {
+    pub fn diagnosticLineCol(self: *VM, module_id: u32, m: anytype, offset: u32) ?struct { line: u32, col: u32 } {
         if (m.line_starts.len != 0) {
             const pos = sourceOffsetToLineColVm(m.line_starts, m.source_len, offset);
             return .{ .line = pos.line + 1, .col = pos.col + 1 };
         }
         const source = self.diagnosticSource(module_id, m.module_path) orelse return null;
         const end = @min(@as(usize, offset), source.len);
-        const line_start = if (std.mem.lastIndexOfScalar(u8, source[0..end], '\n')) |nl| nl + 1 else 0;
-        return .{ .line = @intCast(std.mem.count(u8, source[0..line_start], "\n") + 1), .col = @intCast(end - line_start + 1) };
+        const line_start = error_format.lineStartBefore(source, end);
+        return .{ .line = @intCast(error_format.lineNumberAt(source, line_start)), .col = @intCast(end - line_start + 1) };
     }
 
     fn diagnosticCallLabel(ref: ChunkRef, name: []const u8, buf: []u8) []const u8 {
@@ -9660,8 +11185,38 @@ fn stripLiteralDeclMarkersVm(alloc: std.mem.Allocator, text: []const u8) VMError
 
 fn isUnquotedCalcLikeString(pool: *InternPool, v: Value) bool {
     if (v.kind() != .string or v.stringQuoted(value_mod.empty_string_flags_pool)) return false;
+    // A string that only reads like a calculation is text.
+    if (!v.stringIsCalculation()) return false;
     const raw = calc_utils.stripCalcArgMarker(pool.get(v.stringIntern()));
     return css_utils.containsCalcFunction(raw);
+}
+
+fn numberIsNegative(number_pool: *NumberPool, v: Value) bool {
+    return v.kind() == .number and v.asF64(number_pool) < 0;
+}
+
+/// The text of a sum that is kept. A negative number on the right gives its
+/// sign to the operator: `a + -1px` is `a - 1px`, and `a - -1px` is
+/// `a + 1px`.
+fn printKeptSum(alloc: std.mem.Allocator, lhs: []const u8, op: u8, rhs: []const u8, rhs_negative: bool) ![]u8 {
+    if (rhs_negative and rhs.len > 1 and rhs[0] == '-') {
+        const folded: u8 = if (op == '+') '-' else '+';
+        return alloc.print("{s} {c} {s}", .{ lhs, folded, rhs[1..] });
+    }
+    return alloc.print("{s} {c} {s}", .{ lhs, op, rhs });
+}
+
+/// A degenerate number in a kept sum is written without the `calc()` it
+/// has on its own: `var(--a) + NaN`.
+fn degenerateNumberInCalculation(text: []const u8) []const u8 {
+    if (text.len > 6 and std.mem.startsWith(u8, text, "calc(") and text[text.len - 1] == ')') {
+        const inner = text[5 .. text.len - 1];
+        // One with a compound unit is no value of a calculation, and is
+        // refused as it is.
+        if (std.mem.count(u8, inner, " * ") > 1 or std.mem.indexOf(u8, inner, " / ") != null) return text;
+        return inner;
+    }
+    return text;
 }
 
 fn internCalcString(pool: *InternPool, alloc: std.mem.Allocator, text: []const u8, marked: bool) VMError!Value {
@@ -9719,6 +11274,8 @@ fn valueEq(
 fn plainMapKeyBytes(pool: *const InternPool, v: Value) ?[]const u8 {
     if (v.kind() != .string) return null;
     if (v.stringNamedColorLiteral(value_mod.empty_string_flags_pool)) return null;
+    // A calculation is no string with the same text.
+    if (v.stringIsCalculation()) return null;
     const raw = pool.get(v.stringIntern());
     if (std.mem.startsWith(u8, raw, calc_arg_marker)) return null;
     if (v.stringQuoted(value_mod.empty_string_flags_pool) and pool.hasBackslash(v.stringIntern())) return null;
@@ -9733,13 +11290,23 @@ const UnaryCalcPolicy = enum {
 };
 
 fn unaryPrefixValue(self: *VM, prefix: []const u8, v: Value, calc_policy: UnaryCalcPolicy) VMError!Value {
+    // What the operator is written before has to be CSS.
+    try self.ensureCssDeclarationValue(v, false);
     const raw = if (v.kind() == .string and v.stringQuoted(self.string_flags_pool.items))
         try serializeQuotedDeclString(self.allocator, calc_utils.stripCalcArgMarker(self.intern_pool.get(v.stringIntern())))
-    else
-        try valueToOpString(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.callable_payload_pool, v);
+    else if (v.kind() == .list) blk: {
+        // A list is written as a declaration writes it, which keeps the
+        // spaces of a slash-separated list made by `list.slash()`.
+        const id = try valueToInternIdDecl(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, v, false);
+        break :blk try self.allocator.dupe(u8, self.intern_pool.get(id));
+    } else try valueToOpString(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.callable_payload_pool, v);
     defer self.allocator.free(raw);
 
-    if (calc_policy == .require_non_calc and css_utils.containsCalcFunction(raw)) {
+    // A calculation has no sign to take; text that spells one, and a list
+    // that holds one, are written after the operator.
+    if (calc_policy == .require_non_calc and v.kind() == .string and
+        v.stringIsCalculation() and textIsOneCalculationCall(raw))
+    {
         return error.SassError;
     }
     // legacy eval2: unary +/- on "." is invalid.
@@ -9753,8 +11320,36 @@ fn unaryPrefixValue(self: *VM, prefix: []const u8, v: Value, calc_policy: UnaryC
     return operatorJoinedString(id, merged);
 }
 
+/// Whether `text` is one call of a calculation function from its first
+/// byte to its last, as a calculation value is written: `calc(1px + 2%)`,
+/// not `calc(1px + 2%)/2` nor `-calc(1px + 2%) a`.
+fn textIsOneCalculationCall(text: []const u8) bool {
+    const open = std.mem.indexOfScalar(u8, text, '(') orelse return false;
+    if (open == 0 or text[text.len - 1] != ')') return false;
+    if (!css_utils.containsCalcFunction(text[0 .. open + 1])) return false;
+    var depth: usize = 0;
+    for (text[open..], open..) |c, index| {
+        switch (c) {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if (depth == 0) return index == text.len - 1;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
 /// The text an operator wrote is kept as it is: `-!important` gets no space
 /// before its `!`, which text read from a source would.
+fn slashOperandIsCalculation(items: []const Value) bool {
+    for (items) |item| {
+        if (item.kind() == .string and item.stringIsCalculation()) return true;
+    }
+    return false;
+}
+
 fn operatorJoinedString(id: InternId, text: []const u8) Value {
     const out = Value.string(id, false);
     return if (std.mem.indexOfScalar(u8, text, '!') != null) out.withPreserveLiteralText() else out;
@@ -9846,6 +11441,13 @@ inline fn builtinSkipsSlashFreeCoercion(builtin_id: u32) bool {
     };
 }
 
+/// A string in a calculation that is neither a calculation nor a sum the
+/// calculation keeps: its text is written as it is.
+fn calcOperandIsText(pool: *InternPool, source: Value, coerced: Value) bool {
+    return coerced.kind() == .string and !coerced.stringIsCalculation() and
+        !shouldMarkCalcString(pool, source) and !shouldMarkCalcString(pool, coerced);
+}
+
 fn calcOperandNeedsParensForMultiplicative(raw: []const u8) bool {
     const t = std.mem.trim(u8, raw, " \t\r\n");
     if (t.len < 3) return false;
@@ -9935,6 +11537,8 @@ fn recordIncompatibleUnitsMessage(
     lhs: Value,
     rhs: Value,
 ) void {
+    const message_numbers = value_format.MessageNumbers.begin();
+    defer message_numbers.end();
     const sa = formatNumberValue(pool, number_pool, alloc, lhs) catch return;
     defer alloc.free(sa);
     const sb = formatNumberValue(pool, number_pool, alloc, rhs) catch return;
@@ -9952,7 +11556,16 @@ fn checkCalculationSumOperands(
     lhs: Value,
     rhs: Value,
 ) VMError!void {
-    if (lhs.kind() != .number or rhs.kind() != .number) return;
+    if (lhs.kind() != .number or rhs.kind() != .number) {
+        // A sum kept for the browser holds no number CSS cannot write.
+        for ([_]Value{ lhs, rhs }) |operand| {
+            if (operand.kind() != .number or operand.unitId(number_pool) == .none) continue;
+            if (!unitTextLooksComposite(pool.get(operand.unitId(number_pool)))) continue;
+            recordCalculationIncompatibleMessage(pool, number_pool, alloc, operand, operand);
+            return error.SassError;
+        }
+        return;
+    }
     if ((lhs.unitId(number_pool) == .none) == (rhs.unitId(number_pool) == .none)) return;
     recordCalculationIncompatibleMessage(pool, number_pool, alloc, lhs, rhs);
     return error.SassError;
@@ -9965,10 +11578,22 @@ fn recordCalculationIncompatibleMessage(
     lhs: Value,
     rhs: Value,
 ) void {
+    const message_numbers = value_format.MessageNumbers.begin();
+    defer message_numbers.end();
     const sa = formatNumberValue(pool, number_pool, alloc, lhs) catch return;
     defer alloc.free(sa);
     const sb = formatNumberValue(pool, number_pool, alloc, rhs) catch return;
     defer alloc.free(sb);
+    // A number with more than one unit, or one below the line, is no CSS
+    // number at all.
+    for ([_][]const u8{ sa, sb }) |text| {
+        if (std.mem.startsWith(u8, text, "calc(")) {
+            const number_msg = alloc.print("Number {s} isn't compatible with CSS calculations.", .{text}) catch return;
+            defer alloc.free(number_msg);
+            error_format.setContextMessage(number_msg);
+            return;
+        }
+    }
     const msg = alloc.print("{s} and {s} are incompatible.", .{ sa, sb }) catch return;
     defer alloc.free(msg);
     error_format.setContextMessage(msg);
@@ -9985,8 +11610,8 @@ fn addValues(
     b: Value,
     preserve_css_math: bool,
 ) VMError!Value {
-    const lhs = try coerceCalcStringToNumberish(pool, number_pool, alloc, list_pool, a);
-    const rhs = try coerceCalcStringToNumberish(pool, number_pool, alloc, list_pool, b);
+    const lhs = try coerceCalculationOperand(pool, number_pool, alloc, list_pool, a, preserve_css_math);
+    const rhs = try coerceCalculationOperand(pool, number_pool, alloc, list_pool, b, preserve_css_math);
     const lhs_marked = shouldMarkCalcString(pool, a) or shouldMarkCalcString(pool, lhs);
     const rhs_marked = shouldMarkCalcString(pool, b) or shouldMarkCalcString(pool, rhs);
     const mark_result = lhs_marked or rhs_marked or preserve_css_math;
@@ -10010,7 +11635,7 @@ fn addValues(
                     defer alloc.free(sa);
                     const sb = try formatCalcArithmeticNumber(pool, number_pool, alloc, rhs);
                     defer alloc.free(sb);
-                    const merged = try alloc.print("{s} + {s}", .{ sa, sb });
+                    const merged = try printKeptSum(alloc, sa, '+', sb, numberIsNegative(number_pool, rhs));
                     defer alloc.free(merged);
                     return internCalcString(pool, alloc, merged, true);
                 }
@@ -10078,7 +11703,7 @@ fn addValues(
                 return Value.string(id, true);
             }
             if (rhs.stringQuoted(value_mod.empty_string_flags_pool)) return error.SassError;
-            const merged_calc = try alloc.print("{s} + {s}", .{ num_s, sb });
+            const merged_calc = try alloc.print("{s} + {s}", .{ degenerateNumberInCalculation(num_s), sb });
             defer alloc.free(merged_calc);
             return internCalcString(pool, alloc, merged_calc, true);
         }
@@ -10101,7 +11726,7 @@ fn addValues(
                 return Value.string(id, true);
             }
             if (lhs.stringQuoted(value_mod.empty_string_flags_pool)) return error.SassError;
-            const merged_calc = try alloc.print("{s} + {s}", .{ sa, sb });
+            const merged_calc = try printKeptSum(alloc, sa, '+', degenerateNumberInCalculation(sb), numberIsNegative(number_pool, rhs));
             defer alloc.free(merged_calc);
             return internCalcString(pool, alloc, merged_calc, true);
         }
@@ -10251,14 +11876,8 @@ fn parseSimpleNumberish(pool: *InternPool, number_pool: *NumberPool, alloc: std.
     const t = std.mem.trim(u8, text, " \t\r\n");
     if (t.len == 0) return null;
 
-    if (std.ascii.eqlIgnoreCase(t, "pi") or std.ascii.eqlIgnoreCase(t, "+pi")) return try Value.number(std.math.pi, .none, number_pool, alloc);
-    if (std.ascii.eqlIgnoreCase(t, "-pi")) return try Value.number(-std.math.pi, .none, number_pool, alloc);
-    if (std.ascii.eqlIgnoreCase(t, "e") or std.ascii.eqlIgnoreCase(t, "+e")) return try Value.number(std.math.e, .none, number_pool, alloc);
-    if (std.ascii.eqlIgnoreCase(t, "-e")) return try Value.number(-std.math.e, .none, number_pool, alloc);
-    if (std.ascii.eqlIgnoreCase(t, "infinity")) return try Value.number(std.math.inf(f64), .none, number_pool, alloc);
-    if (std.ascii.eqlIgnoreCase(t, "+infinity")) return try Value.number(std.math.inf(f64), .none, number_pool, alloc);
-    if (std.ascii.eqlIgnoreCase(t, "-infinity")) return try Value.number(-std.math.inf(f64), .none, number_pool, alloc);
-    if (std.ascii.eqlIgnoreCase(t, "nan") or std.ascii.eqlIgnoreCase(t, "-nan")) return try Value.number(std.math.nan(f64), .none, number_pool, alloc);
+    // A constant is a number only where it is written in a calculation,
+    // which the resolver reads; the text of a string is not one.
 
     var idx: usize = 0;
     if (t[idx] == '+' or t[idx] == '-') idx += 1;
@@ -10401,7 +12020,7 @@ fn parseCalcNumberish(pool: *InternPool, number_pool: *NumberPool, alloc: std.me
                     const scalar_opt: ?f64 = blk: {
                         if (std.ascii.eqlIgnoreCase(lhs, "infinity")) break :blk std.math.inf(f64);
                         if (std.ascii.eqlIgnoreCase(lhs, "-infinity")) break :blk -std.math.inf(f64);
-                        if (std.ascii.eqlIgnoreCase(lhs, "nan") or std.ascii.eqlIgnoreCase(lhs, "-nan")) break :blk std.math.nan(f64);
+                        if (std.ascii.eqlIgnoreCase(lhs, "nan")) break :blk std.math.nan(f64);
                         break :blk null;
                     };
                     if (scalar_opt) |scalar| {
@@ -10495,6 +12114,30 @@ fn coerceCalcStringToNumberish(
     return v;
 }
 
+/// An operand of arithmetic written in a calculation: a `calc()` of one
+/// interpolation is the text it is written as there.
+fn coerceCalculationOperand(
+    pool: *InternPool,
+    number_pool: *NumberPool,
+    alloc: std.mem.Allocator,
+    list_pool: *const std.ArrayListUnmanaged([]Value),
+    v: Value,
+    in_calculation: bool,
+) VMError!Value {
+    if (in_calculation and v.kind() == .string and !v.stringQuoted(value_mod.empty_string_flags_pool)) {
+        const raw = calc_utils.stripCalcArgMarker(pool.get(v.stringIntern()));
+        if (try calc_utils.interpolationCalcAsOperand(alloc, raw)) |operand| {
+            defer alloc.free(operand);
+            return try internCalcString(pool, alloc, operand, true);
+        }
+        if (try calc_utils.textCalcAsOperand(alloc, raw)) |operand| {
+            defer alloc.free(operand);
+            return try internCalcString(pool, alloc, operand, true);
+        }
+    }
+    return coerceCalcStringToNumberish(pool, number_pool, alloc, list_pool, v);
+}
+
 fn simplifySlashOperandText(pool: *InternPool, number_pool: *NumberPool, alloc: std.mem.Allocator, raw: []const u8) VMError![]const u8 {
     if (try parseCalcNumberish(pool, number_pool, alloc, raw)) |parsed| {
         if (parsed.kind() == .number and parsed.unitId(number_pool) == .none and std.math.isFinite(parsed.asF64(number_pool))) {
@@ -10515,8 +12158,8 @@ fn subValues(
     b: Value,
     preserve_css_math: bool,
 ) VMError!Value {
-    const lhs = try coerceCalcStringToNumberish(pool, number_pool, alloc, list_pool, a);
-    const rhs = try coerceCalcStringToNumberish(pool, number_pool, alloc, list_pool, b);
+    const lhs = try coerceCalculationOperand(pool, number_pool, alloc, list_pool, a, preserve_css_math);
+    const rhs = try coerceCalculationOperand(pool, number_pool, alloc, list_pool, b, preserve_css_math);
     const lhs_marked = shouldMarkCalcString(pool, a) or shouldMarkCalcString(pool, lhs);
     const rhs_marked = shouldMarkCalcString(pool, b) or shouldMarkCalcString(pool, rhs);
     const mark_result = lhs_marked or rhs_marked or preserve_css_math;
@@ -10536,7 +12179,7 @@ fn subValues(
                     defer alloc.free(sa_num);
                     const sb_num = try formatCalcArithmeticNumber(pool, number_pool, alloc, rhs);
                     defer alloc.free(sb_num);
-                    const merged_num = try alloc.print("{s} - {s}", .{ sa_num, sb_num });
+                    const merged_num = try printKeptSum(alloc, sa_num, '-', sb_num, numberIsNegative(number_pool, rhs));
                     defer alloc.free(merged_num);
                     return internCalcString(pool, alloc, merged_num, true);
                 }
@@ -10560,12 +12203,15 @@ fn subValues(
     const merged = if (mark_result) blk: {
         const sa_t = std.mem.trim(u8, sa, " \t\r\n");
         const sb_t = std.mem.trim(u8, sb, " \t\r\n");
-        const sb_fmt = if (calc_utils.calcExprHasAdditiveOp(sb_t))
+        // Text a string gives is written as it is; a sum the calculation
+        // keeps is one operand.
+        const rhs_is_text = calcOperandIsText(pool, b, rhs);
+        const sb_fmt = if (!rhs_is_text and calc_utils.calcExprHasAdditiveOp(sb_t))
             try alloc.print("({s})", .{sb_t})
         else
             try alloc.dupe(u8, sb_t);
         defer alloc.free(sb_fmt);
-        break :blk try alloc.print("{s} - {s}", .{ sa_t, sb_fmt });
+        break :blk try printKeptSum(alloc, sa_t, '-', sb_fmt, numberIsNegative(number_pool, rhs));
     } else try alloc.print("{s}-{s}", .{ sa, sb });
     defer alloc.free(merged);
     if (mark_result) return internCalcString(pool, alloc, merged, true);
@@ -10598,8 +12244,13 @@ fn hasOuterWrappingParensVm(text: []const u8) bool {
 
 fn hasTopLevelUnitOperatorVm(text: []const u8) bool {
     var depth: usize = 0;
-    for (text) |c| {
-        switch (c) {
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (calc_utils.interpolationTextEnd(text, i)) |end| {
+            i = end - 1;
+            continue;
+        }
+        switch (text[i]) {
             '(' => depth += 1,
             ')' => {
                 if (depth == 0) return false;
@@ -10901,8 +12552,8 @@ fn mulValues(
     b: Value,
     preserve_css_math: bool,
 ) VMError!Value {
-    const lhs = try coerceCalcStringToNumberish(pool, number_pool, alloc, list_pool, a);
-    const rhs = try coerceCalcStringToNumberish(pool, number_pool, alloc, list_pool, b);
+    const lhs = try coerceCalculationOperand(pool, number_pool, alloc, list_pool, a, preserve_css_math);
+    const rhs = try coerceCalculationOperand(pool, number_pool, alloc, list_pool, b, preserve_css_math);
     const lhs_marked = shouldMarkCalcString(pool, a) or shouldMarkCalcString(pool, lhs);
     const rhs_marked = shouldMarkCalcString(pool, b) or shouldMarkCalcString(pool, rhs);
     const mark_result = lhs_marked or rhs_marked or preserve_css_math;
@@ -10929,12 +12580,12 @@ fn mulValues(
         defer alloc.free(sb_raw);
         const sa_t = std.mem.trim(u8, sa_raw, " \t\r\n");
         const sb_t = std.mem.trim(u8, sb_raw, " \t\r\n");
-        const sa = if (calcOperandNeedsParensForMultiplicative(sa_t))
+        const sa = if (!calcOperandIsText(pool, a, lhs) and calcOperandNeedsParensForMultiplicative(sa_t))
             try alloc.print("({s})", .{sa_t})
         else
             try alloc.dupe(u8, sa_t);
         defer alloc.free(sa);
-        const sb = if (calcOperandNeedsParensForMultiplicative(sb_t))
+        const sb = if (!calcOperandIsText(pool, b, rhs) and calcOperandNeedsParensForMultiplicative(sb_t))
             try alloc.print("({s})", .{sb_t})
         else
             try alloc.dupe(u8, sb_t);
@@ -10959,8 +12610,8 @@ fn divValues(
     slash_dep: ?deprecation_mod.SlashDivDeprecationSite,
     lhs_written_as_slash: bool,
 ) VMError!Value {
-    const lhs = try coerceCalcStringToNumberish(pool, number_pool, alloc, list_pool, a);
-    const rhs = try coerceCalcStringToNumberish(pool, number_pool, alloc, list_pool, b);
+    const lhs = try coerceCalculationOperand(pool, number_pool, alloc, list_pool, a, preserve_css_math);
+    const rhs = try coerceCalculationOperand(pool, number_pool, alloc, list_pool, b, preserve_css_math);
     const lhs_marked = shouldMarkCalcString(pool, a) or shouldMarkCalcString(pool, lhs);
     const rhs_marked = shouldMarkCalcString(pool, b) or shouldMarkCalcString(pool, rhs);
     const mark_result = lhs_marked or rhs_marked or preserve_css_math;
@@ -11076,12 +12727,13 @@ fn divValues(
     if (mark_result) {
         const sa_t = std.mem.trim(u8, sa, " \t\r\n");
         const sb_t = std.mem.trim(u8, sb, " \t\r\n");
-        const sa_fmt = if (calcOperandNeedsParensForMultiplicative(sa_t))
+        const sa_fmt = if (!calcOperandIsText(pool, a, lhs) and calcOperandNeedsParensForMultiplicative(sa_t))
             try alloc.print("({s})", .{sa_t})
         else
             try alloc.dupe(u8, sa_t);
         defer alloc.free(sa_fmt);
-        const sb_needs_parens = calcOperandNeedsParensForMultiplicative(sb_t) or hasTopLevelUnitOperatorVm(sb_t);
+        const sb_needs_parens = !calcOperandIsText(pool, b, rhs) and
+            (calcOperandNeedsParensForMultiplicative(sb_t) or hasTopLevelUnitOperatorVm(sb_t));
         const sb_fmt = if (sb_needs_parens)
             try alloc.print("({s})", .{sb_t})
         else
@@ -11094,7 +12746,14 @@ fn divValues(
     const merged = try alloc.print("{s}/{s}", .{ sa, sb });
     defer alloc.free(merged);
     const id = try internGeneratedString(pool, merged);
+    // A quoted operand is written already: its escapes are not escaped again.
+    if (std.mem.indexOfScalar(u8, merged, '\\') != null and (stringIsQuoted(lhs) or stringIsQuoted(rhs)))
+        return Value.string(id, false).withPreserveLiteralText();
     return operatorJoinedString(id, merged);
+}
+
+fn stringIsQuoted(v: Value) bool {
+    return v.kind() == .string and v.stringQuoted(value_mod.empty_string_flags_pool);
 }
 
 fn modValues(
@@ -11457,6 +13116,7 @@ fn formatInspectionValueForArgMessage(self: *VM, v: Value) VMError![]const u8 {
         .list_meta_pool = &self.list_meta_pool,
         .color_pool = self.color_pool,
         .callable_payload_pool = &self.callable_payload_pool,
+        .slash_list_preserve = &self.slash_list_preserve,
     };
     return value_inspect.formatValueForArgMismatch(&inspect_ctx, v) catch error.OutOfMemory;
 }
@@ -12226,11 +13886,22 @@ fn validateLiteralSelectorForScope(selector: []const u8, has_parent_context: boo
     try validateAmpersandPositionLegacy(selector);
 }
 
+/// A brace or semicolon outside a string, which no selector has.
+fn selectorHasBlockDelimiter(selector: []const u8) bool {
+    const offset = selector_helpers_mod.selectorErrorOffsetRaw(selector) orelse return false;
+    return std.mem.indexOfScalar(u8, "{};", selector[offset]) != null;
+}
+
 fn validateDynamicSelectorForScope(selector: []const u8, has_parent_context: bool) VMError!void {
+    if (selector_helpers_mod.hasUnterminatedComment(selector)) {
+        error_format.setContextMessage("expected more input.");
+        return error.SassError;
+    }
     if (!has_parent_context and selectorHasAmpersandWithSuffixLegacy(selector)) {
         return error.SassError;
     }
     if (selectorHasAtSignLegacy(selector) or
+        std.mem.indexOfAny(u8, selector, "{};") != null and selectorHasBlockDelimiter(selector) or
         std.meta.isError(selector_helpers_mod.validateSelectorDelimiters(selector)) or
         std.meta.isError(selector_helpers_mod.validateSelectorParentheses(selector)))
     {
@@ -12281,12 +13952,38 @@ fn listValueContainsQuotedStringRecursive(list_pool: *const std.ArrayListUnmanag
 
 fn declarationValueNeedsCssError(list_pool: *const std.ArrayListUnmanaged([]Value), value: Value) bool {
     if (value.kind() == .module) return true;
+    if (firstCallableInValue(list_pool, value) != null) return true;
     if (listValueContainsMapRecursive(list_pool, value)) return true;
     if (value.kind() != .list) return false;
     if (value.listBracketed(value_mod.empty_list_meta_pool)) return false;
     const handle: usize = @intCast(value.listHandle());
     if (handle >= list_pool.items.len) return false;
     return list_pool.items[handle].len == 0;
+}
+
+/// The first map, function or mixin value in `value`, in the order written.
+fn firstNonCssInValue(list_pool: *const std.ArrayListUnmanaged([]Value), value: Value) ?Value {
+    if (value.kind() == .callable) return value;
+    if (value.kind() != .list) return null;
+    if (value.listIsMap(value_mod.empty_list_meta_pool)) return value;
+    const handle: usize = @intCast(value.listHandle());
+    if (handle >= list_pool.items.len) return null;
+    for (list_pool.items[handle]) |item| {
+        if (firstNonCssInValue(list_pool, item)) |found| return found;
+    }
+    return null;
+}
+
+/// The first function or mixin value in `value`, which is no CSS.
+fn firstCallableInValue(list_pool: *const std.ArrayListUnmanaged([]Value), value: Value) ?Value {
+    if (value.kind() == .callable) return value;
+    if (value.kind() != .list or value.listIsMap(value_mod.empty_list_meta_pool)) return null;
+    const handle: usize = @intCast(value.listHandle());
+    if (handle >= list_pool.items.len) return null;
+    for (list_pool.items[handle]) |item| {
+        if (firstCallableInValue(list_pool, item)) |found| return found;
+    }
+    return null;
 }
 
 fn firstMapInValue(list_pool: *const std.ArrayListUnmanaged([]Value), value: Value) ?Value {
@@ -12307,17 +14004,6 @@ fn shouldRenderImplicitMapList(v: Value, items: []const Value, mode: ListSeriali
     return items.len % 2 == 0;
 }
 
-fn shouldPreserveTrailingEmptyCommaSlot(v: Value, items: []const Value) bool {
-    if (v.listSeparator(value_mod.empty_list_meta_pool) != .comma or v.listBracketed(value_mod.empty_list_meta_pool) or v.listIsMap(value_mod.empty_list_meta_pool)) return false;
-    if (items.len < 2) return false;
-    if (items[items.len - 1].kind() != .nil) return false;
-    var i: usize = 0;
-    while (i + 1 < items.len) : (i += 1) {
-        if (items[i].kind() == .nil) return false;
-    }
-    return true;
-}
-
 fn listSeparatorCssForEmission(
     v: Value,
     items: []const Value,
@@ -12328,10 +14014,9 @@ fn listSeparatorCssForEmission(
         if (preserve.contains(v.listHandle())) return v.listSeparatorCss(value_mod.empty_list_meta_pool);
     }
     if (!v.listCoerceSlash(value_mod.empty_list_meta_pool)) return v.listSeparatorCss(value_mod.empty_list_meta_pool);
-    for (items) |item| {
-        if (item.kind() == .nil) continue;
-        if (item.kind() != .number) return v.listSeparatorCss(value_mod.empty_list_meta_pool);
-    }
+    // A division that was written and is no quotient is its operands
+    // around the slash: `12px/calc(1px + 2%)`.
+    _ = items;
     return "/";
 }
 
@@ -12405,13 +14090,12 @@ fn valueToInternIdRawWithMode(
         }
 
         const sep = listSeparatorCssForEmission(v, items, slash_list_preserve);
-        const preserve_trailing_empty_slot = shouldPreserveTrailingEmptyCommaSlot(v, items);
         // A bracketed list is written with its brackets.
         const bracketed = v.listBracketed(value_mod.empty_list_meta_pool);
         if (bracketed) try acc.append(alloc, '[');
         var wrote_any = false;
-        for (items, 0..) |item, item_index| {
-            if (item.kind() == .nil and !(preserve_trailing_empty_slot and item_index + 1 == items.len)) continue;
+        for (items) |item| {
+            if (item.kind() == .nil) continue;
             if (wrote_any) try acc.appendSlice(alloc, sep);
             if (item.kind() != .nil) {
                 const id = try valueToInternIdRawWithMode(pool, number_pool, alloc, list_pool, color_pool, slash_list_preserve, item, .normal);
@@ -13087,10 +14771,9 @@ fn valueToInternIdDeclWithMode(
             } else {
                 if (v.listBracketed(value_mod.empty_list_meta_pool)) try acc.append(alloc, '[');
                 const sep = listSeparatorCssForEmission(v, items, slash_list_preserve);
-                const preserve_trailing_empty_slot = shouldPreserveTrailingEmptyCommaSlot(v, items);
                 var wrote_any = false;
-                for (items, 0..) |item, item_index| {
-                    if (item.kind() == .nil and !(preserve_trailing_empty_slot and item_index + 1 == items.len)) continue;
+                for (items) |item| {
+                    if (item.kind() == .nil) continue;
                     const part = if (item.kind() != .nil) blk: {
                         const id = try valueToInternIdDeclWithMode(pool, number_pool, alloc, list_pool, color_pool, slash_list_preserve, item, custom_property, .normal);
                         const rendered = pool.get(id);
@@ -13105,8 +14788,7 @@ fn valueToInternIdDeclWithMode(
                         }
                         break :blk rendered;
                     } else "";
-                    const preserve_empty_part = item.kind() == .nil and preserve_trailing_empty_slot and item_index + 1 == items.len;
-                    if (part.len == 0 and !preserve_empty_part) continue;
+                    if (part.len == 0) continue;
                     if (wrote_any) try acc.appendSlice(alloc, sep);
                     try acc.appendSlice(alloc, part);
                     wrote_any = true;
@@ -14229,7 +15911,10 @@ fn serializeUnquotedInterpolatedDeclString(alloc: std.mem.Allocator, raw: []cons
 }
 
 fn stringNeedsDeclEscape(raw: []const u8) bool {
-    if (raw.len > 1 and raw[0] < 0x80 and raw[1] < 0x80) {
+    // Text of a calculation that an interpolation is part of is no
+    // identifier, whatever it starts with.
+    const calculation_text = std.mem.indexOf(u8, raw, calc_interp_preserve_start) != null;
+    if (!calculation_text and raw.len > 1 and raw[0] < 0x80 and raw[1] < 0x80) {
         if (raw[0] == '-' and (std.ascii.isAlphabetic(raw[1]) or raw[1] == '_')) {
             // Function call pattern like -a-calc(...) doesn't need escaping
             var j: usize = 1;
@@ -15041,7 +16726,7 @@ test "vm: rest arglist with leading string pair stays positional list (not map)"
     , css);
 }
 
-test "vm: declaration serialization preserves empty comma slot for nil list item" {
+test "vm: declaration serialization passes over a nil list item at the end" {
     var pool = try InternPool.init(std.testing.allocator);
     defer pool.deinit(std.testing.allocator);
     var color_pool: ColorPool = .empty;
@@ -15068,7 +16753,7 @@ test "vm: declaration serialization preserves empty comma slot for nil list item
         Value.listWithComma(0, false),
         false,
     );
-    try std.testing.expectEqualStrings("--c, ", pool.get(out_id));
+    try std.testing.expectEqualStrings("--c", pool.get(out_id));
 }
 
 test "vm: quoted interpolation re-escapes identifier control escapes" {
@@ -20964,8 +22649,8 @@ test "vm: generic add(false) concatenates calc-like fragments" {
         \\}
     ,
         \\.field {
-        \\  a: 0.75rem + 2px;
-        \\  b: calc(1.5em + 0.75rem + 2px);
+        \\  a: 0.75rem + calc(1px * 2);
+        \\  b: calc(1.5em + 0.75rem + calc(1px * 2));
         \\}
         \\
     );
@@ -23467,3 +25152,21 @@ test "vm: @extend keeps nested extenders in source order before following origin
         \\
     );
 }
+
+/// The files a source map can point at: each module, by its id, and then
+/// each stylesheet `@import` inlines.
+pub fn sourceMapLocationsAlloc(allocator: std.mem.Allocator, program: *const Program) ![]rule_ir_mod.SourceLocation {
+    const imports = if (program.origins.len > program.modules.len + 1) program.origins[program.modules.len + 1 ..] else &.{};
+    const out = try allocator.alloc(rule_ir_mod.SourceLocation, program.modules.len + imports.len);
+    for (program.modules, 0..) |mod, idx| {
+        out[idx] = .{ .source_path = mod.module_path, .line_starts = mod.line_starts, .source_len = mod.source_len };
+    }
+    for (imports, 0..) |origin, idx| {
+        out[program.modules.len + idx] = .{ .source_path = origin.source_path, .line_starts = origin.line_starts, .source_len = std.math.maxInt(u32) };
+    }
+    return out;
+}
+
+const FrameSlotKey = struct { locals: usize, gen: u32, slot: u32 };
+
+const ShadowedRuleMap = struct { id: u32, depth: usize, span: ?Span, file: ?u32 };

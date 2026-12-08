@@ -283,9 +283,9 @@ fn sourcePathForSourceMap(
                     break :blk try std.fs.path.resolve(arena, &.{ cwd, effective });
                 };
                 const cwd_for_rel = try zsass_io.realPathAlloc(std.Io.Dir.cwd(), ".", arena);
-                return try std.fs.path.relativePosix(arena, cwd_for_rel, out_dir, src_abs);
+                return try source_map_mod.encodeUrlPath(arena, try std.fs.path.relativePosix(arena, cwd_for_rel, out_dir, src_abs));
             }
-            return try arena.dupe(u8, effective);
+            return try source_map_mod.encodeUrlPath(arena, effective);
         },
         .absolute => {
             const abs_path: []const u8 = if (std.mem.eql(u8, effective, "<stdin>")) blk: {
@@ -300,10 +300,11 @@ fn sourcePathForSourceMap(
                 const cwd = try zsass_io.realPathAlloc(std.Io.Dir.cwd(), ".", arena);
                 break :blk try std.fs.path.resolve(arena, &.{ cwd, effective });
             };
+            const url_path = try source_map_mod.encodeUrlPath(arena, abs_path);
             if (std.mem.startsWith(u8, abs_path, "/")) {
-                return try arena.print("file://{s}", .{abs_path});
+                return try arena.print("file://{s}", .{url_path});
             }
-            return try arena.print("file:///{s}", .{abs_path});
+            return try arena.print("file:///{s}", .{url_path});
         },
     }
 }
@@ -383,6 +384,155 @@ fn declHintMarkerLen(text: []const u8) usize {
     return end + 1;
 }
 
+/// How many UTF-16 code units `text` takes: source map columns count them.
+fn utf16Len(text: []const u8) u32 {
+    var n: u32 = 0;
+    for (text) |b| {
+        if (b & 0xC0 != 0x80) n += 1;
+        if (b >= 0xF0) n += 1;
+    }
+    return n;
+}
+
+/// A segment of a source map written before its CSS is compressed: where
+/// in the expanded CSS it starts.
+const DeferredSegment = struct { offset: usize, file_id: u32, line: u32, col: u32 };
+
+/// Where a statement of CSS starts, and its value when it is a declaration.
+const CssStatement = struct {
+    start: usize,
+    value: ?usize,
+    sig: [12]u8,
+    sig_len: u8,
+    /// A rule whose block holds nothing but comments, which compression
+    /// drops.
+    empty_block: bool = false,
+};
+
+/// The statements of `text` in order: rule and at-rule preludes,
+/// declarations and comments. Hint markers in front of a statement are
+/// part of it.
+fn cssStatements(allocator: std.mem.Allocator, text: []const u8) ![]CssStatement {
+    var out: std.ArrayListUnmanaged(CssStatement) = .empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < text.len) {
+        while (i < text.len and (text[i] == ' ' or text[i] == '\n' or text[i] == '\t' or text[i] == '\r' or text[i] == '{' or text[i] == '}' or text[i] == ';')) i += 1;
+        if (i >= text.len) break;
+        var st: CssStatement = .{ .start = i, .value = null, .sig = undefined, .sig_len = 0 };
+        if (std.mem.startsWith(u8, text[i..], "/*")) {
+            const end = if (std.mem.indexOfPos(u8, text, i + 2, "*/")) |e| e + 2 else text.len;
+            st.sig_len = @intCast(@min(st.sig.len, end - i));
+            @memcpy(st.sig[0..st.sig_len], text[i .. i + st.sig_len]);
+            try out.append(allocator, st);
+            i = end;
+            continue;
+        }
+        i += declHintMarkerLen(text[i..]);
+        var colon: ?usize = null;
+        var quote: u8 = 0;
+        var depth: usize = 0;
+        var ends_block = false;
+        // An at-rule is known by its name: compression may rewrite its
+        // prelude.
+        const at_rule = text[i] == '@';
+        var sig_done = false;
+        while (i < text.len) : (i += 1) {
+            const c = text[i];
+            if (quote != 0) {
+                if (c == '\\') i += 1 else if (c == quote) quote = 0;
+                continue;
+            }
+            switch (c) {
+                '"', '\'' => quote = c,
+                '\\' => i += 1,
+                '(', '[' => depth += 1,
+                ')', ']' => depth -|= 1,
+                ':' => if (depth == 0 and colon == null) {
+                    colon = i;
+                },
+                '{' => if (depth == 0) {
+                    ends_block = true;
+                    break;
+                },
+                ';', '}' => if (depth == 0) break,
+                else => {},
+            }
+            const in_name = !at_rule or st.sig_len == 0 or std.ascii.isAlphanumeric(c) or c == '-' or c == '_';
+            if (at_rule and !in_name) sig_done = true;
+            if (!sig_done and st.sig_len < st.sig.len and c != ' ' and c != '\n' and c != '\t' and colon == null) {
+                st.sig[st.sig_len] = c;
+                st.sig_len += 1;
+            }
+        }
+        if (ends_block) {
+            var b = i + 1;
+            while (b < text.len) {
+                if (text[b] == ' ' or text[b] == '\n' or text[b] == '\t') {
+                    b += 1;
+                } else if (std.mem.startsWith(u8, text[b..], "/*") and !std.mem.startsWith(u8, text[b..], "/*!")) {
+                    b = if (std.mem.indexOfPos(u8, text, b + 2, "*/")) |e| e + 2 else text.len;
+                } else break;
+            }
+            st.empty_block = b < text.len and text[b] == '}';
+        }
+        if (!ends_block) if (colon) |c| {
+            var v = c + 1;
+            while (v < text.len and (text[v] == ' ' or text[v] == '\n')) v += 1;
+            st.value = v;
+        };
+        try out.append(allocator, st);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Where in `compressed` each segment noted in `expanded` falls, matching
+/// their statements in order; a segment of a statement compression drops
+/// is left out.
+fn compressedSegmentOffsets(allocator: std.mem.Allocator, expanded: []const u8, compressed: []const u8, segments: []const DeferredSegment) ![]?usize {
+    const from = try cssStatements(allocator, expanded);
+    defer allocator.free(from);
+    const to = try cssStatements(allocator, compressed);
+    defer allocator.free(to);
+    // The statement of `to` each one of `from` became.
+    const paired = try allocator.alloc(?usize, from.len);
+    defer allocator.free(paired);
+    var j: usize = 0;
+    for (from, 0..) |st, k| {
+        paired[k] = null;
+        if (st.empty_block) continue;
+        var look: usize = j;
+        while (look < to.len and look < j + 4) : (look += 1) {
+            if (std.mem.eql(u8, st.sig[0..st.sig_len], to[look].sig[0..to[look].sig_len])) {
+                paired[k] = look;
+                j = look + 1;
+                break;
+            }
+        }
+    }
+    const out = try allocator.alloc(?usize, segments.len);
+    var k: usize = 0;
+    for (segments, 0..) |seg, n| {
+        out[n] = null;
+        while (k + 1 < from.len and from[k + 1].start <= seg.offset) k += 1;
+        if (k >= from.len or from[k].start > seg.offset) continue;
+        const target = paired[k] orelse continue;
+        if (seg.offset == from[k].start) {
+            out[n] = to[target].start;
+        } else if (from[k].value != null and seg.offset == from[k].value.? and to[target].value != null) {
+            out[n] = to[target].value.?;
+        } else if (std.mem.startsWith(u8, expanded[from[k].start..], "/*")) {
+            // A line inside a comment compression keeps, which it keeps as
+            // written.
+            const delta = seg.offset - from[k].start;
+            if (to[target].start + delta < compressed.len and std.mem.startsWith(u8, compressed[to[target].start..], expanded[from[k].start .. from[k].start + delta])) {
+                out[n] = to[target].start + delta;
+            }
+        }
+    }
+    return out;
+}
+
 /// `statement` without the indentation and the hint marker in front of it.
 fn statementWithoutDeclHint(statement: []const u8) []const u8 {
     const text = std.mem.trimStart(u8, statement, " ");
@@ -421,6 +571,12 @@ pub const ExtendEdge = struct {
     relation_branch_index: ?u32 = null,
     relation_branch_leading_newline: bool = false,
     module_group_start_order: ?u32 = null,
+    /// Where the @extend is written, for the error when it extends nothing.
+    span_start: u32 = 0,
+    span_end: u32 = 0,
+    span_file: u32 = std.math.maxInt(u32),
+    /// The origin of the code it is in: an @import brings in another file.
+    span_origin: u32 = std.math.maxInt(u32),
 };
 
 const FlushedChunk = struct {
@@ -438,9 +594,47 @@ const FlushedChunk = struct {
     ends_with_at_rule_block: bool = false,
 };
 
-pub const at_root_bubble_media_mask: u8 = 1 << 0;
-pub const at_root_bubble_supports_mask: u8 = 1 << 1;
-pub const at_root_bubble_layer_mask: u8 = 1 << 2;
+/// The kinds of at-rule a rule can be lifted out of by `@at-root`, one bit
+/// each: the three every stylesheet knows, one for an at-rule no query has
+/// named, and one for each name a query gives besides.
+pub const at_root_bubble_media_mask: u32 = 1 << 0;
+pub const at_root_bubble_supports_mask: u32 = 1 << 1;
+pub const at_root_bubble_layer_mask: u32 = 1 << 2;
+pub const at_root_bubble_other_mask: u32 = 1 << 3;
+/// One `@at-root` whose block left at-rules: what its query leaves, and
+/// the `@at-root` it is directly in, if any.
+pub const AtRootGroup = struct {
+    mask: u32,
+    parent: u32 = 0,
+    rule: AtRootRulePlace = .none,
+};
+
+/// Where the style rule an `@at-root` is written in was entered, which
+/// says what ends with that rule: after the last thing a rule that is not
+/// in another wrote where it is, a blank line follows.
+pub const AtRootRulePlace = enum {
+    /// In no style rule, or the query leaves it: what it wrote is such a
+    /// rule itself.
+    none,
+    /// Inside the at-rules left: the rule ends there, and no blank line
+    /// follows what left.
+    inside,
+    /// Around the at-rules left: the rule ends where what left went.
+    outside,
+};
+
+pub const at_root_bubble_named_base: u5 = 4;
+pub const at_root_bubble_named_max: usize = 19;
+pub const at_root_bubble_all_mask: u32 = (1 << 23) - 1;
+const at_root_bubble_flags_shift: u5 = 9;
+
+/// The bit of an at-rule every stylesheet knows, or none.
+pub fn atRootBubbleFixedMask(raw_name: []const u8) u32 {
+    if (std.ascii.eqlIgnoreCase(raw_name, "media")) return at_root_bubble_media_mask;
+    if (std.ascii.eqlIgnoreCase(raw_name, "supports")) return at_root_bubble_supports_mask;
+    if (std.ascii.eqlIgnoreCase(raw_name, "layer")) return at_root_bubble_layer_mask;
+    return 0;
+}
 
 fn renderedNeedsCharset(text: []const u8) bool {
     for (text) |c| {
@@ -485,6 +679,11 @@ fn isConditionalAtRuleName(name: []const u8) bool {
         std.mem.eql(u8, raw, "supports") or
         std.mem.eql(u8, raw, "layer") or
         std.mem.eql(u8, raw, "container");
+}
+
+fn isDroppedWhenEmptyAtRuleName(name: []const u8) bool {
+    const raw = if (name.len > 0 and name[0] == '@') name[1..] else name;
+    return std.mem.eql(u8, raw, "media") or std.mem.eql(u8, raw, "supports");
 }
 
 fn isSupportsAtRuleName(name: []const u8) bool {
@@ -943,12 +1142,46 @@ pub const SourceLocation = struct {
 };
 
 pub const RuleIR = struct {
+    /// Where the value of a declaration comes from, by its payload, when
+    /// it is not where the declaration is written.
+    decl_value_origins: std.AutoHashMapUnmanaged(u32, Span) = .empty,
+    /// For a source map, the file the nodes come from, by their payload:
+    /// each entry holds for payloads from its start up to the next one.
+    /// The file of a stylesheet `@import` inlines is not its module's.
+    map_files: std.ArrayListUnmanaged(MapFileRange) = .empty,
     nodes: std.ArrayListUnmanaged(Node) = .empty,
     node_source_files: std.ArrayListUnmanaged(u32) = .empty,
     extra: std.ArrayListUnmanaged(u32) = .empty,
     strings: std.ArrayListUnmanaged([]const u8) = .empty,
     extend_edges: std.ArrayListUnmanaged(ExtendEdge) = .empty,
+    /// Where the @extend being added is written: start, end and file.
+    extend_source_span: ?[4]u32 = null,
     extend_relation_media: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    /// The at-rules `@at-root` queries have named besides `@media`,
+    /// `@supports`, and `@layer`: the place of a name is its bit.
+    at_root_named_types: std.ArrayListUnmanaged(InternId) = .empty,
+    /// The innermost `@at-root` that wrote a node, by the node's payload:
+    /// what one `@at-root` wrote stays together.
+    at_root_groups: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// The `@at-root` blocks that left at-rules; a group is one more than
+    /// its index here.
+    at_root_group_infos: std.ArrayListUnmanaged(AtRootGroup) = .empty,
+    /// How many nodes there were each time a style rule was entered inside
+    /// an at-rule, in order; and for the blocks of such rules, by payload,
+    /// that count for the rule they belong to. A rule is where it was
+    /// entered, whatever was written since.
+    rule_entries: std.ArrayListUnmanaged(u32) = .empty,
+    rule_entry_of: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// The at-rule a copy that goes on from it was made of, by the
+    /// payloads of their begin nodes.
+    bubble_segment_origin: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// What declarations and comments written directly in an `@at-root`
+    /// leave, by payload: they have no flags to say so.
+    at_root_loose_masks: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// Payloads of at-rule blocks written with the name as it is, without
+    /// an at sign: a keyframe block an @at-root query took out of
+    /// @keyframes.
+    bare_block_names: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// Borrowed from VM during `runTop()` for cross-module @extend scope checks.
     module_visibility_matrix: []const bool = &.{},
     module_visibility_n: u32 = 0,
@@ -979,9 +1212,11 @@ pub const RuleIR = struct {
     const NodeFlags = struct {
         const suppress_leading_blank: u32 = 1 << 0;
         const suppress_following_stmt_gap_blank: u32 = 1 << 1;
-        const bubble_without_media: u32 = 1 << 2;
-        const bubble_without_supports: u32 = 1 << 3;
-        const bubble_without_layer: u32 = 1 << 4;
+        // No blank line follows the block: it left an at-rule from inside
+        // a style rule that ends in that at-rule.
+        const no_blank_after: u32 = 1 << 2;
+        // Bits 9 and up hold the kinds of at-rule the node is lifted out
+        // of (`at_root_bubble_flags_shift`).
         // Flag set at at_rule_begin / at_rule_end of hoisted @media block.
         // writer does not suppress blank (stmt_gap / fallback) after the corresponding at-rule block ends
         // (Equivalent to legacy `preserve_stmt_gap_blank`, lifted from parent style_rule
@@ -1018,7 +1253,17 @@ pub const RuleIR = struct {
         self.decl_token_set_index.deinit(allocator);
         self.flushed_chunks.deinit(allocator);
         self.extend_edges.deinit(allocator);
+        self.decl_value_origins.deinit(allocator);
+        self.map_files.deinit(allocator);
         self.extend_relation_media.deinit(allocator);
+        self.at_root_named_types.deinit(allocator);
+        self.at_root_groups.deinit(allocator);
+        self.at_root_group_infos.deinit(allocator);
+        self.at_root_loose_masks.deinit(allocator);
+        self.bare_block_names.deinit(allocator);
+        self.rule_entries.deinit(allocator);
+        self.rule_entry_of.deinit(allocator);
+        self.bubble_segment_origin.deinit(allocator);
         self.strings.deinit(allocator);
         self.extra.deinit(allocator);
         self.node_source_files.deinit(allocator);
@@ -1099,6 +1344,34 @@ pub const RuleIR = struct {
         });
         try self.node_source_files.append(allocator, span.file_id);
         self.last_visible_emit_node_count = self.nodes.items.len;
+    }
+
+    pub const MapFileRange = struct { start: u32, file: u32 };
+
+    /// Notes that nodes written from now on come from `file`.
+    pub fn noteMapFile(self: *RuleIR, allocator: std.mem.Allocator, file: u32) !void {
+        const at: u32 = @intCast(self.extra.items.len);
+        // Payloads past `at` were taken back and are given out again.
+        while (self.map_files.items.len != 0 and self.map_files.items[self.map_files.items.len - 1].start >= at) {
+            self.map_files.items.len -= 1;
+        }
+        if (self.map_files.items.len != 0 and self.map_files.items[self.map_files.items.len - 1].file == file) return;
+        try self.map_files.append(allocator, .{ .start = at, .file = file });
+    }
+
+    /// The file a node with `payload` comes from, if noted.
+    fn mapFileOf(ranges: []const MapFileRange, payload: u32) ?u32 {
+        var lo: usize = 0;
+        var hi: usize = ranges.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (ranges[mid].start <= payload) lo = mid + 1 else hi = mid;
+        }
+        return if (lo == 0) null else ranges[lo - 1].file;
+    }
+
+    pub fn setDeclValueOrigin(self: *RuleIR, allocator: std.mem.Allocator, payload: u32, origin: Span) !void {
+        try self.decl_value_origins.put(allocator, payload, origin);
     }
 
     /// Add hints to the declaration appended last.
@@ -1544,6 +1817,10 @@ pub const RuleIR = struct {
         self.setFlagAt(node_idx, NodeFlags.preserve_at_rule_block_following_blank, enabled);
     }
 
+    pub fn markBareBlockNameAt(self: *RuleIR, allocator: std.mem.Allocator, node_idx: usize) error{OutOfMemory}!void {
+        try self.bare_block_names.put(allocator, self.nodes.items[node_idx].payload, {});
+    }
+
     pub fn setPlainCssPreserveNestedAtRuleAt(self: *RuleIR, node_idx: usize, enabled: bool) void {
         self.setFlagAt(node_idx, NodeFlags.plain_css_preserve_nested_at_rule, enabled);
     }
@@ -1564,20 +1841,37 @@ pub const RuleIR = struct {
         self.setFlagAt(node_idx, NodeFlags.origin_at_root_hoisted, enabled);
     }
 
-    fn bubbleMaskToNodeFlags(mask: u8) u32 {
-        var flags: u32 = 0;
-        if ((mask & at_root_bubble_media_mask) != 0) flags |= NodeFlags.bubble_without_media;
-        if ((mask & at_root_bubble_supports_mask) != 0) flags |= NodeFlags.bubble_without_supports;
-        if ((mask & at_root_bubble_layer_mask) != 0) flags |= NodeFlags.bubble_without_layer;
-        return flags;
+    fn bubbleMaskToNodeFlags(mask: u32) u32 {
+        return (mask & at_root_bubble_all_mask) << at_root_bubble_flags_shift;
     }
 
-    fn nodeFlagsToBubbleMask(flags: u32) u8 {
-        var mask: u8 = 0;
-        if ((flags & NodeFlags.bubble_without_media) != 0) mask |= at_root_bubble_media_mask;
-        if ((flags & NodeFlags.bubble_without_supports) != 0) mask |= at_root_bubble_supports_mask;
-        if ((flags & NodeFlags.bubble_without_layer) != 0) mask |= at_root_bubble_layer_mask;
-        return mask;
+    fn nodeFlagsToBubbleMask(flags: u32) u32 {
+        return flags >> at_root_bubble_flags_shift;
+    }
+
+    /// The bit of the at-rule named `raw_name`: its own when it is one
+    /// every stylesheet knows or a query has named it, the common one
+    /// otherwise.
+    pub fn atRootBubbleMaskForName(self: *const RuleIR, pool: *const InternPool, raw_name: []const u8) u32 {
+        const fixed = atRootBubbleFixedMask(raw_name);
+        if (fixed != 0) return fixed;
+        for (self.at_root_named_types.items, 0..) |id, i| {
+            if (std.ascii.eqlIgnoreCase(pool.get(id), raw_name)) {
+                return @as(u32, 1) << @intCast(at_root_bubble_named_base + i);
+            }
+        }
+        return at_root_bubble_other_mask;
+    }
+
+    /// The bit of the at-rule a query names, given one of its own when it
+    /// has none yet. Null when no bit is left.
+    pub fn atRootBubbleMaskForQueryName(self: *RuleIR, allocator: std.mem.Allocator, pool: *InternPool, raw_name: []const u8) error{OutOfMemory}!?u32 {
+        const known = self.atRootBubbleMaskForName(pool, raw_name);
+        if (known != at_root_bubble_other_mask) return known;
+        if (self.at_root_named_types.items.len >= at_root_bubble_named_max) return null;
+        const id = try pool.intern(raw_name);
+        try self.at_root_named_types.append(allocator, id);
+        return @as(u32, 1) << @intCast(at_root_bubble_named_base + self.at_root_named_types.items.len - 1);
     }
 
     fn getNodeFlagsForNode(self: *const RuleIR, node: Node) u32 {
@@ -1592,14 +1886,26 @@ pub const RuleIR = struct {
         self.extra.items[off] = flags;
     }
 
-    fn clearBubbleMaskForNode(self: *RuleIR, node: Node, mask: u8) void {
+    fn clearBubbleMaskForNode(self: *RuleIR, node: Node, mask: u32) void {
         var flags = self.getNodeFlagsForNode(node);
         flags &= ~bubbleMaskToNodeFlags(mask);
         self.setNodeFlagsForNode(node, flags);
     }
 
-    fn nodeHasBubbleMaskForNode(self: *const RuleIR, node: Node, mask: u8) bool {
+    fn addBubbleMaskForNode(self: *RuleIR, node: Node, mask: u32) void {
+        if (mask == 0) return;
+        self.setNodeFlagsForNode(node, self.getNodeFlagsForNode(node) | bubbleMaskToNodeFlags(mask));
+    }
+
+    fn nodeHasBubbleMaskForNode(self: *const RuleIR, node: Node, mask: u32) bool {
         return (nodeFlagsToBubbleMask(self.getNodeFlagsForNode(node)) & mask) != 0;
+    }
+
+    fn setNoBlankAfterForNode(self: *RuleIR, node: Node) void {
+        switch (node.kind) {
+            .rule_begin, .at_rule_begin => self.setNodeFlagsForNode(node, self.getNodeFlagsForNode(node) | NodeFlags.no_blank_after),
+            else => {},
+        }
     }
 
     fn setSuppressLeadingBlankForNode(self: *RuleIR, node: Node, enabled: bool) void {
@@ -1622,33 +1928,63 @@ pub const RuleIR = struct {
         self.setNodeFlagsForNode(node, flags);
     }
 
-    pub fn markTopLevelRangeBubbleFlags(self: *RuleIR, start_idx: usize, end_idx: usize, mask: u8) void {
+    pub fn markTopLevelRangeBubbleFlags(self: *RuleIR, allocator: std.mem.Allocator, start_idx: usize, end_idx: usize, mask: u32, rule: AtRootRulePlace) error{OutOfMemory}!void {
         if (mask == 0 or start_idx >= end_idx or end_idx > self.nodes.items.len) return;
         const bubble_flags = bubbleMaskToNodeFlags(mask);
+        try self.at_root_group_infos.append(allocator, .{ .mask = mask, .rule = rule });
+        const group: u32 = @intCast(self.at_root_group_infos.items.len);
         var i = start_idx;
         while (i < end_idx) {
             const item_end = self.topLevelItemEnd(i) catch return;
             if (i >= end_idx or item_end > end_idx) return;
-            switch (self.nodes.items[i].kind) {
-                .rule_begin, .at_rule_begin, .at_rule_simple => {
+            const node = self.nodes.items[i];
+            const marked = switch (node.kind) {
+                .rule_begin, .at_rule_begin, .at_rule_simple => blk: {
                     var flags = self.getNodeFlagsAt(i);
                     flags |= bubble_flags;
                     self.setNodeFlagsAt(i, flags);
+                    break :blk true;
                 },
-                else => {},
+                .decl, .decl_raw, .comment => blk: {
+                    const gop = try self.at_root_loose_masks.getOrPut(allocator, node.payload);
+                    gop.value_ptr.* = (if (gop.found_existing) gop.value_ptr.* else 0) | mask;
+                    break :blk true;
+                },
+                else => false,
+            };
+            if (marked) {
+                const gop = try self.at_root_groups.getOrPut(allocator, node.payload);
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = group;
+                } else {
+                    // What an inner `@at-root` wrote keeps its group; the
+                    // outermost one of those is in this one.
+                    var root = gop.value_ptr.*;
+                    while (self.at_root_group_infos.items[root - 1].parent != 0) root = self.at_root_group_infos.items[root - 1].parent;
+                    if (root != group) self.at_root_group_infos.items[root - 1].parent = group;
+                }
             }
             i = item_end;
         }
     }
 
-    pub fn addBubbleMaskAt(self: *RuleIR, node_idx: usize, mask: u8) void {
+    pub fn addBubbleMaskAt(self: *RuleIR, node_idx: usize, mask: u32) void {
         if (mask == 0 or node_idx >= self.nodes.items.len) return;
         var flags = self.getNodeFlagsAt(node_idx);
         flags |= bubbleMaskToNodeFlags(mask);
         self.setNodeFlagsAt(node_idx, flags);
     }
 
-    pub fn appendExtendEdge(self: *RuleIR, allocator: std.mem.Allocator, edge: ExtendEdge) !void {
+    pub fn appendExtendEdge(self: *RuleIR, allocator: std.mem.Allocator, edge_in: ExtendEdge) !void {
+        var edge = edge_in;
+        if (edge.span_file == std.math.maxInt(u32)) {
+            if (self.extend_source_span) |span| {
+                edge.span_start = span[0];
+                edge.span_end = span[1];
+                edge.span_file = span[2];
+                edge.span_origin = span[3];
+            }
+        }
         try self.extend_edges.append(allocator, edge);
     }
 
@@ -2265,16 +2601,13 @@ pub const RuleIR = struct {
         return topLevelItemEndInNodes(nodes, start_idx) catch null;
     }
 
-    fn bubbleMaskForAtRuleNode(self: *const RuleIR, pool: *const InternPool, node: Node) u8 {
+    fn bubbleMaskForAtRuleNode(self: *const RuleIR, pool: *const InternPool, node: Node) u32 {
         if (node.kind != .at_rule_begin) return 0;
         if (node.payload >= self.extra.items.len) return 0;
         const name_id: InternId = @fromBackingInt(@intCast(self.extra.items[node.payload]));
         const full_name = pool.get(name_id);
         const raw_name = if (full_name.len > 0 and full_name[0] == '@') full_name[1..] else full_name;
-        if (std.mem.eql(u8, raw_name, "media")) return at_root_bubble_media_mask;
-        if (std.mem.eql(u8, raw_name, "supports")) return at_root_bubble_supports_mask;
-        if (std.mem.eql(u8, raw_name, "layer")) return at_root_bubble_layer_mask;
-        return 0;
+        return self.atRootBubbleMaskForName(pool, raw_name);
     }
 
     fn firstRenderableStyleOrAtRuleNodeIndex(nodes: []const Node) ?usize {
@@ -2290,46 +2623,293 @@ pub const RuleIR = struct {
         return null;
     }
 
+    /// The at-rule whose children are being placed.
+    const BubbleParent = struct {
+        begin: Node,
+        begin_file: u32,
+        end: Node,
+        end_file: u32,
+        /// The bit of its kind.
+        bit: u32,
+    };
+
+    /// The bits of the at-rules `node` leaves.
+    fn bubbleMaskOfNode(self: *const RuleIR, node: Node) u32 {
+        return switch (node.kind) {
+            .rule_begin, .at_rule_begin, .at_rule_simple => nodeFlagsToBubbleMask(self.getNodeFlagsForNode(node)),
+            .decl, .decl_raw, .comment => self.at_root_loose_masks.get(node.payload) orelse 0,
+            else => 0,
+        };
+    }
+
+    fn addBubbleMaskOfNode(self: *RuleIR, node: Node, mask: u32) void {
+        if (mask == 0) return;
+        switch (node.kind) {
+            .rule_begin, .at_rule_begin, .at_rule_simple => self.addBubbleMaskForNode(node, mask),
+            // Marked before, so the entry is there.
+            .decl, .decl_raw, .comment => if (self.at_root_loose_masks.getPtr(node.payload)) |m| {
+                m.* |= mask;
+            },
+            else => {},
+        }
+    }
+
+    fn clearBubbleMaskOfNode(self: *RuleIR, node: Node) void {
+        switch (node.kind) {
+            .rule_begin, .at_rule_begin, .at_rule_simple => self.clearBubbleMaskForNode(node, at_root_bubble_all_mask),
+            .decl, .decl_raw, .comment => _ = self.at_root_loose_masks.remove(node.payload),
+            else => {},
+        }
+    }
+
+    /// The `@at-root` that makes `node` leave the at-rules of `leaving`:
+    /// the outermost one around the node whose query leaves any of them.
+    /// What several nested ones wrote goes together from there.
+    fn atRootGroupLeaving(self: *const RuleIR, node: Node, leaving: u32) u32 {
+        const innermost = self.at_root_groups.get(node.payload) orelse return 0;
+        var chosen = innermost;
+        var group = innermost;
+        while (group != 0) : (group = self.at_root_group_infos.items[group - 1].parent) {
+            if ((self.at_root_group_infos.items[group - 1].mask & leaving) != 0) chosen = group;
+        }
+        return chosen;
+    }
+
+    /// A copy of the header of an at-rule, to hold what leaves an at-rule
+    /// around the original while staying in this one.
+    fn copyAtRuleBeginForBubble(self: *RuleIR, allocator: std.mem.Allocator, begin: Node, mask: u32, group: u32) error{OutOfMemory}!Node {
+        const extra_off: u32 = @intCast(self.extra.items.len);
+        try self.extra.ensureUnusedCapacity(allocator, 5);
+        self.extra.appendSliceAssumeCapacity(self.extra.items[begin.payload .. begin.payload + 4]);
+        self.extra.appendAssumeCapacity(bubbleMaskToNodeFlags(mask));
+        var copy = begin;
+        copy.payload = extra_off;
+        if (group != 0) try self.at_root_groups.put(allocator, extra_off, group);
+        return copy;
+    }
+
+    /// Place the children of an at-rule, or of the root. A child that
+    /// leaves the at-rule goes after it. One that stays in it but leaves
+    /// an at-rule around it goes after it too, in a copy of the at-rule
+    /// that goes on from there; the original stays where it is, as the
+    /// official CLI leaves it.
     fn normalizeAtRootBubbleDirectRange(
         self: *RuleIR,
         allocator: std.mem.Allocator,
         pool: *const InternPool,
         start_idx: usize,
         end_idx: usize,
-        parent_bubble_mask: ?u8,
+        parent: ?BubbleParent,
+        ancestor_mask: u32,
     ) error{ OutOfMemory, SassError }!NormalizedBubbleRange {
         var out: NormalizedBubbleRange = .{};
         errdefer out.deinit(allocator);
+
+        // The at-rules around the parent that it stays in: what it leaves
+        // itself, its children leave with it.
+        const outer_mask = if (parent) |p| ancestor_mask & ~nodeFlagsToBubbleMask(self.getNodeFlagsForNode(p.begin)) else 0;
+        const child_ancestor_mask = outer_mask | (if (parent) |p| p.bit else 0);
+        // The copy the last child went into, while nothing follows it.
+        var open_copy_group: u32 = 0;
+        var open_copy_leaving: u32 = 0;
+        var open_copy_end: usize = 0;
+        // Where the at-rule goes on once something was put after it: a
+        // child is added to an at-rule only while that is the last one
+        // where it is, and to a copy of it otherwise. Segment 0 is the
+        // original; the others end at these places in `out.after`.
+        var segment_ends: std.ArrayListUnmanaged(usize) = .empty;
+        defer segment_ends.deinit(allocator);
+        var current_segment: usize = 0;
+        var followed = false;
+        // The segment each style rule was entered in, by the node count
+        // of its entry: its later declarations are still in that rule.
+        var entry_segments: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+        defer entry_segments.deinit(allocator);
+        // Where each at-rule written here was put: a copy that goes on
+        // from one is put where that one is, whatever followed since.
+        var at_rule_segments: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+        defer at_rule_segments.deinit(allocator);
+        // What left last, from a rule that is around this at-rule: the
+        // rule ends after what is written here next, if anything is.
+        var last_outside: ?Node = null;
+        var next_entry: usize = std.sort.lowerBound(u32, self.rule_entries.items, @as(u32, @intCast(start_idx)), orderU32);
 
         var i = start_idx;
         while (i < end_idx) {
             const item_end = try self.topLevelItemEnd(i);
             if (item_end > end_idx) return error.SassError;
 
-            var expanded = try self.expandAtRootBubbleItem(allocator, pool, i, item_end);
+            if (parent) |p| {
+                try self.enterBubbleRulesUpTo(allocator, p, i, &next_entry, &out, &segment_ends, &current_segment, &followed, &entry_segments, &last_outside);
+            }
+
+            var expanded = try self.expandAtRootBubbleItem(allocator, pool, i, item_end, child_ancestor_mask);
             defer expanded.deinit(allocator);
 
             var j: usize = 0;
             while (j < expanded.nodes.items.len) {
                 const expanded_end = try topLevelItemEndInNodes(expanded.nodes.items, j);
-                if (parent_bubble_mask) |mask| {
-                    const start_node = expanded.nodes.items[j];
-                    if (self.nodeHasBubbleMaskForNode(start_node, mask)) {
-                        self.clearBubbleMaskForNode(start_node, mask);
-                        try out.after.appendSlice(allocator, expanded.nodes.items[j..expanded_end], expanded.files.items[j..expanded_end]);
+                const item_nodes = expanded.nodes.items[j..expanded_end];
+                const item_files = expanded.files.items[j..expanded_end];
+                j = expanded_end;
+                const p = parent orelse {
+                    try out.kept.appendSlice(allocator, item_nodes, item_files);
+                    continue;
+                };
+                const start_node = item_nodes[0];
+                const own = self.bubbleMaskOfNode(start_node);
+                // What leaves an at-rule goes where the at-rule goes.
+                const parent_own = nodeFlagsToBubbleMask(self.getNodeFlagsForNode(p.begin));
+                const leaving = own & outer_mask;
+                if ((own & p.bit) != 0) {
+                    // The bit stays: an at-rule of the same kind around
+                    // this one is left as well.
+                    self.addBubbleMaskOfNode(start_node, parent_own);
+                    last_outside = null;
+                    if (self.at_root_groups.get(start_node.payload)) |group| {
+                        switch (self.at_root_group_infos.items[group - 1].rule) {
+                            .none => {},
+                            .inside => self.setNoBlankAfterForNode(start_node),
+                            .outside => last_outside = start_node,
+                        }
+                    }
+                    try out.after.appendSlice(allocator, item_nodes, item_files);
+                    // What leaves an at-rule further out as well is put
+                    // elsewhere, and this at-rule is still the last one.
+                    if (leaving == 0) followed = true;
+                } else if (leaving != 0) {
+                    const group = self.atRootGroupLeaving(start_node, leaving);
+                    self.clearBubbleMaskOfNode(start_node);
+                    if (group != 0 and group == open_copy_group and leaving == open_copy_leaving and
+                        open_copy_end + 1 == out.after.nodes.items.len)
+                    {
+                        try out.after.nodes.insertSlice(allocator, open_copy_end, item_nodes);
+                        try out.after.files.insertSlice(allocator, open_copy_end, item_files);
+                        open_copy_end += item_nodes.len;
                     } else {
-                        try out.kept.appendSlice(allocator, expanded.nodes.items[j..expanded_end], expanded.files.items[j..expanded_end]);
+                        const copy = try self.copyAtRuleBeginForBubble(allocator, p.begin, own | parent_own, group);
+                        try out.after.appendSlice(allocator, &.{copy}, &.{p.begin_file});
+                        try out.after.appendSlice(allocator, item_nodes, item_files);
+                        open_copy_end = out.after.nodes.items.len;
+                        try out.after.appendSlice(allocator, &.{p.end}, &.{p.end_file});
+                        open_copy_group = group;
+                        open_copy_leaving = leaving;
                     }
                 } else {
-                    try out.kept.appendSlice(allocator, expanded.nodes.items[j..expanded_end], expanded.files.items[j..expanded_end]);
+                    // A rule entered before this at-rule was is in it
+                    // from its start.
+                    const entered: ?usize = if (start_node.kind != .rule_begin)
+                        null
+                    else if (self.rule_entry_of.get(start_node.payload)) |entry|
+                        (if (entry < start_idx) 0 else entry_segments.get(entry))
+                    else
+                        null;
+                    const continued: ?usize = if (start_node.kind != .at_rule_begin)
+                        null
+                    else if (self.bubble_segment_origin.get(start_node.payload)) |origin|
+                        at_rule_segments.get(origin)
+                    else
+                        null;
+                    const segment = entered orelse continued orelse blk: {
+                        if (followed and bubbleItemIsVisible(item_nodes)) {
+                            try self.openBubbleSegment(allocator, p, &out, &segment_ends, &current_segment, &last_outside);
+                            followed = false;
+                        }
+                        break :blk current_segment;
+                    };
+                    if (start_node.kind == .at_rule_begin) try at_rule_segments.put(allocator, start_node.payload, segment);
+                    if (segment == 0) {
+                        try out.kept.appendSlice(allocator, item_nodes, item_files);
+                    } else {
+                        const at = segment_ends.items[segment - 1];
+                        try out.after.nodes.insertSlice(allocator, at, item_nodes);
+                        try out.after.files.insertSlice(allocator, at, item_files);
+                        for (segment_ends.items) |*end| {
+                            if (end.* >= at) end.* += item_nodes.len;
+                        }
+                        if (open_copy_end > at) open_copy_end += item_nodes.len;
+                    }
                 }
-                j = expanded_end;
             }
 
             i = item_end;
         }
+        if (parent) |p| {
+            try self.enterBubbleRulesUpTo(allocator, p, end_idx, &next_entry, &out, &segment_ends, &current_segment, &followed, &entry_segments, &last_outside);
+        }
 
         return out;
+    }
+
+    fn orderU32(context: u32, item: u32) std.math.Order {
+        return std.math.order(context, item);
+    }
+
+    /// A copy of the at-rule after what was put after it, for what is
+    /// written in it from here on.
+    fn openBubbleSegment(
+        self: *RuleIR,
+        allocator: std.mem.Allocator,
+        p: BubbleParent,
+        out: *NormalizedBubbleRange,
+        segment_ends: *std.ArrayListUnmanaged(usize),
+        current_segment: *usize,
+        last_outside: *?Node,
+    ) error{OutOfMemory}!void {
+        const parent_own = nodeFlagsToBubbleMask(self.getNodeFlagsForNode(p.begin));
+        const group = self.at_root_groups.get(p.begin.payload) orelse 0;
+        const copy = try self.copyAtRuleBeginForBubble(allocator, p.begin, parent_own, group);
+        try self.bubble_segment_origin.put(allocator, copy.payload, p.begin.payload);
+        if (last_outside.*) |left| {
+            // The rule around ends after this copy, not after what left.
+            self.setNoBlankAfterForNode(left);
+            self.setNodeFlagsForNode(copy, self.getNodeFlagsForNode(copy) | NodeFlags.preserve_at_rule_block_following_blank);
+            last_outside.* = null;
+        }
+        try out.after.appendSlice(allocator, &.{copy}, &.{p.begin_file});
+        try segment_ends.append(allocator, out.after.nodes.items.len);
+        try out.after.appendSlice(allocator, &.{p.end}, &.{p.end_file});
+        current_segment.* = segment_ends.items.len;
+    }
+
+    /// The style rules entered directly in the at-rule before the node
+    /// `idx`: each is in the at-rule as it is then, a copy of it once
+    /// something was put after it, even a rule nothing is written in.
+    fn enterBubbleRulesUpTo(
+        self: *RuleIR,
+        allocator: std.mem.Allocator,
+        p: BubbleParent,
+        idx: usize,
+        next_entry: *usize,
+        out: *NormalizedBubbleRange,
+        segment_ends: *std.ArrayListUnmanaged(usize),
+        current_segment: *usize,
+        followed: *bool,
+        entry_segments: *std.AutoHashMapUnmanaged(u32, usize),
+        last_outside: *?Node,
+    ) error{OutOfMemory}!void {
+        while (next_entry.* < self.rule_entries.items.len and self.rule_entries.items[next_entry.*] <= idx) : (next_entry.* += 1) {
+            const entry = self.rule_entries.items[next_entry.*];
+            // One inside an item was entered in an at-rule within.
+            if (entry != idx) continue;
+            if (followed.*) {
+                try self.openBubbleSegment(allocator, p, out, segment_ends, current_segment, last_outside);
+                followed.* = false;
+            }
+            try entry_segments.put(allocator, entry, current_segment.*);
+        }
+    }
+
+    /// Whether an item writes anything: a marker or a rule with nothing
+    /// in it opens no copy of an at-rule.
+    fn bubbleItemIsVisible(item_nodes: []const Node) bool {
+        for (item_nodes) |node| {
+            switch (node.kind) {
+                .decl, .decl_raw, .comment, .at_rule_begin, .at_rule_simple, .stream_chunk => return true,
+                else => {},
+            }
+        }
+        return false;
     }
 
     fn expandAtRootBubbleItem(
@@ -2338,6 +2918,7 @@ pub const RuleIR = struct {
         pool: *const InternPool,
         start_idx: usize,
         end_idx: usize,
+        ancestor_mask: u32,
     ) error{ OutOfMemory, SassError }!RebuiltBuffers {
         var out: RebuiltBuffers = .{};
         errdefer out.deinit(allocator);
@@ -2357,7 +2938,14 @@ pub const RuleIR = struct {
             pool,
             start_idx + 1,
             block_end,
-            if (bubble_mask == 0) null else bubble_mask,
+            if (bubble_mask == 0) null else .{
+                .begin = start_node,
+                .begin_file = self.node_source_files.items[start_idx],
+                .end = self.nodes.items[block_end],
+                .end_file = self.node_source_files.items[block_end],
+                .bit = bubble_mask,
+            },
+            ancestor_mask,
         );
         defer normalized.deinit(allocator);
 
@@ -2382,7 +2970,7 @@ pub const RuleIR = struct {
     ) error{ OutOfMemory, SassError }!void {
         if (self.nodes.items.len == 0) return;
 
-        var normalized = try self.normalizeAtRootBubbleDirectRange(allocator, pool, 0, self.nodes.items.len, null);
+        var normalized = try self.normalizeAtRootBubbleDirectRange(allocator, pool, 0, self.nodes.items.len, null, 0);
         errdefer normalized.deinit(allocator);
 
         if (normalized.after.nodes.items.len > 0) {
@@ -2408,7 +2996,7 @@ pub const RuleIR = struct {
     ) error{ OutOfMemory, SassError }!void {
         if (start_idx >= self.nodes.items.len) return;
 
-        var normalized = try self.normalizeAtRootBubbleDirectRange(allocator, pool, start_idx, self.nodes.items.len, null);
+        var normalized = try self.normalizeAtRootBubbleDirectRange(allocator, pool, start_idx, self.nodes.items.len, null, 0);
         defer normalized.deinit(allocator);
 
         const tail_len = normalized.kept.nodes.items.len + normalized.after.nodes.items.len;
@@ -2422,7 +3010,7 @@ pub const RuleIR = struct {
         self.node_source_files.appendSliceAssumeCapacity(normalized.after.files.items);
         // What still wants to bubble has reached the root of the loaded
         // module; it must not bubble out of the block around the load.
-        for (self.nodes.items[start_idx..]) |node| self.clearBubbleMaskForNode(node, 0xFF);
+        for (self.nodes.items[start_idx..]) |node| self.clearBubbleMaskForNode(node, at_root_bubble_all_mask);
     }
 
     /// Print the comment at `node_idx` on a line of its own, even when it
@@ -3174,9 +3762,75 @@ pub const RuleIR = struct {
         while (pass_count < 64) : (pass_count += 1) {
             const merge_changed = try self.rewriteMergedNestedMediaRuleIR(allocator, pool);
             const direct_hoist_changed = try self.rewriteRuleDirectMediaHoistsRuleIR(allocator, pool);
-            if (!merge_changed and !direct_hoist_changed) return;
+            if (!merge_changed and !direct_hoist_changed) return self.mergeMediaThroughOtherAtRules(allocator, pool);
         }
         return error.SassError;
+    }
+
+    /// An @media in another at-rule in an @media takes the query of the
+    /// outer one as well, and is dropped where the two cannot both hold:
+    /// `@media screen {@foo {@media (min-width: 1px) {...}}}` writes
+    /// `@media screen and (min-width: 1px)` in `@foo`.
+    fn mergeMediaThroughOtherAtRules(
+        self: *RuleIR,
+        allocator: std.mem.Allocator,
+        pool: *InternPool,
+    ) error{ OutOfMemory, SassError }!void {
+        // Open blocks: the node index of each, or null for one that is no
+        // at-rule other than @media.
+        var open: std.ArrayListUnmanaged(?usize) = .empty;
+        defer open.deinit(allocator);
+        var dropped: std.ArrayListUnmanaged([2]usize) = .empty;
+        defer dropped.deinit(allocator);
+        var i: usize = 0;
+        while (i < self.nodes.items.len) : (i += 1) {
+            const node = self.nodes.items[i];
+            switch (node.kind) {
+                .rule_begin => try open.append(allocator, null),
+                .at_rule_begin => {
+                    if (self.nodeIsMediaBlock(pool, node) and !self.nodeIsPlainCssPreserveAtRule(node)) {
+                        // The nearest @media around it, past at-rules only.
+                        var k = open.items.len;
+                        var through_other = false;
+                        var parent: ?usize = null;
+                        while (k > 0) {
+                            k -= 1;
+                            const idx = open.items[k] orelse break;
+                            const outer = self.nodes.items[idx];
+                            if (self.nodeIsMediaBlock(pool, outer)) {
+                                parent = idx;
+                                break;
+                            }
+                            through_other = true;
+                        }
+                        if (parent != null and through_other) {
+                            switch (try self.mergeMediaPreludeIntoChild(allocator, pool, self.nodes.items[parent.?], node)) {
+                                .dropped => {
+                                    const end = self.findMatchingBlockEnd(i) orelse return error.SassError;
+                                    try dropped.append(allocator, .{ i, end + 1 });
+                                    i = end;
+                                    continue;
+                                },
+                                .moved, .keep_nested => {},
+                            }
+                        }
+                    }
+                    try open.append(allocator, i);
+                },
+                .rule_end, .at_rule_end => _ = open.pop(),
+                else => {},
+            }
+        }
+        if (dropped.items.len == 0) return;
+        var out: RebuiltBuffers = .{};
+        errdefer out.deinit(allocator);
+        var from: usize = 0;
+        for (dropped.items) |range| {
+            try out.appendSlice(allocator, self.nodes.items[from..range[0]], self.node_source_files.items[from..range[0]]);
+            from = range[1];
+        }
+        try out.appendSlice(allocator, self.nodes.items[from..], self.node_source_files.items[from..]);
+        self.replaceNodeBuffers(allocator, out.nodes, out.files);
     }
 
     fn isTopLevelCssImportItem(self: *const RuleIR, pool: *const InternPool, item: TopLevelItem) bool {
@@ -4766,7 +5420,9 @@ pub const RuleIR = struct {
                         const begin_node = self.nodes.items[blk.idx];
                         const name_id = self.extra.items[begin_node.payload];
                         const name = intern_pool.get(@fromBackingInt(@intCast(name_id)));
-                        const keep_empty = blk.keep_empty_block or !isConditionalAtRuleName(name);
+                        // Only `@media` and `@supports` go when nothing
+                        // is left in them; any other at-rule stays, empty.
+                        const keep_empty = blk.keep_empty_block or !isDroppedWhenEmptyAtRuleName(name);
                         if (!keep_empty) {
                             skip[blk.idx] = true;
                             skip[i] = true;
@@ -4886,7 +5542,7 @@ pub const RuleIR = struct {
                             edge.target_module,
                         },
                     );
-                    reportExtendTargetNotFound(intern_pool.get(edge.target_selector));
+                    reportExtendTargetNotFound(intern_pool.get(edge.target_selector), edge);
                     return error.SassError;
                 }
                 continue;
@@ -4923,14 +5579,21 @@ pub const RuleIR = struct {
                         },
                     );
                 }
-                reportExtendTargetNotFound(intern_pool.get(entry.key_ptr.*.target_selector));
+                const first_edge = for (self.extend_edges.items) |edge| {
+                    if (edge.relation_id == entry.key_ptr.*.relation_id and edge.target_selector == entry.key_ptr.*.target_selector) break edge;
+                } else ExtendEdge{ .extending_selector = .none, .target_selector = .none, .optional = false, .is_placeholder = false };
+                reportExtendTargetNotFound(intern_pool.get(entry.key_ptr.*.target_selector), first_edge);
                 return error.SassError;
             }
         }
     }
 
     /// The official CLI's error for a required @extend that extends nothing.
-    fn reportExtendTargetNotFound(target: []const u8) void {
+    fn reportExtendTargetNotFound(target: []const u8, edge: ExtendEdge) void {
+        if (edge.span_file != std.math.maxInt(u32)) {
+            error_format.recordErrorSpan(edge.span_start, edge.span_end, edge.span_file);
+            error_format.error_origin = edge.span_origin;
+        }
         var buf: [512]u8 = undefined;
         const shown = std.mem.trim(u8, target, " \t\r\n");
         if (std.fmt.bufPrint(&buf, "The target selector was not found.\nUse \"@extend {s} !optional\" to avoid this error.", .{shown})) |msg| {
@@ -5493,6 +6156,42 @@ pub const RuleIR = struct {
         return if (has_text) pos else 0;
     }
 
+    /// An at-rule other than @media and @supports keeps its empty block
+    /// (); a style rule and those two lose it.
+    /// Whether the `(` at `open` in `text` is one value of a space-separated
+    /// list: a space and no operator before or after it.
+    fn parenIsSpaceListElement(text: []const u8, open: usize, written: []const u8) bool {
+        const isOperator = struct {
+            fn f(c: u8) bool {
+                return c == '+' or c == '-' or c == '*' or c == '/';
+            }
+        }.f;
+        if (written.len >= 2 and written[written.len - 1] == ' ' and !isOperator(written[written.len - 2]) and written[written.len - 2] != '(' and written[written.len - 2] != ',') return true;
+        var depth: usize = 0;
+        var k = open;
+        while (k < text.len) : (k += 1) {
+            switch (text[k]) {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if (depth == 0) break;
+                },
+                else => {},
+            }
+        }
+        if (k + 2 >= text.len or text[k + 1] != ' ') return false;
+        const after = text[k + 2];
+        return !isOperator(after) and after != ')' and after != ',';
+    }
+
+    fn compressedEmptyBlockIsKept(statement: []const u8) bool {
+        if (statement.len < 2 or statement[0] != '@') return false;
+        var end: usize = 1;
+        while (end < statement.len and (std.ascii.isAlphanumeric(statement[end]) or statement[end] == '-' or statement[end] == '_')) : (end += 1) {}
+        const name = statement[1..end];
+        return !std.mem.eql(u8, name, "media") and !std.mem.eql(u8, name, "supports");
+    }
+
     fn compressCss(allocator: std.mem.Allocator, expanded: []const u8) error{OutOfMemory}![]const u8 {
         var first: std.ArrayList(u8) = .empty;
         errdefer first.deinit(allocator);
@@ -5572,7 +6271,16 @@ pub const RuleIR = struct {
                 // Once a search finds no end, no later one will.
                 const comment_end = if (first_no_comment_end) null else std.mem.indexOfPos(u8, expanded, i + 2, "*/");
                 if (comment_end == null) first_no_comment_end = true;
-                const kept = std.mem.startsWith(u8, statementWithoutDeclHint(first.items[first_statement_start..]), "--");
+                const statement_so_far = std.mem.trimStart(u8, statementWithoutDeclHint(first.items[first_statement_start..]), " \t\n");
+                // The prelude of an at-rule is text, comments and all.
+                if (std.mem.startsWith(u8, statement_so_far, "@")) {
+                    if (comment_end) |end| {
+                        try first.appendSlice(allocator, expanded[i .. end + 2]);
+                        i = end + 1;
+                        continue;
+                    }
+                }
+                const kept = std.mem.startsWith(u8, statement_so_far, "--");
                 if (!kept) {
                     // A `/*!` comment that is a statement of its own stays.
                     // Its later lines lose the indentation the comment
@@ -5932,7 +6640,10 @@ pub const RuleIR = struct {
                     // A `calc()` written inside a calculation was put there
                     // as text; a real one would have been merged into it.
                     const nested_calc_text = calc_func_depth != 0 and std.ascii.eqlIgnoreCase(name, "calc");
-                    if (!nested_calc_text and (css_utils.isCalculationFunctionName(name) or (name.len == 0 and calc_func_depth != 0))) {
+                    // Parentheses that are one value of a space-separated
+                    // list in a calculation hold text, which is no operation.
+                    const list_element = name.len == 0 and calc_func_depth != 0 and parenIsSpaceListElement(first.items, i, out.items);
+                    if (!nested_calc_text and !list_element and (css_utils.isCalculationFunctionName(name) or (name.len == 0 and calc_func_depth != 0))) {
                         if (calc_func_depth == 0) calc_func_depth = paren_depth;
                     } else {
                         verbatim_depth = paren_depth;
@@ -6044,7 +6755,9 @@ pub const RuleIR = struct {
             const structural = paren_depth == 0;
             if (c == '}' and structural) {
                 const block_start = block_prelude_starts.pop();
-                if (out.items.len != 0 and out.items[out.items.len - 1] == '{') {
+                if (out.items.len != 0 and out.items[out.items.len - 1] == '{' and
+                    !compressedEmptyBlockIsKept(out.items[block_start orelse 0 ..]))
+                {
                     // Drop the empty block together with its prelude.
                     out.items.len = block_start orelse 0;
                     statement_start = out.items.len;
@@ -6126,51 +6839,133 @@ pub const RuleIR = struct {
             compressed: bool,
             gen_line: u32 = 0,
             gen_col: u32 = 0,
+            /// Bytes written, and the segments noted at them while the CSS
+            /// is written to be compressed.
+            byte_pos: usize = 0,
+            map_files: []const RuleIR.MapFileRange = &.{},
+            deferred_segments: ?*std.ArrayListUnmanaged(DeferredSegment) = null,
+            deferred_alloc: std.mem.Allocator = undefined,
+            /// A node to map at the first text written for it: Sass maps
+            /// where a statement's text starts, past its indentation.
+            pending_mark: ?Mark = null,
+            /// The mark the lines after the current one take, while the
+            /// text it maps goes on.
+            continue_mark: ?Mark = null,
+            /// The mark the next line takes once it has text.
+            line_mark: ?Mark = null,
+            /// `at_comment`: a mark taken where the comment starts, not at
+            /// the first text written.
+            const Mark = struct { file_id: u32, node: Node, at_comment: bool = false };
 
             fn writeAll(ctx: *@This(), text: []const u8) !void {
+                if (ctx.pending_mark == null and ctx.continue_mark == null and ctx.line_mark == null) return ctx.writeTracked(text);
+                var start: usize = 0;
+                for (text, 0..) |c, k| {
+                    // A line that goes on a selector or comment is mapped
+                    // at its start, unless it is empty.
+                    if (ctx.line_mark) |mark| if (c != '\n') {
+                        ctx.line_mark = null;
+                        try ctx.writeTracked(text[start..k]);
+                        start = k;
+                        try ctx.flushMark(mark.file_id, mark.node);
+                    };
+                    if (ctx.pending_mark) |mark| {
+                        if (c == ' ' or c == '\n' or c == '\t') continue;
+                        if (mark.at_comment and c != '/') continue;
+                        try ctx.writeTracked(text[start..k]);
+                        start = k;
+                        ctx.pending_mark = null;
+                        try ctx.flushMark(mark.file_id, mark.node);
+                        ctx.continue_mark = mark;
+                    }
+                    // Sass maps each line of a selector or comment that
+                    // runs over several lines where its first line maps.
+                    if (ctx.continue_mark) |mark| switch (c) {
+                        '{', ';', '}' => if (mark.node.kind != .comment) {
+                            ctx.continue_mark = null;
+                        },
+                        '/' => if (k > 0 and text[k - 1] == '*') {
+                            ctx.continue_mark = null;
+                        },
+                        // At the start of the next line, indentation and all.
+                        '\n' => ctx.line_mark = mark,
+                        else => {},
+                    };
+                }
+                return ctx.writeTracked(text[start..]);
+            }
+
+            fn writeTracked(ctx: *@This(), text: []const u8) !void {
                 try ctx.writer.writeAll(text);
                 if (!ctx.track_generated_positions) return;
-                // Batch runs between '\n' - same line/col accounting as the per-byte loop.
+                ctx.byte_pos += text.len;
+                // Columns count UTF-16 code units, as source maps do.
                 var rest: []const u8 = text;
                 while (rest.len != 0) {
                     if (std.mem.findScalar(u8, rest, '\n')) |rel_nl| {
-                        ctx.gen_col += @as(u32, @intCast(rel_nl));
                         ctx.gen_line += 1;
                         ctx.gen_col = 0;
                         rest = rest[rel_nl + 1 ..];
                     } else {
-                        ctx.gen_col += @as(u32, @intCast(rest.len));
+                        ctx.gen_col += utf16Len(rest);
                         break;
                     }
                 }
             }
 
             fn writeByte(ctx: *@This(), b: u8) !void {
+                if (ctx.pending_mark != null or ctx.continue_mark != null or ctx.line_mark != null) return ctx.writeAll(&.{b});
                 try ctx.writer.writeByte(b);
                 if (!ctx.track_generated_positions) return;
+                ctx.byte_pos += 1;
                 if (b == '\n') {
                     ctx.gen_line += 1;
                     ctx.gen_col = 0;
                 } else {
-                    ctx.gen_col += 1;
+                    ctx.gen_col += utf16Len(&.{b});
                 }
+            }
+
+            /// Maps the value written next to where it comes from.
+            fn markValue(ctx: *@This(), origin: Span) void {
+                if (!ctx.track_generated_positions) return;
+                ctx.pending_mark = .{ .file_id = origin.file_id, .node = .{ .kind = .decl, .payload = 0, .source_start = origin.start, .source_end = origin.start } };
             }
 
             fn markNode(ctx: *@This(), file_id: u32, node: Node) !void {
                 if (!ctx.track_generated_positions) return;
-                const sm = ctx.source_map orelse return;
-                const locs = ctx.source_locations orelse return;
-                if (file_id >= locs.len or file_id >= ctx.source_index_cache.len) return;
+                const file = if (node.kind == .rule_end) null else RuleIR.mapFileOf(ctx.map_files, node.payload);
+                ctx.pending_mark = .{ .file_id = file orelse file_id, .node = node };
+                ctx.continue_mark = null;
+                ctx.line_mark = null;
+            }
 
+            /// The index in the source map of the file `file_id`, added the
+            /// first time a segment points at it.
+            fn sourceIndexFor(ctx: *@This(), sm: *source_map_mod.SourceMap, file_id: u32) !u32 {
+                const locs = ctx.source_locations.?;
                 var source_idx = ctx.source_index_cache[file_id];
                 if (source_idx == std.math.maxInt(u32)) {
                     const mapped = try sourcePathForSourceMap(ctx.path_arena, ctx.urls_mode, locs[file_id].source_path, ctx.source_map_output_dir_abs);
                     source_idx = try sm.addSource(mapped, locs[file_id].source_path);
                     ctx.source_index_cache[file_id] = source_idx;
                 }
+                return source_idx;
+            }
+
+            fn flushMark(ctx: *@This(), file_id: u32, node: Node) !void {
+                const sm = ctx.source_map orelse return;
+                const locs = ctx.source_locations orelse return;
+                if (file_id >= locs.len or file_id >= ctx.source_index_cache.len) return;
 
                 const src = RuleIR.sourceOffsetToLineCol(locs[file_id], node.source_start);
-                try sm.appendSegment(ctx.gen_line, ctx.gen_col, source_idx, src.line, src.col, null);
+                // Compression may drop the text, and a source is listed
+                // only once a segment that is kept points at it.
+                if (ctx.deferred_segments) |list| {
+                    try list.append(ctx.deferred_alloc, .{ .offset = ctx.byte_pos, .file_id = file_id, .line = src.line, .col = src.col });
+                    return;
+                }
+                try sm.appendSegment(ctx.gen_line, ctx.gen_col, try ctx.sourceIndexFor(sm, file_id), src.line, src.col, null);
             }
         };
 
@@ -6773,78 +7568,14 @@ pub const RuleIR = struct {
                 return allocator.dupe(u8, unwrapped);
             }
 
-            fn stripMozDocumentTopLevelLoudComments(
-                allocator: std.mem.Allocator,
-                text: []const u8,
-            ) ![]const u8 {
-                if (std.mem.find(u8, text, "/*") == null) return text;
-
-                var buf: std.ArrayListUnmanaged(u8) = .empty;
-                errdefer buf.deinit(allocator);
-                var i: usize = 0;
-                var in_string: u8 = 0;
-                var paren_depth: u32 = 0;
-
-                while (i < text.len) {
-                    const c = text[i];
-                    if (in_string != 0) {
-                        try buf.append(allocator, c);
-                        if (c == '\\' and i + 1 < text.len) {
-                            i += 1;
-                            try buf.append(allocator, text[i]);
-                        } else if (c == in_string) {
-                            in_string = 0;
-                        }
-                        i += 1;
-                        continue;
-                    }
-
-                    if (c == '"' or c == '\'') {
-                        in_string = c;
-                        try buf.append(allocator, c);
-                        i += 1;
-                        continue;
-                    }
-                    if (c == '(') {
-                        paren_depth += 1;
-                        try buf.append(allocator, c);
-                        i += 1;
-                        continue;
-                    }
-                    if (c == ')') {
-                        if (paren_depth > 0) paren_depth -= 1;
-                        try buf.append(allocator, c);
-                        i += 1;
-                        continue;
-                    }
-                    if (paren_depth == 0 and c == '/' and i + 1 < text.len and text[i + 1] == '*') {
-                        i += 2;
-                        while (i + 1 < text.len) : (i += 1) {
-                            if (text[i] == '*' and text[i + 1] == '/') {
-                                i += 2;
-                                break;
-                            }
-                        }
-                        continue;
-                    }
-
-                    try buf.append(allocator, c);
-                    i += 1;
-                }
-
-                return buf.toOwnedSlice(allocator);
-            }
-
             fn normalizeMozDocumentPrelude(
                 allocator: std.mem.Allocator,
                 text: []const u8,
             ) ![]const u8 {
-                const stripped = try stripMozDocumentTopLevelLoudComments(allocator, text);
-                const trimmed = std.mem.trim(u8, stripped, " \t\r\n");
-                if (trimmed.ptr == text.ptr and trimmed.len == text.len) return text;
-                if (trimmed.ptr == stripped.ptr and trimmed.len == stripped.len) return stripped;
-                defer if (stripped.ptr != text.ptr) allocator.free(stripped);
-                return allocator.dupe(u8, trimmed);
+                // The parser has left out what Sass drops; comments between
+                // the functions stay.
+                _ = allocator;
+                return std.mem.trim(u8, text, " \t\r\n");
             }
 
             /// The value of custom-property declaration like `@supports (--foo:)`
@@ -10396,6 +11127,8 @@ pub const RuleIR = struct {
             // To force blank regardless of nest_depth or suppress_leading_blank,
             // Add to the need_blank judgment on the rule_begin / at_rule_begin side.
             prev_visible_is_at_root_hoist: bool = false,
+            // The block just closed takes no blank line after it.
+            prev_visible_no_blank_after: bool = false,
         };
 
         const EmitLoopHelpers = struct {
@@ -10417,9 +11150,10 @@ pub const RuleIR = struct {
                     (state.pending_blank and !suppress)
                 else
                     (state.pending_leading_blank and state.indent_level == 0 and !suppress);
-                if (need_blank) {
+                if (need_blank and !state.prev_visible_no_blank_after) {
                     try emit_ctx.writeAll("\n");
                 }
+                state.prev_visible_no_blank_after = false;
                 state.pending_blank = false;
                 state.pending_leading_blank = false;
                 state.pending_trailing_sourcemap_blank = false;
@@ -10445,15 +11179,19 @@ pub const RuleIR = struct {
                 source_file_id: u32,
                 state: *EmitLoopState,
             ) !void {
-                try emit_ctx.markNode(source_file_id, node);
+                _ = node;
+                _ = source_file_id;
                 if (state.indent_level > 0) state.indent_level -= 1;
                 try writeCurrentIndent(emit_ctx, state.indent_level);
                 try emit_ctx.writeAll("}");
                 var had_inline_comment = false;
                 if (try inlineCommentAfter(self_ir, intern_pool_, skip_flags, temp_alloc, source_locations_, idx, false)) |inline_comment| {
                     try emit_ctx.writeByte(' ');
+                    try emit_ctx.markNode(self_ir.node_source_files.items[inline_comment.idx], self_ir.nodes.items[inline_comment.idx]);
                     try emit_ctx.writeAll(inline_comment.text);
-                    skip_flags[inline_comment.idx] = true;
+                    for (inline_comment.idx..inline_comment.last + 1) |chained| {
+                        if (self_ir.nodes.items[chained].kind == .comment) skip_flags[chained] = true;
+                    }
                     had_inline_comment = true;
                 }
                 try emit_ctx.writeByte('\n');
@@ -10500,6 +11238,7 @@ pub const RuleIR = struct {
                 if (emit_ctx.compressed) try self_ir.writeDeclHintMarker(emit_ctx, node);
                 try emit_ctx.writeAll(prop_str);
                 try emit_ctx.writeAll(": ");
+                if (self_ir.decl_value_origins.get(node.payload)) |origin| emit_ctx.markValue(origin);
                 var value_text = val_str;
                 var value_owned: ?[]const u8 = null;
                 defer if (value_owned) |owned| temp_alloc.free(owned);
@@ -10634,16 +11373,22 @@ pub const RuleIR = struct {
                 try emit_ctx.writeAll(";");
                 if (try inlineCommentAfter(self_ir, intern_pool_, skip_flags, temp_alloc, source_locations_, idx, true)) |inline_comment| {
                     try emit_ctx.writeByte(' ');
+                    try emit_ctx.markNode(self_ir.node_source_files.items[inline_comment.idx], self_ir.nodes.items[inline_comment.idx]);
                     try emit_ctx.writeAll(inline_comment.text);
-                    skip_flags[inline_comment.idx] = true;
+                    for (inline_comment.idx..inline_comment.last + 1) |chained| {
+                        if (self_ir.nodes.items[chained].kind == .comment) skip_flags[chained] = true;
+                    }
                 } else if (try inlineCommentAfter(self_ir, intern_pool_, skip_flags, temp_alloc, source_locations_, idx, false)) |inline_comment| {
-                    const next_after_comment = nextRenderableNodeIndex(self_ir.nodes.items, skip_flags, inline_comment.idx);
+                    const next_after_comment = nextRenderableNodeIndex(self_ir.nodes.items, skip_flags, inline_comment.last);
                     if (next_after_comment) |after_idx| {
                         switch (self_ir.nodes.items[after_idx].kind) {
                             .rule_end, .at_rule_end => {
                                 try emit_ctx.writeByte(' ');
+                                try emit_ctx.markNode(self_ir.node_source_files.items[inline_comment.idx], self_ir.nodes.items[inline_comment.idx]);
                                 try emit_ctx.writeAll(inline_comment.text);
-                                skip_flags[inline_comment.idx] = true;
+                                for (inline_comment.idx..inline_comment.last + 1) |chained| {
+                                    if (self_ir.nodes.items[chained].kind == .comment) skip_flags[chained] = true;
+                                }
                             },
                             else => {},
                         }
@@ -10713,9 +11458,13 @@ pub const RuleIR = struct {
                         break :blk null;
                     };
                     try emit_ctx.writeByte(':');
+                    // Only a name Sass reads as a custom property only once
+                    // it is interpolated has its value mapped apart.
+                    if (self_ir.decl_value_origins.get(node.payload)) |origin| emit_ctx.markValue(origin);
                     try WriterHelpers.writeCustomPropertyValue(emit_ctx, temp_alloc, val_str, state.indent_level, source_decl_col);
                 } else {
                     try emit_ctx.writeAll(": ");
+                    if (self_ir.decl_value_origins.get(node.payload)) |origin| emit_ctx.markValue(origin);
                     var value_text = val_str;
                     var value_owned: ?[]const u8 = null;
                     defer if (value_owned) |owned| temp_alloc.free(owned);
@@ -10806,16 +11555,22 @@ pub const RuleIR = struct {
                 try emit_ctx.writeAll(";");
                 if (try inlineCommentAfter(self_ir, intern_pool_, skip_flags, temp_alloc, source_locations_, idx, true)) |inline_comment| {
                     try emit_ctx.writeByte(' ');
+                    try emit_ctx.markNode(self_ir.node_source_files.items[inline_comment.idx], self_ir.nodes.items[inline_comment.idx]);
                     try emit_ctx.writeAll(inline_comment.text);
-                    skip_flags[inline_comment.idx] = true;
+                    for (inline_comment.idx..inline_comment.last + 1) |chained| {
+                        if (self_ir.nodes.items[chained].kind == .comment) skip_flags[chained] = true;
+                    }
                 } else if (try inlineCommentAfter(self_ir, intern_pool_, skip_flags, temp_alloc, source_locations_, idx, false)) |inline_comment| {
-                    const next_after_comment = nextRenderableNodeIndex(self_ir.nodes.items, skip_flags, inline_comment.idx);
+                    const next_after_comment = nextRenderableNodeIndex(self_ir.nodes.items, skip_flags, inline_comment.last);
                     if (next_after_comment) |after_idx| {
                         switch (self_ir.nodes.items[after_idx].kind) {
                             .rule_end, .at_rule_end => {
                                 try emit_ctx.writeByte(' ');
+                                try emit_ctx.markNode(self_ir.node_source_files.items[inline_comment.idx], self_ir.nodes.items[inline_comment.idx]);
                                 try emit_ctx.writeAll(inline_comment.text);
-                                skip_flags[inline_comment.idx] = true;
+                                for (inline_comment.idx..inline_comment.last + 1) |chained| {
+                                    if (self_ir.nodes.items[chained].kind == .comment) skip_flags[chained] = true;
+                                }
                             },
                             else => {},
                         }
@@ -10829,7 +11584,7 @@ pub const RuleIR = struct {
                 self_ir: *const RuleIR,
                 emit_ctx: *EmitCtx,
                 intern_pool_: *const InternPool,
-                skip_flags: []const bool,
+                skip_flags: []bool,
                 temp_alloc: std.mem.Allocator,
                 state: *EmitLoopState,
                 idx: usize,
@@ -10855,7 +11610,17 @@ pub const RuleIR = struct {
                     }
                 }
                 try consumeStandardPendingBlank(emit_ctx, state);
+                // Sass maps a comment that starts a line where the line starts.
                 try emit_ctx.markNode(source_file_id, node);
+                if (emit_ctx.pending_mark) |mark| {
+                    if (emit_ctx.gen_col == 0) {
+                        emit_ctx.pending_mark = null;
+                        emit_ctx.continue_mark = mark;
+                        try emit_ctx.flushMark(mark.file_id, mark.node);
+                    } else {
+                        emit_ctx.pending_mark.?.at_comment = true;
+                    }
+                }
                 const text_id = self_ir.extra.items[node.payload];
                 const raw_text = intern_pool_.get(@fromBackingInt(@intCast(text_id)));
                 const text = try normalizeCommentTextForEmit(temp_alloc, raw_text);
@@ -10873,7 +11638,11 @@ pub const RuleIR = struct {
                 const newline_pos = std.mem.findScalar(u8, text, '\n');
                 if (newline_pos == null) {
                     try writeCurrentIndent(emit_ctx, state.indent_level);
-                    try emit_ctx.writeAll(text);
+                    const chained = try chainSameLineComments(self_ir, intern_pool_, skip_flags, temp_alloc, idx, text);
+                    try emit_ctx.writeAll(chained.text);
+                    for (chained.idx + 1..chained.last + 1) |k| {
+                        if (self_ir.nodes.items[k].kind == .comment) skip_flags[k] = true;
+                    }
                     try emit_ctx.writeByte('\n');
                     state.has_output = true;
                     state.prev_visible_is_comment = true;
@@ -10967,12 +11736,18 @@ pub const RuleIR = struct {
             .source_map = source_map,
             .source_locations = source_locations,
             .source_index_cache = source_index_cache,
-            .track_generated_positions = source_map != null and source_locations != null and output_style != .compressed,
+            .map_files = self.map_files.items,
+            .track_generated_positions = source_map != null and source_locations != null,
             .path_arena = temp,
             .urls_mode = opts.source_map_urls_mode,
             .source_map_output_dir_abs = opts.source_map_output_dir_abs,
             .compressed = output_style == .compressed or opts.emit_compress_markers,
         };
+        var deferred_segments: std.ArrayListUnmanaged(DeferredSegment) = .empty;
+        if (output_style == .compressed and emit.track_generated_positions) {
+            emit.deferred_segments = &deferred_segments;
+            emit.deferred_alloc = temp;
+        }
 
         var emit_state: EmitLoopState = .{};
         // Should the open at-rule block "retain blank after termination (= hoisted @media)"?
@@ -10986,6 +11761,8 @@ pub const RuleIR = struct {
         // LIFO order, so one stack is sufficient.
         var block_hoist_stack: std.ArrayListUnmanaged(bool) = .empty;
         defer block_hoist_stack.deinit(temp);
+        var block_tight_stack: std.ArrayListUnmanaged(bool) = .empty;
+        defer block_tight_stack.deinit(temp);
         if (saw_charset and output_style != .compressed and opts.emit_charset) {
             try emit.writeAll("@charset \"UTF-8\";\n");
             emit_state.has_output = true;
@@ -11030,9 +11807,10 @@ pub const RuleIR = struct {
                         (emit_state.pending_blank and !suppress_pending)
                     else
                         (emit_state.pending_leading_blank and !suppress_pending);
-                    if (need_blank) {
+                    if (need_blank and !emit_state.prev_visible_no_blank_after) {
                         try emit.writeAll("\n");
                     }
+                    emit_state.prev_visible_no_blank_after = false;
                     emit_state.pending_blank = false;
                     emit_state.pending_leading_blank = false;
                     emit_state.pending_trailing_sourcemap_blank = false;
@@ -11216,9 +11994,10 @@ pub const RuleIR = struct {
                             at_root_reopen_after_hoist_force_blank)
                     else
                         (emit_state.pending_leading_blank and emit_state.indent_level == 0 and !suppress_fallback);
-                    if (need_blank) {
+                    if (need_blank and !emit_state.prev_visible_no_blank_after) {
                         try emit.writeAll("\n");
                     }
+                    emit_state.prev_visible_no_blank_after = false;
                     emit_state.pending_blank = false;
                     emit_state.pending_leading_blank = false;
                     emit_state.pending_trailing_sourcemap_blank = false;
@@ -11230,14 +12009,27 @@ pub const RuleIR = struct {
                     }
                     try WriterHelpers.writeIndentedMultiline(&emit, sel_str, emit_state.indent_level);
                     if (try inlineCommentAfter(self, intern_pool, skip, temp, source_locations, i, true)) |inline_comment| {
-                        const next_after_comment = nextRenderableNodeIndex(self.nodes.items, skip, inline_comment.idx);
+                        const next_after_comment = nextRenderableNodeIndex(self.nodes.items, skip, inline_comment.last);
                         if (next_after_comment) |after_idx| {
-                            if (self.nodes.items[after_idx].kind == .rule_end) {
+                            // One comment closes the block on its line; more do not.
+                            if (self.nodes.items[after_idx].kind == .rule_end and inline_comment.last == inline_comment.idx) {
                                 try emit.writeAll(" { ");
+                                try emit.markNode(self.node_source_files.items[inline_comment.idx], self.nodes.items[inline_comment.idx]);
                                 try emit.writeAll(inline_comment.text);
-                                try emit.writeAll(" }\n");
-                                skip[inline_comment.idx] = true;
+                                try emit.writeAll(" }");
+                                for (inline_comment.idx..inline_comment.last + 1) |chained| {
+                                    if (self.nodes.items[chained].kind == .comment) skip[chained] = true;
+                                }
                                 skip[after_idx] = true;
+                                if (try inlineCommentAfter(self, intern_pool, skip, temp, source_locations, after_idx, true)) |trailing| {
+                                    try emit.writeByte(' ');
+                                    try emit.markNode(self.node_source_files.items[trailing.idx], self.nodes.items[trailing.idx]);
+                                    try emit.writeAll(trailing.text);
+                                    for (trailing.idx..trailing.last + 1) |chained| {
+                                        if (self.nodes.items[chained].kind == .comment) skip[chained] = true;
+                                    }
+                                }
+                                try emit.writeByte('\n');
                                 emit_state.has_output = true;
                                 emit_state.prev_visible_is_comment = false;
                                 emit_state.prev_visible_is_top_import = false;
@@ -11251,9 +12043,9 @@ pub const RuleIR = struct {
                     // Leave on the opening brace line. This is reopened parent after nested rule
                     // Same thing with comment (`.a { .b{} /* note */ }`).
                     if (try inlineCommentAfter(self, intern_pool, skip, temp, source_locations, i, true)) |inline_comment| {
-                        const after_first = nextRenderableNodeIndex(self.nodes.items, skip, inline_comment.idx);
+                        const after_first = nextRenderableNodeIndex(self.nodes.items, skip, inline_comment.last);
                         if (after_first) |after_idx| {
-                            if (self.nodes.items[after_idx].kind == .comment) {
+                            if (self.nodes.items[after_idx].kind == .comment or self.nodes.items[after_idx].kind == .rule_end) {
                                 var scan_idx = after_idx;
                                 var comments_then_end = false;
                                 while (true) {
@@ -11271,9 +12063,12 @@ pub const RuleIR = struct {
                                 }
                                 if (comments_then_end) {
                                     try emit.writeAll(" { ");
+                                    try emit.markNode(self.node_source_files.items[inline_comment.idx], self.nodes.items[inline_comment.idx]);
                                     try emit.writeAll(inline_comment.text);
                                     try emit.writeByte('\n');
-                                    skip[inline_comment.idx] = true;
+                                    for (inline_comment.idx..inline_comment.last + 1) |chained| {
+                                        if (self.nodes.items[chained].kind == .comment) skip[chained] = true;
+                                    }
                                     emit_state.indent_level += 1;
                                     emit_state.has_output = true;
                                     emit_state.prev_visible_is_comment = false;
@@ -11287,13 +12082,14 @@ pub const RuleIR = struct {
                     const only_child_is_same_line_content_comment = blk: {
                         const ic = (try inlineCommentAfter(self, intern_pool, skip, temp, source_locations, i, true)) orelse break :blk false;
                         if (isEmptyBlockCommentText(ic.text)) break :blk false;
-                        const after = nextRenderableNodeIndex(self.nodes.items, skip, ic.idx) orelse break :blk false;
+                        const after = nextRenderableNodeIndex(self.nodes.items, skip, ic.last) orelse break :blk false;
                         break :blk self.nodes.items[after].kind == .rule_end;
                     };
                     // Put the @at-root hoisted flag on the stack and pop it on
                     // the rule_end side. This forces a blank before a following
                     // non-hoisted rule/at-rule while preserving stack balance.
                     try block_hoist_stack.append(temp, is_at_root_hoist);
+                    try block_tight_stack.append(temp, (self.getNodeFlagsAt(i) & NodeFlags.no_blank_after) != 0);
                     if (only_child_is_same_line_content_comment) {
                         try emit.writeAll(" {\n");
                         emit_state.indent_level += 1;
@@ -11316,9 +12112,12 @@ pub const RuleIR = struct {
                             )) |inline_comment|
                         {
                             try emit.writeAll(" { ");
+                            try emit.markNode(self.node_source_files.items[inline_comment.idx], self.nodes.items[inline_comment.idx]);
                             try emit.writeAll(inline_comment.text);
                             try emit.writeByte('\n');
-                            skip[inline_comment.idx] = true;
+                            for (inline_comment.idx..inline_comment.last + 1) |chained| {
+                                if (self.nodes.items[chained].kind == .comment) skip[chained] = true;
+                            }
                             emit_state.indent_level += 1;
                             emit_state.has_output = true;
                             emit_state.prev_visible_is_comment = false;
@@ -11355,6 +12154,7 @@ pub const RuleIR = struct {
                         break :blk block_hoist_stack.pop() orelse false;
                     };
                     emit_state.prev_visible_is_at_root_hoist = was_hoist and !emit_state.prev_visible_is_comment;
+                    emit_state.prev_visible_no_blank_after = block_tight_stack.pop() orelse false;
                 },
                 .decl => {
                     perf.note(.codegen_decl);
@@ -11405,9 +12205,10 @@ pub const RuleIR = struct {
                         (emit_state.pending_blank and !suppress_simple_leading_blank)
                     else
                         (emit_state.pending_leading_blank and emit_state.indent_level == 0 and !suppress_simple_leading_blank);
-                    if (need_blank) {
+                    if (need_blank and !emit_state.prev_visible_no_blank_after) {
                         try emit.writeAll("\n");
                     }
+                    emit_state.prev_visible_no_blank_after = false;
                     emit_state.pending_blank = false;
                     emit_state.pending_leading_blank = false;
                     emit_state.pending_trailing_sourcemap_blank = false;
@@ -11452,7 +12253,16 @@ pub const RuleIR = struct {
                         try emit.writeAll(" ");
                         try emit.writeAll(normalized);
                     }
-                    try emit.writeAll(";\n");
+                    try emit.writeAll(";");
+                    if (try inlineCommentAfter(self, intern_pool, skip, temp, source_locations, i, true)) |inline_comment| {
+                        try emit.writeByte(' ');
+                        try emit.markNode(self.node_source_files.items[inline_comment.idx], self.nodes.items[inline_comment.idx]);
+                        try emit.writeAll(inline_comment.text);
+                        for (inline_comment.idx..inline_comment.last + 1) |chained| {
+                            if (self.nodes.items[chained].kind == .comment) skip[chained] = true;
+                        }
+                    }
+                    try emit.writeAll("\n");
                     emit_state.has_output = true;
                 },
                 .at_rule_begin => {
@@ -11488,9 +12298,10 @@ pub const RuleIR = struct {
                             hoist_exit_force_blank)
                     else
                         (emit_state.pending_leading_blank and emit_state.indent_level == 0 and !suppress_fallback);
-                    if (need_blank) {
+                    if (need_blank and !emit_state.prev_visible_no_blank_after) {
                         try emit.writeAll("\n");
                     }
+                    emit_state.prev_visible_no_blank_after = false;
                     emit_state.pending_blank = false;
                     emit_state.pending_leading_blank = false;
                     emit_state.pending_trailing_sourcemap_blank = false;
@@ -11500,7 +12311,7 @@ pub const RuleIR = struct {
                     while (j < emit_state.indent_level) : (j += 1) {
                         try emit.writeAll("  ");
                     }
-                    try emit.writeAll("@");
+                    if (!self.bare_block_names.contains(node.payload)) try emit.writeAll("@");
                     try emit.writeAll(name);
                     if (isSupportsAtRuleName(name) and prelude_id == std.math.maxInt(u32)) return error.SassError;
                     if (prelude_id != std.math.maxInt(u32)) {
@@ -11519,7 +12330,16 @@ pub const RuleIR = struct {
                         try emit.writeAll(normalized);
                     }
                     if (empty_end != std.math.maxInt(u32)) {
-                        try emit.writeAll(" {}\n");
+                        try emit.writeAll(" {}");
+                        if (try inlineCommentAfter(self, intern_pool, skip, temp, source_locations, empty_end, true)) |inline_comment| {
+                            try emit.writeByte(' ');
+                            try emit.markNode(self.node_source_files.items[inline_comment.idx], self.nodes.items[inline_comment.idx]);
+                            try emit.writeAll(inline_comment.text);
+                            for (inline_comment.idx..inline_comment.last + 1) |chained| {
+                                if (self.nodes.items[chained].kind == .comment) skip[chained] = true;
+                            }
+                        }
+                        try emit.writeByte('\n');
                         emit_state.has_output = true;
                         emit_state.prev_visible_is_comment = false;
                         emit_state.prev_visible_is_top_import = false;
@@ -11530,16 +12350,32 @@ pub const RuleIR = struct {
                         continue;
                     }
                     if (try inlineCommentAfter(self, intern_pool, skip, temp, source_locations, i, false)) |inline_comment| {
-                        const next_after_comment = nextRenderableNodeIndex(self.nodes.items, skip, inline_comment.idx);
+                        const next_after_comment = nextRenderableNodeIndex(self.nodes.items, skip, inline_comment.last);
                         if (next_after_comment) |after_idx| {
+                            const same_line_single = if (try inlineCommentAfter(self, intern_pool, skip, temp, source_locations, i, true)) |same_line|
+                                same_line.last == same_line.idx
+                            else
+                                false;
                             if (self.nodes.items[after_idx].kind == .at_rule_end and
-                                isEmptyBlockCommentText(inline_comment.text))
+                                (isEmptyBlockCommentText(inline_comment.text) or same_line_single))
                             {
                                 try emit.writeAll(" { ");
+                                try emit.markNode(self.node_source_files.items[inline_comment.idx], self.nodes.items[inline_comment.idx]);
                                 try emit.writeAll(inline_comment.text);
-                                try emit.writeAll(" }\n");
-                                skip[inline_comment.idx] = true;
+                                try emit.writeAll(" }");
+                                for (inline_comment.idx..inline_comment.last + 1) |chained| {
+                                    if (self.nodes.items[chained].kind == .comment) skip[chained] = true;
+                                }
                                 skip[after_idx] = true;
+                                if (try inlineCommentAfter(self, intern_pool, skip, temp, source_locations, after_idx, true)) |trailing| {
+                                    try emit.writeByte(' ');
+                                    try emit.markNode(self.node_source_files.items[trailing.idx], self.nodes.items[trailing.idx]);
+                                    try emit.writeAll(trailing.text);
+                                    for (trailing.idx..trailing.last + 1) |chained| {
+                                        if (self.nodes.items[chained].kind == .comment) skip[chained] = true;
+                                    }
+                                }
+                                try emit.writeByte('\n');
                                 emit_state.has_output = true;
                                 emit_state.prev_visible_is_comment = false;
                                 emit_state.prev_visible_is_top_import = false;
@@ -11561,9 +12397,12 @@ pub const RuleIR = struct {
                         )) |inline_comment|
                     {
                         try emit.writeAll(" { ");
+                        try emit.markNode(self.node_source_files.items[inline_comment.idx], self.nodes.items[inline_comment.idx]);
                         try emit.writeAll(inline_comment.text);
                         try emit.writeByte('\n');
-                        skip[inline_comment.idx] = true;
+                        for (inline_comment.idx..inline_comment.last + 1) |chained| {
+                            if (self.nodes.items[chained].kind == .comment) skip[chained] = true;
+                        }
                     } else {
                         try emit.writeAll(" {\n");
                     }
@@ -11578,6 +12417,7 @@ pub const RuleIR = struct {
                     // Also put the @at-root hoisted flag on the stack,
                     // symmetrical with rule_begin.
                     try block_hoist_stack.append(temp, is_at_root_hoist);
+                    try block_tight_stack.append(temp, (self.getNodeFlagsAt(i) & NodeFlags.no_blank_after) != 0);
                 },
                 .at_rule_end => {
                     try EmitLoopHelpers.emitBlockEndNode(
@@ -11690,6 +12530,7 @@ pub const RuleIR = struct {
                     // Force a blank immediately after an @at-root-hoisted
                     // at-rule close, then reset on non-hoist close.
                     emit_state.prev_visible_is_at_root_hoist = was_hoist and !emit_state.prev_visible_is_comment;
+                    emit_state.prev_visible_no_blank_after = block_tight_stack.pop() orelse false;
                 },
                 .comment => {
                     try EmitLoopHelpers.emitCommentNode(
@@ -11717,17 +12558,43 @@ pub const RuleIR = struct {
                 const compressed = try compressCss(temp, compress_buf.items);
 
                 // Emit UTF-8 BOM if compressed output contains non-ASCII characters
-                if (renderedNeedsCharset(compressed)) {
+                const bom = renderedNeedsCharset(compressed);
+                if (bom) {
                     try writer.writeAll("\xEF\xBB\xBF");
                 }
                 try writer.writeAll(compressed);
-                try writer.writeAll("\n");
+                if (source_map) |sm| {
+                    const offsets = try compressedSegmentOffsets(temp, compress_buf.items, compressed, deferred_segments.items);
+                    var line: u32 = 0;
+                    var line_start: usize = 0;
+                    var scanned: usize = 0;
+                    for (deferred_segments.items, offsets) |seg, maybe_off| {
+                        const off = maybe_off orelse continue;
+                        if (off < scanned) continue;
+                        while (scanned < off) : (scanned += 1) {
+                            if (compressed[scanned] == '\n') {
+                                line += 1;
+                                line_start = scanned + 1;
+                            }
+                        }
+                        // The byte order mark counts on the first line.
+                        const col = utf16Len(compressed[line_start..off]) + @intFromBool(bom and line == 0);
+                        try sm.appendSegment(line, col, try emit.sourceIndexFor(sm, seg.file_id), seg.line, seg.col, null);
+                    }
+                } else {
+                    // The comment pointing at a source map follows the CSS
+                    // right away.
+                    try writer.writeAll("\n");
+                }
             }
         }
     }
 
     const InlineComment = struct {
         idx: usize,
+        /// The last of the comments written on the line: each that follows
+        /// on the same source line goes after the one before it.
+        last: usize,
         text: []const u8,
     };
 
@@ -12004,7 +12871,37 @@ pub const RuleIR = struct {
             }
         }
         if (std.mem.findScalar(u8, text, '\n') != null) return null;
-        return .{ .idx = next_idx, .text = text };
+        return try chainSameLineComments(self_ir, intern_pool_, skip_flags, allocator, next_idx, text);
+    }
+
+    /// The comments that follow `first` on its source line, each written
+    /// after the one before it.
+    fn chainSameLineComments(
+        self_ir: *const RuleIR,
+        intern_pool_: *const InternPool,
+        skip_flags: []bool,
+        allocator: std.mem.Allocator,
+        first: usize,
+        first_text: []const u8,
+    ) !InlineComment {
+        var last = first;
+        var joined: std.ArrayListUnmanaged(u8) = .empty;
+        while (nextRenderableNodeIndex(self_ir.nodes.items, skip_flags, last)) |next| {
+            const node = self_ir.nodes.items[next];
+            if (node.kind != .comment) break;
+            const leading_slot = node.payload + 2;
+            if (leading_slot >= self_ir.extra.items.len or self_ir.extra.items[leading_slot] == 0) break;
+            if (next >= self_ir.node_source_files.items.len or first >= self_ir.node_source_files.items.len or
+                self_ir.node_source_files.items[next] != self_ir.node_source_files.items[first]) break;
+            const raw = intern_pool_.get(@fromBackingInt(@intCast(self_ir.extra.items[node.payload])));
+            const text = try normalizeCommentTextForEmit(allocator, raw);
+            if (std.mem.findScalar(u8, text, '\n') != null) break;
+            if (joined.items.len == 0) try joined.appendSlice(allocator, first_text);
+            try joined.append(allocator, ' ');
+            try joined.appendSlice(allocator, text);
+            last = next;
+        }
+        return .{ .idx = first, .last = last, .text = if (joined.items.len == 0) first_text else joined.items };
     }
 
     fn inlineCommentAfterOpeningBraceHeuristic(
@@ -12049,7 +12946,7 @@ pub const RuleIR = struct {
             }
         }
         if (std.mem.findScalar(u8, text, '\n') != null) return null;
-        return .{ .idx = next_idx, .text = text };
+        return try chainSameLineComments(self_ir, intern_pool_, skip_flags, allocator, next_idx, text);
     }
 
     fn appendUniqueSelector(

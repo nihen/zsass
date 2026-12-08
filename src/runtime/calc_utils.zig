@@ -6,6 +6,7 @@ const calculation = @import("../color/calculation.zig");
 const expr_scan = @import("expr_scan.zig");
 const css_utils = @import("css_utils.zig");
 const error_format = @import("error_format.zig");
+const value_format = @import("value_format.zig");
 
 pub const calc_arg_marker = "\x01zsass-calc-arg:";
 pub const calc_interp_marker = "\x01zsass-calc-interp:";
@@ -481,6 +482,21 @@ fn containsSpecialVariableString(args: []const u8) bool {
     return false;
 }
 
+/// Whether parentheses around `inner` are written: text that is no
+/// operation, no number, and no calculation keeps the parentheses it is
+/// written in (`1 + (x)`, `(foo(1)) * 2`).
+pub fn parenthesizedTermKeepsParens(inner: []const u8) bool {
+    const t = std.mem.trim(u8, inner, " \t\n\r");
+    if (t.len == 0) return false;
+    // What one interpolation gave is text, whatever it reads as.
+    if (interpolationTextEnd(t, 0) == t.len) return true;
+    if (std.ascii.isDigit(t[0]) or t[0] == '.') return false;
+    if (isSignedNumberLikeToken(t)) return false;
+    if (calcExprHasAdditiveOp(t) or calcExprHasMultiplicativeOp(t)) return false;
+    if (isSingleCalcLikeFunctionCall(t)) return false;
+    return true;
+}
+
 /// Remove unnecessary parentheses in calc() expressions based on operator precedence.
 /// CSS calc() follows standard math precedence: * and / bind tighter than + and -.
 /// So `a + (b * c)` can be simplified to `a + b * c`, but `a * (b + c)` cannot.
@@ -606,6 +622,7 @@ fn removeUnnecessaryCalcParensImpl(
                     // official Sass CLI preserves explicit parens around signed numeric
                     // operands after additive operators: calc(100% + (-4px)).
                     if ((preceding_op == '+' or preceding_op == '-') and isSignedNumberLikeToken(trimmed_inner)) break :blk false;
+                    if (parenthesizedTermKeepsParens(trimmed_inner)) break :blk false;
                     break :blk true;
                 }
                 // Inner has + or -; check if surrounding context allows removal
@@ -751,6 +768,7 @@ fn removeNonAdditiveCalcParens(allocator: std.mem.Allocator, expr: []const u8) !
             if ((preceding_op == '+' or preceding_op == '-') and isSignedNumberLikeToken(trimmed_inner)) break :blk false;
             if (isSingleCalcLikeFunctionCall(trimmed_inner)) break :blk false;
             if (containsSpecialVariableString(trimmed_inner) and isSingleFunctionCall(trimmed_inner)) break :blk false;
+            if (parenthesizedTermKeepsParens(trimmed_inner)) break :blk false;
             break :blk true;
         };
         if (can_remove) {
@@ -790,6 +808,39 @@ fn preserveMarkersOnlyWrapCalcFunctions(expr: []const u8) bool {
         i = body_end + calc_interp_preserve_end.len;
     }
     return saw_marker;
+}
+
+/// Whether `text`, what follows a minus sign, begins with a number that is
+/// a whole term of a sum: one that is a factor of a product keeps its
+/// sign (`a - -1 * var(--b)`). Infinity with its unit (`infinity * 1px`)
+/// is one number.
+fn negativeNumberIsWholeTerm(text: []const u8) bool {
+    var i: usize = 0;
+    if (std.ascii.startsWithIgnoreCase(text, "infinity")) {
+        i = "infinity".len;
+        if (i < text.len and (isIdentChar(text[i]) or text[i] == '%')) return false;
+        var j = i;
+        while (j < text.len and text[j] == ' ') : (j += 1) {}
+        if (j + 2 < text.len and text[j] == '*' and text[j + 1] == ' ' and text[j + 2] == '1') {
+            var k = j + 3;
+            const unit_start = k;
+            while (k < text.len and (isIdentChar(text[k]) or text[k] == '%')) : (k += 1) {}
+            if (k > unit_start and !isDigit(text[unit_start])) i = k;
+        }
+    } else {
+        var saw_digit = false;
+        while (i < text.len and isDigit(text[i])) : (i += 1) saw_digit = true;
+        if (i < text.len and text[i] == '.') {
+            i += 1;
+            while (i < text.len and isDigit(text[i])) : (i += 1) saw_digit = true;
+        }
+        if (!saw_digit) return false;
+        // Negative zero keeps its sign: `a + -0px`.
+        if (std.mem.indexOfAny(u8, text[0..i], "123456789") == null) return false;
+        while (i < text.len and (isIdentChar(text[i]) or text[i] == '%')) : (i += 1) {}
+    }
+    while (i < text.len and std.ascii.isWhitespace(text[i])) : (i += 1) {}
+    return i >= text.len or (text[i] != '*' and text[i] != '/');
 }
 
 fn isSignedNumberLikeToken(expr: []const u8) bool {
@@ -890,6 +941,41 @@ fn cssVarOrEnvCallEnd(expr: []const u8, i: usize) ?usize {
     if (startsFunctionAt(expr, i, "var")) return findFunctionClose(expr, i + 3);
     if (startsFunctionAt(expr, i, "env")) return findFunctionClose(expr, i + 3);
     return null;
+}
+
+/// Where the call of a function no calculation knows ends, when one
+/// starts at `i`: its arguments are its own, written as they are.
+/// Whether `expr` has a `calc(` that is not inside the arguments of a
+/// function a calculation does not know.
+pub fn hasCalcOutsideUnknownCalls(expr: []const u8) bool {
+    var i: usize = 0;
+    while (i < expr.len) {
+        if (unknownFunctionCallEnd(expr, i)) |end| {
+            i = end;
+            continue;
+        }
+        if (std.ascii.startsWithIgnoreCase(expr[i..], "calc(")) return true;
+        i += 1;
+    }
+    return false;
+}
+
+fn unknownFunctionCallEnd(expr: []const u8, i: usize) ?usize {
+    if (i >= expr.len or !isCssIdentStartByte(expr[i])) return null;
+    if (i > 0 and (isCssIdentCharByte(expr[i - 1]) or expr[i - 1] == '.')) return null;
+    var j = i;
+    while (j < expr.len and isCssIdentCharByte(expr[j])) : (j += 1) {}
+    if (j >= expr.len or expr[j] != '(') return null;
+    const name = expr[i..j];
+    const known = [_][]const u8{
+        "calc", "min",  "max",   "clamp", "round", "mod",   "rem", "sin", "cos", "tan",  "asin",
+        "acos", "atan", "atan2", "pow",   "sqrt",  "hypot", "log", "exp", "abs", "sign", "calc-size",
+    };
+    for (known) |k| {
+        if (std.ascii.eqlIgnoreCase(name, k)) return null;
+    }
+    if (name[0] == '-' and std.ascii.endsWithIgnoreCase(name, "calc")) return null;
+    return findFunctionClose(expr, j);
 }
 
 fn normalizeCssSpecialFunctionWhitespace(allocator: std.mem.Allocator, call: []const u8) ![]const u8 {
@@ -1080,6 +1166,11 @@ fn normalizeCalcOperatorSpacing(allocator: std.mem.Allocator, expr: []const u8) 
             i = end_i + 1;
             continue;
         }
+        if (unknownFunctionCallEnd(expr, i)) |end_i| {
+            try out.appendSlice(allocator, expr[i .. end_i + 1]);
+            i = end_i + 1;
+            continue;
+        }
         // Preserve CSS custom property `--ident`
         if (c == '-' and i + 1 < expr.len and expr[i + 1] == '-') {
             var j = i + 2;
@@ -1137,8 +1228,10 @@ fn normalizeCalcOperatorSpacing(allocator: std.mem.Allocator, expr: []const u8) 
                     i += 1;
                     continue;
                 }
+                // A negative number that is added is subtracted: `a + -1px`
+                // is `a - 1px`.
                 if (c == '+' and peek + 1 < expr.len and expr[peek] == '-' and
-                    (std.ascii.isDigit(expr[peek + 1]) or expr[peek + 1] == '.'))
+                    negativeNumberIsWholeTerm(expr[peek + 1 ..]))
                 {
                     while (out.items.len > 0 and std.ascii.isWhitespace(out.items[out.items.len - 1])) {
                         _ = out.pop();
@@ -1169,6 +1262,39 @@ fn normalizeCalcOperatorSpacing(allocator: std.mem.Allocator, expr: []const u8) 
     if (out.items.len == expr.len and std.mem.eql(u8, out.items, expr)) {
         out.deinit(allocator);
         return expr;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// `text` as it is written for a reader: without the marks a
+/// calculation's text carries. The result is `text` itself when it
+/// carries none, and the caller's to free otherwise.
+pub fn textWithoutCalculationMarks(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, text, calc_arg_marker[0]) == null) return text;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, text.len);
+    var i: usize = 0;
+    while (i < text.len) {
+        const rest = text[i..];
+        if (std.mem.startsWith(u8, rest, calc_arg_marker)) {
+            i += calc_arg_marker.len;
+        } else if (std.mem.startsWith(u8, rest, calc_interp_marker)) {
+            i += calc_interp_marker.len;
+        } else if (std.mem.startsWith(u8, rest, calc_interp_preserve_start)) {
+            const body_start = i + calc_interp_preserve_start.len;
+            const end_rel = std.mem.indexOf(u8, text[body_start..], calc_interp_preserve_end) orelse {
+                i = body_start;
+                continue;
+            };
+            for (text[body_start .. body_start + end_rel]) |c| {
+                try out.append(allocator, if (c == calc_interp_preserve_slash) '/' else c);
+            }
+            i = body_start + end_rel + calc_interp_preserve_end.len;
+        } else {
+            try out.append(allocator, text[i]);
+            i += 1;
+        }
     }
     return out.toOwnedSlice(allocator);
 }
@@ -1261,7 +1387,9 @@ pub fn trimParenEdgeWhitespace(allocator: std.mem.Allocator, expr: []const u8) !
         if (std.ascii.isWhitespace(c)) {
             const ws_start = i;
             while (i < expr.len and std.ascii.isWhitespace(expr[i])) : (i += 1) {}
-            if (i < expr.len and expr[i] == ')') {
+            // An empty last argument, `var(--x, )`, keeps its space.
+            const after_comma = out.items.len > 0 and out.items[out.items.len - 1] == ',';
+            if (i < expr.len and expr[i] == ')' and !after_comma) {
                 changed = true;
                 continue;
             }
@@ -1417,6 +1545,13 @@ pub fn flattenNestedCalc(allocator: std.mem.Allocator, expr: []const u8) ![]cons
                 i = end;
                 continue;
             }
+        }
+        // The arguments of a function that is no calculation are its own:
+        // `var(--x, calc(1px + 1%))` keeps its calc().
+        if (unknownFunctionCallEnd(expr, i)) |end| {
+            try result.appendSlice(allocator, expr[i..end]);
+            i = end;
+            continue;
         }
         // Check for "calc(" at current position
         if (i + 5 <= expr.len and std.mem.eql(u8, expr[i .. i + 5], "calc(")) {
@@ -1575,11 +1710,63 @@ fn flattenNestedCalcForInterpolated(allocator: std.mem.Allocator, expr: []const 
     return result.toOwnedSlice(allocator);
 }
 
+/// Where the text an interpolation gave, which starts at `start`, ends:
+/// what is in it is no part of the calculation around it.
+pub fn interpolationTextEnd(text: []const u8, start: usize) ?usize {
+    if (!std.mem.startsWith(u8, text[start..], calc_interp_preserve_start)) return null;
+    const body = start + calc_interp_preserve_start.len;
+    const end = std.mem.indexOfPos(u8, text, body, calc_interp_preserve_end) orelse return text.len;
+    return end + calc_interp_preserve_end.len;
+}
+
+/// A `calc()` that holds one interpolation and nothing else, as it is
+/// written in a calculation around it: the text alone when it is one
+/// word, and in parentheses otherwise. Null for any other text.
+/// `calc(T)` whose T is one text and no operation, as another calculation
+/// takes it: T, in parentheses when it has whitespace, `/` or `*` in it
+/// or starts with `var(`. Null for anything else.
+pub fn textCalcAsOperand(alloc: std.mem.Allocator, text: []const u8) !?[]const u8 {
+    const t = std.mem.trim(u8, text, " \t\r\n");
+    if (t.len < 7 or !std.ascii.startsWithIgnoreCase(t, "calc(") or t[t.len - 1] != ')') return null;
+    const close = findMatchingParen(t, 4) orelse return null;
+    if (close != t.len - 1) return null;
+    const inner = std.mem.trim(u8, t[5..close], " \t\r\n");
+    if (inner.len == 0 or std.mem.indexOfScalar(u8, inner, 0x01) != null) return null;
+    if (std.ascii.isDigit(inner[0]) or inner[0] == '.' or isSignedNumberLikeToken(inner)) return null;
+    if (calcExprHasAdditiveOp(inner) or calcExprHasMultiplicativeOp(inner)) return null;
+    const needs_parens = std.mem.indexOfAny(u8, inner, " \t\r\n/*") != null or std.ascii.startsWithIgnoreCase(inner, "var(");
+    if (!needs_parens) return try alloc.dupe(u8, inner);
+    return try std.fmt.allocPrint(alloc, "({s})", .{inner});
+}
+
+pub fn interpolationCalcAsOperand(alloc: std.mem.Allocator, text: []const u8) !?[]const u8 {
+    const t = std.mem.trim(u8, text, " \t\r\n");
+    if (t.len < 6 or !std.ascii.startsWithIgnoreCase(t, "calc(") or t[t.len - 1] != ')') return null;
+    const inner = t[5 .. t.len - 1];
+    // Parentheses an earlier calculation gave it are part of the text.
+    var core = inner;
+    while (core.len >= 2 and core[0] == '(' and core[core.len - 1] == ')') core = core[1 .. core.len - 1];
+    const end = interpolationTextEnd(core, 0) orelse return null;
+    if (end != core.len) return null;
+    const body = core[calc_interp_preserve_start.len .. core.len - calc_interp_preserve_end.len];
+    // Text that could read as more than one term is kept together.
+    const needs_parens = std.mem.indexOfAny(u8, body, " \t\r\n/*") != null or
+        (core.len == inner.len and std.ascii.startsWithIgnoreCase(body, "var("));
+    if (!needs_parens) return try alloc.dupe(u8, inner);
+    return try alloc.print("({s})", .{inner});
+}
+
 pub fn calcExprHasAdditiveOp(expr: []const u8) bool {
     var depth: u32 = 0;
     var in_str: u8 = 0;
     var i: usize = 0;
     while (i < expr.len) : (i += 1) {
+        if (in_str == 0) {
+            if (interpolationTextEnd(expr, i)) |end| {
+                i = end - 1;
+                continue;
+            }
+        }
         const c = expr[i];
         if (in_str != 0) {
             if (c == '\\' and i + 1 < expr.len) {
@@ -1651,14 +1838,33 @@ pub fn calcHasKnownIncompatibleUnits(expr: []const u8) bool {
 
 /// Two operands of a sum whose units are known to be incompatible, as Sass
 /// shows them (`2 * 1px` as `2px`).
-pub const IncompatibleTerms = struct { a: []const u8, b: []const u8 };
+pub const IncompatibleTerms = struct {
+    a: []const u8,
+    b: []const u8,
+    /// The sum that fails, from its first term to the second operand, as
+    /// a slice of the text searched.
+    sum: []const u8 = "",
+};
+
+/// The text of the sum the last `recordCalcIncompatibleTermsMessage` found
+/// incompatible, a slice of the text it was given.
+pub threadlocal var last_incompatible_sum: []const u8 = "";
 
 /// Sets "`a` and `b` are incompatible." for the first such pair in `expr`.
 /// True when there is one.
 pub fn recordCalcIncompatibleTermsMessage(allocator: std.mem.Allocator, expr: []const u8) bool {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
+    const message_numbers = value_format.MessageNumbers.begin();
+    defer message_numbers.end();
+    if (calcCompoundTermInKeptSum(arena.allocator(), expr) catch return false) |number| {
+        var number_buf: [256]u8 = undefined;
+        const number_msg = std.fmt.bufPrint(&number_buf, "Number {s} isn't compatible with CSS calculations.", .{number}) catch return true;
+        error_format.setContextMessage(number_msg);
+        return true;
+    }
     const terms = (calcKnownIncompatibleTerms(arena.allocator(), expr) catch return false) orelse return false;
+    last_incompatible_sum = terms.sum;
     var buf: [256]u8 = undefined;
     const msg = std.fmt.bufPrint(&buf, "{s} and {s} are incompatible.", .{ terms.a, terms.b }) catch return true;
     error_format.setContextMessage(msg);
@@ -1684,6 +1890,67 @@ fn calcTermNumber(a: std.mem.Allocator, term: []const u8) ?CalcTermNumber {
 /// are numbers: `calc(1px + 1in + 1s)` fails on `97px and 1s`, while
 /// `calc(1px + 1em + 1s)` stays as written. A parenthesized term is checked
 /// on its own.
+/// A number with more than one unit, or a unit below the line, in a sum
+/// the calculation keeps rather than adds up: CSS has no such number.
+fn calcCompoundTermInKeptSum(a: std.mem.Allocator, expr: []const u8) error{OutOfMemory}!?[]const u8 {
+    if (stack_guard.overflowed()) return null;
+    var terms: std.ArrayListUnmanaged([]const u8) = .empty;
+    var ops: std.ArrayListUnmanaged(u8) = .empty;
+    var depth: u32 = 0;
+    var in_string: u8 = 0;
+    var term_start: usize = 0;
+    var i: usize = 0;
+    while (i < expr.len) : (i += 1) {
+        const c = expr[i];
+        if (in_string != 0) {
+            if (c == '\\' and i + 1 < expr.len) {
+                i += 1;
+                continue;
+            }
+            if (c == in_string) in_string = 0;
+            continue;
+        }
+        switch (c) {
+            '"', '\'' => in_string = c,
+            '(' => depth += 1,
+            ')' => depth -|= 1,
+            '+', '-' => if (depth == 0 and i > 0 and i + 1 < expr.len and expr[i - 1] == ' ' and expr[i + 1] == ' ') {
+                try terms.append(a, std.mem.trim(u8, expr[term_start..i], " \t\n\r"));
+                try ops.append(a, c);
+                term_start = i + 1;
+            },
+            else => {},
+        }
+    }
+    try terms.append(a, std.mem.trim(u8, expr[term_start..], " \t\n\r"));
+    if (terms.items.len < 2) return null;
+
+    var left = calcTermNumber(a, terms.items[0]);
+    var left_text: ?[]const u8 = if (left) |l| l.text else null;
+    for (terms.items[1..], ops.items) |term, op| {
+        const right = calcTermNumber(a, term);
+        if (left != null and right != null) {
+            const joined = try std.fmt.allocPrint(a, "{s} {c} {s}", .{ left.?.text, op, right.?.text });
+            if (calcTermNumber(a, joined)) |sum| {
+                if (!isCompoundNumberText(sum.text) or !areCategoriesKnownIncompatible(left.?.category, right.?.category)) {
+                    left = sum;
+                    left_text = sum.text;
+                    continue;
+                }
+            }
+        }
+        if (left_text) |t| if (isCompoundNumberText(t)) return t;
+        if (right) |r| if (isCompoundNumberText(r.text)) return r.text;
+        left = null;
+        left_text = null;
+    }
+    return null;
+}
+
+fn isCompoundNumberText(text: []const u8) bool {
+    return std.mem.startsWith(u8, text, "calc(");
+}
+
 pub fn calcKnownIncompatibleTerms(a: std.mem.Allocator, expr: []const u8) error{OutOfMemory}!?IncompatibleTerms {
     if (stack_guard.overflowed()) return null;
     var terms: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -1738,7 +2005,9 @@ pub fn calcKnownIncompatibleTerms(a: std.mem.Allocator, expr: []const u8) error{
         const right = calcTermNumber(a, term);
         if (left != null and right != null) {
             if (areCategoriesKnownIncompatible(left.?.category, right.?.category)) {
-                return .{ .a = left.?.text, .b = right.?.text };
+                const first = terms.items[0];
+                const sum_len = @intFromPtr(term.ptr) + term.len - @intFromPtr(first.ptr);
+                return .{ .a = left.?.text, .b = right.?.text, .sum = first.ptr[0..sum_len] };
             }
             const joined = try std.fmt.allocPrint(a, "{s} {c} {s}", .{ left.?.text, op, right.?.text });
             left = calcTermNumber(a, joined);
@@ -1749,7 +2018,7 @@ pub fn calcKnownIncompatibleTerms(a: std.mem.Allocator, expr: []const u8) error{
     return null;
 }
 
-fn findMatchingParen(text: []const u8, open: usize) ?usize {
+pub fn findMatchingParen(text: []const u8, open: usize) ?usize {
     var depth: u32 = 0;
     var j = open;
     while (j < text.len) : (j += 1) {

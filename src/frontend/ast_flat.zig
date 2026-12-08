@@ -75,6 +75,8 @@ pub const BinOp = enum(u8) {
     mul,
     div,
     mod,
+    /// `a=b` in the arguments of a call: the text of both with `=` between.
+    single_eq,
 };
 
 /// Unary operator kinds used by expr_unary_op.
@@ -306,6 +308,13 @@ pub const Ast = struct {
     /// Allocator (compile arena or std.testing.allocator in tests).
     arena: std.mem.Allocator,
     is_indented_syntax: bool = false,
+    /// The `@-moz-document` rules Sass warns about when it parses them:
+    /// the start and end of each.
+    moz_document_rules: std.ArrayListUnmanaged([2]u32) = .empty,
+    /// A named argument after a rest argument, which Sass warns about when
+    /// it parses it: the named argument's start and end, then the rest
+    /// argument's.
+    misplaced_rest_args: std.ArrayListUnmanaged([4]u32) = .empty,
     /// Create an empty Ast backed by `arena`.  `source` is borrowed.
     pub fn init(arena: std.mem.Allocator, source: []const u8, source_path: InternId) Ast {
         return .{
@@ -324,6 +333,8 @@ pub const Ast = struct {
         self.nodes.deinit(self.arena);
         self.extra.deinit(self.arena);
         self.const_pool.deinit(self.arena);
+        self.moz_document_rules.deinit(self.arena);
+        self.misplaced_rest_args.deinit(self.arena);
     }
 
     // -- node pool ------------------------------------------------------------

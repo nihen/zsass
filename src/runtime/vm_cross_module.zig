@@ -72,6 +72,8 @@ pub fn runDependencyBody(self: anytype, module_id: u32, rerun_each_call: bool, i
         (self.load_css_module_tag_override != null and self.load_css_module_tag_override.? != self.current_module);
     const saved_state = self.saveState();
     defer self.restoreState(&saved_state);
+    // Runs before the state is restored.
+    errdefer self.noteModuleRunError();
 
     const selector_prefix: []const InternId = if (shadow_copy) &.{} else saved_state.stacks.selector_stack.items;
     const start_node_idx = self.rule_ir.nodes.items.len;
@@ -1042,6 +1044,11 @@ pub fn runLoadCssModule(self: anytype, resolved_path: []const u8, config: LoadCs
     // that reached `meta.load-css()`.
     child_vm.diag_entry_source = source;
     child_vm.diag_parent = self;
+    // An error in the module is placed there, under this trace.
+    errdefer {
+        child_vm.noteModuleRunError();
+        if (self.module_error_frames == 0) self.module_error_frames = child_vm.module_error_frames;
+    }
     if (opts.quiet) child_vm.deprecation_opts.quiet = true;
     try child_vm.ensureStaticEvalListsLoaded();
     const seed_bindings = try buildLoadCssSeedBindings(self, &child_vm, config);
@@ -1120,6 +1127,7 @@ pub fn invokeMetaLoadCss(self: anytype, args: []const Value, arg_names: []const 
         return error.SassError;
     };
     defer self.allocator.free(resolved_path);
+    try vm_module_load.warnCwdLoad(self, url);
     if (!config.isEmpty() and self.isLoadCssModulePathLoaded(resolved_path)) {
         reportAlreadyLoaded(self, resolved_path);
         return error.SassError;

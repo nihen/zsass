@@ -6,6 +6,7 @@ const shared = @import("../builtin/shared.zig");
 const meta_helpers = @import("../builtin/meta_helpers.zig");
 const value_mod = @import("value.zig");
 const css_utils = @import("css_utils.zig");
+const calc_utils = @import("calc_utils.zig");
 const vm_mod = @import("vm.zig");
 const resolver = @import("../resolve/resolver.zig");
 const color_mod = @import("../color/color.zig");
@@ -332,13 +333,16 @@ fn isCalcName(name: []const u8) bool {
         shared.identifierEq(name, "max");
 }
 
-fn parseCalculationCall(raw: []const u8) ?CalcCall {
+/// `wide`: any calculation function's name, for a value known to be a
+/// calculation; otherwise those whose call text alone says so.
+fn parseCalculationCall(raw: []const u8, wide: bool) ?CalcCall {
     const text = std.mem.trim(u8, raw, " \t\r\n");
     const lparen = std.mem.findScalar(u8, text, '(') orelse return null;
     if (text.len < lparen + 2 or text[text.len - 1] != ')') return null;
 
     const name = std.mem.trim(u8, text[0..lparen], " \t\r\n");
-    if (name.len == 0 or !isCalcName(name)) return null;
+    if (name.len == 0) return null;
+    if (!isCalcName(name) and !(wide and (css_utils.isCalculationFunctionName(name) or shared.identifierEq(name, "calc-size")))) return null;
 
     var depth: u32 = 0;
     var in_quote: u8 = 0;
@@ -472,6 +476,8 @@ fn calcArgToValue(ctx: *BuiltinContext, raw: []const u8, simplify_number: bool) 
         if (try parseSimpleNumber(ctx, trimmed)) |num_v| return num_v;
     }
     const id = try internString(ctx, trimmed);
+    // An argument that is itself a calculation stays one.
+    if (parseCalculationCall(trimmed, true) != null) return Value.string(id, false).withCalculation();
     return Value.string(id, false);
 }
 
@@ -493,10 +499,12 @@ fn pushCommaList(ctx: *BuiltinContext, items: []const Value) BuiltinError!Value 
 fn calcTypeTagForString(ctx: *BuiltinContext, v: Value) BuiltinError!?[]const u8 {
     if (v.stringQuoted(ctx.string_flags_pool.items) or v.stringFromInspect(ctx.string_flags_pool.items)) return null;
 
-    const raw = ctx.intern_pool.get(v.stringIntern());
+    const raw = shared.stripCalcArgMarker(ctx.intern_pool.get(v.stringIntern()));
     if (color_mod.lookupNamedColor(raw) != null) return "color";
+    // An unquoted string that only reads like a calculation is a string.
+    if (!v.stringIsCalculation()) return null;
 
-    const calc = parseCalculationCall(raw) orelse return null;
+    const calc = parseCalculationCall(raw, true) orelse return null;
     if (shared.identifierEq(calc.name, "calc")) {
         var args: std.ArrayListUnmanaged([]const u8) = .empty;
         defer args.deinit(ctx.allocator);
@@ -846,6 +854,13 @@ fn inspectColorValue(ctx: *BuiltinContext, value: Value) BuiltinError![]const u8
     return css;
 }
 
+fn inspectWrittenDivision(ctx: *BuiltinContext, value: Value) bool {
+    if (value.kind() != .list or !value.listSlash(ctx.list_meta_pool.items)) return false;
+    // A slash list list.slash() made is kept; one a division wrote is not.
+    const preserved = ctx.slash_list_preserve orelse return false;
+    return !preserved.contains(value.listHandle());
+}
+
 fn valueToInspectCssString(ctx: *BuiltinContext, value: Value) BuiltinError![]const u8 {
     try stack_guard.check();
     if (value.isString()) {
@@ -861,7 +876,7 @@ fn valueToInspectCssString(ctx: *BuiltinContext, value: Value) BuiltinError![]co
         const name = ctx.intern_pool.get(value.callableNameIntern(ctx.callable_payload_pool));
         const display = if (value.callableIsMixin(ctx.callable_payload_pool)) "get-mixin" else "get-function";
         if (value.callableIsCss(ctx.callable_payload_pool)) {
-            return ctx.allocator.print("{s}(\"{s}\", $css: true)", .{ display, name }) catch error.OutOfMemory;
+            return ctx.allocator.print("{s}(\"{s}\")", .{ display, name }) catch error.OutOfMemory;
         }
         // A module member is stored as `namespace.name`; only the member
         // name is shown, written as a quoted string.
@@ -944,13 +959,15 @@ fn valueToInspectCssString(ctx: *BuiltinContext, value: Value) BuiltinError![]co
 
         if (view.bracketed) try acc.append(ctx.allocator, '[');
 
-        const sep = value_mod.listSeparatorCssFrom(view.separator);
+        // A division written with a slash is inspected as it was written.
+        const sep = if (inspectWrittenDivision(ctx, value)) "/" else value_mod.listSeparatorCssFrom(view.separator);
         try acc.ensureUnusedCapacity(ctx.allocator, items.len * (sep.len + 2) + 1);
         for (items, 0..) |item, i| {
             if (i > 0) try acc.appendSlice(ctx.allocator, sep);
             const part = try valueToInspectCssString(ctx, item);
             defer ctx.allocator.free(part);
-            const needs_parens = value_mod.inspectNestedListNeedsParens(ctx.list_pool.items, item, view.separator);
+            const needs_parens = !inspectWrittenDivision(ctx, item) and
+                value_mod.inspectNestedListNeedsParens(ctx.list_pool.items, item, view.separator);
             if (needs_parens) try acc.append(ctx.allocator, '(');
             try acc.appendSlice(ctx.allocator, part);
             if (needs_parens) try acc.append(ctx.allocator, ')');
@@ -972,9 +989,14 @@ fn valueToInspectCssString(ctx: *BuiltinContext, value: Value) BuiltinError![]co
 
 fn meta_inspect(ctx: *BuiltinContext, args: []const Value, _: []const InternId) BuiltinError!Value {
     try expectArity(args, 1);
+    // inspect() writes a number in full, as a message does.
+    const message_numbers = value_format.MessageNumbers.begin();
+    defer message_numbers.end();
     const s = try valueToInspectCssString(ctx, args[0]);
     defer ctx.allocator.free(s);
-    const id = try internString(ctx, s);
+    const plain = try calc_utils.textWithoutCalculationMarks(ctx.allocator, s);
+    defer if (plain.ptr != s.ptr) ctx.allocator.free(plain);
+    const id = try internString(ctx, plain);
     return Value.stringWithFlags(id, false, true).withPreserveLiteralText();
 }
 
@@ -1046,8 +1068,12 @@ const CalcText = struct {
 
 fn calcValueText(ctx: *BuiltinContext, value: Value) BuiltinError!CalcText {
     if (value.isString()) {
-        if (value.stringQuoted(ctx.string_flags_pool.items)) return error.BuiltinType;
-        return .{ .text = shared.stripCalcArgMarker(ctx.intern_pool.get(value.stringIntern())) };
+        // A string that reads like a calculation is still a string.
+        if (value.stringQuoted(ctx.string_flags_pool.items) or !value.stringIsCalculation()) return error.BuiltinType;
+        const marked = ctx.intern_pool.get(value.stringIntern());
+        const plain = try calc_utils.textWithoutCalculationMarks(ctx.allocator, marked);
+        if (plain.ptr == marked.ptr) return .{ .text = marked };
+        return .{ .text = plain, .owned = @constCast(plain) };
     }
     if (value.kind() == .calc_fragment or value.kind() == .interp_fragment) {
         const rendered = try shared.valueToCssString(ctx, value);
@@ -1065,7 +1091,7 @@ fn meta_calc_name(ctx: *BuiltinContext, args: []const Value, arg_names: []const 
         else => return err,
     };
     defer raw.deinit(ctx.allocator);
-    const parsed = parseCalculationCall(raw.text) orelse return reportArgumentTypeMismatch(ctx, "calc", calc_v, "calculation");
+    const parsed = parseCalculationCall(raw.text, true) orelse return reportArgumentTypeMismatch(ctx, "calc", calc_v, "calculation");
     const name_id = try internString(ctx, parsed.name);
     return Value.string(name_id, true);
 }
@@ -1079,7 +1105,7 @@ fn meta_calc_args(ctx: *BuiltinContext, args: []const Value, arg_names: []const 
         else => return err,
     };
     defer raw.deinit(ctx.allocator);
-    const parsed = parseCalculationCall(raw.text) orelse return reportArgumentTypeMismatch(ctx, "calc", calc_v, "calculation");
+    const parsed = parseCalculationCall(raw.text, true) orelse return reportArgumentTypeMismatch(ctx, "calc", calc_v, "calculation");
 
     var arg_texts: std.ArrayListUnmanaged([]const u8) = .empty;
     defer arg_texts.deinit(ctx.allocator);
@@ -1181,7 +1207,7 @@ fn resolveCurrentFunctionCallable(ctx: *BuiltinContext, name: []const u8) Builti
     if (lookupIdentifierId(&mod.star_builtin_fns, name)) |entry| {
         return try makeBuiltinFunctionCallable(ctx, entry.value, entry.key, false);
     }
-    if (builtin_mod.resolveLegacyGlobal(name)) |builtin_id| {
+    if (builtin_mod.resolveGlobalFunctionReference(name)) |builtin_id| {
         // As a function value, the global min()/max() are the Sass
         // functions, not the CSS ones a plain call can stay as.
         const id = builtin_mod.sassFunctionForCssMathGlobal(builtin_id);

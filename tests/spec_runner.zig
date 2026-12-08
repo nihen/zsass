@@ -1930,9 +1930,17 @@ const TempDirCreated = struct {
 
 fn createTempDir() !TempDirCreated {
     var buf: [128]u8 = undefined;
-    const tpl = "/tmp/zsass-spec-XXXXXX";
-    @memcpy(buf[0..tpl.len], tpl);
-    buf[tpl.len] = 0;
+    // TMPDIR is honored, as the scripts do, for hosts whose /tmp is small.
+    const suffix = "/zsass-spec-XXXXXX";
+    const base: []const u8 = blk: {
+        const raw = std.c.getenv("TMPDIR") orelse break :blk "/tmp";
+        const dir = std.mem.trimEnd(u8, std.mem.span(raw), "/");
+        break :blk if (dir.len == 0 or dir.len + suffix.len >= buf.len) "/tmp" else dir;
+    };
+    const tpl_len = base.len + suffix.len;
+    @memcpy(buf[0..base.len], base);
+    @memcpy(buf[base.len..tpl_len], suffix);
+    buf[tpl_len] = 0;
     const result = mkdtemp(@ptrCast(&buf));
     if (result == null) return error.TempDirCreationFailed;
     const io_val = std.Io.Threaded.global_single_threaded.io();

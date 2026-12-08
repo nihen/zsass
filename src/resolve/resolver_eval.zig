@@ -101,7 +101,7 @@ pub fn eval(env: anytype, prog: anytype, expr_idx: anytype) Error!Value {
             const v: f64 = @bitCast(bits);
             break :blk try Value.number(v, n.unit_id, env.numberPool(), env.poolAlloc());
         },
-        .literal_string => blk: {
+        .literal_string => markCalculationCall(env, blk: {
             const lit = unpackLiteralStringPayload(ex.payload);
             const raw = env.pool().get(lit.id);
             if (std.mem.findScalar(u8, raw, '\\') != null) {
@@ -116,7 +116,7 @@ pub fn eval(env: anytype, prog: anytype, expr_idx: anytype) Error!Value {
                 break :blk Value.stringWithFlagsEx(id, lit.quoted, false, lit.named_color_literal);
             }
             break :blk Value.stringWithFlagsEx(lit.id, lit.quoted, false, lit.named_color_literal);
-        },
+        }),
         .literal_color => try evalLiteralColor(env, prog, ex.payload),
         .literal_bool => if (ex.payload != 0) Value.true_v else Value.false_v,
         .literal_null => Value.nil_v,
@@ -131,7 +131,7 @@ pub fn eval(env: anytype, prog: anytype, expr_idx: anytype) Error!Value {
         .list => try evalList(env, prog, ex.payload),
         .if_builtin => try evalIfBuiltin(env, prog, ex.payload),
         .builtin_call => try evalBuiltinCall(env, prog, ex.payload),
-        .call => try evalCssCall(env, prog, ex.payload),
+        .call => markCalculationCall(env, try evalCssCall(env, prog, ex.payload)),
         .sass_error => blk: {
             // Only an evaluation that is the value's own reports why.
             if (@hasField(@TypeOf(env.*), "keep_failure_message") and env.keep_failure_message) {
@@ -209,6 +209,8 @@ fn evalBinary(env: anytype, prog: anytype, payload: u32, expr_idx: anytype) Erro
         {
             // Only an evaluation that is the value's own reports why.
             if (@hasField(@TypeOf(env.*), "keep_failure_message") and env.keep_failure_message) {
+                const message_numbers = value_format.MessageNumbers.begin();
+                defer message_numbers.end();
                 const sa = try formatNumberValue(env.pool(), env.numberPool(), env.allocator(), l);
                 defer env.allocator().free(sa);
                 const sb = try formatNumberValue(env.pool(), env.numberPool(), env.allocator(), r);
@@ -216,6 +218,9 @@ fn evalBinary(env: anytype, prog: anytype, payload: u32, expr_idx: anytype) Erro
                 const message = try env.allocator().print("{s} and {s} are incompatible.", .{ sa, sb });
                 defer env.allocator().free(message);
                 error_format.setContextMessage(message);
+                // The sum is where the error is.
+                const span = prog.exprs.items[expr_idx].span;
+                error_format.recordErrorSpanIfUnset(span.start, span.end, 0);
                 return error.SassError;
             }
             return error.NonStaticExpr;
@@ -248,15 +253,28 @@ fn evalBinary(env: anytype, prog: anytype, payload: u32, expr_idx: anytype) Erro
             return Value.string(try env.pool().intern(merged), false);
         }
     }
+    // So is a product with text that is no number: `var(--a) * 4`.
+    if (b.in_calculation and (b.op == .mul or b.op == .div)) {
+        const l = try coerceCalcStringToNumberish(env, lhs);
+        const r = try coerceCalcStringToNumberish(env, rhs);
+        const l_text = l.kind() == .string and !l.stringQuoted(value_mod.empty_string_flags_pool);
+        const r_text = r.kind() == .string and !r.stringQuoted(value_mod.empty_string_flags_pool);
+        if ((l_text or r_text) and (l_text or l.kind() == .number) and (r_text or r.kind() == .number)) {
+            return try calcBinaryText(env, lhs, rhs, if (b.op == .mul) "*" else "/");
+        }
+    }
     return switch (b.op) {
-        .add => try addValues(env, lhs, rhs),
+        .add => try addValues(env, lhs, rhs, b.in_calculation),
         .sub => try subValues(env, lhs, rhs),
         .mul => try mulValues(env, lhs, rhs),
         .div => blk: {
             // Dividing numbers with `/` is deprecated: folding it would lose
             // the warning, so the VM divides them and warns.
             // A calculation's `/` is not deprecated.
-            const deprecated = !b.in_calculation and lhs.kind() == .number and rhs.kind() == .number;
+            // A calculation that simplified to a number divides as one.
+            const deprecated = !b.in_calculation and
+                (try coerceCalcStringToNumberish(env, lhs)).kind() == .number and
+                (try coerceCalcStringToNumberish(env, rhs)).kind() == .number;
             if (@hasDecl(@TypeOf(env.*), "probeDeprecations")) {
                 if (env.probeDeprecations() and deprecated) return error.NonStaticExpr;
             }
@@ -267,8 +285,15 @@ fn evalBinary(env: anytype, prog: anytype, payload: u32, expr_idx: anytype) Erro
             break :blk try divValues(env, lhs, rhs, b.lhs_written_slash);
         },
         .mod => try modValues(env, lhs, rhs),
-        .eq => if (valueEq(env, lhs, rhs)) Value.true_v else Value.false_v,
-        .neq => if (!valueEq(env, lhs, rhs)) Value.true_v else Value.false_v,
+        .eq, .neq => blk: {
+            // A written division that is compared is its quotient, which
+            // run time works out with the warning.
+            for ([_]Value{ lhs, rhs }) |operand| {
+                if (operand.kind() == .list and operand.listSeparator(env.listMetaPool().items) == .slash) return error.NonStaticExpr;
+            }
+            const equal = valueEq(env, lhs, rhs);
+            break :blk if (equal == (b.op == .eq)) Value.true_v else Value.false_v;
+        },
         .lt, .gt, .le, .ge => blk: {
             if (lhs.kind() != .number or rhs.kind() != .number) return error.SassError;
             const pair = try comparableNumbers(env.pool(), env.numberPool(), env.allocator(), lhs, rhs);
@@ -282,6 +307,8 @@ fn evalBinary(env: anytype, prog: anytype, payload: u32, expr_idx: anytype) Erro
             };
         },
         .and_op, .or_op => rhs,
+        // Written by the VM, which knows how CSS writes each value.
+        .single_eq => error.NonStaticExpr,
     };
 }
 
@@ -299,8 +326,31 @@ fn evalUnary(env: anytype, prog: anytype, payload: u32) Error!Value {
             try unaryPrefixValue(env, "+", operand, .require_non_calc),
         .slash_prefix => try unaryPrefixValue(env, "/", operand, .allow_calc),
         .not_op => if (operand.isTruthy()) Value.false_v else Value.true_v,
-        .css_text => error.NonStaticExpr,
+        .css_text, .css_check => error.NonStaticExpr,
+        .calc_paren => try calcParenValue(env, operand),
+        .calc_list_paren => error.NonStaticExpr,
     };
+}
+
+/// The value of parentheses written in a calculation, as the VM gives it:
+/// text that is no operation and no calculation keeps them.
+fn calcParenValue(env: anytype, value: Value) Error!Value {
+    if (value.kind() != .string or value.stringQuoted(value_mod.empty_string_flags_pool)) return value;
+    const raw = env.pool().get(value.stringIntern());
+    if (raw.len == 0 or std.mem.startsWith(u8, raw, calc_arg_marker)) return value;
+    // An operation kept as text is no single term.
+    // It is marked as one, so that an operator around it gives it the
+    // parentheses it needs.
+    if (hasTopLevelOperator(raw, "+-*/")) {
+        const marked = try env.allocator().print("{s}{s}", .{ calc_arg_marker, raw });
+        defer env.allocator().free(marked);
+        return Value.string(try env.pool().intern(marked), false);
+    }
+    // A call is left to the VM, which knows the calculation functions.
+    if (std.mem.indexOfScalar(u8, raw, '(') != null) return error.NonStaticExpr;
+    const text = try env.allocator().print("({s})", .{raw});
+    defer env.allocator().free(text);
+    return Value.string(try env.pool().intern(text), false).withPreserveLiteralText();
 }
 
 fn evalInterp(env: anytype, prog: anytype, payload: u32) Error!Value {
@@ -389,6 +439,13 @@ fn evalCssCall(env: anytype, prog: anytype, payload: u32) Error!Value {
     try out.append(env.allocator(), ')');
     const id = try env.pool().intern(out.items);
     return Value.string(id, false).withPreserveLiteralText();
+}
+
+/// What a calculation function gives as its CSS call is a calculation.
+fn markCalculationCall(env: anytype, v: Value) Value {
+    if (v.kind() != .string or v.stringQuoted(value_mod.empty_string_flags_pool)) return v;
+    const text = builtin_shared.stripCalcArgMarker(env.pool().get(v.stringIntern()));
+    return if (css_utils.isCalculationCallText(text)) v.withCalculation() else v;
 }
 
 fn evalBuiltinCall(env: anytype, prog: anytype, payload: u32) Error!Value {
@@ -488,6 +545,9 @@ fn evalBuiltinCall(env: anytype, prog: anytype, payload: u32) Error!Value {
         break :blk saved_msg_buf[0..n];
     } else null;
     const keep_failure_message = @hasField(@TypeOf(env.*), "keep_failure_message") and env.keep_failure_message;
+    // Arguments named for no parameter fail when the call runs.
+    var unknown_buf: [256]u8 = undefined;
+    if (builtin_mod.unknownKeywordMessage(env.pool(), call.builtin_id, arg_names, &unknown_buf) != null) return error.NonStaticExpr;
     const result = builtin_mod.dispatch(&bctx, call.builtin_id, args, arg_names) catch |err| {
         // A deprecation made fatal is the compilation's error, at the call.
         if (err == error.FatalDeprecation and bctx.deprecation_opts != null) {
@@ -594,7 +654,10 @@ fn hasTopLevelOperator(text: []const u8, operators: []const u8) bool {
 
 fn calcBinaryIfMarked(env: anytype, lhs: Value, rhs: Value, op: []const u8) Error!?Value {
     if (calcArgMarkedText(env, lhs) == null and calcArgMarkedText(env, rhs) == null) return null;
+    return try calcBinaryText(env, lhs, rhs, op);
+}
 
+fn calcBinaryText(env: anytype, lhs: Value, rhs: Value, op: []const u8) Error!Value {
     const lhs_text = try valueToCssCallArgText(env, lhs);
     defer env.allocator().free(lhs_text);
     const rhs_text = try valueToCssCallArgText(env, rhs);
@@ -625,7 +688,7 @@ fn calcBinaryIfMarked(env: anytype, lhs: Value, rhs: Value, op: []const u8) Erro
     return Value.string(id, false);
 }
 
-fn addValues(env: anytype, a: Value, b: Value) Error!Value {
+fn addValues(env: anytype, a: Value, b: Value, in_calculation: bool) Error!Value {
     const lhs = try coerceCalcStringToNumberish(env, a);
     const rhs = try coerceCalcStringToNumberish(env, b);
     if (colorArithmeticShouldError(env.pool(), lhs, rhs)) {
@@ -639,7 +702,8 @@ fn addValues(env: anytype, a: Value, b: Value) Error!Value {
             error.NonStaticExpr => {
                 const ua = lhs.unitId(env.numberPool());
                 const ub = rhs.unitId(env.numberPool());
-                if (shouldPreserveCssMathAdd(env.pool(), ua, ub)) {
+                // Only a calculation keeps a sum it cannot add up.
+                if (in_calculation and shouldPreserveCssMathAdd(env.pool(), ua, ub)) {
                     const sa = try formatNumberValue(env.pool(), env.numberPool(), env.allocator(), lhs);
                     defer env.allocator().free(sa);
                     const sb = try formatNumberValue(env.pool(), env.numberPool(), env.allocator(), rhs);
@@ -651,6 +715,8 @@ fn addValues(env: anytype, a: Value, b: Value) Error!Value {
                 }
                 // Only an evaluation that is the value's own reports why.
                 if (@hasField(@TypeOf(env.*), "keep_failure_message") and env.keep_failure_message) {
+                    const message_numbers = value_format.MessageNumbers.begin();
+                    defer message_numbers.end();
                     const sa = try formatNumberValue(env.pool(), env.numberPool(), env.allocator(), lhs);
                     defer env.allocator().free(sa);
                     const sb = try formatNumberValue(env.pool(), env.numberPool(), env.allocator(), rhs);
@@ -1149,14 +1215,8 @@ fn parseSimpleNumberish(pool: *InternPool, number_pool: *value_mod.NumberPool, a
     const t = std.mem.trim(u8, text, " \t\r\n");
     if (t.len == 0) return null;
 
-    if (std.ascii.eqlIgnoreCase(t, "pi") or std.ascii.eqlIgnoreCase(t, "+pi")) return try Value.number(std.math.pi, .none, number_pool, alloc);
-    if (std.ascii.eqlIgnoreCase(t, "-pi")) return try Value.number(-std.math.pi, .none, number_pool, alloc);
-    if (std.ascii.eqlIgnoreCase(t, "e") or std.ascii.eqlIgnoreCase(t, "+e")) return try Value.number(std.math.e, .none, number_pool, alloc);
-    if (std.ascii.eqlIgnoreCase(t, "-e")) return try Value.number(-std.math.e, .none, number_pool, alloc);
-    if (std.ascii.eqlIgnoreCase(t, "infinity")) return try Value.number(std.math.inf(f64), .none, number_pool, alloc);
-    if (std.ascii.eqlIgnoreCase(t, "+infinity")) return try Value.number(std.math.inf(f64), .none, number_pool, alloc);
-    if (std.ascii.eqlIgnoreCase(t, "-infinity")) return try Value.number(-std.math.inf(f64), .none, number_pool, alloc);
-    if (std.ascii.eqlIgnoreCase(t, "nan") or std.ascii.eqlIgnoreCase(t, "-nan")) return try Value.number(std.math.nan(f64), .none, number_pool, alloc);
+    // A constant is a number only where it is written in a calculation,
+    // which the resolver reads; the text of a string is not one.
 
     var idx: usize = 0;
     if (t[idx] == '+' or t[idx] == '-') idx += 1;
@@ -1209,7 +1269,7 @@ fn parseCalcNumberish(pool: *InternPool, number_pool: *value_mod.NumberPool, all
     const scalar: f64 = blk: {
         if (std.ascii.eqlIgnoreCase(lhs, "infinity")) break :blk std.math.inf(f64);
         if (std.ascii.eqlIgnoreCase(lhs, "-infinity")) break :blk -std.math.inf(f64);
-        if (std.ascii.eqlIgnoreCase(lhs, "nan") or std.ascii.eqlIgnoreCase(lhs, "-nan")) break :blk std.math.nan(f64);
+        if (std.ascii.eqlIgnoreCase(lhs, "nan")) break :blk std.math.nan(f64);
         return null;
     };
     const unit_id = try pool.intern(unit_text);

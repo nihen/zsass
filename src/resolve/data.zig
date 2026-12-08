@@ -99,7 +99,7 @@ pub const VarTarget = struct {
     slot: SlotId,
 };
 
-pub const BinOp = enum(u8) { add, sub, mul, div, mod, eq, neq, lt, gt, le, ge, and_op, or_op };
+pub const BinOp = enum(u8) { add, sub, mul, div, mod, eq, neq, lt, gt, le, ge, and_op, or_op, single_eq };
 pub const UnaryOp = enum(u8) {
     neg,
     pos,
@@ -108,6 +108,14 @@ pub const UnaryOp = enum(u8) {
     /// The value written as CSS, a string with its quotes: an unquoted
     /// string holding that text.
     css_text,
+    /// Parentheses written in a calculation: text that is no operation
+    /// keeps them.
+    calc_paren,
+    /// Parentheses around an element of a space-separated list in a
+    /// calculation: an operation that is left keeps them.
+    calc_list_paren,
+    /// The value, which must have a CSS form.
+    css_check,
 };
 
 pub const ExprKind = enum(u8) {
@@ -169,6 +177,11 @@ pub const StmtKind = enum(u8) {
     return_stmt,
     assign_var,
     debug_stmt,
+    /// Diagnostics given when the file was loaded, written when the
+    /// compile reaches it: payload is the text's intern id.
+    stderr_text,
+    /// An error found while resolving, raised when the compile reaches it.
+    deferred_error,
     warn_stmt,
     error_stmt,
     /// Fails at run time with a message the resolver found; payload is its
@@ -220,21 +233,6 @@ pub const RuleData = struct {
     dynamic_parts_count: u32,
     /// Direct AST children only (decl / @for / nested rule as one stmt each).
     body_direct: []StmtIndex,
-};
-
-pub const AtRootBehavior = enum {
-    none,
-    without_media,
-    without_layer,
-    without_supports,
-    without_media_supports,
-    without_all,
-    with_rule,
-    with_media,
-    with_layer,
-    with_supports,
-    with_media_supports,
-    with_all,
 };
 
 pub const ResolvedContentBlock = struct {
@@ -295,6 +293,9 @@ pub const ResolvedMixin = struct {
     body_roots: []StmtIndex,
     accepts_content: bool,
     captures_callers_locals: bool = false,
+    /// The name and parameters where the mixin is declared.
+    decl_start: u32 = 0,
+    decl_end: u32 = 0,
 };
 
 pub const ResolvedFunction = struct {
@@ -308,11 +309,19 @@ pub const ResolvedFunction = struct {
     local_count: u32,
     body_roots: []StmtIndex,
     captures_callers_locals: bool = false,
+    /// The name and parameters where the function is declared.
+    decl_start: u32 = 0,
+    decl_end: u32 = 0,
 };
 
 pub const ResolvedProgram = struct {
     arena: std.heap.ArenaAllocator,
     exprs: std.ArrayListUnmanaged(ResolvedExpr) = .empty,
+    /// Variable references in parentheses: a source map takes their value
+    /// from them, not from the variable.
+    paren_var_refs: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// Where the parentheses around an expression start, for a source map.
+    paren_starts: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     binary_exprs: std.ArrayListUnmanaged(struct {
         lhs: ExprIndex,
         rhs: ExprIndex,
@@ -328,6 +337,14 @@ pub const ResolvedProgram = struct {
         /// `max()`, `round()`, and `abs()`: a unitless number does not
         /// combine with one that has a unit.
         strict_sum: bool = false,
+        /// For `div`: numbers written with a slash between them whose value
+        /// is bound to a variable, an argument, or a return value, which
+        /// divides them with a deprecation warning of their values.
+        slash_bound: bool = false,
+        /// For `add` and `sub` in an argument of `min()`, `max()`,
+        /// `round()`, or `abs()` (1 to 4 in that order): numbers with and
+        /// without a unit make it the Sass function, with a warning.
+        fallback_calculation: u3 = 0,
     }) = .empty,
     unary_exprs: std.ArrayListUnmanaged(struct { operand: ExprIndex, op: UnaryOp }) = .empty,
     call_exprs: std.ArrayListUnmanaged(struct {
@@ -436,7 +453,15 @@ pub const ResolvedProgram = struct {
         prelude_expr: ?ExprIndex,
         media_flags: u8 = 0,
         is_plain_css: bool = false,
-        at_root_behavior: AtRootBehavior = .none,
+        /// The `@at-root` has a query; `prelude_expr` gives its text.
+        at_root_is_query: bool = false,
+        /// The query as the source has it.
+        at_root_query_raw: InternId = .none,
+        /// Where the selector of `@at-root` starts, or 0 without one.
+        at_root_selector_start: u32 = 0,
+        /// Where a source map shows the rule, when not at its start: a CSS
+        /// `@import` at its URL. 0 for the start.
+        map_start: u32 = 0,
         body_direct: []StmtIndex,
         had_block: bool,
     }) = .empty,
@@ -461,6 +486,8 @@ pub const ResolvedProgram = struct {
         to_slot: SlotId,
         step_slot: SlotId,
         from_expr: ExprIndex,
+        /// `from` as written, without the check of the bounds.
+        from_value_expr: ExprIndex = 0,
         to_expr: ExprIndex,
         through: bool,
         body_start: StmtIndex,
@@ -522,6 +549,11 @@ pub const ResolvedProgram = struct {
     default_vars: std.StringHashMapUnmanaged(SlotId) = .empty,
     /// Set from `@use` (namespace string  ->  binding).
     use_map: std.StringHashMapUnmanaged(UseBinding) = .empty,
+    /// Where each namespace in `use_map` was taken, for an error that
+    /// takes it again.
+    use_spans: std.StringHashMapUnmanaged(UseSpan) = .empty,
+    /// The span a `static_error` statement shows beside its own.
+    static_error_spans: std.ArrayListUnmanaged(StaticErrorSpan) = .empty,
     /// Variable metadata (for runtime meta.*) included with `@use "...\" as *`.
     star_vars: std.StringHashMapUnmanaged(VarTarget) = .empty,
     /// Variable name that conflicted with `@use "...\" as *` (for meta.global-variable-exists conflict determination).
@@ -565,10 +597,14 @@ pub const ResolvedProgram = struct {
     line_starts: []u32 = &.{},
     /// Source byte length (for span clamping during source-map projection).
     source_len: u32 = 0,
+    /// The source text, copied into the arena.
+    source: []const u8 = "",
 
     pub fn deinit(self: *ResolvedProgram) void {
         const alloc = self.arena.allocator();
         self.exprs.deinit(alloc);
+        self.paren_var_refs.deinit(alloc);
+        self.paren_starts.deinit(alloc);
         self.binary_exprs.deinit(alloc);
         self.unary_exprs.deinit(alloc);
         self.call_exprs.deinit(alloc);
@@ -617,6 +653,8 @@ pub const ResolvedProgram = struct {
         self.declared_global_names.deinit(alloc);
         self.default_vars.deinit(alloc);
         self.use_map.deinit(alloc);
+        self.use_spans.deinit(alloc);
+        self.static_error_spans.deinit(alloc);
         self.star_vars.deinit(alloc);
         self.ambiguous_star_vars.deinit(alloc);
         self.star_mixins.deinit(alloc);
@@ -637,6 +675,9 @@ pub const ResolvedProgram = struct {
     }
 };
 
+pub const UseSpan = struct { span: Span, origin: OriginId };
+pub const StaticErrorSpan = struct { stmt: StmtIndex, span: Span };
+
 pub const UseBinding = union(enum) {
     /// `sass:math`  ->  slice `"math"` (from InternPool).
     builtin_module: []const u8,
@@ -653,7 +694,14 @@ pub const ConfigSeed = struct {
     module_id: u32,
     slot: SlotId,
     value: value_mod.Value,
+    /// Where the value is written, for a source map: a module and an
+    /// offset in it.
+    origin: ?struct { module_id: u32, start: u32 } = null,
 };
+
+/// Where a configured value is written: the path of its module, which has
+/// no id while it is resolved, and an offset in it.
+pub const ConfigOrigin = struct { module_path: []const u8, start: u32 };
 
 pub fn packConfigSeedKey(module_id: u32, slot: SlotId) u64 {
     return (@as(u64, module_id) << 32) | @as(u64, slot);
@@ -693,6 +741,8 @@ pub const ResolvedBundle = struct {
     /// concatenated back-to-back; each origin holds a borrowed slice into this
     /// buffer. A single `free(import_origin_path_bytes)` releases every path.
     import_origin_path_bytes: []u8 = &.{},
+    /// The line starts of every import origin, which theirs are slices of.
+    import_origin_line_starts: []u32 = &.{},
     config_seeds: []ConfigSeed = &.{},
     static_eval_lists: []const []const value_mod.Value = &.{},
     alloc: std.mem.Allocator,
@@ -743,6 +793,8 @@ pub const ResolvedBundle = struct {
         if (self.import_origin_path_bytes.len != 0) {
             self.alloc.free(self.import_origin_path_bytes);
         }
+        if (self.import_origin_line_starts.len != 0) self.alloc.free(self.import_origin_line_starts);
+        self.import_origin_line_starts = &.{};
         if (self.config_seeds.len != 0) self.alloc.free(self.config_seeds);
         if (self.static_eval_lists.len != 0) self.alloc.free(self.static_eval_lists);
         self.import_origins = &.{};
@@ -759,6 +811,11 @@ pub const ResolvedBundle = struct {
 
 pub const ModuleResolver = struct {
     alloc: std.mem.Allocator,
+    /// The rule the module being loaded is loaded by, as a trace names it.
+    load_label: []const u8 = "@use",
+    /// The files found in the working directory that Sass has warned
+    /// about, each once for `@import` and once for module rules.
+    cwd_warned: std.StringHashMapUnmanaged(void) = .empty,
     meta: std.mem.Allocator,
     pool: *InternPool,
     color_pool: ?*value_mod.ColorPool = null,
@@ -852,6 +909,7 @@ pub const WithConfigEntry = struct {
     name: []const u8,
     value: value_mod.Value,
     is_default: bool = false,
+    origin: ?ConfigOrigin = null,
 };
 
 // Module resolver data records. Kept data-only so resolver logic can be split without
@@ -957,8 +1015,10 @@ pub const PreambleCheckpointStore = preamble_checkpoint_mod.PreambleCheckpointSt
 pub const ConfigSeedAccum = struct {
     explicit_set: bool = false,
     explicit_value: value_mod.Value = value_mod.Value.nil_v,
+    explicit_origin: ?ConfigOrigin = null,
     default_set: bool = false,
     default_value: value_mod.Value = value_mod.Value.nil_v,
+    default_origin: ?ConfigOrigin = null,
 };
 
 pub const StaticEvalListStore = struct {

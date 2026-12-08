@@ -18,6 +18,8 @@ pub const DeprecationKind = enum {
     css_function_mixin, // CSS level/mixin name conflict
     global_builtin, // a global built-in function with a module equivalent
     if_function, // the Sass if() function syntax
+    moz_document, // @-moz-document other than an empty url-prefix()
+    misplaced_rest, // a named argument after a rest argument
 
     pub fn kindName(k: DeprecationKind) []const u8 {
         return switch (k) {
@@ -34,6 +36,8 @@ pub const DeprecationKind = enum {
             .css_function_mixin => "css-function-mixin",
             .global_builtin => "global-builtin",
             .if_function => "if-function",
+            .moz_document => "moz-document",
+            .misplaced_rest => "misplaced-rest",
         };
     }
 
@@ -194,6 +198,10 @@ pub threadlocal var trace_provider: ?TraceProvider = null;
 /// reached it, written outside the resolver's own frames, whose top is then
 /// labelled `outer_root_label`.
 pub threadlocal var outer_trace_provider: ?TraceProvider = null;
+
+/// A frame the running VM's trace gains inside its innermost one, at the
+/// same place: what a built-in mixin was loading, such as `load-css()`.
+pub threadlocal var innermost_label: ?[]const u8 = null;
 pub threadlocal var outer_root_label: []const u8 = "root stylesheet";
 
 /// Whether a warning may read its file for the source line it shows. The
@@ -234,22 +242,92 @@ pub fn slashDivMessage(allocator: std.mem.Allocator, source: []const u8, span_st
     const text = stripOuterParens(spanned);
     const before = std.mem.trimEnd(u8, source[0..start], " \t\r\n");
     const parenthesized = text.len != spanned.len or (before.len > 0 and before[before.len - 1] == '(');
-    const slash = topLevelSlash(text) orelse return null;
-    var lhs_buf: [256]u8 = undefined;
-    var rhs_buf: [256]u8 = undefined;
-    // calc() takes the operands as written, math.div() without their
-    // parentheses; neither keeps comments.
-    const lhs_written = withoutComments(text[0..slash], &lhs_buf) orelse return null;
-    const rhs_written = withoutComments(text[slash + 1 ..], &rhs_buf) orelse return null;
-    const lhs = stripOuterParens(lhs_written);
-    const rhs = stripOuterParens(rhs_written);
+    if (topLevelSlash(text) == null) return null;
+    var plain_buf: [512]u8 = undefined;
+    // Neither form keeps comments.
+    const plain = withoutComments(text, &plain_buf) orelse return null;
+    var div_buf: [1024]u8 = undefined;
+    var div_w: std.Io.Writer = .fixed(&div_buf);
+    writeMathDiv(&div_w, plain) catch return null;
+    const math_div = div_w.buffered();
     const more_info = "More info and automated migrator: https://sass-lang.com/d/slash-div";
-    // Only two numbers written out, as the whole value, are warned
-    // about without calc(): `$x: 6px / 2`, not `$x: $a / 2`.
-    if (direct_value and !parenthesized and isNumberLiteralText(lhs) and isNumberLiteralText(rhs)) {
-        return std.fmt.allocPrint(allocator, "Using / for division is deprecated and will be removed in Dart Sass 2.0.0.\n\nRecommendation: math.div({s}, {s})\n\n{s}", .{ lhs, rhs, more_info }) catch null;
+    // Only numbers written out, as the whole value, are warned about
+    // without calc(): `$x: 6px / 2`, not `$x: $a / 2`.
+    if (direct_value and !parenthesized and slashOperandsAreNumbers(plain)) {
+        return std.fmt.allocPrint(allocator, "Using / for division is deprecated and will be removed in Dart Sass 2.0.0.\n\nRecommendation: {s}\n\n{s}", .{ math_div, more_info }) catch null;
     }
-    return std.fmt.allocPrint(allocator, "Using / for division outside of calc() is deprecated and will be removed in Dart Sass 2.0.0.\n\nRecommendation: math.div({s}, {s}) or calc({s} / {s})\n\n{s}", .{ lhs, rhs, lhs_written, rhs_written, more_info }) catch null;
+    var calc_buf: [1024]u8 = undefined;
+    var calc_w: std.Io.Writer = .fixed(&calc_buf);
+    writeOperand(&calc_w, plain, true) catch return null;
+    return std.fmt.allocPrint(allocator, "Using / for division outside of calc() is deprecated and will be removed in Dart Sass 2.0.0.\n\nRecommendation: {s} or calc({s})\n\n{s}", .{ math_div, calc_w.buffered(), more_info }) catch null;
+}
+
+/// `text`, a division, as math.div() calls: a division on its left that
+/// is not in parentheses is one as well.
+fn writeMathDiv(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    const slash = topLevelSlash(text) orelse return writeSpacedSlashes(w, stripOuterParens(text));
+    const lhs = std.mem.trim(u8, text[0..slash], " \t\r\n");
+    const rhs = std.mem.trim(u8, text[slash + 1 ..], " \t\r\n");
+    try w.writeAll("math.div(");
+    if (topLevelSlash(lhs) != null) try writeMathDiv(w, lhs) else try writeOperand(w, stripOuterParens(lhs), false);
+    try w.writeAll(", ");
+    try writeSpacedSlashes(w, stripOuterParens(rhs));
+    try w.writeAll(")");
+}
+
+/// An operand as Sass writes it: a unary minus is next to what it negates,
+/// and, in calc(), a product with -1.
+fn writeOperand(w: *std.Io.Writer, text: []const u8, calc_form: bool) std.Io.Writer.Error!void {
+    if (text.len > 1 and text[0] == '-' and (std.ascii.isWhitespace(text[1]) or text[1] == '$')) {
+        const rest = std.mem.trimStart(u8, text[1..], " \t\r\n");
+        try w.writeAll(if (calc_form) "-1 * " else "-");
+        return writeSpacedSlashes(w, rest);
+    }
+    return writeSpacedSlashes(w, text);
+}
+
+/// `text` with one space on each side of every `/` outside strings, and
+/// one after every comma.
+fn writeSpacedSlashes(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    var quote: u8 = 0;
+    var i: usize = 0;
+    var pending_space = false;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        if (quote != 0) {
+            try w.writeByte(c);
+            if (c == '\\' and i + 1 < text.len) {
+                i += 1;
+                try w.writeByte(text[i]);
+            } else if (c == quote) quote = 0;
+            continue;
+        }
+        if (c == '/' or c == ',') {
+            try w.writeAll(if (c == '/') " / " else ", ");
+            pending_space = false;
+            while (i + 1 < text.len and std.ascii.isWhitespace(text[i + 1])) i += 1;
+            continue;
+        }
+        if (std.ascii.isWhitespace(c)) {
+            pending_space = true;
+            continue;
+        }
+        if (pending_space) {
+            try w.writeByte(' ');
+            pending_space = false;
+        }
+        if (c == '"' or c == '\'') quote = c;
+        try w.writeByte(c);
+    }
+}
+
+/// Every operand of the division `text` is a number as written.
+fn slashOperandsAreNumbers(text: []const u8) bool {
+    const slash = topLevelSlash(text) orelse return isNumberLiteralText(stripOuterParens(text));
+    const lhs = std.mem.trim(u8, text[0..slash], " \t\r\n");
+    const rhs = std.mem.trim(u8, text[slash + 1 ..], " \t\r\n");
+    if (lhs.len != 0 and lhs[0] == '(') return false;
+    return slashOperandsAreNumbers(lhs) and isNumberLiteralText(rhs);
 }
 
 /// `text` is a number as written: digits, a point, an exponent, a unit.
@@ -491,6 +569,7 @@ pub fn emitDeprecation(
     var at_path = path;
     var at_line = line;
     var at_col = col;
+    var at_end_line: u32 = 0;
     var at_end_col: u32 = 0;
     if (path.len == 0) {
         if (builtin_call_site) |site| {
@@ -502,11 +581,14 @@ pub fn emitDeprecation(
                 var end_site = site;
                 end_site.offset = end;
                 const end_pos = callSiteLineCol(end_site);
-                if (end_pos.line == pos.line) at_end_col = end_pos.col;
+                {
+                    at_end_line = end_pos.line;
+                    at_end_col = end_pos.col;
+                }
             }
         }
     }
-    return emitDeprecationAt(opts, kind, msg, at_path, at_line, at_col, at_end_col);
+    return emitDeprecationAt(opts, kind, msg, at_path, at_line, at_col, at_end_line, at_end_col);
 }
 
 /// `emitDeprecation` with the column the warning's span ends at on its
@@ -518,41 +600,54 @@ pub fn emitDeprecationSpan(
     path: []const u8,
     line: u32,
     col: u32,
+    end_line: u32,
     end_col: u32,
 ) !void {
-    return emitDeprecationAt(opts, kind, msg, path, line, col, end_col);
+    return emitDeprecationAt(opts, kind, msg, path, line, col, end_line, end_col);
 }
 
 /// Where a warning happened, as Sass shows it: the source line with a
 /// caret, then the trace. The running VM supplies the trace; otherwise it
 /// is the one position given, in the root stylesheet.
-fn writeWarningLocation(path: []const u8, line: u32, col: u32, end_col: u32) void {
+fn writeWarningLocation(path: []const u8, line: u32, col: u32, end_line_in: u32, end_col: u32) void {
     var frames: [error_format.max_error_stack]error_format.ErrorTraceFrame = undefined;
     if (trace_provider) |provider| {
-        const n = provider.build(provider.ctx, &frames);
+        var n = provider.build(provider.ctx, &frames);
         if (n > 0) {
+            if (innermost_label) |label| if (n < frames.len) {
+                frames[n] = frames[n - 1];
+                const len = @min(label.len, frames[n].label_buf.len);
+                @memcpy(frames[n].label_buf[0..len], label[0..len]);
+                frames[n].label_len = len;
+                n += 1;
+            };
             error_format.writeTraceFrames(std.heap.c_allocator, frames[0..n], true, "    ") catch {};
             return;
         }
     }
     if (path.len == 0) return;
-    const source = if (read_sources_for_warnings)
+    const entry_source = error_format.snippetEntrySourceFor(path);
+    const owned_source = if (entry_source == null and read_sources_for_warnings)
         std.Io.Dir.cwd().readFileAlloc(zsass_io.io, path, std.heap.c_allocator, .limited(64 << 20)) catch null
     else
         null;
-    defer if (source) |src| std.heap.c_allocator.free(src);
+    defer if (owned_source) |src| std.heap.c_allocator.free(src);
+    const source: ?[]const u8 = entry_source orelse owned_source;
     var line_text: []const u8 = "";
     if (source) |src| {
-        var it = std.mem.splitScalar(u8, src, '\n');
         var current: u32 = 1;
-        while (it.next()) |text| : (current += 1) {
-            if (current == line) {
-                line_text = std.mem.trimEnd(u8, text, "\r");
-                break;
+        var start: usize = 0;
+        var i: usize = 0;
+        while (current < line and i < src.len) : (i += 1) {
+            if (error_format.endsLineAt(src, i)) {
+                current += 1;
+                start = i + 1;
             }
         }
+        if (current == line) line_text = src[start..error_format.lineTextEnd(src, start)];
     }
-    const end = if (end_col > col) end_col else col + 1;
+    const end_line = if (end_line_in > line) end_line_in else line;
+    const end = if (end_line > line) end_col else if (end_col > col) end_col else col + 1;
     // Sass writes a path relative to the working directory without "./".
     var shown = path;
     while (std.mem.startsWith(u8, shown, "./")) shown = shown[2..];
@@ -575,9 +670,9 @@ fn writeWarningLocation(path: []const u8, line: u32, col: u32, end_col: u32) voi
             n += 1;
         }
         const label = if (stack.len == 1) root_label else stack[stack.len - 1].label;
-        error_format.fillTraceFrame(&frames[n], shown, label, line, col, line, end, line_text);
+        error_format.fillTraceFrame(&frames[n], shown, label, line, col, end_line, end, line_text);
     } else {
-        error_format.fillTraceFrame(&frames[n], shown, root_label, line, col, line, end, line_text);
+        error_format.fillTraceFrame(&frames[n], shown, root_label, line, col, end_line, end, line_text);
     }
     n += 1;
     error_format.writeTraceFrames(std.heap.c_allocator, frames[0..n], line_text.len != 0, "    ") catch {};
@@ -585,8 +680,16 @@ fn writeWarningLocation(path: []const u8, line: u32, col: u32, end_col: u32) voi
 
 fn offsetLineCol(source: []const u8, offset: u32) struct { line: u32, col: u32 } {
     const end = @min(@as(usize, offset), source.len);
-    const line_start = if (std.mem.lastIndexOfScalar(u8, source[0..end], '\n')) |nl| nl + 1 else 0;
-    return .{ .line = @intCast(std.mem.count(u8, source[0..line_start], "\n") + 1), .col = @intCast(end - line_start + 1) };
+    // A carriage return not before a line feed ends a line too.
+    var line: u32 = 1;
+    var line_start: usize = 0;
+    for (0..end) |i| {
+        if (source[i] == '\n' or (source[i] == '\r' and (i + 1 >= source.len or source[i + 1] != '\n'))) {
+            line += 1;
+            line_start = i + 1;
+        }
+    }
+    return .{ .line = line, .col = @intCast(end - line_start + 1) };
 }
 
 fn emitDeprecationAt(
@@ -596,6 +699,7 @@ fn emitDeprecationAt(
     path: []const u8,
     line: u32,
     col: u32,
+    end_line: u32,
     end_col: u32,
 ) !void {
     if (opts.probe) return error.SassError;
@@ -623,24 +727,49 @@ fn emitDeprecationAt(
     }
     opts.emitted.insert(kind);
 
-    var err_file = std.Io.File.stderr();
-    var err_buf: [1024]u8 = undefined;
-    var err_w = err_file.writerStreaming(zsass_io.io, err_buf[0..]);
-    err_w.interface.print("DEPRECATION WARNING [{s}]: {s}\n\n", .{ kind.kindName(), msg }) catch {};
-    err_w.interface.flush() catch |flush_err| {
-        switch (flush_err) {
-            else => {},
-        }
-    }; // best-effort logging
-    writeWarningLocation(path, line, col, end_col);
-    err_w.interface.writeAll("\n") catch {};
-    err_w.interface.flush() catch {};
+    if (error_format.ansiDiagnosticsEnabled()) {
+        error_format.stderrPrint("\x1b[33m\x1b[1mDeprecation Warning\x1b[0m [\x1b[34m{s}\x1b[0m]: {s}\n\n", .{ kind.kindName(), msg });
+    } else {
+        error_format.stderrPrint("DEPRECATION WARNING [{s}]: {s}\n\n", .{ kind.kindName(), msg });
+    }
+    writeWarningLocation(path, line, col, end_line, end_col);
+    error_format.stderrPrint("\n", .{});
 
     if (opts.trace_deprecation) {
         error_format.writeStackTrace(std.heap.c_allocator) catch |trace_err| switch (trace_err) {
             else => {},
         };
     }
+}
+
+/// A warning of a built-in function that is no deprecation, located where
+/// the function was called: `WARNING: <message>`.
+pub fn emitBuiltinWarning(opts: *DeprecationOpts, msg: []const u8) !void {
+    if (opts.probe) return error.SassError;
+    if (opts.quiet) return;
+    var at_path: []const u8 = "";
+    var at_line: u32 = 0;
+    var at_col: u32 = 0;
+    var at_end_line: u32 = 0;
+    var at_end_col: u32 = 0;
+    if (builtin_call_site) |site| {
+        const pos = callSiteLineCol(site);
+        at_path = site.path;
+        at_line = pos.line;
+        at_col = pos.col;
+        if (site.end_offset) |end| {
+            var end_site = site;
+            end_site.offset = end;
+            const end_pos = callSiteLineCol(end_site);
+            {
+                at_end_line = end_pos.line;
+                at_end_col = end_pos.col;
+            }
+        }
+    }
+    error_format.stderrPrint("{s}: {s}\n\n", .{ error_format.warningHeading(), msg });
+    writeWarningLocation(at_path, at_line, at_col, at_end_line, at_end_col);
+    error_format.stderrPrint("\n", .{});
 }
 
 /// As the official CLI: five warnings of each kind, then a count.
@@ -667,7 +796,7 @@ pub fn writeOmittedSummary(opts: *const DeprecationOpts) void {
     var err_file = std.Io.File.stderr();
     var err_buf: [256]u8 = undefined;
     var err_w = err_file.writerStreaming(zsass_io.io, err_buf[0..]);
-    err_w.interface.print("WARNING: {d} repetitive deprecation warnings omitted.\nRun in verbose mode to see all warnings.\n\n", .{opts.omitted}) catch {};
+    err_w.interface.print("{s}: {d} repetitive deprecation warnings omitted.\nRun in verbose mode to see all warnings.\n\n", .{ error_format.warningHeading(), opts.omitted }) catch {};
     err_w.interface.flush() catch {};
 }
 

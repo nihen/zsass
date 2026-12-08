@@ -3,6 +3,7 @@ const stack_guard = @import("../runtime/stack_guard.zig");
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 const units = @import("../runtime/units.zig");
+const value_format = @import("../runtime/value_format.zig");
 
 const toCanonicalUnit = units.toCanonical;
 const fromCanonicalUnit = units.fromCanonical;
@@ -54,6 +55,18 @@ pub const CalcValue = union(enum) {
     },
     variable: []const u8,
 };
+
+fn isCalculationFunctionName(name: []const u8) bool {
+    const names = [_][]const u8{
+        "calc", "min", "max", "clamp",     "round", "abs",  "sign",  "sqrt",  "pow",
+        "sin",  "cos", "tan", "asin",      "acos",  "atan", "atan2", "hypot", "log",
+        "exp",  "mod", "rem", "calc-size",
+    };
+    for (names) |candidate| {
+        if (std.ascii.eqlIgnoreCase(name, candidate)) return true;
+    }
+    return false;
+}
 
 fn isWhitespace(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == '\x0C';
@@ -213,18 +226,14 @@ fn isIdentChar(c: u8) bool {
 }
 
 fn parseCalcConstantIdent(name: []const u8) ?f64 {
-    if (std.ascii.eqlIgnoreCase(name, "pi")) return std.math.pi;
-    if (std.ascii.eqlIgnoreCase(name, "+pi")) return std.math.pi;
-    if (std.ascii.eqlIgnoreCase(name, "-pi")) return -std.math.pi;
-    if (std.ascii.eqlIgnoreCase(name, "e")) return std.math.e;
-    if (std.ascii.eqlIgnoreCase(name, "+e")) return std.math.e;
-    if (std.ascii.eqlIgnoreCase(name, "-e")) return -std.math.e;
+    // `pi` and `e` are numbers where a calculation of the stylesheet
+    // writes them, which is read before any text is; in text they are
+    // names. The degenerate numbers are written by their names.
     if (std.ascii.eqlIgnoreCase(name, "infinity")) return std.math.inf(f64);
     if (std.ascii.eqlIgnoreCase(name, "+infinity")) return std.math.inf(f64);
     if (std.ascii.eqlIgnoreCase(name, "-infinity")) return -std.math.inf(f64);
     if (std.ascii.eqlIgnoreCase(name, "nan")) return std.math.nan(f64);
     if (std.ascii.eqlIgnoreCase(name, "+nan")) return std.math.nan(f64);
-    if (std.ascii.eqlIgnoreCase(name, "-nan")) return std.math.nan(f64);
     return null;
 }
 
@@ -334,7 +343,21 @@ const Parser = struct {
                     .rparen => _ = self.advance(),
                     else => return ParseError.UnterminatedGroup,
                 }
-                return expr;
+                // Text that is no operation and no number keeps the
+                // parentheses it is written in: `1 + (x)`. They are a
+                // call without a name.
+                const keeps_parens = switch (expr.*) {
+                    .variable => true,
+                    .function_call => |call| !isCalculationFunctionName(call.name),
+                    else => false,
+                };
+                if (!keeps_parens) return expr;
+                const args_slice = try self.allocator.alloc(CalcValue, 1);
+                args_slice[0] = expr.*;
+                self.allocator.destroy(expr);
+                const node = try self.allocator.create(CalcValue);
+                node.* = .{ .function_call = .{ .name = "", .args = args_slice } };
+                return node;
             },
             .ident => |name| {
                 _ = self.advance();
@@ -542,6 +565,160 @@ fn discardBothUnits(allocator: Allocator, left: TakenUnit, right: TakenUnit) voi
     }
 }
 
+/// Simplifies `op` whose left side is already simplified as `left`, which
+/// it takes ownership of.
+fn simplifyOperation(allocator: Allocator, op: @FieldType(CalcValue, "operation"), left: *CalcValue) Allocator.Error!*CalcValue {
+    // Disarming `*_alive` after a fold consumes left/right keeps
+    // the errdefer below from freeing memory the fold is
+    // currently moving. Any error _before_ the consume runs the
+    // errdefer and frees both children.
+    var left_alive: bool = true;
+    errdefer if (left_alive) {
+        freeCalcValueInner(allocator, left);
+        allocator.destroy(@as(*CalcValue, @constCast(left)));
+    };
+    const right = try simplify(allocator, op.right);
+    var right_alive: bool = true;
+    errdefer if (right_alive) {
+        freeCalcValueInner(allocator, right);
+        allocator.destroy(@as(*CalcValue, @constCast(right)));
+    };
+
+    // Try constant folding when both sides are plain numbers.
+    const left_num = if (left.* == .number) left.number else null;
+    const right_num = if (right.* == .number) right.number else null;
+
+    if (left_num != null and right_num != null) {
+        const ln = left_num.?;
+        const rn = right_num.?;
+
+        switch (op.op) {
+            .add, .subtract => {
+                if (unitsMatch(ln.unit, rn.unit)) {
+                    const result_val: f64 = if (op.op == .add) ln.value + rn.value else ln.value - rn.value;
+                    // Allocate the result node before tearing
+                    // down left/right so an OOM here is still
+                    // recoverable by the errdefer above.
+                    const node = try allocator.create(CalcValue);
+                    const ltaken = takeNumberUnitAndDestroy(allocator, left);
+                    left_alive = false;
+                    const rtaken = takeNumberUnitAndDestroy(allocator, right);
+                    right_alive = false;
+                    const winner = pickFoldUnit(allocator, ltaken, rtaken);
+                    node.* = .{ .number = .{ .value = result_val, .unit = winner.unit, .unit_owned = winner.owned } };
+                    return node;
+                }
+                if (convertCompatibleUnit(rn.value, rn.unit, ln.unit)) |converted| {
+                    const result_val: f64 = if (op.op == .add) ln.value + converted else ln.value - converted;
+                    const node = try allocator.create(CalcValue);
+                    const ltaken = takeNumberUnitAndDestroy(allocator, left);
+                    left_alive = false;
+                    const rtaken = takeNumberUnitAndDestroy(allocator, right);
+                    right_alive = false;
+                    // Result keeps left's unit; right's owned
+                    // slice must be released here.
+                    if (rtaken.owned) {
+                        if (rtaken.unit) |u| allocator.free(u);
+                    }
+                    node.* = .{ .number = .{ .value = result_val, .unit = ltaken.unit, .unit_owned = ltaken.owned } };
+                    return node;
+                }
+                // Different-unit zero additions/subtractions are
+                // still CSS calculations unless the units are
+                // directly comparable (handled above). For
+                // example official Sass CLI preserves `calc(15vw + 0px)`
+                // rather than folding it to `15vw`.
+            },
+            .multiply => {
+                // number * number-with-unit OR unit * unitless
+                if (ln.unit == null or rn.unit == null) {
+                    const node = try allocator.create(CalcValue);
+                    const ltaken = takeNumberUnitAndDestroy(allocator, left);
+                    left_alive = false;
+                    const rtaken = takeNumberUnitAndDestroy(allocator, right);
+                    right_alive = false;
+                    const winner = pickFoldUnit(allocator, ltaken, rtaken);
+                    node.* = .{ .number = .{ .value = ln.value * rn.value, .unit = winner.unit, .unit_owned = winner.owned } };
+                    return node;
+                }
+                const result = try combineUnits(allocator, ln.unit, rn.unit, .multiply);
+                const node = allocator.create(CalcValue) catch |err| {
+                    if (result.unit_owned) if (result.unit) |u| allocator.free(u);
+                    return err;
+                };
+                const ltaken = takeNumberUnitAndDestroy(allocator, left);
+                left_alive = false;
+                const rtaken = takeNumberUnitAndDestroy(allocator, right);
+                right_alive = false;
+                discardBothUnits(allocator, ltaken, rtaken);
+                node.* = .{ .number = .{ .value = ln.value * rn.value * result.factor, .unit = result.unit, .unit_owned = result.unit_owned } };
+                return node;
+            },
+            .divide => {
+                if (rn.unit == null and rn.value != 0) {
+                    const node = try allocator.create(CalcValue);
+                    const rtaken = takeNumberUnitAndDestroy(allocator, right);
+                    right_alive = false;
+                    const ltaken = takeNumberUnitAndDestroy(allocator, left);
+                    left_alive = false;
+                    _ = rtaken;
+                    node.* = .{ .number = .{ .value = ln.value / rn.value, .unit = ltaken.unit, .unit_owned = ltaken.owned } };
+                    return node;
+                }
+                if (unitsMatch(ln.unit, rn.unit) and rn.value != 0) {
+                    const node = try allocator.create(CalcValue);
+                    const ltaken = takeNumberUnitAndDestroy(allocator, left);
+                    left_alive = false;
+                    const rtaken = takeNumberUnitAndDestroy(allocator, right);
+                    right_alive = false;
+                    discardBothUnits(allocator, ltaken, rtaken);
+                    node.* = .{ .number = .{ .value = ln.value / rn.value, .unit = null, .unit_owned = false } };
+                    return node;
+                }
+                if (convertCompatibleUnit(rn.value, rn.unit, ln.unit)) |converted| {
+                    if (converted != 0) {
+                        const node = try allocator.create(CalcValue);
+                        const ltaken = takeNumberUnitAndDestroy(allocator, left);
+                        left_alive = false;
+                        const rtaken = takeNumberUnitAndDestroy(allocator, right);
+                        right_alive = false;
+                        discardBothUnits(allocator, ltaken, rtaken);
+                        node.* = .{ .number = .{ .value = ln.value / converted, .unit = null, .unit_owned = false } };
+                        return node;
+                    }
+                }
+                if (rn.unit != null and rn.value != 0) {
+                    const result = try combineUnits(allocator, ln.unit, rn.unit, .divide);
+                    const node = allocator.create(CalcValue) catch |err| {
+                        if (result.unit_owned) if (result.unit) |u| allocator.free(u);
+                        return err;
+                    };
+                    const ltaken = takeNumberUnitAndDestroy(allocator, left);
+                    left_alive = false;
+                    const rtaken = takeNumberUnitAndDestroy(allocator, right);
+                    right_alive = false;
+                    discardBothUnits(allocator, ltaken, rtaken);
+                    node.* = .{ .number = .{ .value = ln.value / rn.value * result.factor, .unit = result.unit, .unit_owned = result.unit_owned } };
+                    return node;
+                }
+            },
+        }
+    }
+
+    // Could not fold - return simplified operation. The new node
+    // takes ownership of `left` and `right`, so disarm the
+    // errdefer guards before returning.
+    const node = try allocator.create(CalcValue);
+    node.* = .{ .operation = .{
+        .op = op.op,
+        .left = left,
+        .right = right,
+    } };
+    left_alive = false;
+    right_alive = false;
+    return node;
+}
+
 pub fn simplify(allocator: Allocator, value: *const CalcValue) !*CalcValue {
     try stack_guard.check();
     if (value.* == .number) {
@@ -555,157 +732,20 @@ pub fn simplify(allocator: Allocator, value: *const CalcValue) !*CalcValue {
             node.* = value.*;
             return node;
         },
-        .operation => |op| {
-            const left = try simplify(allocator, op.left);
-            // Disarming `*_alive` after a fold consumes left/right keeps
-            // the errdefer below from freeing memory the fold is
-            // currently moving. Any error _before_ the consume runs the
-            // errdefer and frees both children.
-            var left_alive: bool = true;
-            errdefer if (left_alive) {
-                freeCalcValueInner(allocator, left);
-                allocator.destroy(@as(*CalcValue, @constCast(left)));
-            };
-            const right = try simplify(allocator, op.right);
-            var right_alive: bool = true;
-            errdefer if (right_alive) {
-                freeCalcValueInner(allocator, right);
-                allocator.destroy(@as(*CalcValue, @constCast(right)));
-            };
-
-            // Try constant folding when both sides are plain numbers.
-            const left_num = if (left.* == .number) left.number else null;
-            const right_num = if (right.* == .number) right.number else null;
-
-            if (left_num != null and right_num != null) {
-                const ln = left_num.?;
-                const rn = right_num.?;
-
-                switch (op.op) {
-                    .add, .subtract => {
-                        if (unitsMatch(ln.unit, rn.unit)) {
-                            const result_val: f64 = if (op.op == .add) ln.value + rn.value else ln.value - rn.value;
-                            // Allocate the result node before tearing
-                            // down left/right so an OOM here is still
-                            // recoverable by the errdefer above.
-                            const node = try allocator.create(CalcValue);
-                            const ltaken = takeNumberUnitAndDestroy(allocator, left);
-                            left_alive = false;
-                            const rtaken = takeNumberUnitAndDestroy(allocator, right);
-                            right_alive = false;
-                            const winner = pickFoldUnit(allocator, ltaken, rtaken);
-                            node.* = .{ .number = .{ .value = result_val, .unit = winner.unit, .unit_owned = winner.owned } };
-                            return node;
-                        }
-                        if (convertCompatibleUnit(rn.value, rn.unit, ln.unit)) |converted| {
-                            const result_val: f64 = if (op.op == .add) ln.value + converted else ln.value - converted;
-                            const node = try allocator.create(CalcValue);
-                            const ltaken = takeNumberUnitAndDestroy(allocator, left);
-                            left_alive = false;
-                            const rtaken = takeNumberUnitAndDestroy(allocator, right);
-                            right_alive = false;
-                            // Result keeps left's unit; right's owned
-                            // slice must be released here.
-                            if (rtaken.owned) {
-                                if (rtaken.unit) |u| allocator.free(u);
-                            }
-                            node.* = .{ .number = .{ .value = result_val, .unit = ltaken.unit, .unit_owned = ltaken.owned } };
-                            return node;
-                        }
-                        // Different-unit zero additions/subtractions are
-                        // still CSS calculations unless the units are
-                        // directly comparable (handled above). For
-                        // example official Sass CLI preserves `calc(15vw + 0px)`
-                        // rather than folding it to `15vw`.
-                    },
-                    .multiply => {
-                        // number * number-with-unit OR unit * unitless
-                        if (ln.unit == null or rn.unit == null) {
-                            const node = try allocator.create(CalcValue);
-                            const ltaken = takeNumberUnitAndDestroy(allocator, left);
-                            left_alive = false;
-                            const rtaken = takeNumberUnitAndDestroy(allocator, right);
-                            right_alive = false;
-                            const winner = pickFoldUnit(allocator, ltaken, rtaken);
-                            node.* = .{ .number = .{ .value = ln.value * rn.value, .unit = winner.unit, .unit_owned = winner.owned } };
-                            return node;
-                        }
-                        const result = try combineUnits(allocator, ln.unit, rn.unit, .multiply);
-                        const node = allocator.create(CalcValue) catch |err| {
-                            if (result.unit_owned) if (result.unit) |u| allocator.free(u);
-                            return err;
-                        };
-                        const ltaken = takeNumberUnitAndDestroy(allocator, left);
-                        left_alive = false;
-                        const rtaken = takeNumberUnitAndDestroy(allocator, right);
-                        right_alive = false;
-                        discardBothUnits(allocator, ltaken, rtaken);
-                        node.* = .{ .number = .{ .value = ln.value * rn.value * result.factor, .unit = result.unit, .unit_owned = result.unit_owned } };
-                        return node;
-                    },
-                    .divide => {
-                        if (rn.unit == null and rn.value != 0) {
-                            const node = try allocator.create(CalcValue);
-                            const rtaken = takeNumberUnitAndDestroy(allocator, right);
-                            right_alive = false;
-                            const ltaken = takeNumberUnitAndDestroy(allocator, left);
-                            left_alive = false;
-                            _ = rtaken;
-                            node.* = .{ .number = .{ .value = ln.value / rn.value, .unit = ltaken.unit, .unit_owned = ltaken.owned } };
-                            return node;
-                        }
-                        if (unitsMatch(ln.unit, rn.unit) and rn.value != 0) {
-                            const node = try allocator.create(CalcValue);
-                            const ltaken = takeNumberUnitAndDestroy(allocator, left);
-                            left_alive = false;
-                            const rtaken = takeNumberUnitAndDestroy(allocator, right);
-                            right_alive = false;
-                            discardBothUnits(allocator, ltaken, rtaken);
-                            node.* = .{ .number = .{ .value = ln.value / rn.value, .unit = null, .unit_owned = false } };
-                            return node;
-                        }
-                        if (convertCompatibleUnit(rn.value, rn.unit, ln.unit)) |converted| {
-                            if (converted != 0) {
-                                const node = try allocator.create(CalcValue);
-                                const ltaken = takeNumberUnitAndDestroy(allocator, left);
-                                left_alive = false;
-                                const rtaken = takeNumberUnitAndDestroy(allocator, right);
-                                right_alive = false;
-                                discardBothUnits(allocator, ltaken, rtaken);
-                                node.* = .{ .number = .{ .value = ln.value / converted, .unit = null, .unit_owned = false } };
-                                return node;
-                            }
-                        }
-                        if (rn.unit != null and rn.value != 0) {
-                            const result = try combineUnits(allocator, ln.unit, rn.unit, .divide);
-                            const node = allocator.create(CalcValue) catch |err| {
-                                if (result.unit_owned) if (result.unit) |u| allocator.free(u);
-                                return err;
-                            };
-                            const ltaken = takeNumberUnitAndDestroy(allocator, left);
-                            left_alive = false;
-                            const rtaken = takeNumberUnitAndDestroy(allocator, right);
-                            right_alive = false;
-                            discardBothUnits(allocator, ltaken, rtaken);
-                            node.* = .{ .number = .{ .value = ln.value / rn.value * result.factor, .unit = result.unit, .unit_owned = result.unit_owned } };
-                            return node;
-                        }
-                    },
-                }
+        .operation => {
+            // A long sum is a chain down its left side: walk it rather than
+            // recurse once per term.
+            var spine: std.ArrayListUnmanaged(*const CalcValue) = .empty;
+            defer spine.deinit(allocator);
+            var cur: *const CalcValue = value;
+            while (cur.* == .operation) : (cur = cur.operation.left) try spine.append(allocator, cur);
+            var acc = try simplify(allocator, cur);
+            var i = spine.items.len;
+            while (i > 0) {
+                i -= 1;
+                acc = try simplifyOperation(allocator, spine.items[i].operation, acc);
             }
-
-            // Could not fold - return simplified operation. The new node
-            // takes ownership of `left` and `right`, so disarm the
-            // errdefer guards before returning.
-            const node = try allocator.create(CalcValue);
-            node.* = .{ .operation = .{
-                .op = op.op,
-                .left = left,
-                .right = right,
-            } };
-            left_alive = false;
-            right_alive = false;
-            return node;
+            return acc;
         },
         .function_call => |fc| {
             const new_args = try allocator.alloc(CalcValue, fc.args.len);
@@ -1059,44 +1099,30 @@ fn writeCss(
         .variable => |name| {
             try buf.appendSlice(allocator, name);
         },
-        .operation => |op| {
-            const need_parens = blk: {
-                if (parent_op) |pop| {
-                    if (pop.precedence() > op.op.precedence()) break :blk true;
-                    if (is_right_child) {
-                        if (pop == .subtract and op.op.precedence() == pop.precedence()) break :blk true;
-                        if (pop == .divide and op.op.precedence() == pop.precedence()) break :blk true;
-                    }
-                }
-                break :blk false;
-            };
-
-            if (need_parens) try buf.append(allocator, '(');
-            try writeCss(buf, allocator, op.left, op.op, false);
-            try buf.append(allocator, ' ');
-            var emitted_op = op.op;
-            var rhs_abs_override: ?struct { value: f64, unit: ?[]const u8 } = null;
-            if (op.right.* == .number) {
-                const rn = op.right.number;
-                if (std.math.signbit(rn.value) and rn.value != 0 and !std.math.isNan(rn.value)) {
-                    if (op.op == .add) {
-                        emitted_op = .subtract;
-                        rhs_abs_override = .{ .value = @abs(rn.value), .unit = rn.unit };
-                    } else if (op.op == .subtract) {
-                        emitted_op = .add;
-                        rhs_abs_override = .{ .value = @abs(rn.value), .unit = rn.unit };
-                    }
-                }
+        .operation => {
+            // A long sum is a chain down its left side: write it without
+            // recursing once per term.
+            const Link = struct { node: *const CalcValue, parens: bool };
+            var spine: std.ArrayListUnmanaged(Link) = .empty;
+            defer spine.deinit(allocator);
+            var cur = value;
+            var cur_parent = parent_op;
+            var cur_right = is_right_child;
+            while (cur.* == .operation) {
+                const op = cur.operation;
+                const parens = operationNeedsParens(op.op, cur_parent, cur_right);
+                try spine.append(allocator, .{ .node = cur, .parens = parens });
+                if (parens) try buf.append(allocator, '(');
+                cur_parent = op.op;
+                cur_right = false;
+                cur = op.left;
             }
-            try buf.appendSlice(allocator, emitted_op.symbol());
-            try buf.append(allocator, ' ');
-            if (rhs_abs_override) |rhs_num| {
-                var rhs_node = CalcValue{ .number = .{ .value = rhs_num.value, .unit = rhs_num.unit } };
-                try writeCss(buf, allocator, &rhs_node, emitted_op, true);
-            } else {
-                try writeCss(buf, allocator, op.right, emitted_op, true);
+            try writeCss(buf, allocator, cur, cur_parent, false);
+            var i = spine.items.len;
+            while (i > 0) {
+                i -= 1;
+                try writeOperationTail(buf, allocator, spine.items[i].node.operation, spine.items[i].parens);
             }
-            if (need_parens) try buf.append(allocator, ')');
         },
         .function_call => |fc| {
             try buf.appendSlice(allocator, fc.name);
@@ -1111,6 +1137,45 @@ fn writeCss(
     }
 }
 
+fn operationNeedsParens(op: Operator, parent_op: ?Operator, is_right_child: bool) bool {
+    const pop = parent_op orelse return false;
+    if (pop.precedence() > op.precedence()) return true;
+    if (is_right_child) {
+        if (pop == .subtract and op.precedence() == pop.precedence()) return true;
+        if (pop == .divide and op.precedence() == pop.precedence()) return true;
+    }
+    return false;
+}
+
+/// Writes what follows an operation's left side: its operator, its right
+/// side and the closing parenthesis.
+fn writeOperationTail(buf: *std.ArrayList(u8), allocator: Allocator, op: @FieldType(CalcValue, "operation"), need_parens: bool) Allocator.Error!void {
+    try buf.append(allocator, ' ');
+    var emitted_op = op.op;
+    var rhs_abs_override: ?struct { value: f64, unit: ?[]const u8 } = null;
+    if (op.right.* == .number) {
+        const rn = op.right.number;
+        if (std.math.signbit(rn.value) and rn.value != 0 and !std.math.isNan(rn.value)) {
+            if (op.op == .add) {
+                emitted_op = .subtract;
+                rhs_abs_override = .{ .value = @abs(rn.value), .unit = rn.unit };
+            } else if (op.op == .subtract) {
+                emitted_op = .add;
+                rhs_abs_override = .{ .value = @abs(rn.value), .unit = rn.unit };
+            }
+        }
+    }
+    try buf.appendSlice(allocator, emitted_op.symbol());
+    try buf.append(allocator, ' ');
+    if (rhs_abs_override) |rhs_num| {
+        var rhs_node = CalcValue{ .number = .{ .value = rhs_num.value, .unit = rhs_num.unit } };
+        try writeCss(buf, allocator, &rhs_node, emitted_op, true);
+    } else {
+        try writeCss(buf, allocator, op.right, emitted_op, true);
+    }
+    if (need_parens) try buf.append(allocator, ')');
+}
+
 fn writeNumber(buf: *std.ArrayList(u8), allocator: Allocator, value: f64) !void {
     if (std.math.isNan(value)) {
         try buf.appendSlice(allocator, "NaN");
@@ -1121,6 +1186,13 @@ fn writeNumber(buf: *std.ArrayList(u8), allocator: Allocator, value: f64) !void 
         return;
     }
 
+    // A message writes a number in full.
+    if (value_format.message_numbers) {
+        const text = try value_format.formatNumberCore(allocator, value);
+        defer allocator.free(text);
+        try buf.appendSlice(allocator, text);
+        return;
+    }
     // Format the number: avoid unnecessary decimal places for integers.
     if (value == @floor(value) and @abs(value) < 1e15) {
         const ival: i64 = @trunc(value);

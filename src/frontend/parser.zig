@@ -7,6 +7,7 @@
 const std = @import("std");
 const token_mod = @import("../frontend/token.zig");
 const lexer_mod = @import("lexer.zig");
+const moz_document = @import("moz_document.zig");
 const Token = token_mod.Token;
 const Span = token_mod.Span;
 const ast_flat = @import("ast_flat.zig");
@@ -30,7 +31,7 @@ const syntax_nesting_message = resource_budget.syntax_nesting_message;
 
 /// The furthest failure's message, kept until the parse ends; see
 /// `Parser.failExpecting`.
-const SyntaxHint = struct { message: []const u8, start: u32, end: u32 };
+pub const SyntaxHint = struct { message: []const u8, start: u32, end: u32 };
 threadlocal var syntax_hint: ?SyntaxHint = null;
 /// Where the text being parsed starts in the file: an interpolation is
 /// parsed apart from the text around it.
@@ -55,6 +56,14 @@ pub fn resetSyntaxHints() void {
     syntax_hint = null;
     syntax_hint_offset = 0;
     weak_syntax_hint = null;
+}
+
+/// What the parse that failed last expected and where, forgotten once
+/// taken.
+pub fn takeSyntaxHint() ?SyntaxHint {
+    const hint = syntax_hint;
+    resetSyntaxHints();
+    return hint;
 }
 
 /// What the parse that failed last expected, as the official CLI says it.
@@ -95,6 +104,8 @@ pub const Parser = struct {
     /// body. Mirrors the legacy parser.zig flag: used by future sub-commits
     /// to treat `result: {}` as a declaration rather than a propset.
     in_css_custom_function: bool = false,
+    /// The selector read last stopped at a semicolon.
+    selector_ended_at_semicolon: bool = false,
     /// Inside the body of a `@function`, where `@return` belongs.
     in_function_body: bool = false,
 
@@ -119,6 +130,9 @@ pub const Parser = struct {
     /// (inside `url(blah.css)` etc.) or rejected as an ill-formed Sass
     /// namespace reference (top-level value position).
     call_arg_depth: u32 = 0,
+    /// Whether a single `=` is an operator here: between the values of a
+    /// function call's argument, outside any parentheses in it.
+    single_equals_operator: bool = false,
 
     /// True when parsing indented-syntax `.sass` input.
     ///
@@ -169,6 +183,9 @@ pub const Parser = struct {
     max_syntax_depth: u32 = resource_budget.default_max_syntax_depth,
     /// Set while an at-rule's prelude is read as text.
     collapse_text_range_whitespace: bool = false,
+    /// Whitespace and comments a prelude's text leaves out.
+    text_range_drops: []const moz_document.Range = &.{},
+    text_range_renames: []const moz_document.Rename = &.{},
     /// The text range is an `@supports` condition, where a URL is written
     /// in one way only in the arguments of a function.
     text_range_is_supports: bool = false,
@@ -213,8 +230,21 @@ pub const Parser = struct {
     }
 
     fn failExpecting(self: *const Parser, comptime message: []const u8) ParseError {
-        const span = self.currentTokenSpan();
+        var span = self.currentTokenSpan();
+        // A name is missing after the dot a number begins with: `a.4`.
+        if (comptime std.mem.eql(u8, message, "Expected identifier.")) {
+            if (span.start < span.end and span.end <= self.source.len and self.source[span.start] == '.') span.start += 1;
+            span.end = span.start;
+        }
         noteSyntaxHint(message, span.start, span.end);
+        return error.SyntaxError;
+    }
+
+    /// A selector stops where the stray character is: Sass points at an
+    /// empty span there.
+    fn failUnexpectedInSelector(self: *const Parser, comptime message: []const u8) ParseError {
+        const span = self.currentTokenSpan();
+        noteSyntaxHint(message, span.start, span.start);
         return error.SyntaxError;
     }
 
@@ -232,6 +262,13 @@ pub const Parser = struct {
     fn expectBlockAfterHeader(self: *Parser) ParseError!void {
         if (self.is_indented_syntax) return;
         if (self.isAtEnd() or self.current().tag != .lbrace) return self.failExpecting("expected \"{\".");
+    }
+
+    /// An interpolated name before a `.`: the error is at the name, up to
+    /// the dot.
+    fn failInterpolatedNamespace(start: u32, dot: u32) ParseError {
+        syntax_hint = .{ .message = "Interpolation isn't allowed in namespaces.", .start = start + syntax_hint_offset, .end = dot + syntax_hint_offset };
+        return error.HardSyntaxError;
     }
 
     /// `failExpecting` for a failure no alternative may recover from.
@@ -348,8 +385,10 @@ pub const Parser = struct {
                         self.pointBeforeLineBreak(hint.start)
                     else
                         hint.start;
-                    if (at != hint.start) {
-                        error_format.recordErrorSpanIfUnset(at, at, 0);
+                    // What is missing has no width.
+                    if (std.ascii.startsWithIgnoreCase(hint.message, "expected ") or at != hint.start) {
+                        const end = self.missingExpressionEnd(hint.message, at);
+                        error_format.recordErrorSpanIfUnset(at, end, 0);
                     } else {
                         error_format.recordErrorSpanIfUnset(hint.start, hint.end, 0);
                     }
@@ -360,10 +399,17 @@ pub const Parser = struct {
             const span = self.currentTokenSpan();
             const expected_message = if (error_format.currentContextMessage()) |m| std.ascii.startsWithIgnoreCase(m, "expected ") else false;
             const at = if (expected_message) self.pointBeforeLineBreak(span.start) else span.start;
-            if (at != span.start) {
-                error_format.recordErrorSpanIfUnset(at, at, 0);
+            // What is missing has no width.
+            if (expected_message or at != span.start) {
+                const end = self.missingExpressionEnd(error_format.currentContextMessage() orelse "", at);
+                error_format.recordErrorSpanIfUnset(at, end, 0);
             } else {
                 error_format.recordErrorSpanIfUnset(span.start, span.end, 0);
+            }
+            // What an "expected" error names is missing, so the error has
+            // no width; a missing expression after `#{` takes that in.
+            if (error_format.currentContextMessage()) |m| {
+                if (std.ascii.startsWithIgnoreCase(m, "expected ") and !std.mem.eql(u8, m, "Expected expression.")) error_format.collapseErrorSpan();
             }
             error_format.recordErrorTag(err);
             return err;
@@ -383,6 +429,14 @@ pub const Parser = struct {
             i -= 1;
         }
         return if (line_break) |b| @intCast(b) else pos;
+    }
+
+    /// Where the span of a missing-text error at `at` ends: an expression
+    /// missing from an interpolation takes in its `#{`.
+    fn missingExpressionEnd(self: *const Parser, message: []const u8, at: u32) u32 {
+        if (!std.mem.eql(u8, message, "Expected expression.")) return at;
+        if (at + 2 <= self.source.len and std.mem.eql(u8, self.source[at .. at + 2], "#{")) return at + 2;
+        return at;
     }
 
     fn parseUnrecorded(self: *Parser) ParseError!Ast {
@@ -634,7 +688,7 @@ pub const Parser = struct {
                 }
             }
             if (found_brace_fp) return self.parseStyleRule(ast);
-            return self.parseDeclaration(ast);
+            return self.parseDeclarationOrRule(ast);
         }
 
         const stmt_start_tok = self.tokens[self.pos];
@@ -702,7 +756,7 @@ pub const Parser = struct {
 
         if (found_brace) return self.parseStyleRule(ast);
 
-        if (!self.is_indented_syntax) return self.parseDeclaration(ast);
+        if (!self.is_indented_syntax) return self.parseDeclarationOrRule(ast);
 
         // Indented syntax has no `{}` block marker for style rules.
         // Try declaration first (most common inside rule bodies), and when
@@ -739,6 +793,65 @@ pub const Parser = struct {
             },
             else => return err,
         }
+    }
+
+    /// A declaration whose name the colon follows directly, with no space
+    /// after the colon, reads as a selector too (`a:b`): when it is not a
+    /// declaration, Sass reports why it is not a style rule either.
+    fn parseDeclarationOrRule(self: *Parser, ast: *Ast) ParseError!NodeIndex {
+        const saved_pos = self.pos;
+        const ambiguous = self.colonDirectlyBeforeValue(saved_pos);
+        const has_colon = self.statementHasTopLevelColon(saved_pos);
+        if (self.parseDeclaration(ast)) |decl| {
+            return decl;
+        } else |err| {
+            if (!ambiguous or (err != error.SyntaxError and err != error.HardSyntaxError)) return err;
+            const declaration_hint = syntax_hint;
+            self.pos = saved_pos;
+            self.selector_ended_at_semicolon = false;
+            _ = self.parseStyleRule(ast) catch {};
+            // A statement the semicolon ends is a declaration after all.
+            if (has_colon and self.selector_ended_at_semicolon) syntax_hint = declaration_hint;
+            return err;
+        }
+    }
+
+    /// The statement at `start_pos` is a plain name, a colon, and a value
+    /// that starts right after it.
+    fn colonDirectlyBeforeValue(self: *const Parser, start_pos: usize) bool {
+        var p = start_pos;
+        if (p < self.tokens.len and self.tokens[p].tag == .hash_lbrace) return !self.statementHasTopLevelColon(start_pos);
+        if (p >= self.tokens.len or self.tokens[p].tag != .ident) return false;
+        const name = self.tokens[p].span;
+        if (name.end - name.start >= 2 and std.mem.startsWith(u8, self.source[name.start..name.end], "--")) return false;
+        p += 1;
+        // With no colon at all, it is no declaration.
+        if (!self.statementHasTopLevelColon(start_pos)) return true;
+        if (p >= self.tokens.len or self.tokens[p].tag != .colon) return false;
+        p += 1;
+        if (p >= self.tokens.len) return false;
+        return switch (self.tokens[p].tag) {
+            .whitespace, .newline, .comment, .semicolon, .rbrace, .eof => false,
+            else => true,
+        };
+    }
+
+    fn statementHasTopLevelColon(self: *const Parser, start_pos: usize) bool {
+        var depth: u32 = 0;
+        var p = start_pos;
+        while (p < self.tokens.len) : (p += 1) {
+            switch (self.tokens[p].tag) {
+                .lparen, .lbracket, .hash_lbrace => depth += 1,
+                .rparen, .rbracket => depth -|= 1,
+                .rbrace => if (depth == 0) return false else {
+                    depth -= 1;
+                },
+                .semicolon, .lbrace, .eof => if (depth == 0) return false,
+                .colon => if (depth == 0) return true,
+                else => {},
+            }
+        }
+        return false;
     }
 
     fn startsBareCommentCloseLine(self: *const Parser, start_pos: usize) bool {
@@ -972,6 +1085,11 @@ pub const Parser = struct {
                 self.advance();
                 continue;
             }
+            if (tok.tag == .rbrace) return self.failUnexpectedInSelector("expected \"{\".");
+            if (tok.tag == .semicolon) {
+                self.selector_ended_at_semicolon = true;
+                return self.failUnexpectedInSelector("expected \"{\".");
+            }
 
             if (tok.tag == .lparen) {
                 try self.pushSelectorBracket(&stack, '(');
@@ -993,7 +1111,7 @@ pub const Parser = struct {
                     continue;
                 }
                 if (stack.items.len > 0) return self.failExpectingCloser(stack.items[stack.items.len - 1]);
-                return self.failExpecting("Unexpected \")\".");
+                return self.failUnexpectedInSelector("Unexpected \")\".");
             }
             if (tok.tag == .rbracket) {
                 if (stack.items.len > 0 and stack.items[stack.items.len - 1] == '[') {
@@ -1003,7 +1121,7 @@ pub const Parser = struct {
                     continue;
                 }
                 if (stack.items.len > 0) return self.failExpectingCloser(stack.items[stack.items.len - 1]);
-                return self.failExpecting("Unexpected \"]\".");
+                return self.failUnexpectedInSelector("Unexpected \"]\".");
             }
             if (stack.items.len > 0) {
                 last_significant_end = tok.span.end;
@@ -1223,7 +1341,7 @@ pub const Parser = struct {
                     continue;
                 }
                 if (stack.items.len > 0) return self.failExpectingCloser(stack.items[stack.items.len - 1]);
-                return self.failExpecting("Unexpected \")\".");
+                return self.failUnexpectedInSelector("Unexpected \")\".");
             }
             if (tok.tag == .rbracket) {
                 if (stack.items.len > 0 and stack.items[stack.items.len - 1] == '[') {
@@ -1649,6 +1767,13 @@ pub const Parser = struct {
             error.SyntaxError => {
                 if (self.saw_incomplete_binary_rhs) {
                     error_format.setContextMessage("Expected expression.");
+                    // Where the operand is missing, when that is known.
+                    if (syntax_hint) |h| {
+                        if (std.mem.eql(u8, h.message, "Expected expression.")) {
+                            const at = self.pointBeforeLineBreak(h.start);
+                            error_format.recordErrorSpanIfUnset(at, at, 0);
+                        }
+                    }
                     return err;
                 }
                 if (!self.is_plain_css and !self.in_css_custom_function) return err;
@@ -3079,10 +3204,9 @@ pub const Parser = struct {
 
         var end_pos: u32 = last_significant_end;
         self.skipWhitespaceAndComments();
-        if (!self.isAtEnd() and self.current().tag == .semicolon) {
-            end_pos = self.current().span.end;
-            self.advance();
-        }
+        // The rule ends where what follows it starts, its `;` left out.
+        if (!self.isAtEnd()) end_pos = self.current().span.start;
+        if (!self.isAtEnd() and self.current().tag == .semicolon) self.advance();
 
         const extra_off = try ast.appendExtraU32(sel_node.toU32());
 
@@ -3142,6 +3266,14 @@ pub const Parser = struct {
                     .span_end = sel_span.end,
                 });
                 selector_slot = sel_node.toU32();
+            }
+        }
+        // A block follows, whatever the prelude is.
+        if (!self.is_indented_syntax) {
+            self.skipWhitespaceAndComments();
+            if (self.isAtEnd() or self.current().tag != .lbrace) {
+                if (selector_slot == std.math.maxInt(u32)) return self.failExpecting("expected end of rule.");
+                return self.failExpecting("expected \"{\".");
             }
         }
 
@@ -3218,6 +3350,15 @@ pub const Parser = struct {
                 continue;
             }
             if (depth > 0) {
+                // A query left open where the block starts: Sass reads the
+                // query as an expression up to there.
+                if (tok.tag == .lbrace and !self.is_indented_syntax and self.source[start] == '(') {
+                    const last = std.mem.trimEnd(u8, self.source[start..tok.span.start], " \t\r\n\x0c");
+                    const last_char = if (last.len > 0) last[last.len - 1] else '(';
+                    const message = if (last_char == '(' or last_char == ':') "Expected expression." else "expected \")\".";
+                    noteSyntaxHint(message, tok.span.start, tok.span.start);
+                    return error.SyntaxError;
+                }
                 last_significant_end = tok.span.end;
                 self.advance();
                 continue;
@@ -3526,8 +3667,13 @@ pub const Parser = struct {
         if (!self.isAtEnd() and self.current().tag == .lparen) {
             var depth: u32 = 0;
             var expect_value: bool = true;
+            // A positional argument after a keyword one is an error as the
+            // file is parsed: each top-level argument's extent and kind.
+            var arg_state: IncludeArgState = .{};
+            var slot: IncludeArgSlot = .{};
             while (!self.isAtEnd()) {
                 const tok = self.current();
+                if (try self.checkIncludeArgOrder(ast, tok, depth, &slot, &arg_state)) return error.HardSyntaxError;
                 if (tok.tag == .lparen) {
                     depth += 1;
                     self.advance();
@@ -3542,6 +3688,8 @@ pub const Parser = struct {
                     continue;
                 }
                 if (tok.tag == .eof) return error.SyntaxError;
+                // A single `=` is an operator in a function's arguments only.
+                if (depth == 1 and tok.tag == .equal) return self.failExpecting("expected \"=\".");
                 if (depth == 1 and tok.tag == .comma) {
                     if (expect_value) return self.failExpecting("expected \")\".");
                     expect_value = true;
@@ -3700,6 +3848,65 @@ pub const Parser = struct {
     ///
     /// Diverges from design Section 2.3 by storing `namespace_id` explicitly
     /// (matching the `expr_func_call` precedent set in R.2c.2c).
+    const IncludeArgSlot = struct { start: u32 = 0, end: u32 = 0, keyword: bool = false, splat: bool = false, any: bool = false };
+
+    /// What the arguments of an `@include` hold so far: a rest argument,
+    /// and whether a named one after it was noted.
+    const IncludeArgState = struct {
+        seen_keyword: bool = false,
+        bracket_depth: u32 = 0,
+        first_rest: ?[2]u32 = null,
+        misplaced_noted: bool = false,
+    };
+
+    fn noteMisplacedRest(self: *Parser, ast: *Ast, spans: [4]u32) ParseError!void {
+        _ = self;
+        for (ast.misplaced_rest_args.items) |seen| {
+            if (seen[0] == spans[0] and seen[1] == spans[1]) return;
+        }
+        try ast.misplaced_rest_args.append(ast.arena, spans);
+    }
+
+    /// Notes `tok` of an `@include`'s arguments at paren `depth`; true, with
+    /// the error noted, when it ends a positional argument after a keyword one.
+    fn checkIncludeArgOrder(self: *Parser, ast: *Ast, tok: Token, depth: u32, slot: *IncludeArgSlot, state: *IncludeArgState) ParseError!bool {
+        const blank = tok.tag == .whitespace or tok.tag == .newline or tok.tag == .comment;
+        if (depth >= 1 and tok.tag == .lbracket) state.bracket_depth += 1;
+        if (depth >= 1 and tok.tag == .rbracket) state.bracket_depth -|= 1;
+        // A comma in brackets is in an argument's list.
+        const ends = depth == 1 and state.bracket_depth == 0 and (tok.tag == .comma or tok.tag == .rparen);
+        if (depth >= 1 and !blank and !ends) {
+            if (!slot.any) {
+                slot.* = .{ .start = tok.span.start, .any = true };
+                if (depth == 1 and tok.tag == .dollar_ident) {
+                    var k = self.pos + 1;
+                    while (k < self.tokens.len and (self.tokens[k].tag == .whitespace or self.tokens[k].tag == .newline or self.tokens[k].tag == .comment)) k += 1;
+                    slot.keyword = k < self.tokens.len and self.tokens[k].tag == .colon;
+                }
+            }
+            // A rest argument ends in `...`, not a namespace's `.`.
+            const ellipsis = depth == 1 and state.bracket_depth == 0 and tok.tag == .dot and self.pos + 2 < self.tokens.len and
+                self.tokens[self.pos + 1].tag == .dot and self.tokens[self.pos + 2].tag == .dot;
+            if (ellipsis) slot.splat = true;
+            if (!slot.splat) slot.end = tok.span.end;
+        }
+        if (ends and slot.any) {
+            defer slot.* = .{};
+            if (slot.splat and state.first_rest == null) state.first_rest = .{ slot.start, slot.end };
+            if (slot.keyword and !state.misplaced_noted) if (state.first_rest) |rest| {
+                state.misplaced_noted = true;
+                try self.noteMisplacedRest(ast, .{ slot.start, slot.end, rest[0], rest[1] });
+            };
+            if (slot.keyword) {
+                state.seen_keyword = true;
+            } else if (state.seen_keyword and !slot.splat) {
+                noteSyntaxHint("Positional arguments must come before keyword arguments.", slot.start, slot.end);
+                return true;
+            }
+        }
+        return false;
+    }
+
     fn parseIncludeRule(self: *Parser, ast: *Ast) ParseError!NodeIndex {
         const at_tok = self.current();
         const include_line_start = self.lineStartAtByte(at_tok.span.start);
@@ -3744,8 +3951,13 @@ pub const Parser = struct {
             // previous "significant" top-level token was a comma or the
             // opening `(`; another comma in that state is a syntax error.
             var expect_value: bool = true;
+            // A positional argument after a keyword one is an error as the
+            // file is parsed: each top-level argument's extent and kind.
+            var arg_state: IncludeArgState = .{};
+            var slot: IncludeArgSlot = .{};
             while (!self.isAtEnd()) {
                 const tok = self.current();
+                if (try self.checkIncludeArgOrder(ast, tok, depth, &slot, &arg_state)) return error.HardSyntaxError;
                 if (tok.tag == .lparen) {
                     depth += 1;
                     self.advance();
@@ -3764,6 +3976,8 @@ pub const Parser = struct {
                     continue;
                 }
                 if (tok.tag == .eof) return error.SyntaxError;
+                // A single `=` is an operator in a function's arguments only.
+                if (depth == 1 and tok.tag == .equal) return self.failExpecting("expected \"=\".");
                 if (depth == 1 and tok.tag == .comma) {
                     if (expect_value) return self.failExpecting("expected \")\".");
                     expect_value = true;
@@ -3884,6 +4098,7 @@ pub const Parser = struct {
         const is_media_at_rule = std.mem.eql(u8, name_text, "media");
         const preserve_line_comments_in_prelude = is_media_at_rule or
             is_supports_at_rule or
+            std.mem.eql(u8, name_text, "-moz-document") or
             std.mem.eql(u8, name_text, "layer") or
             std.mem.eql(u8, name_text, "container");
         const header_line_start = self.lineStartAtByte(at_tok.span.start);
@@ -3977,6 +4192,17 @@ pub const Parser = struct {
             self.advance();
         }
         self.skipWhitespaceAndComments();
+        var warns_moz_document = false;
+        var moz_document_scan: ?moz_document.Scan = null;
+        if (!self.is_indented_syntax and !has_glued_interp and std.mem.eql(u8, name_text, "-moz-document")) {
+            const prelude_scan = moz_document.scan(self.source, name_span_end);
+            if (prelude_scan.failure) |failure| {
+                noteSyntaxHint(failure.message, failure.start, failure.end);
+                return error.SyntaxError;
+            }
+            warns_moz_document = !prelude_scan.only_empty_prefix;
+            moz_document_scan = prelude_scan;
+        }
         if (self.is_indented_syntax and atRuleRequiresSameLinePreludeInIndented(name_text) and !self.isAtEnd()) {
             const next_tok = self.current();
             if (next_tok.tag != .lbrace and next_tok.tag != .semicolon and next_tok.tag != .eof and next_tok.tag != .rbrace and
@@ -4165,11 +4391,20 @@ pub const Parser = struct {
         {
             const saved_collapse = self.collapse_text_range_whitespace;
             const saved_is_supports = self.text_range_is_supports;
-            self.collapse_text_range_whitespace = !is_media_at_rule;
+            const saved_drops = self.text_range_drops;
+            // `@-moz-document` is written as it is, but for what its scan drops.
+            self.collapse_text_range_whitespace = !is_media_at_rule and moz_document_scan == null;
             self.text_range_is_supports = is_supports_at_rule;
+            const saved_renames = self.text_range_renames;
+            if (moz_document_scan) |*md| {
+                self.text_range_drops = md.drops[0..md.drop_count];
+                self.text_range_renames = md.renames[0..md.rename_count];
+            }
+            defer self.text_range_renames = saved_renames;
             defer {
                 self.collapse_text_range_whitespace = saved_collapse;
                 self.text_range_is_supports = saved_is_supports;
+                self.text_range_drops = saved_drops;
             }
             if (try self.emitUnquotedTextExprFromTokenRange(
                 ast,
@@ -4209,6 +4444,7 @@ pub const Parser = struct {
         const extra_off = try ast.appendExtraU32(@backingInt(name_id));
         _ = try ast.appendExtraU32(prelude_slot);
         _ = try ast.appendExtraU32(body_extra);
+        if (warns_moz_document) try ast.moz_document_rules.append(ast.arena, .{ at_tok.span.start, end_pos });
 
         return try ast.addNode(.{
             .tag = .stmt_at_rule,
@@ -4493,6 +4729,11 @@ pub const Parser = struct {
                 pending_dropped_line_comment_space = collapse_dropped_line_comment_whitespace;
                 continue;
             }
+            if (self.text_range_drops.len != 0 and dropsCover(self.text_range_drops, tok.span.start, tok.span.end)) continue;
+            if (renameAt(self.text_range_renames, tok.span.start, tok.span.end)) |rename| {
+                if (rename.start == tok.span.start) try self.appendLiteralSliceWithLowercasePrefix(&lit_buf, rename.name, &lowercase_prefix_remaining);
+                continue;
+            }
             if (self.collapse_text_range_whitespace and tok.tag == .lparen and i > start_idx and
                 self.tokens[i - 1].span.end == tok.span.start and
                 std.mem.eql(u8, self.tokens[i - 1].slice(self.source), "url") and
@@ -4597,9 +4838,20 @@ pub const Parser = struct {
                 try self.flushPendingTextLiteral(&parts, &lit_buf);
 
                 const expr_start = tok.span.end;
+                // The close is found in the source, past strings and
+                // comments, which may hold a `}`.
+                const close_at = css_utils.interpolationEnd(self.source, expr_start, 0);
                 var depth: u32 = 1;
                 i += 1;
                 while (i < stop) : (i += 1) {
+                    if (close_at) |at| {
+                        if (self.tokens[i].span.start == at and self.tokens[i].tag == .rbrace) break;
+                        if (self.tokens[i].span.start > at) {
+                            i = stop;
+                            break;
+                        }
+                        continue;
+                    }
                     const t = self.tokens[i].tag;
                     if (t == .hash_lbrace) {
                         depth += 1;
@@ -4608,7 +4860,7 @@ pub const Parser = struct {
                         if (depth == 0) break;
                     }
                 }
-                if (depth != 0 or i >= stop) return error.SyntaxError;
+                if (i >= stop) return error.SyntaxError;
 
                 const close_tok = self.tokens[i];
                 span_end = close_tok.span.end;
@@ -4664,6 +4916,20 @@ pub const Parser = struct {
             .span_start = span_start,
             .span_end = span_end,
         });
+    }
+
+    fn renameAt(renames: []const moz_document.Rename, start: u32, end: u32) ?moz_document.Rename {
+        for (renames) |r| {
+            if (r.start <= start and end <= r.end) return r;
+        }
+        return null;
+    }
+
+    fn dropsCover(drops: []const moz_document.Range, start: u32, end: u32) bool {
+        for (drops) |d| {
+            if (d.start <= start and end <= d.end) return true;
+        }
+        return false;
     }
 
     fn atRuleRequiresSameLinePreludeInIndented(name_text: []const u8) bool {
@@ -4926,10 +5192,8 @@ pub const Parser = struct {
         }
         try self.expectModuleRuleEnd();
 
-        if (!self.isAtEnd() and self.current().tag == .semicolon) {
-            end_pos = self.current().span.end;
-            self.advance();
-        }
+        // The rule ends before its `;`, where Sass points at it.
+        if (!self.isAtEnd() and self.current().tag == .semicolon) self.advance();
 
         const outer_off = try ast.appendExtraU32(@backingInt(url_id));
         _ = try ast.appendExtraU32(@backingInt(namespace_id));
@@ -5053,10 +5317,8 @@ pub const Parser = struct {
         }
         try self.expectModuleRuleEnd();
 
-        if (!self.isAtEnd() and self.current().tag == .semicolon) {
-            end_pos = self.current().span.end;
-            self.advance();
-        }
+        // The rule ends before its `;`, where Sass points at it.
+        if (!self.isAtEnd() and self.current().tag == .semicolon) self.advance();
 
         const outer_off = try ast.appendExtraU32(@backingInt(url_id));
         _ = try ast.appendExtraU32(@backingInt(prefix_id));
@@ -5457,7 +5719,7 @@ pub const Parser = struct {
 
         if (!self.isAtEnd() and self.current().tag == .lparen) {
             var rp_end: u32 = 0;
-            try self.parseCallArgsListRaw(ast, &arg_nodes, &arg_names, &rp_end, false, false);
+            try self.parseCallArgsListRaw(ast, &arg_nodes, &arg_names, &rp_end, false, false, false);
             end_pos = rp_end;
             self.skipWhitespaceAndComments();
         }
@@ -7124,6 +7386,11 @@ pub const Parser = struct {
         if (err != error.SyntaxError and err != error.UnexpectedEof) return;
         if (self.infixMissingRightOperandShouldFatal(op_tag, rhs_start_pos)) {
             self.saw_incomplete_binary_rhs = true;
+            // The operand is missing where the next token starts.
+            if (rhs_start_pos < self.tokens.len) {
+                const at = self.tokens[rhs_start_pos].span.start;
+                noteSyntaxHint("Expected expression.", at, at);
+            }
         }
     }
 
@@ -7131,7 +7398,26 @@ pub const Parser = struct {
     /// operators whose left binding power is >= min_bp.
     fn parseBinaryExpr(self: *Parser, ast: *Ast, min_bp: u8) ParseError!NodeIndex {
         const left = try self.parseUnaryOrAtom(ast);
+        try self.refuseInterpolatedNamespace(ast, left);
         return self.parseBinaryExprRest(ast, left, min_bp);
+    }
+
+    /// A name with an interpolation in it right before a dot would be a
+    /// module's namespace, which takes none.
+    fn refuseInterpolatedNamespace(self: *Parser, ast: *Ast, node: NodeIndex) ParseError!void {
+        if (self.isAtEnd()) return;
+        const n = ast.getNode(node);
+        const interpolated = switch (n.tag) {
+            .expr_interp, .expr_text_template => true,
+            .expr_string_interp => n.span_start < self.source.len and self.source[n.span_start] != '"' and self.source[n.span_start] != '\'',
+            else => false,
+        };
+        if (!interpolated) return;
+        const cur = self.current();
+        if (cur.span.start != n.span_end or cur.span.start >= self.source.len or self.source[cur.span.start] != '.') return;
+        if (cur.tag == .dot and self.pos + 1 < self.tokens.len and self.tokens[self.pos + 1].tag == .dot) return;
+        if (cur.tag != .dot and cur.tag != .number) return;
+        return failInterpolatedNamespace(n.span_start, cur.span.start);
     }
 
     fn parseBinaryExprRest(self: *Parser, ast: *Ast, initial_left: NodeIndex, min_bp: u8) ParseError!NodeIndex {
@@ -7149,6 +7435,14 @@ pub const Parser = struct {
             // recognition.  See `operators/minus.hrx::syntax/comment/*`.
             self.skipWhitespaceAndComments();
             if (self.isAtEnd()) break;
+            // A single `=` binds its two values last of all.
+            if (self.current().tag == .equal and self.single_equals_operator and min_bp == 0) {
+                self.advance();
+                try self.enterSyntax();
+                const right = try self.parseBinaryExpr(ast, 1);
+                left = try emitBinaryOp(ast, .single_eq, left, right);
+                continue;
+            }
             if (isExpressionTerminator(self.current().tag)) break;
 
             const cur = self.current();
@@ -7419,18 +7713,27 @@ pub const Parser = struct {
             => true,
             .ident => blk: {
                 const text = self.tokens[prev].slice(self.source);
-                break :blk unary_context_keywords.has(text);
+                break :blk unary_context_keywords.has(text) or self.identIsElseIf(prev);
             },
             else => false,
         };
     }
 
+    /// Whether the identifier at `index` is the `if` of an `@else if`.
+    fn identIsElseIf(self: *const Parser, index: usize) bool {
+        if (!std.mem.eql(u8, self.tokens[index].slice(self.source), "if") or index == 0) return false;
+        var prev = index - 1;
+        while (prev > 0) : (prev -= 1) {
+            const t = self.tokens[prev].tag;
+            if (t != .whitespace and t != .newline and t != .comment) break;
+        }
+        return self.tokens[prev].tag == .at_else;
+    }
+
     /// True when a leading `/` should parse as unary `slash_prefix` (not as
-    /// the start of an infix slash expression).  Restricted to the same
-    /// unary-operator contexts as `+`/`-`, but only when the previous
-    /// non-trivia token is `(`, `,`, `:` (start of a variable, keyword
-    /// argument, or map value), or another `/` produced by an enclosing
-    /// slash expression.
+    /// the start of an infix slash expression): where a sign may start an
+    /// expression, after the token that opens one, such as `(`, `,`, `:`,
+    /// an operator, another `/`, or the keyword of an at-rule.
     fn isSlashUnaryPrefixContext(self: *const Parser) bool {
         if (!self.isUnaryContext()) return false;
         // A fragment is a whole value, which `/` may start.
@@ -7443,6 +7746,26 @@ pub const Parser = struct {
         return switch (self.tokens[prev].tag) {
             .lparen, .comma, .slash, .colon, .hash_lbrace => true,
             .whitespace, .newline, .comment => true,
+            // The expression of an at-rule, and what a keyword operator
+            // such as `not` applies to.
+            .at_return, .at_debug, .at_warn, .at_error, .at_if, .at_while => true,
+            // The right operand of an operator.
+            .lbracket,
+            .plus,
+            .minus,
+            .star,
+            .percent,
+            .equal_equal,
+            .bang_equal,
+            .less_than,
+            .less_than_equal,
+            .greater_than,
+            .greater_than_equal,
+            => true,
+            .ident => blk: {
+                const text = self.tokens[prev].slice(self.source);
+                break :blk unary_context_keywords.has(text) or self.identIsElseIf(prev);
+            },
             else => false,
         };
     }
@@ -7819,17 +8142,36 @@ pub const Parser = struct {
         const open_tok = self.current();
         std.debug.assert(open_tok.tag == .hash_lbrace);
         self.advance(); // skip #{
+        // An expression missing right after `#{` is reported there.
+        const at_opener = !self.isAtEnd() and switch (self.current().tag) {
+            // An interpolation right there reports its own.
+            .whitespace, .newline, .comment, .hash_lbrace => false,
+            else => true,
+        };
         self.skipWhitespaceAndComments();
 
         // `#{}` (empty interpolation) is a syntax error in Sass.
         if (!self.isAtEnd() and self.current().tag == .rbrace) {
+            if (at_opener) {
+                noteSyntaxHint("Expected expression.", open_tok.span.start, open_tok.span.end);
+                return error.SyntaxError;
+            }
             return self.failExpecting("Expected expression.");
         }
 
         const prev_interp_mode = self.in_interpolation_body;
         self.in_interpolation_body = true;
         defer self.in_interpolation_body = prev_interp_mode;
-        const inner = try self.parseCommaListOrSingle(ast);
+        const inner = self.parseCommaListOrSingle(ast) catch |err| {
+            if (at_opener) {
+                if (syntax_hint) |h| {
+                    if (h.start == open_tok.span.end + syntax_hint_offset and std.mem.eql(u8, h.message, "Expected expression.")) {
+                        syntax_hint = .{ .message = h.message, .start = h.start - 2, .end = h.start };
+                    }
+                }
+            }
+            return err;
+        };
         self.unquoteNodeForInterpolation(ast, inner);
 
         self.skipWhitespaceAndComments();
@@ -7882,6 +8224,10 @@ pub const Parser = struct {
                 // the user wrote no sign.
                 if (next.tag == .number) {
                     const ntxt = next.slice(self.source);
+                    // A dot in what follows the name would make it a namespace.
+                    if (ntxt.len > 0 and ntxt[0] != '+' and std.mem.indexOfScalar(u8, ntxt, '.') != null) {
+                        return failInterpolatedNamespace(open_tok.span.start, next.span.start + @as(u32, @intCast(std.mem.indexOfScalar(u8, ntxt, '.').?)));
+                    }
                     if (ntxt.len > 0 and (ntxt[0] == '+' or ntxt[0] == '-')) break;
                 }
                 span_end_total = next.span.end;
@@ -7890,6 +8236,12 @@ pub const Parser = struct {
             } else {
                 break;
             }
+        }
+
+        if (self.pos + 1 < self.tokens.len and self.tokens[self.pos].tag == .dot and
+            self.tokens[self.pos].span.start == span_end_total and self.tokens[self.pos + 1].tag != .dot)
+        {
+            return failInterpolatedNamespace(open_tok.span.start, span_end_total);
         }
 
         // Interpolated function call: `#{...}(args)` or
@@ -8100,7 +8452,7 @@ pub const Parser = struct {
                     const close = std.mem.indexOfPos(u8, text, i + 2, "*/") orelse return;
                     i = close + 1;
                 } else if (text[i + 1] == '/') {
-                    i = std.mem.indexOfScalarPos(u8, text, i + 2, '\n') orelse return;
+                    i = std.mem.indexOfAnyPos(u8, text, i + 2, "\n\r\x0c") orelse return;
                 },
                 '#' => if (text[i + 1] == '{') {
                     const close = interpolationEnd(text, i + 2, 0) orelse return;
@@ -8140,7 +8492,7 @@ pub const Parser = struct {
                     const close = std.mem.indexOfPos(u8, text, i + 2, "*/") orelse return null;
                     i = close + 1;
                 } else if (i + 1 < text.len and text[i + 1] == '/') {
-                    i = std.mem.indexOfScalarPos(u8, text, i + 2, '\n') orelse return null;
+                    i = std.mem.indexOfAnyPos(u8, text, i + 2, "\n\r\x0c") orelse return null;
                 },
                 'u', 'U' => if (unquotedUrlEnd(text, i, nesting) catch return null) |close| {
                     i = close;
@@ -8246,7 +8598,17 @@ pub const Parser = struct {
         const saved_offset = syntax_hint_offset;
         syntax_hint_offset += byte_offset;
         defer syntax_hint_offset = saved_offset;
-        const result = try sub.parseExpression(ast);
+        const result = sub.parseExpression(ast) catch |err| {
+            // An expression missing right after `#{` is reported there.
+            if (syntax_hint) |h| {
+                if (h.start == syntax_hint_offset and syntax_hint_offset >= 2 and
+                    std.mem.eql(u8, h.message, "Expected expression.") and !std.mem.startsWith(u8, expr_source, "#{"))
+                {
+                    syntax_hint = .{ .message = h.message, .start = h.start - 2, .end = h.start };
+                }
+            }
+            return err;
+        };
         // What the expression leaves unread is no part of the interpolation.
         sub.skipWhitespaceAndComments();
         if (!sub.isAtEnd()) return sub.failExpecting("expected \"}\".");
@@ -8280,6 +8642,9 @@ pub const Parser = struct {
         std.debug.assert(open_tok.tag == .lparen);
         self.advance(); // skip (
         self.skipWhitespaceAndComments();
+        const saved_single_equals = self.single_equals_operator;
+        self.single_equals_operator = false;
+        defer self.single_equals_operator = saved_single_equals;
 
         // Empty parens: `()`  ->  empty comma_list.
         if (!self.isAtEnd() and self.current().tag == .rparen) {
@@ -8346,6 +8711,7 @@ pub const Parser = struct {
         }
 
         // Otherwise: single expression wrapped in `expr_paren`.
+        if (!self.isAtEnd() and self.current().tag == .equal) return self.failExpecting("expected \"=\".");
         if (self.isAtEnd() or self.current().tag != .rparen) {
             return self.failExpecting("expected \")\".");
         }
@@ -8436,6 +8802,9 @@ pub const Parser = struct {
         std.debug.assert(open_tok.tag == .lbracket);
         self.advance(); // skip [
         self.skipWhitespaceAndComments();
+        const saved_single_equals = self.single_equals_operator;
+        self.single_equals_operator = false;
+        defer self.single_equals_operator = saved_single_equals;
 
         var items: std.ArrayListUnmanaged(NodeIndex) = .empty;
         defer items.deinit(self.allocator);
@@ -8470,6 +8839,7 @@ pub const Parser = struct {
         }
 
         if (self.isAtEnd() or self.current().tag != .rbracket) {
+            if (!self.isAtEnd() and self.current().tag == .equal) return self.failExpecting("expected \"=\".");
             return self.failExpecting("expected \"]\".");
         }
         const close_end = self.current().span.end;
@@ -8998,6 +9368,14 @@ pub const Parser = struct {
             self.pos = dot_pos;
         }
 
+        // `name.4`: the dot right after a name starts a member's name,
+        // which no digit begins.
+        if (self.pos < self.tokens.len and self.tokens[self.pos].tag == .number and
+            self.tokens[self.pos].span.start == tok.span.end and self.source[tok.span.end] == '.')
+        {
+            return self.failExpectingHard("Expected identifier.");
+        }
+
         // Adjacency-driven concatenation: `ident#{expr}` or
         // `ident#{expr}foo` are a single Sass identifier (whose
         // interpolation is evaluated at value time).  Walk forward as
@@ -9031,6 +9409,12 @@ pub const Parser = struct {
                 // after an interpolation: `x+1` is `x1`.
                 if (next.tag == .number) {
                     const number_text = next.slice(self.source);
+                    // A dot in what follows the name would make it a namespace.
+                    if (number_text.len > 0 and number_text[0] != '+' and std.mem.indexOfScalar(u8, number_text, '.') != null and
+                        std.mem.indexOf(u8, self.source[tok.span.start..span_end], "#{") != null)
+                    {
+                        return failInterpolatedNamespace(tok.span.start, next.span.start + @as(u32, @intCast(std.mem.indexOfScalar(u8, number_text, '.').?)));
+                    }
                     if (number_text.len > 0 and (number_text[0] == '+' or number_text[0] == '-')) break;
                 }
                 span_end = next.span.end;
@@ -9038,6 +9422,13 @@ pub const Parser = struct {
             } else {
                 break;
             }
+        }
+
+        if (self.pos + 1 < self.tokens.len and self.tokens[self.pos].tag == .dot and
+            self.tokens[self.pos].span.start == span_end and self.tokens[self.pos + 1].tag != .dot and
+            std.mem.indexOf(u8, self.source[tok.span.start..span_end], "#{") != null)
+        {
+            return failInterpolatedNamespace(tok.span.start, span_end);
         }
 
         // Interpolated function call: `un#{quo}te(args)` -- when the
@@ -9383,6 +9774,7 @@ pub const Parser = struct {
         rparen_end_out: *u32,
         treat_var_call: bool,
         allow_plain_equals_named_args: bool,
+        allow_single_equals: bool,
     ) ParseError!void {
         std.debug.assert(self.pos < self.tokens.len);
         std.debug.assert(self.tokens[self.pos].tag == .lparen);
@@ -9395,10 +9787,17 @@ pub const Parser = struct {
         // would be a malformed Sass namespace reference).
         self.call_arg_depth += 1;
         defer self.call_arg_depth -= 1;
+        const saved_single_equals = self.single_equals_operator;
+        self.single_equals_operator = allow_single_equals;
+        defer self.single_equals_operator = saved_single_equals;
 
         var var_custom_first_positional = false;
+        // The first rest argument, and whether a named one after it was noted.
+        var first_rest: ?[2]u32 = null;
+        var misplaced_noted = false;
 
         while (!self.isAtEnd() and self.current().tag != .rparen) {
+            const arg_start = self.current().span.start;
             if (treat_var_call and var_custom_first_positional and nodes_out.items.len >= 1) {
                 const t0 = self.current().tag;
                 if (t0 == .lbrace or t0 == .comma) return self.failVarFallbackSyntax();
@@ -9431,41 +9830,13 @@ pub const Parser = struct {
                 self.advance();
                 self.skipWhitespaceAndComments();
                 if (!self.isAtEnd() and self.current().tag == .equal) {
-                    const eq_tok = self.current();
                     self.advance(); // skip =
                     self.skipWhitespaceAndComments();
                     if (self.isAtEnd() or self.current().tag == .comma or self.current().tag == .rparen) {
                         return self.failExpecting("Expected expression.");
                     }
 
-                    if (self.in_declaration_value_context) {
-                        // CSS declaration value call-args: treat `name=expr`
-                        // as a single positional value (`name=<evaluated expr>`),
-                        // not as a Sass keyword argument.
-                        const rhs_node = try self.parseSpaceListOrSingle(ast);
-                        var prefix_buf: [256]u8 = undefined;
-                        const prefix_id = blk: {
-                            if (key_text.len + 1 <= prefix_buf.len) {
-                                @memcpy(prefix_buf[0..key_text.len], key_text);
-                                prefix_buf[key_text.len] = '=';
-                                break :blk try self.intern_pool.intern(prefix_buf[0 .. key_text.len + 1]);
-                            }
-                            const prefix = try self.allocator.alloc(u8, key_text.len + 1);
-                            defer self.allocator.free(prefix);
-                            @memcpy(prefix[0..key_text.len], key_text);
-                            prefix[key_text.len] = '=';
-                            break :blk try self.intern_pool.intern(prefix);
-                        };
-                        const prefix_node = try ast.addNode(.{
-                            .tag = .expr_unquoted_ident,
-                            .flags = 0,
-                            .payload = @backingInt(prefix_id),
-                            .span_start = key_tok.span.start,
-                            .span_end = eq_tok.span.end,
-                        });
-                        value_node = try emitBinaryOp(ast, .add, prefix_node, rhs_node);
-                        parsed_value_node = true;
-                    } else if (allow_plain_equals_named_args) {
+                    if (allow_plain_equals_named_args and !self.in_declaration_value_context) {
                         // Sass-script context legacy compatibility (namespaced
                         // color.alpha()/opacity()) keeps plain `=` as named arg.
                         kw_name = try self.intern_pool.intern(key_text);
@@ -9511,6 +9882,22 @@ pub const Parser = struct {
                 var_custom_first_positional = true;
             }
 
+            if (final_value != value_node and first_rest == null) {
+                const inner = ast.getNode(value_node);
+                first_rest = .{ inner.span_start, inner.span_end };
+            }
+            if (kw_name != .none and !misplaced_noted) if (first_rest) |rest| {
+                misplaced_noted = true;
+                try self.noteMisplacedRest(ast, .{ arg_start, ast.getNode(value_node).span_end, rest[0], rest[1] });
+            };
+            if (kw_name == .none and final_value == value_node and !treat_var_call) {
+                for (names_out.items) |prev| {
+                    if (prev == .none) continue;
+                    const arg = ast.getNode(value_node);
+                    noteSyntaxHint("Positional arguments must come before keyword arguments.", arg.span_start, arg.span_end);
+                    return error.HardSyntaxError;
+                }
+            }
             try nodes_out.append(self.allocator, final_value);
             try names_out.append(self.allocator, kw_name);
 
@@ -9590,6 +9977,12 @@ pub const Parser = struct {
     /// Return value true: consumed (`self.pos` follows `)`).
     /// Return value false: Not applicable to CSS if raw fallback.
     fn tryConsumeCssIfRawArgs(self: *Parser, rparen_end_out: *u32) bool {
+        return self.tryConsumeCssIfRawArgsWith(rparen_end_out, true);
+    }
+
+    /// The arguments of a CSS `if()` as text; without `require_colon`,
+    /// whatever they are, for the resolver to report.
+    fn tryConsumeCssIfRawArgsWith(self: *Parser, rparen_end_out: *u32, require_colon: bool) bool {
         if (self.isAtEnd() or self.current().tag != .lparen) return false;
 
         const lparen_tok = self.current();
@@ -9607,7 +10000,7 @@ pub const Parser = struct {
                         if (inner_end < inner_start or inner_end > self.source.len) return false;
                         const inner = std.mem.trim(u8, self.source[inner_start..inner_end], " \t\r\n");
                         if (inner.len == 0) return false;
-                        if (std.mem.findScalar(u8, inner, ':') == null) return false;
+                        if (require_colon and std.mem.findScalar(u8, inner, ':') == null) return false;
 
                         self.pos = p + 1;
                         rparen_end_out.* = tok.span.end;
@@ -9648,13 +10041,18 @@ pub const Parser = struct {
         const allow_plain_equals_named_args = shouldAllowPlainEqualsNamedArgs(raw_name, namespace_id, raw_namespace);
         const escalate_call_syntax_error = shouldEscalateCallSyntaxError(raw_name, namespace_id, raw_namespace);
         const saved_pos_before_args = self.pos;
-        self.parseCallArgsListRaw(
+        // `if` in any other case is the CSS if().
+        const css_if_only = namespace_id == .none and std.ascii.eqlIgnoreCase(raw_name, "if") and !std.mem.eql(u8, raw_name, "if");
+        if (css_if_only and self.tryConsumeCssIfRawArgsWith(&rparen_end, false)) {
+            // CSS if() raw: args is reparsed from source span on the resolver side.
+        } else self.parseCallArgsListRaw(
             ast,
             &arg_nodes,
             &arg_names,
             &rparen_end,
             is_var_call,
             allow_plain_equals_named_args,
+            true,
         ) catch |err| switch (err) {
             error.SyntaxError, error.HardSyntaxError => {
                 self.pos = saved_pos_before_args;

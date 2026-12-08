@@ -1151,12 +1151,179 @@ pub fn keyframeKeyword(part: []const u8) ?[]const u8 {
     return null;
 }
 
+/// The `{` that opens the block of what is written from `start`, past
+/// strings and interpolations.
+pub fn selectorBlockStart(source: []const u8, start: usize, end: usize) ?usize {
+    var i = start;
+    while (i < end) : (i += 1) {
+        const c = source[i];
+        switch (c) {
+            '\\' => i += 1,
+            '"', '\'' => {
+                i += 1;
+                while (i < end and source[i] != c) : (i += 1) {
+                    if (source[i] == '\\') i += 1;
+                }
+            },
+            '#' => if (i + 1 < end and source[i + 1] == '{') {
+                i = css_utils.interpolationEnd(source, i + 2, 1) orelse return null;
+            },
+            '/' => if (i + 1 < end and source[i + 1] == '*') {
+                const close = std.mem.indexOfPos(u8, source[0..end], i + 2, "*/") orelse return null;
+                i = close + 1;
+            } else if (i + 1 < end and source[i + 1] == '/') {
+                while (i < end and std.mem.indexOfScalar(u8, "\n\r\x0c", source[i]) == null) : (i += 1) {}
+            },
+            '{' => return i,
+            else => {},
+        }
+    }
+    return null;
+}
+
+/// The expression, as `[start, end)` in `written`, of the interpolation
+/// that wrote the text at `offset` of `text`, what `written` evaluates to.
+/// Null when the text there is not an interpolation's.
+pub fn interpolationWriting(written: []const u8, text: []const u8, offset: usize) ?[2]usize {
+    var wi: usize = 0;
+    var ti: usize = 0;
+    while (wi < written.len) {
+        if (written[wi] == '#' and wi + 1 < written.len and written[wi + 1] == '{') {
+            const close = css_utils.interpolationEnd(written, wi + 2, 1) orelse return null;
+            const next_start = close + 1;
+            const next_end = std.mem.indexOfPos(u8, written, next_start, "#{") orelse written.len;
+            const literal = written[next_start..next_end];
+            // What the interpolation wrote runs up to the text after it.
+            const out_end = if (literal.len == 0)
+                text.len
+            else if (next_end == written.len)
+                (if (std.mem.endsWith(u8, text, literal) and text.len - literal.len >= ti) text.len - literal.len else return null)
+            else
+                std.mem.indexOfPos(u8, text, ti, literal) orelse return null;
+            if (offset >= ti and offset < out_end) {
+                var s = wi + 2;
+                var e = close;
+                while (s < e and std.ascii.isWhitespace(written[s])) s += 1;
+                while (e > s and std.ascii.isWhitespace(written[e - 1])) e -= 1;
+                return .{ s, e };
+            }
+            ti = out_end;
+            wi = next_start;
+            continue;
+        }
+        if (ti >= text.len or written[wi] != text[ti]) return null;
+        if (ti == offset) return null;
+        wi += 1;
+        ti += 1;
+    }
+    return null;
+}
+
+/// A `/*` comment, outside strings, that does not end.
+pub fn hasUnterminatedComment(selector: []const u8) bool {
+    var i: usize = 0;
+    while (i < selector.len) : (i += 1) {
+        const c = selector[i];
+        switch (c) {
+            '"', '\'' => {
+                i += 1;
+                while (i < selector.len and selector[i] != c) : (i += 1) {
+                    if (selector[i] == '\\') i += 1;
+                }
+            },
+            '\\' => i += 1,
+            '/' => if (i + 1 < selector.len and selector[i + 1] == '*') {
+                const close = std.mem.indexOfPos(u8, selector, i + 2, "*/") orelse return true;
+                i = close + 1;
+            } else if (i + 1 < selector.len and selector[i + 1] == '/') {
+                // What a silent comment holds is no comment of its own.
+                i = std.mem.indexOfAnyPos(u8, selector, i, "\n\r\x0c") orelse return false;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// Where a selector stops being one: a parenthesis that is no pseudo
+/// selector's, or a brace or semicolon. Null when there is none.
+pub fn selectorErrorOffset(selector: []const u8) ?usize {
+    const offset = selectorErrorOffsetRaw(selector) orelse return null;
+    // After a silent comment and only whitespace, the error is where the
+    // comment ends.
+    var j = offset;
+    while (j > 0 and std.ascii.isWhitespace(selector[j - 1])) j -= 1;
+    if (j == offset) return offset;
+    const nl = std.mem.indexOfAnyPos(u8, selector, j, "\n\r\x0c") orelse return offset;
+    if (nl >= offset) return offset;
+    const line_start = if (std.mem.lastIndexOfAny(u8, selector[0..j], "\n\r\x0c")) |p| p + 1 else 0;
+    if (std.mem.indexOf(u8, selector[line_start..j], "//") == null) return offset;
+    return nl;
+}
+
+/// `selectorErrorOffset` at the character that is no selector's.
+pub fn selectorErrorOffsetRaw(selector: []const u8) ?usize {
+    var i: usize = 0;
+    var bracket_depth: usize = 0;
+    while (i < selector.len) : (i += 1) {
+        const c = selector[i];
+        switch (c) {
+            '"', '\'' => {
+                i += 1;
+                while (i < selector.len and selector[i] != c) : (i += 1) {
+                    if (selector[i] == '\\') i += 1;
+                }
+            },
+            '\\' => i += 1,
+            // A comment's text is no part of the selector.
+            '/' => if (i + 1 < selector.len and selector[i + 1] == '*') {
+                const close = std.mem.indexOfPos(u8, selector, i + 2, "*/") orelse return null;
+                i = close + 1;
+            } else if (i + 1 < selector.len and selector[i + 1] == '/') {
+                // A silent comment runs to the end of its line.
+                i = (std.mem.indexOfAnyPos(u8, selector, i, "\n\r\x0c") orelse return null) - 1;
+            },
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth -|= 1,
+            '{', '}', ';' => return i,
+            ')' => if (bracket_depth == 0) return i,
+            '(' => {
+                if (bracket_depth > 0) continue;
+                // A pseudo selector's arguments: `:name(...)`.
+                var j = i;
+                while (j > 0 and (std.ascii.isAlphanumeric(selector[j - 1]) or selector[j - 1] == '-' or selector[j - 1] == '_')) j -= 1;
+                if (j == i or j == 0 or selector[j - 1] != ':') return i;
+                var depth: usize = 1;
+                i += 1;
+                while (i < selector.len and depth > 0) : (i += 1) {
+                    if (selector[i] == '(') depth += 1;
+                    if (selector[i] == ')') depth -= 1;
+                }
+                if (depth > 0) return null;
+                i -= 1;
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
 /// The official CLI's message for a selector of a keyframe block, which is a
 /// list of `from`, `to`, and percentages; null when it is one.
 pub fn keyframeSelectorMessage(selector: []const u8) ?[]const u8 {
+    var part: []const u8 = "";
+    var at: usize = 0;
+    return keyframeSelectorProblem(selector, &part, &at);
+}
+
+/// `keyframeSelectorMessage`, with the part of the selector it is about in
+/// `part_out` and where in that part the error is in `at_out`.
+pub fn keyframeSelectorProblem(selector: []const u8, part_out: *[]const u8, at_out: *usize) ?[]const u8 {
     var parts = std.mem.splitScalar(u8, selector, ',');
     while (parts.next()) |raw| {
         const part = std.mem.trim(u8, raw, " \t\r\n");
+        part_out.* = part;
+        at_out.* = 0;
         if (keyframeKeyword(part) != null) continue;
         var i: usize = 0;
         if (i < part.len and (part[i] == '+' or part[i] == '-')) i += 1;
@@ -1176,7 +1343,16 @@ pub fn keyframeSelectorMessage(selector: []const u8) ?[]const u8 {
                 i = j;
             }
         }
-        if (i >= part.len or part[i] != '%' or i + 1 != part.len) return "expected \"%\".";
+        if (i >= part.len or part[i] != '%') {
+            at_out.* = i;
+            return "expected \"%\".";
+        }
+        if (i + 1 != part.len) {
+            var j = i + 1;
+            while (j < part.len and std.ascii.isWhitespace(part[j])) j += 1;
+            at_out.* = j;
+            return "expected no more input.";
+        }
     }
     return null;
 }

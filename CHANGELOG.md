@@ -7,6 +7,496 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- An error raised while a `@use`d, `@forward`ed or `meta.load-css()`
+  module runs is reported where it is in that module, with the module's
+  frame in the trace, rather than at the rule that loaded it.
+- A namespace taken twice shows the original `@use` beside the new one.
+- Diagnostics count columns in UTF-16 code units, as Sass does, so a line
+  with non-ASCII text before the error has the right column and caret.
+- The error CSS written for a failed compilation holds the error report as
+  the official CLI writes it: its message, snippet and trace, in ASCII in
+  the comment and escaped in the `content` string.
+- `@use` with a query or fragment in its URL takes the namespace of the
+  path, for the members it exposes and for a namespace already taken.
+- A fatal `fs-importer-cwd` deprecation is reported inside the load, and
+  a `/*` in a silent comment of an interpolated selector is no comment.
+- A silent comment ends at a carriage return or form feed in an
+  `@-moz-document` prelude, an `@at-root` query and an interpolated
+  selector; dividing a quoted string keeps its escapes, in the quotes Sass
+  chooses; and a calculation and a string with its text are different map
+  keys in every map function and in a map literal.
+- Standard input that loads a file from the working directory warns of the
+  `fs-importer-cwd` deprecation; a module loaded by `@forward` is shown as
+  such in traces; both spans of a calculation error share one excerpt, in
+  the file an `@import` brought the code from; and an interpolated selector
+  reads silent comments, finding its block past braces in comments.
+- A calculation built up to a sum of thousands of terms compiles instead
+  of failing with "Nesting limit exceeded."
+- `meta.type-of()` calls an unquoted string that only reads like a
+  calculation a string; `meta.calc-args()` gives nested calculations as
+  calculations; argument errors show written divisions as written; an
+  unknown keyword name too long for the message still fails the call; and
+  an interpolated selector reads comments, reporting one left open.
+- A statement in a block that is neither a declaration nor a style rule
+  reports the error Sass does: a declaration with no space after its
+  colon (`a:b)`), or with no colon at all, reports why it is not a
+  style rule; an `@at-root` query left open reports `expected ")".` or
+  `Expected expression.` where the block starts; and errors that point
+  where reading stopped have an empty span, as colored output shows.
+- Source maps match Sass: each value maps to where it is written,
+  through variables, arguments, defaults, rest and spread arguments,
+  `@content` blocks, `!global` assignments, `@each`, `@for` and
+  `@use ... with`, and in the file `@import` brings it from; a
+  parenthesized value maps at its parenthesis; lines of a multi-line
+  selector or comment are mapped; a statement maps at its first character and a closing
+  brace is not mapped; a style rule opened again inside an at-rule, a
+  rule under `@at-root`, a CSS `@import` and a comment map where Sass
+  maps them; compressed output is mapped; columns count UTF-16 code
+  units; the map has Sass's key order and `file`; paths and inline maps
+  are URL-encoded as in Sass; and the `sourceMappingURL` comment follows
+  a blank line in expanded output and the CSS directly in compressed
+  output.
+- A carriage return not followed by a line feed ends a line in the
+  positions and excerpts of errors, warnings and `@debug`, as in Sass.
+- A span over several lines that starts or ends its lines' text is drawn
+  with its corner on those lines, as in Sass, and an excerpt of a file with
+  CRLF line endings keeps the carriage return Sass shows.
+- A `}` in a comment inside an interpolation of an at-rule's prelude no
+  longer ends the interpolation.
+- An error Sass reports as it parses the file (a rule where it may not be,
+  a positional argument after a keyword one) is reported before any that
+  comes from running an earlier statement, and before `@debug` and `@warn`
+  output.
+- A function body holding a style rule, `@include`, `@content`, `@extend`,
+  `@at-root` or another at-rule is an error, as in Sass.
+- Positional arguments are bound before keyword ones, and keywords a rest
+  parameter takes that are never read are an error ("No parameter named").
+- A named argument after a rest argument warns with the `misplaced-rest`
+  deprecation.
+- Errors show no declaration for an argument passed both by position and by
+  name, and long lines no longer overflow the caret of a labeled excerpt.
+- Standard error is checked for a terminal in a way that also builds for
+  Windows.
+- `@-moz-document` reads escapes in its function names (`u\72l(x)` is
+  `url(x)`) and comments in its interpolations, and a backslash at its end
+  is an error rather than a crash.
+- `if()` named in any other case than `if` is the CSS `if()`, and a CSS
+  `if()` condition that is none is an error, as Sass reports it.
+- Taking a division as written out of a bracketed or comma list warns, and
+  `@each` over a variable warns where its list was written.
+- A selector an interpolation writes that is none is shown in the text it
+  wrote, beside the interpolation, as Sass does, and one with a brace or a
+  semicolon is an error.
+- A value with no CSS form in an `@at-root` query or a `@supports`
+  condition is pointed at where it is written, as Sass does.
+- A value of a plain CSS function's argument that is not CSS is shown at
+  the argument, beside the call, as Sass does.
+- A division a list without commas keeps as written warns when `nth()` or
+  `@each` takes it out, and one `list.slash()` made stays a list.
+- The Sass `if()` is warned about as the file is parsed, before any error
+  in what is evaluated, with an `if()` in its arguments warned about first.
+  It requires `$if-false`, and an error in its arguments shows its
+  declaration and, in a callable, is raised when the callable runs.
+- Keyword arguments of built-in functions are bound before the function
+  runs, as Sass does: one the function has no parameter for, or a required
+  one left out, is reported then, and `abs()` and `round()` with keywords
+  are the Sass functions.
+- A division before a statement that fails to resolve still warns, as the
+  compile reaches it first.
+- A `math.div()` recommendation writes an integer of 2^63 or more as Sass
+  does.
+- A list in parentheses in a calculation, and a variable that is never set,
+  are pointed at as Sass does, including in a parameter's default.
+- An error of `min()`, `max()` or `clamp()` about values that cannot be a
+  calculation is pointed at the argument the value is, and one about two
+  values that are incompatible shows both arguments labeled with their
+  values, as Sass does.
+- A keyframe selector that is not `from`, `to` or a percentage is pointed
+  at where it goes wrong, and one with text after its `%` reports
+  "expected no more input.", as Sass does.
+- A value that is not CSS is pointed at by the declaration's value, with
+  no call in its trace, as Sass does; so is a sign written without
+  whitespace in a calculation.
+- The slash-div recommendation writes a unary minus and the arguments of
+  a call as Sass does.
+- A function or mixin declared where none may be is pointed at by its
+  name and parameters; two values without an operator in a calculation
+  by those two values; and an interpolated name before a `.` by that
+  name, as in Sass.
+- An error in the arguments of a call to a built-in function shows the
+  function's declaration beside the call, as Sass does.
+- A built-in function whose rest parameter takes no keywords, such as
+  `list.zip()`, `map.get()` or `selector.nest()`, reports an argument
+  passed by name for no parameter once it has run, instead of ignoring
+  it or reading it as a selector.
+- A `+` or `-` with whitespace before it and none after, between two
+  operands, gives the strict-unary deprecation warning when the file is
+  parsed, as Sass does.
+- `calc()` accepts a comma after its argument, as Sass does.
+- A declaration where none may be is pointed at up to its `;` or the `}`
+  after it; a missing `{` at the end of the file where the last line with
+  text ends; and an operand missing after an operator where it is
+  missing, as in Sass.
+- An error in the arguments of a call to a user-defined function or mixin,
+  or a content block passed to a mixin that takes none, shows the
+  callable's declaration beside the call, as Sass does; a content block
+  is reported before the arguments.
+- An error that names what is expected has no width, as in Sass, except
+  a missing expression after `#{`; a missing name after `.` is pointed
+  at past the dot.
+- A calculation's operator that cannot be used, or that lacks whitespace,
+  is pointed at by itself; a wrong count of arguments at the whole call;
+  and a sum of incompatible units at that sum, as in Sass.
+- Numbers written with a slash between them warn that `/` divides them
+  where it does: beside another operator, and bound to a variable, an
+  argument, a parameter's default, a return value, or an `@each` list,
+  as in Sass. The recommended replacement nests `math.div()` along a
+  chain of divisions and spaces `/` in `calc()`.
+- `min()`, `max()`, `round()`, and `abs()` warn that they are the Sass
+  function when a sum in them mixes numbers with and without a unit, and
+  `round()` does for one number with a unit, as in Sass.
+- The suggestion of the legacy `if()` deprecation writes its arguments
+  as Sass does, the deprecation comes before an error in its arguments,
+  and a branch that is not taken may use an undefined variable.
+- An error or warning whose span covers several lines shows each of
+  them, with a line from its start to its end, and the line-number
+  gutter is as wide as the widest number, as in Sass. Without Unicode
+  the excerpt is framed by `,` and `'`.
+- Errors and warnings are colored when standard error is a terminal or
+  with `--color`, as in Sass; `--no-color` turns color off.
+- Errors, warnings and `@debug` output for standard input name it `-`
+  and show its excerpt, as Sass does.
+- An unknown at-rule bubbled out of a style rule follows it without a
+  blank line, as `@media` does.
+- `@debug` in an imported file shows that file and its line, and the
+  warnings given while an imported file is read, as an error found before
+  the compile runs, come after what the code before them writes.
+- The error of an `@extend` that extends nothing points at the rule
+  without its `;`, in the file it is written in; outside a mixin, the
+  error of `@extend` outside a style rule points at its name.
+- A comment after a block that holds only a comment stays on its line.
+- A quoted `@import` URL with interpolation loads the file its text names,
+  as written, unless it is a plain CSS import; the query and fragment of
+  an `@import`, `@use` or `@forward` URL name no part of the file.
+- A declaration directly in a top-level at-rule reports its missing `{`
+  at its `;` or at what follows it.
+- An operation in parentheses that is a value of a space-separated list in
+  a calculation keeps its parentheses, written with a space around each
+  operator also in compressed output.
+- Comments that follow a rule, a statement, an empty block or another
+  comment on the same source line are written on the same output line,
+  and a block that holds one such comment is closed on that line.
+- The `import` deprecation of every `@import` of a file is given when the
+  file is parsed, in source order with its other parse-time warnings, and
+  a Sass `@import` in control flow or a callable fails the parse even
+  where it is never run.
+- An error of `@use` or `@forward` points at the rule without its `;`, and
+  one of `@import` at its URL.
+- `@-moz-document` takes a comma-separated list of `url()`, `url-prefix()`,
+  `domain()` and `regexp()` (or an interpolation) and reports any other
+  prelude as the official CLI does; it gives the `moz-document`
+  deprecation when it is parsed, unless it is an empty `url-prefix()`, and
+  is written without the whitespace and comments Sass drops.
+- A comment in the prelude of an at-rule other than `@media`,
+  `@supports` and `@import` stays in compressed output.
+- An error is written without color unless `--color` is given, and its
+  `Error:` without color in any case.
+- `math.div()` warns when an argument is no number, divides a color as
+  `/` does (an error), writes null as nothing and keeps a quoted string's
+  quotes.
+- The amount of `lighten()`, `darken()`, `saturate()` and `desaturate()`
+  takes any unit, and one outside 0 and 100 is reported as such.
+- `hsl()`, `hsla()`, `adjust-hue()`, `color.adjust()` and `color.change()`
+  give the `function-units` deprecation for a hue that is no angle and a
+  saturation or lightness that is no percentage, as `color.adjust()` does
+  for an alpha with a unit; a legacy hue of any unit is taken as degrees,
+  and `hsl()` takes a unitless saturation or lightness passed by name.
+- A declaration written outside every style rule in an `@media` whose
+  query cannot hold with the outer one is `expected "{".` as well
+  (`@media m {@media n {x: y}}`), and that error points where the
+  declaration ends.
+- A calculation keeps the parentheses around a space-separated list
+  that is not all numbers (`calc((foo bar))`, `calc(1px (foo bar))`).
+- In `min()`, `max()` and `clamp()`, a calculation that an operation
+  holds is written in parentheses: `min(1px, calc(2px + 1%) * 2)` is
+  `min(1px, (2px + 1%) * 2)`.
+- A declaration needs a style rule around it only where the innermost
+  at-rules are `@media` and `@supports`: `@media m {@layer l {x: y}}`
+  and `@foo {@media n {x: y}}` compile, and `@supports (a: b) {x: y}`
+  is `expected "{".`
+- An `@media` in another at-rule in an `@media` takes the outer query
+  too (`@media screen {@foo {@media (min-width: 1px) {...}}}` writes
+  `@media screen and (min-width: 1px)` in `@foo`), and is dropped where
+  the two queries cannot both hold.
+- A mixin declared in a style rule reads the variables of that rule
+  when it passes arguments to its content block
+  (`@content($x)`), and setting one of them sets it in the rule.
+- In `@font-face` written in a style rule, a style rule nests under the
+  selector around it (`a {@font-face {b {c: d}}}` gives `a b`), the
+  declarations and comments stay directly in `@font-face`, and an
+  `@at-root` that keeps `@font-face` keeps that selector.
+- An `@at-root` query that leaves `@keyframes` writes what it holds
+  outside it; inside a keyframe block that keeps the style rule, the
+  block is written out as it is, with the style rules nested in it.
+  `@at-root x` in a keyframe block is `Style rules may not be used
+  within keyframe blocks.`
+- Compressed output keeps the empty block of an at-rule other than
+  `@media` and `@supports` (`@font-face{}`).
+- `-` before a number with more than one unit, or one below the line,
+  writes `-` before its text and gives a string: `-$a` with
+  `$a: math.div(1, 2px)` is `-calc(0.5 / 1px)`, where it was
+  `calc(-0.5 / 1px)`.
+- A function of `sass:math` called by its namespace refuses a string
+  that reads like a number: `math.unit(0.5 + a)` is `$number: 0.5a is
+  not a number.`
+- A calculation divided gives a string: `meta.type-of(calc(1px + 2%)/2)`
+  is `string`, where it was `list`.
+- In a calculation, the arguments of `var()`, `env()` and any other
+  function that is no calculation keep a `calc()` in them
+  (`calc(var(--x, calc(1px + 1%)))`), and an empty last argument keeps
+  its space (`calc(var(--x, ))`).
+- A message writes a number in full: `@error`, `@debug`,
+  `meta.inspect()`, color argument errors and calculation errors show
+  `0.3333333333333333` where they showed `0.3333333333`. An integer past
+  the 64-bit range and below 1e21 is written with `.0`
+  (`10000000000000000000.0`).
+- `@error` writes a value that is no string as an argument in an error
+  is written: `@error 1 2` is `(1 2)`.
+- A variable holds what a division gives, not how it was written:
+  `$a: 1/3; @error $a` is `0.3333333333333333`, where it was `1/3`.
+  A division written in a list is still `1/3` in `meta.inspect()` and in
+  messages, where it was `(1 / 3)` or `1 / 3`.
+- A map or an empty list divided, or divided by, is not CSS:
+  `1/f()` where `f()` returns a map is `(a: b) isn't a valid CSS
+  value.`, where it was written out.
+- A number with more than one unit, or one below the line, in a sum a
+  calculation keeps, or as an argument of `min()`, `max()`, `clamp()`,
+  `mod()`, `rem()`, `hypot()` or `atan2()` kept for the browser, is
+  `Number calc(1px * 1px) isn't compatible with CSS calculations.`;
+  `round()`, `pow()` and `calc-size()` write it as `1px * 1px`, where it
+  was `1px*px` or `calc(1px * 1px)`.
+- A calculation is no string, whatever its text reads: the
+  `sass:string` functions refuse one (`$string: calc(1px + 1%) is not a
+  string.`), a calculation never equals a string with the same text, and
+  `meta.calc-name()` and `meta.calc-args()` refuse a string that reads
+  like a calculation. A calculation passed to a mixin, and one that
+  `sin()`, `mod()`, `pow()` or another calculation function gives, is a
+  calculation for `meta.calc-args()`.
+- A string in a calculation is written as it is:
+  `calc(1px - $s)` with `$s: string.unquote("a - b")` is
+  `calc(1px - a - b)` and `calc($s * 2)` is `calc(a - b * 2)`, where
+  the text was put in parentheses.
+- An operation on a variable that its operands do not support names
+  them, `Undefined operation "1px + red".`, where some operations with a
+  variable and a constant, and comparisons in `@if` and `@while`, gave
+  only `Compilation failed.`
+- A negative number on the right of a sum a calculation keeps gives its
+  sign to the operator: `min(var(--a) + -1px, 1px)` is
+  `min(var(--a) - 1px, 1px)`, and `calc(var(--a) - -1px)` is
+  `calc(var(--a) + 1px)`. Negative zero keeps its sign
+  (`calc(var(--a) + -0px)`), and `NaN` and `infinity` are written
+  without a `calc()` of their own: `min(var(--a) + NaN, 2px)`.
+- Text in a calculation keeps the parentheses it is written in:
+  `calc(1 + (x))`, `min((var(--a)), 1)`, `calc((foo(1)) * 2)`. Those
+  around a number, an operation, or a calculation are dropped as before.
+- The arguments of `calc()` are evaluated as those of the other
+  calculation functions are, so a variable in them is a value and no
+  text: `calc(var(--a) - $n)` with `$n: -1px` is `calc(var(--a) + 1px)`.
+- A slash in parentheses stays a slash once a list nested in its item
+  ended them: `(3/4 [a b])` is `3/4 [a b]`.
+- A Sass function is named in the case it is declared in:
+  `Lighten(red, 10%)` and `Str-Length("ab")` are plain CSS functions,
+  and `math.Div(1, 2)` is `Undefined function.` The calculation
+  functions are still read in any case (`ABS(-1)`).
+- `progid` is special only before its colon: `progid(1 + 2)` is
+  `progid(3)`, and `Progid(a)` keeps its case.
+- `math.clamp()` names the arguments whose units do not go together:
+  `math.clamp(1px, 2%, 3px)` is `$number: 2% and $min: 1px have
+  incompatible units.`
+- Of the calculation functions only `abs()`, `min()`, `max()` and
+  `round()` are functions to refer to: `meta.get-function("clamp")` is
+  `Function not found: "clamp"`, and `meta.function-exists("sqrt")` is
+  false. A reference to a CSS function is shown without its flag
+  (`get-function("clamp")`), and a function value in a declaration or
+  an argument of a plain function is an error
+  (`get-function("abs") isn't a valid CSS value.`).
+- A call of a calculation function beside a slash is an operand as a
+  written number is: `1/sqrt(4)` is `1/2`, and `sqrt(4)/sqrt(16)` is
+  `2/4`.
+- Arithmetic in the arguments of `clamp()`, `hypot()`, `min()`,
+  `max()` and `round()` is the calculation's when it has a variable, as
+  it is with written numbers: `$a: 1px; clamp($a, $a + 1px, 5px)` is
+  `2px`, `clamp($a + 1, 2px, 3px)` is an error
+  (`1px and 1 are incompatible.`), and `min($a + 1, 2px)` is the Sass
+  function's `2px`.
+- A default of a mixin or a function declared in a style rule reads the
+  variables of that rule: `a {$x: 1; @mixin m($y: $x) {e: $y}
+  @include m}`.
+- A division that is an element of a comma-separated list written in
+  parentheses, or a value of a map, is its quotient: `(1/2, 3/4)` is
+  `0.5, 0.75`, also as a declaration's value, an argument, or the list
+  of `@each`. A space-separated list keeps its slashes
+  (`(1/2, (3/4 1/5))` is `0.5, 3/4 1/5`), and the second item of one
+  ends the divisions for the rest of the parentheses: `(a b, 1/2)` is
+  `a b, 1/2`, and `(a: 1 2, b: 1/2)` keeps the slash of `b`. A comma in
+  brackets ends them for what the brackets hold (`(x, [1/2, 3], 3/4)`
+  is `x, [1/2, 3], 0.75`).
+- A written division that is compared in a condition is its quotient:
+  `@if 1/2 == 0.5` is true.
+- A null at the end of a comma-separated list is passed over as any
+  other null is: `(a, null)` is `a`, not `a, `.
+- A unary `/` starts an expression wherever a sign does: `@return /2px`,
+  `@debug /2px`, `@if /2px == /2px`, `@else if /1`, `not /1`,
+  `1 + /2`, and `[/2]`.
+- A `-` or `+` before text or a list that holds a calculation is written
+  before it (`-calc(1px + 2%)/2`, and `-calc(2)` for
+  `string.unquote("calc(2)")`); only a calculation itself is
+  `Undefined operation`, written without parentheses for `min()` and
+  the other calculation functions.
+  A map or an empty list after the operator is an error
+  (`(a: 1) isn't a valid CSS value.`).
+- A written division that is no quotient is its operands around the
+  slash, with no spaces: `$a: calc(1px + 2%)/2` is `calc(1px + 2%)/2`,
+  and `font: 12px/calc(1px + 2%) a` keeps its slash. A list made by
+  `list.slash()` keeps its spaces, under a unary operator too.
+- A calculation constant is a number only where a calculation writes
+  it: `min(pi, 2)` is `2`, `max(pi, e)` is `3.1415926536`, and
+  `min(pi * 1px, 2px)` is `2px`, in any case (`min(PI, 2)`). The text
+  `pi` from a variable, a function or an interpolation is not the
+  number (`$x: pi; min($x, 2)` is `min(pi, 2)`), and `math.min(pi, 2)`
+  is an error (`pi is not a number.`). A constant in parentheses is the
+  number (`calc((pi))`), one in the arguments of another function is
+  not (`max(1, str-length(e))` is `1`), and `-NaN` is a name
+  (`calc(-NaN)`).
+- `min()` and `max()` pass over a NaN after their first argument:
+  `min(1, NaN)` is `1`.
+- A degenerate number with a unit stays in a calculation that is kept:
+  `calc(var(--c) + infinity * 1%)`. A negative factor of a product keeps
+  its sign: `calc(var(--c) + -1 * var(--d))`.
+- An error shows a number with all of its digits:
+  `0.3333333333333333px and 1s have incompatible units.`
+- `min()` and `max()` given named arguments report them:
+  `min(1, $b: 2)` is `No parameter named $b.`, and `min($a: 1)` is
+  `At least one argument must be passed.` The numbers are checked
+  first (`min("a", $b: 2)` is `"a" is not a number.`), and a name is
+  shown with hyphens.
+- A calculation with an interpolation in it is a calculation like any
+  other: its numbers are added up (`calc(1px + 2px + #{3px})` is
+  `calc(3px + 3px)`), what the interpolation gave is text the arithmetic
+  takes as it is (`calc(1px + #{-1px})` keeps `+ -1px`,
+  `calc(#{"1px + 2px"} * 2)` gets no parentheses), and the value is a
+  calculation for `meta.type-of()` and `meta.calc-args()`. Compressed
+  output writes the interpolated text as it is.
+- A `calc()` of one interpolation is written in a calculation around it
+  by what its text holds: in parentheses when the text has whitespace,
+  `/` or `*` in it or starts with `var(`, and bare otherwise
+  (`calc(calc(#{"c + d"}) * 2)` is `calc((c + d) * 2)`,
+  `calc(calc(#{c}) * 2)` is `calc(c * 2)`).
+- Values an interpolation is among are left to the browser in every
+  calculation function: `calc(1 #{"+ 2"})`, `min(1px #{"+"} 2px, 3px)`,
+  `abs(#{-1px})`, `min(#{"1px, 2px"})`; `round(#{"up"}, 3px, 9px)` takes
+  the strategy the interpolation gave.
+- A function whose name is interpolated and `!important` are refused in
+  a calculation (`This expression can't be used in a calculation.`).
+- `min()`, `max()`, `round()` and `abs()` are the Sass functions only
+  when a value or operation in them is none a calculation takes. Values
+  that lack an operator between them or the whitespace around `+` or `-`
+  are the errors they are in `calc()`: `min(1px 2px, 3px)` is
+  `Missing math operator.`, also when a variable's number is one of them
+  (in `clamp()`, `sqrt()` and the others too), and `min(1px, 1px+1px)` is
+  the whitespace error.
+- Text a calculation was written with by an interpolation is the plain
+  text for the string functions, for a quoted string it is interpolated
+  into, and for `@debug`, `@warn` and `@error`:
+  `string.length(#{calc(1px + 1%)})` is 14.
+- A single `=` between two values in a function call's arguments is an
+  operator that binds last of all and writes both values with `=`
+  between them: `foo($x=3+1)`, `foo(a=b=c)`, `foo(a b=c)`, and
+  `f(a=b)` for a function of one's own were syntax errors or lost the
+  left value's evaluation. It is no operation a calculation takes
+  (`calc(a=b)` is an error, `min(a=b)` is the Sass function's
+  `a=b is not a number.`), and outside a function's own arguments (in
+  parentheses, brackets, or the arguments of `@include`) it is the
+  `expected "=".` error.
+- A rest argument of a plain CSS function is one value, written as it
+  is: `foo($a...)` for `$a: 1px 2px` is `foo(1px 2px)`, not
+  `foo(1px, 2px)`. Only a list with commas is an argument for each
+  element. An empty list or a map is no CSS value there, and a second
+  rest argument is the keyword-argument error.
+- `MIN()`, `Max()`, `ROUND()` and `ABS()` whose arguments are no
+  calculation are plain CSS functions: the Sass functions are named in
+  lower case only. `MIN(5 % 2, 1)` is `MIN(1, 1)`.
+- The Sass `min()`, `max()` and `round()` (those of `sass:math`, and the
+  global ones whose arguments are no calculation) refuse text that
+  reads as a number: `math.min(1, string.unquote("2"))` is
+  `2 is not a number.`
+- A dot right after a name starts the name of a module's member:
+  `spacing.4` and `theme(spacing.4)` are `Expected identifier.`, and a
+  name with an interpolation in it before a dot (`#{$a}.5`,
+  `a#{$b}.c()`) is `Interpolation isn't allowed in namespaces.` Both
+  were written out as text.
+- An identifier with a hyphen before a digit is one text in a
+  calculation: `calc(pi-1)`, `calc(x-1 + 2px)` and `calc(1 - x-1)` were
+  errors.
+- A `calc()` of one text is written in another calculation without
+  parentheses unless the text has whitespace, `/` or `*` in it or
+  starts with `var(`: `calc(calc(x) * 2)` is `calc(x * 2)` and
+  `calc(calc(env(x)) * 2)` is `calc(env(x) * 2)`.
+- The arguments of a function a calculation does not know are that
+  function's own: `calc(foo(4/2))` keeps `foo(4/2)` (it was `foo(2)`),
+  and `calc(1 + foo(4/2))` gets no spaces around the slash.
+- A sum that cannot be added up is kept only in a calculation:
+  `@include m(1px + 1%)` and `@include m(foo(1px + 1%))` are the
+  incompatible-units error, where the sum was passed on as text.
+- A sum in parentheses that a calculation keeps is not added up again
+  with what is beside it: `calc(1px + (2px + 1%))` is
+  `calc(1px + 2px + 1%)`.
+- A declaration written directly in an `@at-root` needs a style rule
+  around it, or an at-rule that the query keeps under one it leaves:
+  `@foo {@bar {a {@at-root (with: bar) {x: y}}}}` writes
+  `@bar {x: y}`, and a nested query does not allow what the one around
+  it refused. Outside every style rule it is the syntax error
+  `expected "{".`
+- A copy that goes on from an at-rule after `@at-root` put something
+  after it is placed where that at-rule is, also when something left
+  the at-rule around it in between.
+- The query of `@at-root` is evaluated and then read, as the official
+  CLI does: `(with: $names)`, `(#{$kind}: rule)`, and `(with: "media")`
+  work, the keyword and the names are read in any case, and a query that
+  is none is an error with the official message, shown in the text the
+  query gave (`Expected "with" or "without".`, `expected ":".`,
+  `Expected identifier.`, `expected ")".`). A query was matched as source
+  text before, and anything else was written as an unknown at-rule.
+- `@at-root` can leave, or stay in, an at-rule of any name:
+  `@foo {b {@at-root (without: foo) {x {y: z}}}}` writes `x` outside
+  `@foo`. `with` leaves every at-rule it does not name.
+- What `@at-root` keeps in an inner at-rule while it leaves an outer one
+  goes in a copy of the inner at-rule, and the original stays where it
+  is with the rest of its contents:
+  `@supports (a: b) {@media x {a {p: q; @at-root (with: media) {b {c: d}}}}}`
+  keeps `a {p: q}` in `@supports`. The whole inner at-rule was moved
+  before. Declarations and comments written directly in the `@at-root`
+  block go with it.
+- An at-rule that `@at-root` put something after goes on in a copy of
+  itself: `@foo {p {q: r} a {@at-root (without: foo) {b {c: d}}} f {g: h}}`
+  writes `@foo {p}`, `a b`, and then `@foo {f}`. A style rule stays where
+  it was entered, so its later declarations join its earlier ones. The
+  rest of the at-rule was written before what left it.
+- No blank line follows a rule that left an at-rule from inside a style
+  rule of that at-rule.
+- A declaration directly in an `@at-root` block whose query leaves its
+  style rule, or with no style rule the at-rule it is written in, is an
+  error (`Declarations may only be used within style rules.`).
+- An at-rule left empty is written, as `@layer l {}` or
+  `@container c {}`; only `@media` and `@supports` go when nothing is
+  left in them.
+- `@at-root` is followed by a block in SCSS: `@at-root (with: media);` is
+  `expected "{".`.
+- A syntax error in an expression of an interpolation in text, a media
+  feature, or an `@at-root` query has the parser's message and place
+  (`a {b: f#{c.d}}` is `expected "(".` where the `.d` ends) instead of
+  `Compilation failed.`. An expression missing right after `#{` is
+  reported where the `#{` is.
 - A `%` with no value before it or after it is a value of its own, not
   part of a name: `%b` is `% b`, `a%` is `a %`, and `foo(%b)` is
   `foo(% b)`. A later value of a comma-separated list that starts with

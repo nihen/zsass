@@ -10,6 +10,9 @@
 /// `load_local` arg_a: reading a variable no assignment has reached is
 /// fine (the check `!default` makes).
 pub const load_local_flag_unset_ok: u16 = 1;
+/// `load_local` arg_a: the read reports its own span, not fused into the
+/// operation that follows it.
+pub const load_local_flag_own_span: u16 = 2;
 
 pub const Opcode = enum(u8) {
     //-- stack / local ------------------------------
@@ -46,6 +49,8 @@ pub const Opcode = enum(u8) {
     slash_prefix,
     not_op,
     css_text,
+    calc_paren,
+    calc_list_paren,
     eq,
     neq,
     lt,
@@ -54,6 +59,8 @@ pub const Opcode = enum(u8) {
     ge,
     and_op,
     or_op,
+    /// `a=b` in a call's arguments: the text of both with `=` between.
+    single_eq,
 
     //-- control flow --------------------------------
     // JMP* is word1 = i32 relative offset (signed, word index, not instruction number)
@@ -105,6 +112,10 @@ pub const Opcode = enum(u8) {
     emit_error,
     /// Pop value, stringify diagnostic message, and print to stderr (compile continues).
     emit_debug,
+    /// argB: intern id of diagnostics text written to stderr as it is.
+    emit_stderr_text,
+    /// Raise the error the resolver kept for this point.
+    raise_deferred_error,
     /// Pop value, stringify diagnostic message, print warning to stderr (compile continues).
     emit_warn,
     /// Load the top-level stmt boundary marker into Rule IR. writer at rule_begin/at_rule_begin
@@ -209,6 +220,11 @@ pub const Opcode = enum(u8) {
     push_at_root_bubble,
     /// Finalize bubble flags for the current `@at-root (...)` body.
     pop_at_root_bubble,
+    /// Pop the text of an `@at-root` query, read it, and leave the rules it
+    /// excludes until `pop_at_root_query`.
+    push_at_root_query,
+    /// Return to the rules left by `push_at_root_query`.
+    pop_at_root_query,
     /// Pop prefix string and push nested-property namespace scope (`foo: { ... }`).
     push_prop_namespace,
     /// Pop nested-property namespace scope.

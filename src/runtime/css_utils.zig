@@ -1020,7 +1020,7 @@ fn mapIdentifierOutsideInterpolation(
                 j = @min(close + 1, text.len - 1);
             } else if (c == '/' and j + 1 < text.len and text[j + 1] == '/') {
                 // A line comment runs to the end of the line.
-                const eol = std.mem.findScalarPos(u8, text, j, '\n') orelse text.len;
+                const eol = std.mem.findAnyPos(u8, text, j, "\n\r\x0c") orelse text.len;
                 j = @min(eol, text.len - 1);
             } else if (c == '{') {
                 depth += 1;
@@ -1880,7 +1880,8 @@ pub fn interpolationEnd(text: []const u8, from: usize, nesting: usize) ?usize {
                 const close = std.mem.indexOfPos(u8, text, i + 2, "*/") orelse return null;
                 i = close + 1;
             } else if (i + 1 < text.len and text[i + 1] == '/') {
-                i = std.mem.indexOfScalarPos(u8, text, i + 2, '\n') orelse return null;
+                // A line comment runs to the end of its line.
+                i = std.mem.indexOfAnyPos(u8, text, i + 2, "\n\r\x0c") orelse return null;
             },
             '{' => braces += 1,
             '}' => {
@@ -2136,6 +2137,25 @@ fn isCssCalculationFunctionName(name: []const u8) bool {
 /// Functions whose arguments are a calculation. Compressed output
 /// shortens these; the arguments of any other function are kept as they
 /// are written in expanded output.
+/// Whether `text` is one call of a calculation function: what such a
+/// function gives when it is left to the browser.
+pub fn isCalculationCallText(text: []const u8) bool {
+    const open = std.mem.indexOfScalar(u8, text, '(') orelse return false;
+    if (text.len == 0 or text[text.len - 1] != ')') return false;
+    const name = text[0..open];
+    if (!isCalculationFunctionName(name) and !std.ascii.eqlIgnoreCase(name, "calc-size")) return false;
+    var depth: usize = 0;
+    for (text[open..], open..) |c, i| {
+        if (c == '(') depth += 1;
+        if (c == ')') {
+            if (depth == 0) return false;
+            depth -= 1;
+            if (depth == 0 and i != text.len - 1) return false;
+        }
+    }
+    return depth == 0;
+}
+
 pub fn isCalculationFunctionName(name: []const u8) bool {
     const names = [_][]const u8{
         "calc",  "clamp", "min",  "max",  "round", "mod",   "rem", "sin",
@@ -2461,6 +2481,169 @@ pub fn mediaOpaqueEnd(text: []const u8, i: usize) ?usize {
     }
     if (c == '(') if (unquotedUrlClose(text, i)) |close| return close + 1;
     return null;
+}
+
+/// What the text of an `@at-root` query says: whether it names the rules to
+/// stay in (`with`) or to leave (`without`), and whether `all` and `rule`
+/// are among the names. The other names are appended to `names`, decoded.
+pub const AtRootQuery = struct {
+    include: bool,
+    all: bool = false,
+    rule: bool = false,
+};
+
+pub const AtRootQueryResult = union(enum) {
+    query: AtRootQuery,
+    /// The official CLI's message, and where in the text it points.
+    failure: struct { message: []const u8, offset: usize },
+};
+
+/// Past the whitespace and comments at `start`; null for a comment that
+/// does not end.
+fn atRootQuerySkipSpace(text: []const u8, start: usize) ?usize {
+    var p = start;
+    while (p < text.len) {
+        const c = text[p];
+        if (c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == '\x0c') {
+            p += 1;
+        } else if (c == '/' and p + 1 < text.len and text[p + 1] == '*') {
+            const end = std.mem.indexOfPos(u8, text, p + 2, "*/") orelse return null;
+            p = end + 2;
+        } else if (c == '/' and p + 1 < text.len and text[p + 1] == '/') {
+            p = std.mem.indexOfAnyPos(u8, text, p, "\n\r\x0c") orelse text.len;
+        } else break;
+    }
+    return p;
+}
+
+fn atRootQueryNameStart(c: u8) bool {
+    return std.ascii.isAlphabetic(c) or c == '_' or c >= 0x80 or c == '\\';
+}
+
+/// The end of the identifier at `start`, or where it stops being one.
+fn atRootQueryIdentEnd(text: []const u8, start: usize) union(enum) { end: usize, bad: usize } {
+    var p = start;
+    if (p < text.len and text[p] == '-') p += 1;
+    if (p < text.len and text[p] == '-') {
+        p += 1;
+    } else if (p >= text.len or !atRootQueryNameStart(text[p])) {
+        return .{ .bad = p };
+    }
+    while (p < text.len) {
+        const c = text[p];
+        if (c == '\\') {
+            p += 1;
+            if (p >= text.len) break;
+            if (isHexDigit(text[p])) {
+                var count: usize = 0;
+                while (p < text.len and count < 6 and isHexDigit(text[p])) : (count += 1) p += 1;
+                if (p < text.len and (text[p] == ' ' or text[p] == '\t' or text[p] == '\n' or text[p] == '\r' or text[p] == '\x0c')) p += 1;
+            } else {
+                p += 1;
+            }
+        } else if (std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c >= 0x80) {
+            p += 1;
+        } else break;
+    }
+    return .{ .end = p };
+}
+
+/// Read the text an `@at-root` query evaluates to, as the official CLI
+/// does: `(with: <names>)` or `(without: <names>)`.
+pub fn parseAtRootQueryText(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    names: *std.ArrayListUnmanaged([]const u8),
+) !AtRootQueryResult {
+    const Failure = struct {
+        fn at(message: []const u8, offset: usize) AtRootQueryResult {
+            return .{ .failure = .{ .message = message, .offset = offset } };
+        }
+    };
+    var p: usize = 0;
+    if (p >= text.len or text[p] != '(') return Failure.at("expected \"(\".", p);
+    p = atRootQuerySkipSpace(text, p + 1) orelse return Failure.at("expected more input.", text.len);
+    const keyword_end = switch (atRootQueryIdentEnd(text, p)) {
+        .end => |e| e,
+        .bad => return Failure.at("Expected \"with\" or \"without\".", p),
+    };
+    const keyword_text = text[p..keyword_end];
+    const keyword_start = p;
+    const keyword = try decodeSassIdentifier(allocator, keyword_text);
+    defer if (keyword.ptr != keyword_text.ptr) allocator.free(keyword);
+    var query: AtRootQuery = .{ .include = undefined };
+    if (std.ascii.eqlIgnoreCase(keyword, "with")) {
+        query.include = true;
+    } else if (std.ascii.eqlIgnoreCase(keyword, "without")) {
+        query.include = false;
+    } else {
+        return Failure.at("Expected \"with\" or \"without\".", keyword_start);
+    }
+    p = atRootQuerySkipSpace(text, keyword_end) orelse return Failure.at("expected more input.", text.len);
+    if (p >= text.len or text[p] != ':') return Failure.at("expected \":\".", p);
+    p = atRootQuerySkipSpace(text, p + 1) orelse return Failure.at("expected more input.", text.len);
+    while (true) {
+        const end = switch (atRootQueryIdentEnd(text, p)) {
+            .end => |e| e,
+            .bad => |b| return Failure.at("Expected identifier.", b),
+        };
+        const name_text = text[p..end];
+        const decoded = try decodeSassIdentifier(allocator, name_text);
+        const owned = if (decoded.ptr == name_text.ptr) try allocator.dupe(u8, decoded) else decoded;
+        if (std.ascii.eqlIgnoreCase(owned, "all")) {
+            query.all = true;
+            allocator.free(owned);
+        } else if (std.ascii.eqlIgnoreCase(owned, "rule")) {
+            query.rule = true;
+            allocator.free(owned);
+        } else {
+            errdefer allocator.free(owned);
+            try names.append(allocator, owned);
+        }
+        p = atRootQuerySkipSpace(text, end) orelse return Failure.at("expected more input.", text.len);
+        if (p >= text.len or !(atRootQueryNameStart(text[p]) or text[p] == '-')) break;
+    }
+    if (p >= text.len or text[p] != ')') return Failure.at("expected \")\".", p);
+    p += 1;
+    if (p < text.len) return Failure.at("expected no more input.", p);
+    return .{ .query = query };
+}
+
+test "parseAtRootQueryText reads the names and places the errors" {
+    const alloc = std.testing.allocator;
+    var names: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer {
+        for (names.items) |name| alloc.free(name);
+        names.deinit(alloc);
+    }
+    const ok = try parseAtRootQueryText(alloc, "( WITH : medi\\61/**/rule --x )", &names);
+    try std.testing.expect(ok.query.include and ok.query.rule and !ok.query.all);
+    try std.testing.expectEqual(@as(usize, 2), names.items.len);
+    try std.testing.expectEqualStrings("media", names.items[0]);
+    try std.testing.expectEqualStrings("--x", names.items[1]);
+
+    const cases = [_]struct { []const u8, []const u8, usize }{
+        .{ "()", "Expected \"with\" or \"without\".", 1 },
+        .{ "(x y: a)", "Expected \"with\" or \"without\".", 1 },
+        .{ "(with)", "expected \":\".", 5 },
+        .{ "(with media)", "expected \":\".", 6 },
+        .{ "(with: )", "Expected identifier.", 7 },
+        .{ "(with: -)", "Expected identifier.", 8 },
+        .{ "(with: -1)", "Expected identifier.", 8 },
+        .{ "(with: a, b)", "expected \")\".", 8 },
+        .{ "(with: rule !important)", "expected \")\".", 12 },
+        .{ "(with: media) x)", "expected no more input.", 13 },
+    };
+    for (cases) |case| {
+        var none: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer {
+            for (none.items) |name| alloc.free(name);
+            none.deinit(alloc);
+        }
+        const result = try parseAtRootQueryText(alloc, case[0], &none);
+        try std.testing.expectEqualStrings(case[1], result.failure.message);
+        try std.testing.expectEqual(case[2], result.failure.offset);
+    }
 }
 
 /// The official CLI's message for the first thing in the text of an

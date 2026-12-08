@@ -171,6 +171,8 @@ fn valueEqInner(env: anytype, a: Value, b: Value) bool {
 
     if (a.isString()) {
         if (a.stringNamedColorLiteral(env.stringFlagsPool().items) != b.stringNamedColorLiteral(env.stringFlagsPool().items)) return false;
+        // A calculation is no string, whatever the string reads.
+        if (a.stringIsCalculation() != b.stringIsCalculation()) return false;
         if (a.stringIntern() == b.stringIntern()) return true;
         // Comparing long text costs about one step per 8 bytes.
         if (!stack_guard.chargeWork(@min(env.pool().get(a.stringIntern()).len, env.pool().get(b.stringIntern()).len) / 8)) return false;

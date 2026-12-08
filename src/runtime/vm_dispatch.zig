@@ -89,6 +89,7 @@ pub fn builtinContext(self: anytype) builtin_mod.BuiltinContext {
     return .{
         .call_name = self.current_builtin_call_name,
         .global_call = self.current_builtin_global_call,
+        .sass_function = self.current_builtin_sass_function,
         .allocator = self.allocator,
         .intern_pool = self.intern_pool,
         .list_pool = &self.list_pool,
@@ -109,6 +110,14 @@ pub fn builtinContext(self: anytype) builtin_mod.BuiltinContext {
         .deprecation_opts = &self.deprecation_opts,
         .budget = self.budget,
     };
+}
+
+/// The file code an `@import` brought into the current module was written
+/// in, where its spans are; empty for the module's own code.
+pub fn importedFilePath(self: anytype) []const u8 {
+    const site = builtinCallSite(self) orelse return "";
+    const fid: usize = self.diagnosticModuleIndex();
+    return if (std.mem.eql(u8, site.path, self.program.modules[fid].module_path)) "" else site.path;
 }
 
 pub fn builtinCallSiteOf(self: anytype) ?deprecation_mod.CallSite {
@@ -134,6 +143,43 @@ fn builtinCallSite(self: anytype) ?deprecation_mod.CallSite {
     return .{ .path = mod.module_path, .line_starts = mod.line_starts, .offset = self.current_source_span.start };
 }
 
+/// A calculation error about values of the call is at the arguments they
+/// are, each labeled with its value when there are two.
+fn noteCalcValueSpans(self: anytype, args: []const Value) void {
+    const v = error_format.calc_error_values orelse return;
+    error_format.calc_error_values = null;
+    const spans = self.current_builtin_arg_spans;
+    if (spans.len != args.len) return;
+    const ia = for (args, 0..) |arg, i| {
+        if (arg.bits == v.a) break i;
+    } else return;
+    if (spans[ia][1] <= spans[ia][0]) return;
+    const fid = self.diagnosticModuleIndex();
+    self.failure_span = .{ .start = spans[ia][0], .end = spans[ia][1], .file_id = self.current_source_span.file_id };
+    error_format.recordErrorSpan(spans[ia][0], spans[ia][1], self.current_source_span.file_id);
+    const b = v.b orelse return;
+    const ib = for (args, 0..) |arg, i| {
+        if (i != ia and arg.bits == b) break i;
+    } else return;
+    if (spans[ib][1] <= spans[ib][0]) return;
+    self.callable_decl_error = .{ .module_id = @intCast(fid), .start = spans[ib][0], .end = spans[ib][1], .name = "", .callee_frame = false, .path = importedFilePath(self) };
+    error_format.setSpanLabelsSharedBox(v.a_text[0..v.a_len], v.b_text[0..v.b_len]);
+}
+
+/// An error in the arguments of a built-in call shows the function's
+/// declaration beside the call.
+fn noteBuiltinDeclaration(self: anytype, builtin_id: u32, argc: usize, arg_names: []const InternId) void {
+    const msg = error_format.currentContextMessage() orelse return;
+    if (!builtin_mod.isArgumentBindingMessage(msg)) return;
+    var positional: usize = 0;
+    for (0..argc) |i| {
+        if (i >= arg_names.len or arg_names[i] == .none) positional += 1;
+    }
+    const too_many = std.mem.startsWith(u8, msg, "Only ");
+    const row = builtin_mod.declarationFor(builtin_id, positional, too_many) orelse return;
+    self.callable_decl_error = .{ .module_id = 0, .start = 0, .end = 0, .name = "", .callee_frame = false, .builtin_url = row.url, .builtin_text = row.text };
+}
+
 pub fn dispatchBuiltinArgs(self: anytype, builtin_id: u32, args: []const Value, arg_names: []const InternId) !Value {
     perf.note(.vm_call_builtin);
     perf.note(.builtin_call);
@@ -144,7 +190,15 @@ pub fn dispatchBuiltinArgs(self: anytype, builtin_id: u32, args: []const Value, 
     const saved_site = deprecation_mod.builtin_call_site;
     deprecation_mod.builtin_call_site = builtinCallSite(self);
     defer deprecation_mod.builtin_call_site = saved_site;
+    var bound_buf: [256]u8 = undefined;
+    if (builtin_mod.boundUnknownKeywordMessage(self.intern_pool, builtin_id, args.len, arg_names, &bound_buf)) |msg| {
+        error_format.setContextMessage(msg);
+        noteBuiltinDeclaration(self, builtin_id, args.len, arg_names);
+        return reportBuiltinDispatchFailure(self, builtin_id, error.BuiltinArity);
+    }
+    error_format.calc_error_values = null;
     const out = builtin_mod.dispatch(&bctx, builtin_id, args, arg_names) catch |e| {
+        noteCalcValueSpans(self, args);
         // No message, or one that does not name the argument: the
         // signature's, when the arguments do not fit it.
         const unnamed = if (error_format.currentContextMessage()) |msg| std.mem.eql(u8, msg, error_format.missingArgumentMessage()) else true;
@@ -157,8 +211,17 @@ pub fn dispatchBuiltinArgs(self: anytype, builtin_id: u32, args: []const Value, 
             // A count that left out the names: the full signature's error.
             _ = builtin_mod.reportFullSignatureMismatch(self.intern_pool, builtin_id, args.len, arg_names);
         }
+        noteBuiltinDeclaration(self, builtin_id, args.len, arg_names);
         return reportBuiltinDispatchFailure(self, builtin_id, e);
     };
+    // Arguments named for no parameter are reported once the function
+    // has run.
+    var unknown_buf: [512]u8 = undefined;
+    if (builtin_mod.unknownKeywordMessage(self.intern_pool, builtin_id, arg_names, &unknown_buf)) |msg| {
+        error_format.setContextMessage(msg);
+        noteBuiltinDeclaration(self, builtin_id, args.len, arg_names);
+        return reportBuiltinDispatchFailure(self, builtin_id, error.BuiltinArity);
+    }
     if (builtinPreservesSlashLists(builtin_id)) {
         try self.markSlashListPreserve(out);
     }

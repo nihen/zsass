@@ -4,6 +4,8 @@ const float_int = @import("../runtime/float_int.zig");
 const shared = @import("shared.zig");
 const intern_pool_mod = @import("../runtime/intern_pool.zig");
 const error_format = @import("../runtime/error_format.zig");
+const deprecation_mod = @import("../runtime/deprecation.zig");
+const math = @import("math.zig");
 
 const Value = shared.Value;
 const ListSeparator = shared.ListSeparator;
@@ -124,6 +126,8 @@ fn reportInvalidListIndex(param_name: []const u8, index: i64, list_len: usize) B
 fn coerceSlashFreeNumberishTopLevel(ctx: *BuiltinContext, value: Value) Value {
     if (value.kind() != .list) return value;
     if (!value.listSlash(ctx.list_meta_pool.items) or value.listBracketed(ctx.list_meta_pool.items) or value.listComma(ctx.list_meta_pool.items) or value.listIsMap(ctx.list_meta_pool.items)) return value;
+    // One `list.slash()` made is a list.
+    if (value.listFromBuiltinSlash()) return value;
 
     const items = ctx.list_pool.items[value.listHandle()];
     if (items.len != 2) return value;
@@ -370,7 +374,43 @@ pub fn list_nth(ctx: *BuiltinContext, args: []const Value, arg_names: []const In
     }
 
     const resolved = resolveOneBasedListIndex(view.items.len, idx) orelse return reportInvalidListIndex("n", idx, view.items.len);
-    return coerceSlashFreeNumberishTopLevel(ctx, view.items[resolved]);
+    const item = view.items[resolved];
+    const out = coerceSlashFreeNumberishTopLevel(ctx, item);
+    // A division a list keeps as written is one when it is taken out.
+    if (isWrittenDivision(ctx, item)) try warnSlashDivOfItem(ctx, item);
+    return out;
+}
+
+/// Two numbers with a slash between them as written, not `list.slash()`.
+fn isWrittenDivision(ctx: *BuiltinContext, item: Value) bool {
+    const meta = ctx.list_meta_pool.items;
+    if (item.kind() != .list or !item.listSlash(meta) or item.listBracketed(meta) or item.listIsMap(meta) or item.listFromBuiltinSlash()) return false;
+    const items = ctx.list_pool.items[item.listHandle()];
+    if (items.len < 2) return false;
+    for (items) |v| if (v.kind() != .number) return false;
+    return true;
+}
+
+fn warnSlashDivOfItem(ctx: *BuiltinContext, item: Value) BuiltinError!void {
+    const opts = ctx.deprecation_opts orelse return;
+    if (!deprecation_mod.mayReport(opts, .slash_div)) return;
+    const items = ctx.list_pool.items[item.listHandle()];
+    var aw: std.Io.Writer.Allocating = .init(ctx.allocator);
+    defer aw.deinit();
+    const w = &aw.writer;
+    w.writeAll("Using / for division is deprecated and will be removed in Dart Sass 2.0.0.\n\nRecommendation: ") catch return error.OutOfMemory;
+    // Numbers before the last are divided first.
+    for (0..items.len - 1) |_| w.writeAll("math.div(") catch return error.OutOfMemory;
+    for (items, 0..) |v, i| {
+        const text = try math.numberTextForMessage(ctx, v);
+        defer ctx.allocator.free(text);
+        w.writeAll(text) catch return error.OutOfMemory;
+        if (i > 0) w.writeByte(')') catch return error.OutOfMemory;
+        if (i + 1 < items.len) w.writeAll(", ") catch return error.OutOfMemory;
+    }
+    w.writeAll("\n\nMore info and automated migrator: https://sass-lang.com/d/slash-div") catch return error.OutOfMemory;
+    const msg = aw.written();
+    deprecation_mod.emitDeprecation(opts, .slash_div, msg, "", 0, 0) catch return error.SassError;
 }
 
 pub fn list_set_nth(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {

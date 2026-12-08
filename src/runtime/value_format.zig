@@ -138,6 +138,25 @@ pub fn formatCompoundUnitNumber(alloc: std.mem.Allocator, value: f64, unit: []co
     return try out.toOwnedSlice(alloc);
 }
 
+/// Set while a message is written: an error shows a number with all of
+/// its digits (`0.3333333333333333px`), where CSS has ten decimals.
+pub threadlocal var message_numbers: bool = false;
+
+/// Writes numbers with all of their digits until `end()`.
+pub const MessageNumbers = struct {
+    saved: bool,
+
+    pub fn begin() MessageNumbers {
+        const saved = message_numbers;
+        message_numbers = true;
+        return .{ .saved = saved };
+    }
+
+    pub fn end(self: MessageNumbers) void {
+        message_numbers = self.saved;
+    }
+};
+
 /// Return value comes from `alloc`, caller is `alloc.free`.
 pub fn formatNumberCore(alloc: std.mem.Allocator, v: f64) std.mem.Allocator.Error![]u8 {
     perf.note(.format_number);
@@ -145,12 +164,22 @@ pub fn formatNumberCore(alloc: std.mem.Allocator, v: f64) std.mem.Allocator.Erro
     if (std.math.isInf(v)) return alloc.dupe(u8, if (v < 0) "calc(-infinity)" else "calc(infinity)");
     if (v == 0) return alloc.dupe(u8, if (std.math.signbit(v)) "-0" else "0");
 
+    // A message writes an integer below 1e21 as a 64-bit integer, the
+    // largest one for 2^63; past that, as a double with its fraction.
+    if (message_numbers and v == @trunc(v) and @abs(v) < 1e21) {
+        const two_63: f64 = 9223372036854775808.0;
+        if (v == two_63) return try alloc.dupe(u8, "9223372036854775807");
+        if (v >= -two_63 and v < two_63) return try alloc.print("{d}", .{@as(i64, @intFromFloat(v))});
+        return try alloc.print("{d}.0", .{v});
+    }
     if (try formatNormalizedLargeInteger(alloc, v)) |normalized| return normalized;
 
     const t = @trunc(v);
     if (v == t and @abs(v) < 1e20) {
         if (float_int.toI64(t)) |int_value| return try alloc.print("{d}", .{int_value});
     }
+
+    if (message_numbers) return try alloc.print("{d}", .{v});
 
     var fixed_buf: [128]u8 = undefined;
     const s = std.fmt.bufPrint(&fixed_buf, "{d:.10}", .{v}) catch blk: {

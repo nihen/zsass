@@ -12,6 +12,7 @@ const import_scan = @import("import_scan.zig");
 const import_preamble = @import("import_preamble.zig");
 const module_resolver_state = @import("module_resolver_state.zig");
 const path_resolution = @import("path_resolution.zig");
+const module_loader = @import("module_loader.zig");
 
 const ExtraIndex = ast_flat.ExtraIndex;
 const Span = data.Span;
@@ -31,7 +32,9 @@ const spanStartLineColOneBased = data.spanStartLineColOneBased;
 /// Inline expansion of Sass file `@import` to parent ctx.
 /// `url_span` is the span of the URL token within the parent source (used
 /// for the parent line of dart-style error stack traces).
-pub fn resolveImportedFile(ctx: anytype, url: []const u8, span: Span, url_span: Span, comptime deps: anytype) ResolveError!StmtIndex {
+pub fn resolveImportedFile(ctx: anytype, url_text: []const u8, span: Span, url_span: Span, comptime deps: anytype) ResolveError!StmtIndex {
+    // The URL's query and fragment name no part of the file.
+    const url = url_text[0 .. std.mem.indexOfAny(u8, url_text, "?#") orelse url_text.len];
     const entering_import_context = ctx.visiting_imports.items.len == 0;
     const saved_static_config_len = ctx.static_config_vars.items.len;
     var captured_import_config = false;
@@ -40,25 +43,6 @@ pub fn resolveImportedFile(ctx: anytype, url: []const u8, span: Span, url_span: 
     };
 
     const loader = try deps.requireModuleLoader(ctx);
-    if (loader.deprecation_opts) |dep_opts| {
-        // Located at the URL, as the official CLI reports it.
-        // The rule is in the file being resolved, an imported one too, whose
-        // lines the module's table does not have.
-        const pos = sourceLineCol(ctx.ast.source, url_span.start);
-        const end_pos = sourceLineCol(ctx.ast.source, url_span.end);
-        deprecation_mod.emitDeprecationSpan(
-            dep_opts,
-            .import,
-            "Sass @import rules are deprecated and will be removed in Dart Sass 3.0.0.\n\nMore info and automated migrator: https://sass-lang.com/d/import",
-            ctx.module_path,
-            pos.line,
-            pos.col,
-            if (end_pos.line == pos.line) end_pos.col else 0,
-        ) catch |err| {
-            if (err == error.FatalDeprecation) error_format.recordErrorSpan(url_span.start, url_span.end, 0);
-            return err;
-        };
-    }
 
     // An empty URL resolves to the importing file itself.
     if (url.len == 0 and ctx.module_path.len != 0 and !std.mem.eql(u8, ctx.module_path, "<stdin>")) {
@@ -100,9 +84,12 @@ pub fn resolveImportedFile(ctx: anytype, url: []const u8, span: Span, url_span: 
         }
         // An ambiguous URL has said which files it could mean.
         if (error_format.currentContextMessage() == null) error_format.setContextMessage("Can't find stylesheet to import.");
+        error_format.recordErrorSpan(url_span.start, url_span.end, 0);
         return error.SassError;
     };
     defer ctx.a.free(resolved_path);
+    error_format.setTopFrameSpan(url_span.start, url_span.end);
+    try module_loader.warnCwdLoad(loader, module_path, url, "@import");
 
     for (ctx.visiting_imports.items) |p| {
         if (std.mem.eql(u8, p, resolved_path)) {
@@ -173,6 +160,17 @@ pub fn resolveImportedFile(ctx: anytype, url: []const u8, span: Span, url_span: 
     error_format.setTopFrameSpan(url_span.start, url_span.end);
     error_format.pushFrame(shownPath(resolved_path), child_ast_ptr.source, "@import");
     defer error_format.popFrame();
+    // The warnings given while it is read come when the compile reaches
+    // the import; before an error, they come first.
+    var deferred_warnings = std.Io.Writer.Allocating.init(ctx.a);
+    defer deferred_warnings.deinit();
+    const outer_capture = error_format.stderr_capture;
+    error_format.stderr_capture = &deferred_warnings;
+    var capturing = true;
+    defer if (capturing) {
+        error_format.stderr_capture = outer_capture;
+        error_format.stderrPrint("{s}", .{deferred_warnings.written()});
+    };
     defer {
         ctx.ast = saved_ast;
         ctx.module_path = saved_path;
@@ -185,6 +183,9 @@ pub fn resolveImportedFile(ctx: anytype, url: []const u8, span: Span, url_span: 
             std.log.warn("restoreStringMap (use_map) failed during defer: {s}", .{@errorName(err)});
         };
     }
+    // After the restore is registered: a fatal warning leaves the parent's
+    // context as it was.
+    try deps.warnOnParse(ctx);
 
     const parent_import_origin = if (ctx.origin_stack.items.len > 0)
         ctx.origin_stack.items[ctx.origin_stack.items.len - 1]
@@ -193,8 +194,8 @@ pub fn resolveImportedFile(ctx: anytype, url: []const u8, span: Span, url_span: 
     const loader_import_origin_idx = try appendImportOrigin(loader, resolved_path, parent_import_origin, url_span.start);
     var warning_lines: std.ArrayList(u32) = .empty;
     try warning_lines.append(loader.records_alloc, 0);
-    for (child_loaded.source, 0..) |c, i| {
-        if (c == '\n') try warning_lines.append(loader.records_alloc, @intCast(i + 1));
+    for (0..child_loaded.source.len) |i| {
+        if (error_format.endsLineAt(child_loaded.source, i)) try warning_lines.append(loader.records_alloc, @intCast(i + 1));
     }
     loader.import_origins_ptr.items[@backingInt(loader_import_origin_idx)].line_starts = try warning_lines.toOwnedSlice(loader.records_alloc);
     try ctx.origin_stack.append(ctx.a, loader_import_origin_idx);
@@ -239,6 +240,15 @@ pub fn resolveImportedFile(ctx: anytype, url: []const u8, span: Span, url_span: 
     }
     var expanded_top: std.ArrayListUnmanaged(StmtIndex) = .empty;
     defer expanded_top.deinit(ctx.a);
+    // The first statement writes the warnings, once they are all known.
+    const warnings_slot: StmtIndex = @intCast(ctx.prog.stmts.items.len);
+    try expanded_top.append(ctx.a, warnings_slot);
+    try ctx.prog.stmts.append(ctx.a, .{
+        .kind = .noop,
+        .payload = 0,
+        .span = span,
+        .origin_id = ctx.currentOrigin(),
+    });
     try deps.predeclareTopLevelCallables(ctx, child_raw);
     const saved_root_scopes = ctx.file_root_scopes;
     const saved_root_nested = ctx.file_root_nested_depth;
@@ -256,6 +266,15 @@ pub fn resolveImportedFile(ctx: anytype, url: []const u8, span: Span, url_span: 
     };
     if (import_is_top_level) {
         ctx.popInlineImportStarLayer(ctx.a);
+    }
+    capturing = false;
+    error_format.stderr_capture = outer_capture;
+    if (deferred_warnings.written().len != 0) {
+        const text_id = try ctx.pool.intern(deferred_warnings.written());
+        ctx.prog.stmts.items[warnings_slot].kind = .stderr_text;
+        ctx.prog.stmts.items[warnings_slot].payload = @backingInt(text_id);
+    } else {
+        _ = expanded_top.orderedRemove(0);
     }
     var fi: usize = import_forward_before;
     while (fi < ctx.forward_rules.items.len) : (fi += 1) {
@@ -281,8 +300,8 @@ pub fn resolveImportedFile(ctx: anytype, url: []const u8, span: Span, url_span: 
 
 fn sourceLineCol(source: []const u8, offset: u32) struct { line: u32, col: u32 } {
     const end = @min(@as(usize, offset), source.len);
-    const line_start = if (std.mem.lastIndexOfScalar(u8, source[0..end], '\n')) |nl| nl + 1 else 0;
-    return .{ .line = @intCast(std.mem.count(u8, source[0..line_start], "\n") + 1), .col = @intCast(end - line_start + 1) };
+    const line_start = error_format.lineStartBefore(source, end);
+    return .{ .line = @intCast(error_format.lineNumberAt(source, line_start)), .col = @intCast(end - line_start + 1) };
 }
 
 /// A path as traces show it: relative to the working directory without a

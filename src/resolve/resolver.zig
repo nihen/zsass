@@ -1,4 +1,5 @@
 const std = @import("std");
+const moz_document = @import("../frontend/moz_document.zig");
 const stack_guard = @import("../runtime/stack_guard.zig");
 const resource_budget = @import("../runtime/resource_budget.zig");
 const perf = @import("../runtime/perf.zig");
@@ -138,7 +139,6 @@ const ResolvedStmt = data_mod.ResolvedStmt;
 const SelectorRuleKind = data_mod.SelectorRuleKind;
 const DeclPropKind = data_mod.DeclPropKind;
 pub const RuleData = data_mod.RuleData;
-pub const AtRootBehavior = data_mod.AtRootBehavior;
 const ResolvedContentBlock = data_mod.ResolvedContentBlock;
 const FlowLocalFallback = data_mod.FlowLocalFallback;
 const CommentData = data_mod.CommentData;
@@ -430,6 +430,9 @@ const Ctx = struct {
     /// A root statement fails whenever it runs (a namespace already taken),
     /// so the statements after it are not resolved.
     root_halted: bool = false,
+    /// A @debug or @warn has been resolved: an error found later waits for
+    /// the run, so that what they write comes first.
+    has_runtime_diagnostics: bool = false,
     /// True once a star-imported mixin key contains both `-` and `_`.
     /// While false, star mixin lookups can skip the rare O(map) identifierEq fallback.
     star_mixins_have_mixed_alias_keys: bool = false,
@@ -456,6 +459,9 @@ const Ctx = struct {
     /// rather than a materialized .list/.literal expression that the
     /// compiler's compileParamDefault cannot encode.
     resolving_callable_default: bool = false,
+    /// Whether the legacy if() calls of the module's text were warned
+    /// about when it was parsed.
+    legacy_if_warned_on_parse: bool = false,
     flow_control_depth: u32 = 0,
     while_body_depth: u32 = 0,
     callable_decl_context: CallableDeclContext = .none,
@@ -515,6 +521,9 @@ const Ctx = struct {
     calc_arg_mode: bool = false,
     /// Resolving the arguments of a CSS calculation function.
     in_calculation_args: bool = false,
+    /// `calculationIssue` reports only values and operations a calculation
+    /// does not take, not how its values are set side by side.
+    calc_issue_values_only: bool = false,
     /// Inside those of one whose arguments must be a calculation, where a
     /// value that is none fails when it is known.
     in_strict_calculation_args: bool = false,
@@ -545,6 +554,19 @@ const Ctx = struct {
     /// of a call is resolved: which of its divisions the official CLI
     /// reads as inside parentheses.
     slash_sim: ?*const SlashSim = null,
+    /// The expression being resolved is an operand of an operator, where
+    /// a `/` between numbers divides and warns rather than separates.
+    slash_operand: bool = false,
+    /// The expression being resolved is a value bound to a variable, an
+    /// argument, or a return value: numbers with a slash between them
+    /// divide there, warning with their values.
+    slash_bound: bool = false,
+    /// Resolving a branch of the legacy if(), which runs only when it is
+    /// taken: a variable nothing declares fails then, not now.
+    in_lazy_branch: bool = false,
+    /// In an argument of `min()`, `max()`, `round()`, or `abs()` (1 to 4):
+    /// see `fallback_calculation` of a binary expression.
+    fallback_calculation: u3 = 0,
     /// Declaration value validation in plain-CSS context. custom CSS `@function --*`
     /// Set it to false in the immediate body to maintain CSS text compatibility rules.
     plain_css_validate_values: bool = true,
@@ -805,6 +827,20 @@ const Ctx = struct {
         return null;
     }
 
+    /// The innermost scope that has the name is outside the callable being
+    /// resolved.
+    fn scopedSlotIsOutsideCallable(self: *Ctx, name_id: InternId) bool {
+        const name = self.pool.get(name_id);
+        var i: usize = self.scopes.items.len;
+        var crossed = false;
+        while (i > 0) {
+            i -= 1;
+            if (lookupSlotInsensitive(&self.scopes.items[i], name) != null) return crossed;
+            if (self.scope_flags.items[i].is_callable_boundary) crossed = true;
+        }
+        return false;
+    }
+
     fn nearestPersistentScopeIndex(self: *Ctx) ?usize {
         var i: usize = self.scope_flags.items.len;
         while (i > 0) {
@@ -916,6 +952,20 @@ const Ctx = struct {
             if (default_value == null) default_value = entry.value;
         }
         return default_value;
+    }
+
+    /// Where the configured value `lookupInitialConfigValue` finds is
+    /// written.
+    fn lookupInitialConfigOrigin(self: *const Ctx, name: []const u8) ?data_mod.ConfigOrigin {
+        var default_origin: ?data_mod.ConfigOrigin = null;
+        var found_default = false;
+        for (self.initial_config_entries) |entry| {
+            if (!identifierEq(entry.name, name)) continue;
+            if (!entry.is_default) return entry.origin;
+            if (!found_default) default_origin = entry.origin;
+            found_default = true;
+        }
+        return default_origin;
     }
 
     pub fn truncateStaticConfigVars(self: *Ctx, new_len: usize) void {
@@ -1152,7 +1202,8 @@ const ResolverEvalEnv = struct {
             ctx.module_path,
             pos.line,
             pos.col,
-            if (end_pos.line == pos.line) end_pos.col else 0,
+            end_pos.line,
+            end_pos.col,
         ) catch |err| switch (err) {
             error.FatalDeprecation => {
                 error_format.recordErrorSpan(span.start, span.end, 0);
@@ -1271,6 +1322,8 @@ fn tryAppendStaticValueExpr(ctx: *Ctx, value: value_mod.Value, span: Span) Resol
             // compiler would canonicalize its escapes again (`\\61` built by
             // string.unquote() must stay `\\61`, not become `a`).
             if (!quoted and std.mem.findScalar(u8, text, '\\') != null) return null;
+            // A calculation is no literal string.
+            if (!quoted and value.stringIsCalculation()) return null;
             // The value holds canonical text, and the compiler decodes a
             // quoted literal's escapes again. Write a backslash as `\\\\` so
             // the literal decodes back to this value.
@@ -1370,8 +1423,18 @@ fn tryAppendStaticValueExpr(ctx: *Ctx, value: value_mod.Value, span: Span) Resol
     }
 }
 
+/// Whether chunks note where the values they store and write come from,
+/// as source maps tell. Chunks that note them are not fused, so each note
+/// stays at the instruction it is for.
+pub threadlocal var note_value_origins: bool = false;
+
 fn resolveExprMaybeStaticLiteral(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) ResolveError!ExprIndex {
     const expr = try resolveExpr(ast, ctx, node);
+    // A source map tells where a variable's value comes from.
+    if (note_value_origins) switch (ctx.prog.exprs.items[expr].kind) {
+        .var_ref, .cross_var_ref => return expr,
+        else => {},
+    };
     // Inside a Flow control (@while/@for/@each/@if) or within a callable body,
     // static_slot_values remains the value at top-level initialization and is not updated, so
     // If static substitution is performed there, it will be inconsistent with the runtime value after reassignment.
@@ -1506,14 +1569,18 @@ fn cssSpecialBaseName(raw_name: []const u8) ?[]const u8 {
             base = raw_name[dash_idx + 2 ..];
         }
     }
+    var has_colon = false;
     if (std.mem.findScalar(u8, base, ':')) |colon| {
         base = base[0..colon];
+        has_colon = true;
     }
 
+    // `progid` is special only before its colon: `progid(1 + 2)` is a
+    // plain function.
     if (cssIdentEquals(base, "calc") or
         cssIdentEquals(base, "element") or
         cssIdentEquals(base, "expression") or
-        cssIdentEquals(base, "progid") or
+        (has_colon and cssIdentEquals(base, "progid")) or
         cssIdentEquals(base, "url"))
     {
         return base;
@@ -1634,11 +1701,24 @@ fn markCalcInterpText(ctx: *Ctx, raw: []const u8) ResolveError!InternId {
     return try ctx.pool.intern(marked);
 }
 
+fn spaceListHasNonNumber(ast: *const ast_flat.Ast, n: AstNode) bool {
+    const off: ExtraIndex = n.payload;
+    const count = ast.getExtraU32(off);
+    for (0..count) |i| {
+        const item = ast.getNode(@fromBackingInt(@intCast(ast.getExtraU32(off + 1 + @as(u32, @intCast(i))))));
+        if (item.tag != .expr_number_literal and item.tag != .expr_number_immediate) return true;
+    }
+    return false;
+}
+
 fn shouldPreserveCalcParensNode(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) bool {
     const n = ast.getNode(node);
     return switch (n.tag) {
         .expr_paren => shouldPreserveCalcParensNode(ast, ctx, @fromBackingInt(@intCast(n.payload))),
-        .expr_unquoted_ident, .expr_interp, .expr_string_interp => true,
+        // A constant of calculations is a number, in parentheses as well.
+        .expr_unquoted_ident => !(n.span_start <= n.span_end and n.span_end <= ast.source.len and
+            calculationConstantValue(std.mem.trim(u8, ast.source[n.span_start..n.span_end], " \t\r\n")) != null),
+        .expr_interp, .expr_string_interp => true,
         .expr_func_call => blk: {
             const off: ExtraIndex = n.payload;
             const name_id: InternId = @fromBackingInt(@intCast(ast.getExtraU32(off)));
@@ -1765,6 +1845,9 @@ const SlashSim = struct {
         previous_allows: bool = false,
         saw_operator: bool = false,
         slashes: u32 = 0,
+        /// The item began inside parentheses; a list nested in its first
+        /// part may have ended them since.
+        began_in_parens: bool = false,
 
         fn allowsReadingAgain(self: Item) bool {
             return !self.saw_operator and self.slashes < 2;
@@ -1839,7 +1922,7 @@ const SlashSim = struct {
             var previous_allows = false;
             var flow: Flow = .done;
             for (items, 0..) |child, index| {
-                var item: Item = .{ .first_part_pending = index != 0, .previous_allows = previous_allows };
+                var item: Item = .{ .first_part_pending = index != 0, .previous_allows = previous_allows, .began_in_parens = self.in_parens };
                 flow = try self.visit(@fromBackingInt(@intCast(child)), &item);
                 if (flow == .read_again) break;
                 previous_allows = item.allowsReadingAgain();
@@ -1861,7 +1944,7 @@ const SlashSim = struct {
     fn firstPartRead(self: *SlashSim, item: *Item) Flow {
         if (!item.first_part_pending) return .done;
         item.first_part_pending = false;
-        if (!self.in_parens) return .done;
+        if (!self.in_parens and !item.began_in_parens) return .done;
         self.in_parens = false;
         return if (item.previous_allows) .read_again else .done;
     }
@@ -1881,6 +1964,11 @@ const SlashSim = struct {
                     try self.marked.append(self.allocator, @backingInt(lhs));
                 }
                 item.slashes += 1;
+                // A slash read inside parentheses is a division itself.
+                if (self.in_parens) {
+                    try self.divide.put(self.allocator, @backingInt(node), {});
+                    try self.marked.append(self.allocator, @backingInt(node));
+                }
                 return try self.visit(rhs, item);
             },
             .expr_binary_op => {
@@ -1935,13 +2023,37 @@ const SlashSim = struct {
                 }
             },
             .expr_bracketed_list => {
-                for (readChildList(self.ast, n.payload)) |child| {
-                    const child_node = self.ast.getNode(@fromBackingInt(@intCast(child)));
-                    if (child_node.tag == .expr_comma_list) {
-                        try self.readCommaSeparated(readChildList(self.ast, child_node.payload));
+                const children = readChildList(self.ast, n.payload);
+                const comma_child: ?AstNode = if (children.len == 1) blk: {
+                    const only = self.ast.getNode(@fromBackingInt(@intCast(children[0])));
+                    break :blk if (only.tag == .expr_comma_list and !self.commaListIsParenthesized(only)) only else null;
+                } else null;
+                const trailing_comma = (n.flags & ast_flat.LIST_FLAG_TRAILING_COMMA) != 0;
+                const items: []const u32 = if (comma_child) |list| readChildList(self.ast, list.payload) else children;
+                if (self.in_parens and items.len != 0 and (comma_child != null or trailing_comma or items.len > 1)) {
+                    // A comma in brackets ends the parentheses for what
+                    // the brackets hold, as the second item of a
+                    // space-separated list does, and only until they close.
+                    const first: NodeIndex = @fromBackingInt(@intCast(items[0]));
+                    const marked_before = self.marked.items.len;
+                    var first_item: Item = .{};
+                    const first_is_list = self.ast.getNode(first).tag == .expr_space_list;
+                    if (first_is_list) {
+                        try self.readElement(first);
                     } else {
-                        try self.readElement(@fromBackingInt(@intCast(child)));
+                        _ = try self.visit(first, &first_item);
                     }
+                    if (!first_is_list and first_item.allowsReadingAgain()) {
+                        for (self.marked.items[marked_before..]) |taken_back| _ = self.divide.remove(taken_back);
+                        self.marked.items.len = marked_before;
+                        self.in_parens = false;
+                        try self.readElement(first);
+                    }
+                    self.in_parens = false;
+                    for (items[1..]) |child| try self.readElement(@fromBackingInt(@intCast(child)));
+                    self.in_parens = true;
+                } else {
+                    for (items) |child| try self.readElement(@fromBackingInt(@intCast(child)));
                 }
             },
             .expr_func_call => {
@@ -2020,10 +2132,16 @@ fn parseWithConfigEntries(ctx: *Ctx, config_extra: ExtraIndex) ResolveError![]Wi
                 return error.SassError;
             }
         }
+        const origin: ?data_mod.ConfigOrigin = if (note_value_origins)
+            // The path outlives this module's resolution in the pool.
+            .{ .module_path = ctx.pool.get(try ctx.pool.intern(ctx.module_path)), .start = ctx.ast.getNode(expr_node).span_start }
+        else
+            null;
         try out.append(ctx.a, .{
             .name = name,
             .value = value,
             .is_default = (flags & 0b0000_0001) != 0,
+            .origin = origin,
         });
     }
 
@@ -2108,6 +2226,8 @@ fn tryResolveCrossVarStaticExpr(
     cross: CrossVarTarget,
     span: Span,
 ) ResolveError!?ExprIndex {
+    // A source map points the value at where the variable got it.
+    if (note_value_origins) return null;
     // Inside deferred callable-default resolution, keep cross_var_ref rather
     // than materializing the current value. The compiler's compileParamDefault
     //can only encode atom shapes (var_ref/cross_slot/value/binary/...); a
@@ -2668,6 +2788,7 @@ fn mapBinOp(op: AstBinOp) BinOp {
         .ge => .ge,
         .log_and => .and_op,
         .log_or => .or_op,
+        .single_eq => .single_eq,
     };
 }
 
@@ -2801,6 +2922,7 @@ fn collectImplicitUseConfigEntries(
             .name = name,
             .value = value,
             .is_default = false,
+            .origin = ctx.lookupInitialConfigOrigin(name),
         });
     }
 }
@@ -2826,6 +2948,7 @@ fn collectImplicitForwardConfigEntries(
             .name = target_name,
             .value = value,
             .is_default = false,
+            .origin = ctx.lookupInitialConfigOrigin(forwarded_name),
         });
     }
 }
@@ -2845,7 +2968,7 @@ fn applyImplicitImportConfigEntries(
     for (entries) |entry| {
         if (lookupVoidFlagInsensitive(&ex.ambiguous_default_vars, entry.name)) continue;
         const target = lookupExportsDefaultVarTarget(ex, entry.name) orelse continue;
-        try applyConfigTarget(loader, target, entry.value, false);
+        try applyConfigTarget(loader, target, entry.value, false, entry.origin);
     }
 }
 
@@ -3322,6 +3445,7 @@ fn noteMetaLoadTarget(
     const saved_pending_config = loader.pending_next_config_entries;
     loader.pending_next_config_entries = &.{};
     defer loader.pending_next_config_entries = saved_pending_config;
+    loader.load_label = "@use";
     const mid = try resolveUserModule(loader, ctx.module_path, url);
     for (ctx.prog.meta_load_deps.items) |existing| {
         if (existing == mid) return;
@@ -3393,7 +3517,7 @@ fn tryFoldMetaBuiltinExists(
             }
             if (ctx.lookupStarFunction(query_name) != null or
                 lookupIdentifierIdInsensitive(&ctx.star_builtin_fns, query_name) != null or
-                builtin_mod.resolveLegacyGlobal(query_name) != null)
+                builtin_mod.resolveGlobalFunctionReference(query_name) != null)
             {
                 break :blk try appendBoolLiteralExpr(ctx, true, span);
             }
@@ -3491,7 +3615,7 @@ fn resolveExprVariable(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
     if (lookupGlobalSlot(ctx.prog, raw_name)) |slot| {
         return try appendExpr(ctx.prog, ctx.a, .{ .kind = .var_ref, .payload = slot, .span = span });
     }
-    if (ctx.in_callable) {
+    if (ctx.in_callable or ctx.in_lazy_branch) {
         const slot = lookupGlobalSlot(ctx.prog, raw_name) orelse blk: {
             const new_slot = try ctx.declareGlobal(name_id);
             try ctx.prog.unknown_global_slots.append(ctx.a, new_slot);
@@ -3596,7 +3720,19 @@ fn resolveExprUnquotedIdent(ctx: *Ctx, n: AstNode, span: Span) ResolveError!Expr
         return expr_idx;
     }
     if (std.mem.indexOf(u8, text, "#{") != null) {
-        return resolveInterpolatedTextExpr(ctx, text, span, false);
+        const in_calculation = ctx.in_calculation_args and !ctx.calc_arg_mode;
+        const saved_in_calculation = ctx.in_calculation_args;
+        ctx.in_calculation_args = false;
+        defer ctx.in_calculation_args = saved_in_calculation;
+        const text_e = try resolveInterpolatedTextExpr(ctx, text, span, false);
+        if (in_calculation) return try calculationInterpolationText(ctx, text_e, span);
+        return text_e;
+    }
+    if (ctx.in_calculation_args) {
+        // A constant written in a calculation is its number.
+        if (calculationConstantValue(text)) |value| {
+            return try appendNumberLiteral(ctx.prog, ctx.a, value, .none, span);
+        }
     }
     if (ctx.calc_arg_mode and
         !(ctx.calc_arg_allow_numberish_ident_literals and isCalcArgNumberishIdentifier(text)))
@@ -3644,7 +3780,15 @@ fn resolveExprTextTemplate(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex,
         return expr_idx;
     }
     if (astTextNodeHasInterpolation(ast, node) or std.mem.indexOf(u8, text, "#{") != null) {
-        return resolveInterpolatedTextExpr(ctx, text, span, false);
+        const text_e = try resolveInterpolatedTextExpr(ctx, text, span, false);
+        if (saved_in_calculation and !ctx.calc_arg_mode) return try calculationInterpolationText(ctx, text_e, span);
+        return text_e;
+    }
+    if (ctx.in_calculation_args) {
+        // A constant written in a calculation is its number.
+        if (calculationConstantValue(text)) |value| {
+            return try appendNumberLiteral(ctx.prog, ctx.a, value, .none, span);
+        }
     }
     if (ctx.calc_arg_mode and
         !(ctx.calc_arg_allow_numberish_ident_literals and isCalcArgNumberishIdentifier(text)))
@@ -3664,7 +3808,30 @@ fn resolveExprTextTemplate(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex,
     });
 }
 
-fn resolveExprSlashExpr(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Span) ResolveError!ExprIndex {
+/// Numbers, or calculations, with slashes between them: `1/2/3`.
+fn slashRunIsNumbers(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) bool {
+    const n = ast.getNode(node);
+    if (n.tag == .expr_slash_expr) {
+        const off: ExtraIndex = n.payload;
+        const lhs: NodeIndex = @fromBackingInt(@intCast(ast.getExtraU32(off)));
+        const rhs: NodeIndex = @fromBackingInt(@intCast(ast.getExtraU32(off + 1)));
+        return slashRunIsNumbers(ast, ctx, lhs) and slashRunIsNumbers(ast, ctx, rhs);
+    }
+    return isLiteralNumberNode(ast, node) or nodeIsCalcFunctionCall(ast, ctx, node) or nodeIsStrictCalculationCall(ast, ctx, node);
+}
+
+/// Resolves a value that is bound to a variable, an argument, or a return
+/// value.
+fn resolveBoundExpr(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) ResolveError!ExprIndex {
+    const saved = ctx.slash_bound;
+    defer ctx.slash_bound = saved;
+    ctx.slash_bound = ast.getNode(node).tag == .expr_slash_expr;
+    return resolveExpr(ast, ctx, node);
+}
+
+fn resolveExprSlashExpr(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex, n: AstNode, span: Span) ResolveError!ExprIndex {
+    // A division may warn when it runs, before a later error.
+    ctx.has_runtime_diagnostics = true;
     const off: ExtraIndex = n.payload;
     const lhs: NodeIndex = @fromBackingInt(@intCast(ast.getExtraU32(off)));
     const rhs: NodeIndex = @fromBackingInt(@intCast(ast.getExtraU32(off + 1)));
@@ -3673,10 +3840,36 @@ fn resolveExprSlashExpr(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: S
     {
         return try resolveCalcArgBinaryInterp(ast, ctx, lhs, rhs, " / ", span);
     }
+    // An operand of another operator divides, and warns that it does.
+    const operand_of_operator = ctx.slash_operand and !ctx.calc_arg_mode and !ctx.in_calculation_args;
+    const bound = ctx.slash_bound and !ctx.calc_arg_mode and !ctx.in_calculation_args;
+    ctx.slash_operand = false;
+    ctx.slash_bound = false;
     // Resolving the operands can change the count.
     const outside_parens = if (ctx.slash_sim) |sim| !sim.divides(lhs) else ctx.slash_paren_depth == 0;
     const li = try resolveExpr(ast, ctx, lhs);
     const ri = try resolveExpr(ast, ctx, rhs);
+    if (operand_of_operator and slashRunIsNumbers(ast, ctx, node)) {
+        const bidx: u32 = @intCast(ctx.prog.binary_exprs.items.len);
+        try ctx.prog.binary_exprs.append(ctx.a, .{ .lhs = li, .rhs = ri, .op = .div, .in_calculation = false });
+        return try appendExpr(ctx.prog, ctx.a, .{ .kind = .binary, .payload = bidx, .span = span });
+    }
+    if (bound and slashRunIsNumbers(ast, ctx, node)) {
+        const bidx: u32 = @intCast(ctx.prog.binary_exprs.items.len);
+        try ctx.prog.binary_exprs.append(ctx.a, .{ .lhs = li, .rhs = ri, .op = .div, .in_calculation = false, .slash_bound = true });
+        return try appendExpr(ctx.prog, ctx.a, .{ .kind = .binary, .payload = bidx, .span = span });
+    }
+    // A slash the official CLI reads inside parentheses is a division:
+    // an element of `(1/2, 3/4)`, a value of a map.
+    if (!ctx.calc_arg_mode and !ctx.in_calculation_args) {
+        if (ctx.slash_sim) |sim| {
+            if (sim.divides(node)) {
+                const bidx: u32 = @intCast(ctx.prog.binary_exprs.items.len);
+                try ctx.prog.binary_exprs.append(ctx.a, .{ .lhs = li, .rhs = ri, .op = .div, .in_calculation = false });
+                return try appendExpr(ctx.prog, ctx.a, .{ .kind = .binary, .payload = bidx, .span = span });
+            }
+        }
+    }
     const lhs_calc_like = nodeIsCalcFunctionCall(ast, ctx, lhs);
     const rhs_calc_like = nodeIsCalcFunctionCall(ast, ctx, rhs);
 
@@ -3685,9 +3878,9 @@ fn resolveExprSlashExpr(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: S
     const calc_operands = !ctx.in_calculation_args;
     // Another calculation beside calc() is an operand as well.
     const lhs_lit_number = isLiteralNumberNode(ast, lhs) or (calc_operands and
-        (lhs_calc_like or (rhs_calc_like and nodeIsStrictCalculationCall(ast, ctx, lhs))));
+        (lhs_calc_like or nodeIsStrictCalculationCall(ast, ctx, lhs)));
     const rhs_lit_number = isLiteralNumberNode(ast, rhs) or (calc_operands and
-        (rhs_calc_like or (lhs_calc_like and nodeIsStrictCalculationCall(ast, ctx, rhs))));
+        (rhs_calc_like or nodeIsStrictCalculationCall(ast, ctx, rhs)));
     if (lhs_lit_number and rhs_lit_number) {
         var elems = [_]ExprIndex{ li, ri };
         return try appendListExprFromElems(ctx, elems[0..], .slash, false, false, true, span);
@@ -3776,6 +3969,11 @@ fn resolveExprParen(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Span)
         const parts = [_]ExprIndex{ open_e, inner_e, close_e };
         return try appendInterpExprResolved(ctx, &parts, span, false);
     }
+    // Space-separated values that are not all numbers keep their
+    // parentheses, whatever their values are.
+    if (ctx.calc_arg_mode and inner_node.tag == .expr_space_list and spaceListHasNonNumber(ast, inner_node)) {
+        return try appendUnaryResolvedExpr(ctx, try resolveExpr(ast, ctx, inner), .calc_paren, span);
+    }
     if (ctx.calc_arg_mode and shouldPreserveCalcParensNode(ast, ctx, inner) and span.start <= span.end and span.end <= ast.source.len) {
         const raw_paren = std.mem.trim(u8, ast.source[span.start..span.end], " \t\r\n");
         if (raw_paren.len != 0) {
@@ -3804,7 +4002,19 @@ fn resolveExprParen(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Span)
         const inner_span = Span{ .start = inner_node.span_start, .end = inner_node.span_end };
         return try appendExpr(ctx.prog, ctx.a, .{ .kind = .binary, .payload = bidx, .span = inner_span });
     }
+    if (ctx.in_calculation_args and !ctx.calc_arg_mode) {
+        return try appendUnaryResolvedExpr(ctx, try resolveExpr(ast, ctx, inner), .calc_paren, span);
+    }
     return resolveExpr(ast, ctx, inner);
+}
+
+/// `text`, which an interpolation in a calculation gave, as text the
+/// arithmetic takes as it is: no number, whatever it reads as.
+fn calculationInterpolationText(ctx: *Ctx, text: ExprIndex, span: Span) ResolveError!ExprIndex {
+    const open_e = try appendStringLiteralExpr(ctx.prog, ctx.a, try ctx.pool.intern(calc_interp_preserve_start), span);
+    const close_e = try appendStringLiteralExpr(ctx.prog, ctx.a, try ctx.pool.intern(calc_interp_preserve_end), span);
+    const parts = [_]ExprIndex{ open_e, text, close_e };
+    return try appendInterpExprResolved(ctx, &parts, span, false);
 }
 
 fn resolveExprStringInterp(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Span) ResolveError!ExprIndex {
@@ -3871,7 +4081,11 @@ fn resolveExprStringInterp(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span
             try resolved_parts.append(ctx.a, e);
         }
     }
-    return try appendInterpExprResolved(ctx, resolved_parts.items, span, quoted);
+    const text_e = try appendInterpExprResolved(ctx, resolved_parts.items, span, quoted);
+    if (!quoted and has_interpolated_part and saved_in_calculation and !ctx.calc_arg_mode) {
+        return try calculationInterpolationText(ctx, text_e, span);
+    }
+    return text_e;
 }
 
 fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Span) ResolveError!ExprIndex {
@@ -3933,18 +4147,30 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
     if (is_calculation_call) {
         var arity_buf: [128]u8 = undefined;
         const problem: ?CalcProblem = if (isStrictCalculationFunctionName(name_slice))
-            calculationArgsProblem(ast, ctx, name_slice, off, arg_count, &arity_buf)
+            calculationArgsProblem(ast, ctx, name_slice, off, arg_count, &arity_buf, span)
         else if (identifierEq(name_slice, "round") or identifierEq(name_slice, "abs")) blk: {
             // These fall back to the Sass functions, but not for a count of
             // arguments neither takes.
             // A rest argument is counted once it is expanded.
             const max: u32 = if (identifierEq(name_slice, "round")) 3 else 1;
+            // Keywords make it the Sass function, which binds them.
+            for (0..arg_count) |i| {
+                const arg_name: InternId = @fromBackingInt(@intCast(ast.getExtraU32(off + 3 + arg_count + @as(u32, @intCast(i)))));
+                if (arg_name != .none) break :blk null;
+            }
             if (arg_count == 0 or (arg_count > max and !calculationArgsHaveSplat(ast, off, arg_count))) {
                 break :blk .{ .msg = calculationArityMessage(&arity_buf, arg_count, 1, max), .span = span };
             }
             break :blk null;
         } else null;
-        if (problem) |p| {
+        // One that would be the Sass function only for how its values
+        // are set side by side is a calculation written wrong.
+        const arrangement: ?CalcProblem = if (problem == null and isSassFallbackCalculationName(name_slice) and
+            !calculationArgsHaveIssue(ast, ctx, off, arg_count))
+            calculationArrangementProblem(ast, ctx, off, arg_count)
+        else
+            null;
+        if (problem orelse arrangement) |p| {
             const msg_id = try ctx.pool.intern(p.msg);
             return try appendExpr(ctx.prog, ctx.a, .{ .kind = .sass_error, .payload = @backingInt(msg_id), .span = p.span });
         }
@@ -3959,7 +4185,14 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
                     const msg = error_format.currentContextMessage() orelse return err;
                     const msg_id = try ctx.pool.intern(msg);
                     error_format.clearContextMessage();
-                    return try appendExpr(ctx.prog, ctx.a, .{ .kind = .sass_error, .payload = @backingInt(msg_id), .span = span });
+                    // Where in the call the error is, when it is known.
+                    const at = error_format.error_state.last_error_ctx;
+                    const error_span: Span = if (at.has_value and at.span_start >= span.start and at.span_end <= span.end and at.span_end > at.span_start)
+                        .{ .start = at.span_start, .end = at.span_end }
+                    else
+                        span;
+                    error_format.error_state.last_error_ctx.has_value = false;
+                    return try appendExpr(ctx.prog, ctx.a, .{ .kind = .sass_error, .payload = @backingInt(msg_id), .span = error_span });
                 },
                 else => return err,
             };
@@ -3981,7 +4214,7 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         }
     }
 
-    if (ns_id == .none and std.mem.eql(u8, raw_name_for_if, "if")) {
+    if (ns_id == .none and std.ascii.eqlIgnoreCase(raw_name_for_if, "if")) {
         if (span.start <= span.end and span.end <= ast.source.len) {
             if (try resolveCssIfSyntaxExpr(ctx, ast.source[span.start..span.end], span)) |expr_idx| {
                 return expr_idx;
@@ -4046,16 +4279,34 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
     const is_css_math_legacy_call = is_calculation_call and
         !args_are_no_calculation and
         isCssMathLegacyCalcFunctionName(name_slice);
-    const calc_arg_mode = is_vendor_calc_special or is_calc_size_call or is_css_math_legacy_call;
+    // Their arguments are a calculation's arithmetic; only one that is
+    // several values with spaces between is kept as its text
+    // (`min(a -b)`).
+    const whole_call_calc_arg_mode = unknown_var_is_text or is_calc_size_call;
     // The arguments of a CSS calculation function are a calculation's,
     // where `/` divides without a deprecation; those of any other call are
     // not, even inside one.
     const args_in_calculation = ns_id == .none and !has_custom_function_binding and
-        (calc_arg_mode or (is_calculation_call and !args_are_no_calculation and isCssCalculationFunctionName(name_slice)));
-    const calc_arg_allow_numberish_ident_literals = is_css_math_legacy_call;
+        (whole_call_calc_arg_mode or (is_calculation_call and !args_are_no_calculation and isCssCalculationFunctionName(name_slice)));
+    const calc_arg_allow_numberish_ident_literals = is_css_math_legacy_call and !calculationNameEq(name_slice, "abs");
     const preserve_unquote_calc_first_arg =
         ns_id == .none and (identifierEq(name_slice, "invert") or identifierEq(name_slice, "saturate"));
-    const allow_unknown_var_for_calc_if = ctx.calc_arg_mode and
+    // The legacy if() is warned about as it is read, before what its
+    // arguments fail with.
+    // Calls in the module's own text were warned about as it was parsed.
+    const is_legacy_if = ns_id == .none and identifierEq(name_slice, "if");
+    var legacy_if_warned = ctx.legacy_if_warned_on_parse and ast == ctx.ast and ctx.sub_source_delta == 0;
+    errdefer if (is_legacy_if and !legacy_if_warned) warnLegacyIfFunction(ast, ctx, off, arg_count, span) catch {};
+    // A name with interpolation in it is a plain CSS function's.
+    const interpolated_name = span.start <= span.end and span.end <= ast.source.len and blk: {
+        const call_text = ast.source[span.start..span.end];
+        const open = std.mem.indexOfScalar(u8, call_text, '(') orelse break :blk false;
+        break :blk std.mem.indexOf(u8, call_text[0..open], "#{") != null;
+    };
+    const args_bind_values = !args_in_calculation and !whole_call_calc_arg_mode and !interpolated_name and
+        (has_custom_function_binding or ns_id != .none or globalBuiltinForCall(name_slice, false) != null or
+            identifierEq(name_slice, "if"));
+    const allow_unknown_var_for_calc_if = (ctx.calc_arg_mode or ctx.in_calculation_args) and
         ns_id == .none and
         identifierEq(name_slice, "if");
 
@@ -4074,7 +4325,7 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
             const inner: NodeIndex = @fromBackingInt(@intCast(arg_node.payload));
             const saved_calc_arg_mode = ctx.calc_arg_mode;
             const inherit_calc_arg_mode = saved_calc_arg_mode and args_in_calculation;
-            ctx.calc_arg_mode = inherit_calc_arg_mode or calc_arg_mode;
+            ctx.calc_arg_mode = inherit_calc_arg_mode or whole_call_calc_arg_mode;
             defer ctx.calc_arg_mode = saved_calc_arg_mode;
             const saved_in_calculation = ctx.in_calculation_args;
             ctx.in_calculation_args = args_in_calculation;
@@ -4113,6 +4364,8 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         }
         const saved_calc_arg_mode = ctx.calc_arg_mode;
         const inherit_calc_arg_mode = saved_calc_arg_mode and args_in_calculation;
+        const calc_arg_mode = whole_call_calc_arg_mode or
+            (is_css_math_legacy_call and nodeIsSpaceSeparated(ast, an));
         ctx.calc_arg_mode = inherit_calc_arg_mode or calc_arg_mode;
         defer ctx.calc_arg_mode = saved_calc_arg_mode;
         const saved_in_calculation = ctx.in_calculation_args;
@@ -4124,6 +4377,9 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         const saved_strict_sums = ctx.strict_calculation_sums;
         ctx.strict_calculation_sums = args_in_calculation and !isSassFallbackCalculationName(name_slice);
         defer ctx.strict_calculation_sums = saved_strict_sums;
+        const saved_fallback_calculation = ctx.fallback_calculation;
+        ctx.fallback_calculation = if (args_in_calculation and ns_id == .none) fallbackCalculationId(name_slice) else 0;
+        defer ctx.fallback_calculation = saved_fallback_calculation;
         const saved_calc_arg_allow_numberish = ctx.calc_arg_allow_numberish_ident_literals;
         ctx.calc_arg_allow_numberish_ident_literals =
             saved_calc_arg_allow_numberish or calc_arg_allow_numberish_ident_literals;
@@ -4137,6 +4393,13 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         const saved_allow_unknown_var = ctx.allow_unknown_var_literal;
         ctx.allow_unknown_var_literal = saved_allow_unknown_var or allow_unknown_var_for_calc_if;
         defer ctx.allow_unknown_var_literal = saved_allow_unknown_var;
+        // A Sass function binds its arguments to its parameters.
+        const saved_slash_bound = ctx.slash_bound;
+        defer ctx.slash_bound = saved_slash_bound;
+        ctx.slash_bound = args_bind_values and arg_node.tag == .expr_slash_expr;
+        const saved_in_lazy_branch = ctx.in_lazy_branch;
+        defer ctx.in_lazy_branch = saved_in_lazy_branch;
+        if (is_legacy_if and ai != 0) ctx.in_lazy_branch = true;
         const resolved = resolveExpr(ast, ctx, an) catch |err| {
             if (unknown_var_is_text and err == error.UnknownVar) {
                 const canonical_name = try canonicalizeCssSpecialFunctionName(ctx.a, name_slice);
@@ -4156,6 +4419,16 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
                     .span = arg_span,
                 });
             }
+        }
+        // Values written side by side are checked once they are known:
+        // numbers lack an operator between them.
+        if (args_in_calculation and calc_values_checked and !calculationNameEq(name_slice, "calc") and
+            raw_name == .none and nodeIsSpaceSeparated(ast, an))
+        {
+            const wrap_node = ast.getNode(an);
+            const arg_span = Span{ .start = wrap_node.span_start, .end = wrap_node.span_end };
+            const written = try appendExpr(ctx.prog, ctx.a, .{ .kind = .literal_bool, .payload = 1, .span = arg_span });
+            arg_expr = try wrapCalcValueCheckArgs(ctx, &.{ arg_expr, written }, arg_span);
         }
         try arg_buf.append(ctx.a, arg_expr);
         try arg_name_buf.append(ctx.a, raw_name);
@@ -4307,9 +4580,20 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
             },
         }
     }
-    if (ns_id == .none and identifierEq(name_slice, "if")) {
-        try warnLegacyIfFunction(ast, ctx, off, arg_count, span);
-        return resolveLegacyIfBuiltinExpr(ctx, arg_buf.items, arg_name_buf.items, span);
+    if (is_legacy_if) {
+        if (!legacy_if_warned) {
+            legacy_if_warned = true;
+            try warnLegacyIfFunction(ast, ctx, off, arg_count, span);
+        }
+        return resolveLegacyIfBuiltinExpr(ctx, arg_buf.items, arg_name_buf.items, span) catch |err| {
+            // In a callable, arguments that do not fit fail when it runs.
+            const msg = error_format.currentContextMessage() orelse return err;
+            if (err != error.SassError or !ctx.in_callable or !isLegacyIfMissingMessage(msg)) return err;
+            const msg_id = try ctx.pool.intern(msg);
+            error_format.clearContextMessage();
+            error_format.error_state.has_secondary = false;
+            return try appendExpr(ctx.prog, ctx.a, .{ .kind = .sass_error, .payload = @backingInt(msg_id), .span = span });
+        };
     }
     const local_fid = lookupIdentifierIdInsensitive(&ctx.prog.function_names, lookup_name);
     const astart = try appendCallArgsWithNames(ctx.prog, ctx.a, arg_buf.items, arg_name_buf.items);
@@ -4366,7 +4650,10 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         // arguments are no calculation; they warn as such.
         const sass_fallback = is_calculation_call and isCssCalculationFunctionName(name_slice) and
             !isStrictCalculationFunctionName(name_slice) and calculationArgsHaveIssue(ast, ctx, off, arg_count);
-        if (if (calc_passthrough) null else globalBuiltinForCall(name_slice, sass_fallback)) |bid| {
+        // The Sass functions are named in lower case: in any other case
+        // the call is a plain CSS function.
+        const not_the_sass_function = sass_fallback and !std.mem.eql(u8, unescaped_name, name_slice);
+        if (if (calc_passthrough or not_the_sass_function) null else globalBuiltinForCall(name_slice, sass_fallback)) |bid| {
             if (try tryFoldMetaBuiltinExists(ctx, bid, arg_buf.items, arg_name_buf.items, span)) |folded| {
                 return folded;
             }
@@ -4492,12 +4779,19 @@ fn wrapForBoundCheck(ctx: *Ctx, args: []const ExprIndex, span: Span) ResolveErro
 }
 
 fn wrapCalcValueCheck(ctx: *Ctx, inner: ExprIndex, span: Span) ResolveError!ExprIndex {
-    const astart = try appendCallArgsWithNames(ctx.prog, ctx.a, &.{inner}, &.{.none});
+    return wrapCalcValueCheckArgs(ctx, &.{inner}, span);
+}
+
+/// With a second argument the value is a list as it is written in the
+/// calculation, of which only numbers side by side are refused.
+fn wrapCalcValueCheckArgs(ctx: *Ctx, args: []const ExprIndex, span: Span) ResolveError!ExprIndex {
+    const arg_names = [_]InternId{ .none, .none };
+    const astart = try appendCallArgsWithNames(ctx.prog, ctx.a, args, arg_names[0..args.len]);
     const bidx: u32 = @intCast(ctx.prog.builtin_calls.items.len);
     try ctx.prog.builtin_calls.append(ctx.a, .{
         .builtin_id = builtin_mod.calc_value_check_id,
         .arg_start = astart,
-        .arg_count = 1,
+        .arg_count = @intCast(args.len),
         .span_start = span.start,
         .span_end = span.end,
     });
@@ -4584,6 +4878,10 @@ fn resolveExprRecorded(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex, n: 
                     });
                 }
             }
+            const divides_operands = op != .single_eq;
+            const saved_slash_operand = ctx.slash_operand;
+            defer ctx.slash_operand = saved_slash_operand;
+            ctx.slash_operand = divides_operands and ast.getNode(lhs).tag == .expr_slash_expr;
             const li = try resolveExpr(ast, ctx, lhs);
             // On the right of an operator `1/2` is a division, as it is
             // inside parentheses.
@@ -4591,10 +4889,18 @@ fn resolveExprRecorded(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex, n: 
                 const saved_slash_paren_depth = ctx.slash_paren_depth;
                 ctx.slash_paren_depth = saved_slash_paren_depth + 1;
                 defer ctx.slash_paren_depth = saved_slash_paren_depth;
+                ctx.slash_operand = divides_operands and ast.getNode(rhs).tag == .expr_slash_expr;
                 break :ri try resolveExpr(ast, ctx, rhs);
             };
             const bidx: u32 = @intCast(ctx.prog.binary_exprs.items.len);
-            try ctx.prog.binary_exprs.append(ctx.a, .{ .lhs = li, .rhs = ri, .op = mapBinOp(op), .in_calculation = ctx.in_calculation_args, .strict_sum = ctx.strict_calculation_sums and (op == .add or op == .sub) });
+            try ctx.prog.binary_exprs.append(ctx.a, .{
+                .lhs = li,
+                .rhs = ri,
+                .op = mapBinOp(op),
+                .in_calculation = ctx.in_calculation_args,
+                .strict_sum = ctx.strict_calculation_sums and (op == .add or op == .sub),
+                .fallback_calculation = if (op == .add or op == .sub) ctx.fallback_calculation else 0,
+            });
             return try appendExpr(ctx.prog, ctx.a, .{ .kind = .binary, .payload = bidx, .span = span });
         },
         .expr_unary_op => {
@@ -4608,8 +4914,21 @@ fn resolveExprRecorded(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex, n: 
             try ctx.prog.unary_exprs.append(ctx.a, .{ .operand = oi, .op = uop });
             return try appendExpr(ctx.prog, ctx.a, .{ .kind = .unary, .payload = uidx, .span = span });
         },
-        .expr_slash_expr => return try resolveExprSlashExpr(ast, ctx, n, span),
-        .expr_paren => return try resolveExprParen(ast, ctx, n, span),
+        .expr_slash_expr => return try resolveExprSlashExpr(ast, ctx, node, n, span),
+        .expr_paren => {
+            const e = try resolveExprParen(ast, ctx, n, span);
+            if (note_value_origins) switch (ctx.prog.exprs.items[e].kind) {
+                .var_ref, .cross_var_ref => {
+                    var copy = ctx.prog.exprs.items[e];
+                    copy.span = span;
+                    const marked = try appendExpr(ctx.prog, ctx.a, copy);
+                    try ctx.prog.paren_var_refs.put(ctx.a, marked, {});
+                    return marked;
+                },
+                else => try ctx.prog.paren_starts.put(ctx.a, e, span.start),
+            };
+            return e;
+        },
         .expr_comma_list, .expr_space_list => {
             const off: ExtraIndex = n.payload;
             const raw = readChildList(ast, off);
@@ -4699,6 +5018,7 @@ fn resolveExprRecorded(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex, n: 
             ctx.strict_calculation_sums = false;
             defer ctx.strict_calculation_sums = saved_strict_sums;
             const inner_e = try resolveExpr(ast, ctx, inner);
+            if (saved_in_calculation and !ctx.calc_arg_mode) return try calculationInterpolationText(ctx, inner_e, span);
             const part = [_]ExprIndex{inner_e};
             return try appendInterpExprResolved(ctx, &part, span, false);
         },
@@ -4915,9 +5235,51 @@ fn calculationArgsHaveIssue(ast: *const ast_flat.Ast, ctx: *Ctx, call_extra: Ext
         const arg_name: InternId = @fromBackingInt(@intCast(ast.getExtraU32(arg_names_start + @as(u32, @intCast(i)))));
         const node: NodeIndex = @fromBackingInt(@intCast(ast.getExtraU32(arg_nodes_start + @as(u32, @intCast(i)))));
         if (arg_name != .none or ast.getNode(node).tag == .expr_splat) return true;
+        // Values that lack an operator or the whitespace around one are
+        // a calculation written wrong, not a call of the function.
+        const saved_only = ctx.calc_issue_values_only;
+        ctx.calc_issue_values_only = true;
+        defer ctx.calc_issue_values_only = saved_only;
         if (calculationIssue(ast, ctx, node) != null) return true;
     }
     return false;
+}
+
+/// Where a calculation issue is: an operator that cannot be used, or that
+/// lacks whitespace, is the operator alone.
+fn calcIssueSpan(ast: *const ast_flat.Ast, found: CalcIssueAt) Span {
+    if (found.at) |at| return at;
+    const whole = nodeSpan(ast, found.node);
+    if (found.issue == .expression) {
+        // A list in parentheses is the list: from its first item up to the
+        // closing parenthesis.
+        const source = ast.source;
+        if (whole.end > whole.start + 1 and whole.end <= source.len and source[whole.start] == '(' and source[whole.end - 1] == ')' and
+            std.mem.indexOfScalar(u8, source[whole.start..whole.end], ',') != null)
+        {
+            var pos: usize = whole.start + 1;
+            while (pos < whole.end - 1 and std.ascii.isWhitespace(source[pos])) pos += 1;
+            return .{ .start = @intCast(pos), .end = whole.end - 1 };
+        }
+        return whole;
+    }
+    if (found.issue != .operation and found.issue != .whitespace) return whole;
+    const n = ast.getNode(found.node);
+    if (n.tag != .expr_binary_op and n.tag != .expr_slash_expr) return whole;
+    const lhs: NodeIndex = @fromBackingInt(@intCast(ast.getExtraU32(n.payload)));
+    const source = ast.source;
+    var pos: usize = ast.getNode(lhs).span_end;
+    while (pos < source.len and std.ascii.isWhitespace(source[pos])) pos += 1;
+    if (pos >= source.len) return whole;
+    var end = pos + 1;
+    if (found.issue == .operation) {
+        if (std.ascii.isAlphabetic(source[pos])) {
+            while (end < source.len and std.ascii.isAlphabetic(source[end])) end += 1;
+        } else if (end < source.len and source[end] == '=' and std.mem.indexOfScalar(u8, "=!<>", source[pos]) != null) {
+            end += 1;
+        }
+    }
+    return .{ .start = @intCast(pos), .end = @intCast(end) };
 }
 
 fn nodeSpan(ast: *const ast_flat.Ast, node: NodeIndex) Span {
@@ -4925,8 +5287,25 @@ fn nodeSpan(ast: *const ast_flat.Ast, node: NodeIndex) Span {
     return .{ .start = n.span_start, .end = n.span_end };
 }
 
+/// Values of a calculation that lack an operator between them or the
+/// whitespace around one, if there are any.
+fn calculationArrangementProblem(ast: *const ast_flat.Ast, ctx: *Ctx, call_extra: ExtraIndex, arg_count: u32) ?CalcProblem {
+    const arg_nodes_start: ExtraIndex = call_extra + 3;
+    for (0..arg_count) |i| {
+        const node: NodeIndex = @fromBackingInt(@intCast(ast.getExtraU32(arg_nodes_start + @as(u32, @intCast(i)))));
+        const found = calculationIssue(ast, ctx, node) orelse continue;
+        const msg = switch (found.issue) {
+            .missing_operator => "Missing math operator.",
+            .whitespace => "\"+\" and \"-\" must be surrounded by whitespace in calculations.",
+            .operation, .expression => continue,
+        };
+        return .{ .msg = msg, .span = calcIssueSpan(ast, found) };
+    }
+    return null;
+}
+
 /// What makes a calculation's arguments no calculation, if anything.
-fn calculationArgsProblem(ast: *const ast_flat.Ast, ctx: *Ctx, name: []const u8, call_extra: ExtraIndex, arg_count: u32, buf: []u8) ?CalcProblem {
+fn calculationArgsProblem(ast: *const ast_flat.Ast, ctx: *Ctx, name: []const u8, call_extra: ExtraIndex, arg_count: u32, buf: []u8, call_span: Span) ?CalcProblem {
     const arg_nodes_start: ExtraIndex = call_extra + 3;
     const arg_names_start: ExtraIndex = arg_nodes_start + arg_count;
     for (0..arg_count) |i| {
@@ -4938,7 +5317,7 @@ fn calculationArgsProblem(ast: *const ast_flat.Ast, ctx: *Ctx, name: []const u8,
     // Too many arguments are reported before what they are; too few after.
     const arity = calculationArity(name);
     if (arg_count > arity.max) {
-        return .{ .msg = calculationArityMessage(buf, arg_count, arity.min, arity.max), .span = nodeSpan(ast, @fromBackingInt(@intCast(ast.getExtraU32(arg_nodes_start)))) };
+        return .{ .msg = calculationArityMessage(buf, arg_count, arity.min, arity.max), .span = call_span };
     }
     for (0..arg_count) |i| {
         const node: NodeIndex = @fromBackingInt(@intCast(ast.getExtraU32(arg_nodes_start + @as(u32, @intCast(i)))));
@@ -4949,20 +5328,24 @@ fn calculationArgsProblem(ast: *const ast_flat.Ast, ctx: *Ctx, name: []const u8,
                 .missing_operator => "Missing math operator.",
                 .whitespace => "\"+\" and \"-\" must be surrounded by whitespace in calculations.",
             };
-            return .{ .msg = msg, .span = nodeSpan(ast, found.node) };
+            return .{ .msg = msg, .span = calcIssueSpan(ast, found) };
         }
     }
     // A var() or interpolation may stand for several arguments, and too
     // few are checked once a variable's or function's value is known.
     const too_few = arg_count < arity.min and (arg_count == 0 or !calculationArgsMayExpand(ast, call_extra, arg_count) and !calculationArgsDeferred(ast, ctx, call_extra, arg_count));
     if (too_few) {
-        const first: Span = if (arg_count > 0) nodeSpan(ast, @fromBackingInt(@intCast(ast.getExtraU32(arg_nodes_start)))) else .{ .start = 0, .end = 0 };
-        return .{ .msg = calculationArityMessage(buf, arg_count, arity.min, arity.max), .span = first };
+        return .{ .msg = calculationArityMessage(buf, arg_count, arity.min, arity.max), .span = call_span };
     }
     return null;
 }
 
-const CalcIssueAt = struct { issue: CalcIssue, node: NodeIndex };
+const CalcIssueAt = struct {
+    issue: CalcIssue,
+    node: NodeIndex,
+    /// Where the issue is, when it is less than the node.
+    at: ?Span = null,
+};
 
 /// A number, parenthesized calculation, or calculation call: what two of
 /// side by side lack an operator between.
@@ -5129,7 +5512,7 @@ fn calculationIssue(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) ?CalcI
                         const close = std.mem.indexOfPos(u8, source, pos + 2, "*/") orelse break;
                         pos = close + 2;
                     } else if (std.mem.startsWith(u8, source[pos..], "//")) {
-                        pos = std.mem.indexOfScalarPos(u8, source, pos, '\n') orelse source.len;
+                        pos = error_format.lineTextEnd(source, pos);
                     } else break;
                 }
                 if (pos + 1 < source.len and source[pos] == op_char) {
@@ -5137,7 +5520,7 @@ fn calculationIssue(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) ?CalcI
                         (pos >= 2 and source[pos - 2] == '*' and source[pos - 1] == '/'));
                     const rest = source[pos + 1 ..];
                     const after = std.ascii.isWhitespace(rest[0]) or std.mem.startsWith(u8, rest, "/*") or std.mem.startsWith(u8, rest, "//");
-                    if (!before or !after) return .{ .issue = .whitespace, .node = node };
+                    if ((!before or !after) and !ctx.calc_issue_values_only) return .{ .issue = .whitespace, .node = node };
                 }
             }
             return calculationIssue(ast, ctx, rhs);
@@ -5187,8 +5570,16 @@ fn calculationIssue(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) ?CalcI
                         .expr_number_literal, .expr_number_immediate, .expr_variable, .expr_namespaced_var, .expr_paren => true,
                         else => false,
                     };
-                    if (signed and math_prev) return .{ .issue = .whitespace, .node = child };
-                    if (isCalcMathOperand(ast, ctx, prev) and isCalcMathOperand(ast, ctx, c)) return .{ .issue = .missing_operator, .node = node };
+                    if (!ctx.calc_issue_values_only) {
+                        // The sign is where it is.
+                        if (signed and math_prev) return .{ .issue = .whitespace, .node = child, .at = .{ .start = c.span_start, .end = c.span_start + 1 } };
+                        if (isCalcMathOperand(ast, ctx, prev) and isCalcMathOperand(ast, ctx, c)) return .{
+                            .issue = .missing_operator,
+                            .node = node,
+                            // The two values side by side.
+                            .at = .{ .start = prev.span_start, .end = c.span_end },
+                        };
+                    }
                 }
                 if (calculationIssue(ast, ctx, child)) |found| return found;
             }
@@ -5202,9 +5593,16 @@ fn calculationIssue(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) ?CalcI
             return null;
         },
         .expr_unquoted_ident => {
-            if (color_mod.lookupNamedColor(ctx.pool.get(@fromBackingInt(@intCast(n.payload)))) != null) {
+            const text = ctx.pool.get(@fromBackingInt(@intCast(n.payload)));
+            if (color_mod.lookupNamedColor(text) != null or std.mem.startsWith(u8, text, "!")) {
                 return .{ .issue = .expression, .node = node };
             }
+            return null;
+        },
+        .expr_func_call => {
+            // A function whose name is interpolated is none a calculation takes.
+            const name_id: InternId = @fromBackingInt(@intCast(ast.getExtraU32(n.payload)));
+            if (std.mem.indexOf(u8, ctx.pool.get(name_id), "#{") != null) return .{ .issue = .expression, .node = node };
             return null;
         },
         else => return null,
@@ -5213,23 +5611,50 @@ fn calculationIssue(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) ?CalcI
 
 /// The calculations that are a Sass function when their arguments are
 /// no calculation.
+fn fallbackCalculationId(name: []const u8) u3 {
+    if (calculationNameEq(name, "min")) return 1;
+    if (calculationNameEq(name, "max")) return 2;
+    if (calculationNameEq(name, "round")) return 3;
+    if (calculationNameEq(name, "abs")) return 4;
+    return 0;
+}
+
 fn isSassFallbackCalculationName(name: []const u8) bool {
     return calculationNameEq(name, "min") or calculationNameEq(name, "max") or
         calculationNameEq(name, "round") or calculationNameEq(name, "abs");
 }
 
+fn nodeIsSpaceSeparated(ast: *const ast_flat.Ast, node: NodeIndex) bool {
+    const n = ast.getNode(node);
+    return switch (n.tag) {
+        .expr_space_list => true,
+        .expr_paren => nodeIsSpaceSeparated(ast, @fromBackingInt(@intCast(n.payload))),
+        else => false,
+    };
+}
+
 fn isCssMathLegacyCalcFunctionName(name: []const u8) bool {
     const calc_names = [_][]const u8{
         "clamp",
-        "hypot",
         "max",
         "min",
         "round",
+        "abs",
     };
     for (calc_names) |candidate| {
         if (calculationNameEq(name, candidate)) return true;
     }
     return false;
+}
+
+/// The number a calculation constant names, in any case.
+fn calculationConstantValue(text: []const u8) ?f64 {
+    if (std.ascii.eqlIgnoreCase(text, "pi")) return std.math.pi;
+    if (std.ascii.eqlIgnoreCase(text, "e")) return std.math.e;
+    if (std.ascii.eqlIgnoreCase(text, "infinity")) return std.math.inf(f64);
+    if (std.ascii.eqlIgnoreCase(text, "-infinity")) return -std.math.inf(f64);
+    if (std.ascii.eqlIgnoreCase(text, "nan")) return std.math.nan(f64);
+    return null;
 }
 
 fn isCalcArgNumberishIdentifier(text: []const u8) bool {
@@ -5742,8 +6167,18 @@ fn resolveList(
     var elems: std.ArrayListUnmanaged(ExprIndex) = .empty;
     defer elems.deinit(ctx.a);
     try elems.ensureTotalCapacity(ctx.a, children.len);
+    const in_calculation = separator == .space and (ctx.in_calculation_args or ctx.calc_arg_mode);
     for (children) |ch| {
-        try elems.append(ctx.a, try resolveExpr(ast, ctx, ch));
+        const e = try resolveExpr(ast, ctx, ch);
+        const child = ast.getNode(ch);
+        if (in_calculation and child.tag == .expr_paren) {
+            const inner_tag = ast.getNode(@fromBackingInt(@intCast(child.payload))).tag;
+            if (inner_tag == .expr_binary_op or inner_tag == .expr_slash_expr) {
+                try elems.append(ctx.a, try appendUnaryResolvedExpr(ctx, e, .calc_list_paren, .{ .start = child.span_start, .end = child.span_end }));
+                continue;
+            }
+        }
+        try elems.append(ctx.a, e);
     }
     var effective_separator = separator;
     if (!bracketed and effective_separator == .comma and children.len == 0) {
@@ -5895,9 +6330,125 @@ fn resolveMediaPreludeExprAt(ctx: *Ctx, text: []const u8, span: Span, base: ?u32
     return resolveMediaPreludeExpr(ctx, text, span);
 }
 
+/// Where `text` leaves the nesting it starts in, or meets `stop` outside
+/// any nesting: quotes, comments, interpolation, and brackets are skipped.
+fn scanToCloserOrByte(text: []const u8, start: usize, stop: ?u8) ?usize {
+    var depth: u32 = 0;
+    var p = start;
+    while (p < text.len) {
+        const c = text[p];
+        if (c == '\\') {
+            p += 2;
+            continue;
+        }
+        if (c == '"' or c == '\'') {
+            p += 1;
+            while (p < text.len and text[p] != c) {
+                if (text[p] == '#' and p + 1 < text.len and text[p + 1] == '{') {
+                    p = (findInterpExprEnd(text, p + 2) orelse return null) + 1;
+                } else {
+                    p += if (text[p] == '\\') 2 else 1;
+                }
+            }
+            p += 1;
+            continue;
+        }
+        if (c == '/' and p + 1 < text.len and text[p + 1] == '*') {
+            const end = std.mem.indexOfPos(u8, text, p + 2, "*/") orelse return null;
+            p = end + 2;
+            continue;
+        }
+        if (c == '/' and p + 1 < text.len and text[p + 1] == '/') {
+            p = std.mem.indexOfAnyPos(u8, text, p + 2, "\n\r\x0c") orelse return null;
+            continue;
+        }
+        if (c == '#' and p + 1 < text.len and text[p + 1] == '{') {
+            const end = findInterpExprEnd(text, p + 2) orelse return null;
+            p = end + 1;
+            continue;
+        }
+        if (c == '(' or c == '[') {
+            depth += 1;
+        } else if (c == ')' or c == ']') {
+            if (depth == 0) return if (c == ')') p else null;
+            depth -= 1;
+        } else if (depth == 0 and stop != null and c == stop.?) {
+            return p;
+        }
+        p += 1;
+    }
+    return null;
+}
+
+/// The query of an `@at-root`, `(<expression>)` or
+/// `(<expression>: <expression>)`, as the text its expressions give: the
+/// official CLI reads that text as the query when the rule runs.
+fn resolveAtRootQueryExpr(ctx: *Ctx, raw: []const u8, span: Span) ResolveError!ExprIndex {
+    const source = ctx.ast.source;
+    const base: ?u32 = blk: {
+        if (span.start > source.len or span.end > source.len or span.end < span.start) break :blk null;
+        const at = std.mem.indexOf(u8, source[span.start..span.end], raw) orelse break :blk null;
+        break :blk span.start + @as(u32, @intCast(at));
+    };
+    const fail = struct {
+        fn at(message: []const u8, b: ?u32, offset: usize) ResolveError {
+            error_format.setContextMessage(message);
+            if (b) |start| {
+                // Sass points at where it stopped reading, an empty span.
+                const pos = start + @as(u32, @intCast(offset));
+                error_format.recordErrorSpan(pos, pos, 0);
+            }
+            return error.SassError;
+        }
+    };
+    const ws = " \t\r\n\x0c";
+    std.debug.assert(raw.len > 0 and raw[0] == '(');
+    const close = scanToCloserOrByte(raw, 1, null) orelse {
+        const first = std.mem.indexOfNonePos(u8, raw, 1, ws) orelse raw.len;
+        return fail.at("Expected expression.", base, @min(first + 1, raw.len));
+    };
+    if (std.mem.indexOfNonePos(u8, raw, close + 1, ws)) |extra| {
+        return fail.at("expected \"{\".", base, extra);
+    }
+    const colon = scanToCloserOrByte(raw[0..close], 1, ':');
+
+    const saved = sub_expr_closer_message;
+    sub_expr_closer_message = "expected \")\".";
+    defer sub_expr_closer_message = saved;
+    const saved_allow_unknown_var = ctx.allow_unknown_var_literal;
+    ctx.allow_unknown_var_literal = false;
+    defer ctx.allow_unknown_var_literal = saved_allow_unknown_var;
+
+    var parts: [5]ExprIndex = undefined;
+    var n: usize = 0;
+    parts[n] = try appendRawTextLiteralExpr(ctx.prog, ctx.a, try ctx.pool.intern("("), span);
+    n += 1;
+    const name_end = colon orelse close;
+    const pieces = [_]?[2]usize{ .{ 1, name_end }, if (colon) |c| .{ c + 1, close } else null };
+    for (pieces, 0..) |maybe_piece, i| {
+        const piece = maybe_piece orelse continue;
+        if (i == 1) {
+            parts[n] = try appendRawTextLiteralExpr(ctx.prog, ctx.a, try ctx.pool.intern(": "), span);
+            n += 1;
+        }
+        const first = std.mem.indexOfNonePos(u8, raw, piece[0], ws) orelse raw.len;
+        if (first >= piece[1]) return fail.at("Expected expression.", base, piece[1]);
+        const piece_expr = try parseSubExprAt(ctx, raw[piece[0]..piece[1]], span, if (base) |b| b + @as(u32, @intCast(piece[0])) else null);
+        // A value that is no CSS is reported where it is written.
+        parts[n] = if (i == 1) try appendUnaryResolvedExpr(ctx, piece_expr, .css_check, span) else piece_expr;
+        n += 1;
+    }
+    parts[n] = try appendRawTextLiteralExpr(ctx.prog, ctx.a, try ctx.pool.intern(")"), span);
+    n += 1;
+    return try appendInterpExprResolved(ctx, parts[0..n], span, false);
+}
+
 /// The official CLI's message for what an expression in parentheses leaves
 /// unread, set while such an expression is parsed.
 threadlocal var sub_expr_closer_message: ?[]const u8 = null;
+/// How long the opener before such an expression is (`#{` is 2), when an
+/// expression that is missing is reported there.
+threadlocal var sub_expr_opener_len: u32 = 0;
 
 fn parseSubExpr(ctx: *Ctx, inner: []const u8, outer_span: Span) ResolveError!ExprIndex {
     return parseSubExprAt(ctx, inner, outer_span, null);
@@ -5917,7 +6468,42 @@ fn parseSubExprAt(ctx: *Ctx, inner: []const u8, outer_span: Span, base: ?u32) Re
     parser.max_syntax_depth = maxSyntaxDepth(ctx);
     defer parser.deinit();
     parser.pos = 0;
-    const expr_root = parser.parseExpression(&sub_ast) catch |err| return subParseError(err);
+    parser_mod.resetSyntaxHints();
+    const expr_root = parser.parseExpression(&sub_ast) catch |err| {
+        const hint = parser_mod.takeSyntaxHint();
+        if (err == error.OutOfMemory or resource_budget.isLimitError(err)) return subParseError(err);
+        // What the parser expected, where the source has the text.
+        const source = ctx.ast.source;
+        const in_source = @intFromPtr(inner.ptr) >= @intFromPtr(source.ptr) and
+            @intFromPtr(inner.ptr) + inner.len <= @intFromPtr(source.ptr) + source.len;
+        const placed = base != null or in_source;
+        const delta = subSourceDelta(ctx, inner, 0, base);
+        // Where the first token of the text is: an expression missing at
+        // the start is reported at the opener before the text, when it has
+        // one.
+        var first: usize = 0;
+        while (first < parser.tokens.len) : (first += 1) {
+            const t = parser.tokens[first].tag;
+            if (t != .whitespace and t != .newline and t != .comment) break;
+        }
+        const first_start: u32 = if (first < parser.tokens.len) parser.tokens[first].span.start else @intCast(inner.len);
+        const message: []const u8 = if (hint) |h| h.message else "Expected expression.";
+        if (hint != null or error_format.currentContextMessage() == null) {
+            error_format.setContextMessage(message);
+            if (placed) {
+                const fail_start: u32 = if (hint) |h| @min(h.start, @as(u32, @intCast(inner.len))) else @intCast(inner.len);
+                const fail_len: u32 = if (hint) |h| @max(h.end -| h.start, 1) else 1;
+                // Only what follows the opener at once is reported there.
+                const at_opener = sub_expr_opener_len != 0 and std.mem.eql(u8, message, "Expected expression.") and
+                    first_start == 0 and (if (hint != null) fail_start == 0 else parser.pos <= first) and
+                    !std.mem.startsWith(u8, inner, "#{");
+                const at: i64 = if (at_opener) delta - @as(i64, sub_expr_opener_len) else delta + @as(i64, @max(fail_start, first_start));
+                const len: i64 = if (at_opener) sub_expr_opener_len else fail_len;
+                if (at >= 0) error_format.recordErrorSpan(@intCast(at), @intCast(at + len), 0);
+            }
+        }
+        return error.SassError;
+    };
     var ppos = parser.pos;
     while (ppos < parser.tokens.len) {
         const t = parser.tokens[ppos].tag;
@@ -5981,7 +6567,14 @@ fn parseSubExprAt(ctx: *Ctx, inner: []const u8, outer_span: Span, base: ?u32) Re
     const saved_closer_message = sub_expr_closer_message;
     sub_expr_closer_message = null;
     defer sub_expr_closer_message = saved_closer_message;
-    const result = try resolveExpr(&sub_ast, &sub_ctx, expr_root);
+    const saved_opener_len = sub_expr_opener_len;
+    sub_expr_opener_len = 0;
+    defer sub_expr_opener_len = saved_opener_len;
+    // A parameter's default is bound to it.
+    const result = if (ctx.resolving_callable_default)
+        try resolveBoundExpr(&sub_ast, &sub_ctx, expr_root)
+    else
+        try resolveExpr(&sub_ast, &sub_ctx, expr_root);
     if (base) |b| {
         shiftSubExprSpans(ctx, b, expr_base, call_base);
     } else {
@@ -6134,6 +6727,9 @@ fn appendInterpolationParts(ctx: *Ctx, text: []const u8, span: Span, out: *std.A
                 const saved_closer_message = sub_expr_closer_message;
                 sub_expr_closer_message = "expected \"}\".";
                 defer sub_expr_closer_message = saved_closer_message;
+                const saved_opener_len = sub_expr_opener_len;
+                sub_expr_opener_len = 2;
+                defer sub_expr_opener_len = saved_opener_len;
                 // Text the source holds as it is gives its expressions the
                 // places they have there.
                 const source = ctx.ast.source;
@@ -7121,6 +7717,20 @@ fn supportsOperandNeedsEvaluation(ctx: *Ctx, text: []const u8) bool {
     return true;
 }
 
+/// Where `text` is in the module's source, when it is part of it.
+fn sourceOffsetOf(ctx: *Ctx, text: []const u8) ?u32 {
+    if (supports_text_origin) |origin| {
+        const start = @intFromPtr(origin.text.ptr);
+        const pos = @intFromPtr(text.ptr);
+        if (pos >= start and pos + text.len <= start + origin.text.len) return origin.base + @as(u32, @intCast(pos - start));
+    }
+    const source = ctx.ast.source;
+    const base = @intFromPtr(source.ptr);
+    const pos = @intFromPtr(text.ptr);
+    if (pos < base or pos + text.len > base + source.len) return null;
+    return @intCast(pos - base);
+}
+
 fn resolveSupportsDynamicOperandExpr(ctx: *Ctx, text: []const u8, span: Span) ResolveError!ExprIndex {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     if (trimmed.len == 0) {
@@ -7163,7 +7773,7 @@ fn resolveSupportsDynamicOperandExpr(ctx: *Ctx, text: []const u8, span: Span) Re
         return try resolveInterpolatedTextExpr(ctx, trimmed, span, true);
     }
     // The value is written as CSS: a string keeps its quotes.
-    return try appendUnaryResolvedExpr(ctx, try parseSubExpr(ctx, trimmed, span), .css_text, span);
+    return try appendUnaryResolvedExpr(ctx, try parseSubExprAt(ctx, trimmed, span, sourceOffsetOf(ctx, trimmed)), .css_text, span);
 }
 
 /// Whether a declaration's value holds nothing but whitespace and comments.
@@ -7240,7 +7850,14 @@ fn resolveSupportsDeclarationExpr(
     return finishConcatExprParts(ctx, parts.items, span);
 }
 
-fn resolveSupportsPreludeExpr(ctx: *Ctx, text: []const u8, span: Span) ResolveError!ExprIndex {
+/// The text of a `@supports` condition being read and where the source
+/// holds it, when it does.
+threadlocal var supports_text_origin: ?struct { text: []const u8, base: u32 } = null;
+
+fn resolveSupportsPreludeExpr(ctx: *Ctx, text: []const u8, span: Span, base: ?u32) ResolveError!ExprIndex {
+    const saved_origin = supports_text_origin;
+    supports_text_origin = if (base) |b| .{ .text = text, .base = b } else null;
+    defer supports_text_origin = saved_origin;
     var parts: std.ArrayListUnmanaged(ExprIndex) = .empty;
     defer parts.deinit(ctx.a);
     try appendSupportsPreludeParts(ctx, &parts, text, span);
@@ -7365,7 +7982,7 @@ const CssIfToken = struct {
 fn isCssIfCallText(text: []const u8) bool {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     if (trimmed.len < 4) return false;
-    if (!std.mem.eql(u8, trimmed[0..2], "if")) return false;
+    if (!std.ascii.eqlIgnoreCase(trimmed[0..2], "if")) return false;
     return trimmed[2] == '(';
 }
 
@@ -7693,6 +8310,71 @@ test "CSS if diagnostic grammar honors syntax nesting limit" {
     @memset(nested[64..], ')');
     try std.testing.expectError(error.OutOfMemory, CssIfConditionGrammar.message(nested));
     try std.testing.expect(stack_guard.tripped());
+}
+
+/// The first condition of a CSS if() that is none, and where in `args` it
+/// fails: a name that is no function, or what is no name.
+fn cssIfConditionProblem(args: []const u8) ?struct { message: []const u8, offset: usize } {
+    var clause_start: usize = 0;
+    while (clause_start <= args.len) {
+        const clause_end = topLevelIndexOf(args, clause_start, ';') orelse args.len;
+        const cond_end = topLevelIndexOf(args[0..clause_end], clause_start, ':') orelse clause_end;
+        var i = clause_start;
+        while (i < cond_end) {
+            const c = args[i];
+            if (std.ascii.isWhitespace(c)) {
+                i += 1;
+                continue;
+            }
+            if (c == '(') {
+                i = (findMatchingParenSimple(args, i) orelse return null) + 1;
+                continue;
+            }
+            if (c == '#' and i + 1 < args.len and args[i + 1] == '{') {
+                i = (css_utils.interpolationEnd(args, i + 2, 1) orelse return null) + 1;
+                continue;
+            }
+            if (std.ascii.isAlphabetic(c) or c == '-' or c == '_' or c >= 0x80) {
+                const start = i;
+                while (i < args.len and (isCssIfIdentChar(args[i]) or args[i] >= 0x80)) i += 1;
+                if (i < args.len and args[i] == '(') {
+                    i = (findMatchingParenSimple(args, i) orelse return null) + 1;
+                    continue;
+                }
+                if (cssIfKeywordKind(args[start..i]) != null) continue;
+                return .{ .message = "expected \"(\".", .offset = i };
+            }
+            return .{ .message = "Expected identifier.", .offset = i };
+        }
+        if (clause_end >= args.len) break;
+        clause_start = clause_end + 1;
+    }
+    return null;
+}
+
+/// The first `c` from `from` outside parentheses, strings, and
+/// interpolations.
+fn topLevelIndexOf(text: []const u8, from: usize, c: u8) ?usize {
+    var depth: usize = 0;
+    var i = from;
+    while (i < text.len) : (i += 1) {
+        const ch = text[i];
+        if (ch == '"' or ch == '\'') {
+            i += 1;
+            while (i < text.len and text[i] != ch) : (i += 1) {
+                if (text[i] == '\\') i += 1;
+            }
+            continue;
+        }
+        if (ch == '#' and i + 1 < text.len and text[i + 1] == '{') {
+            i = css_utils.interpolationEnd(text, i + 2, 1) orelse return null;
+            continue;
+        }
+        if (ch == '(') depth += 1;
+        if (ch == ')' and depth > 0) depth -= 1;
+        if (ch == c and depth == 0) return i;
+    }
+    return null;
 }
 
 fn cssIfFail(comptime message: []const u8) bool {
@@ -8361,7 +9043,12 @@ fn validateRawCalcCallSyntax(ctx: *Ctx, raw_text: []const u8) ResolveError!void 
     const raw_name = std.mem.trim(u8, trimmed[0..lparen], " \t\r\n");
     if (!identifierEq(raw_name, "calc")) return;
 
-    const inner = trimmed[lparen + 1 .. rparen];
+    // A comma may end the arguments.
+    const inner = blk: {
+        const args = std.mem.trimEnd(u8, trimmed[lparen + 1 .. rparen], " \t\r\n");
+        if (args.len > 0 and args[args.len - 1] == ',') break :blk args[0 .. args.len - 1];
+        break :blk trimmed[lparen + 1 .. rparen];
+    };
     if (std.mem.trim(u8, inner, " \t\r\n").len == 0) return error.SassError;
     if (calcTextHasTopLevelComma(inner)) return error.SassError;
     if (calcHasModuloOperatorResolver(inner)) {
@@ -8372,7 +9059,17 @@ fn validateRawCalcCallSyntax(ctx: *Ctx, raw_text: []const u8) ResolveError!void 
     // Expressions containing variables/interpolation are evaluated on the runtime side.
     // Their terms are not numbers yet: `calc(#{2} * 1px + 1s)` is valid CSS.
     if (std.mem.findScalar(u8, inner, '$') != null or std.mem.indexOf(u8, inner, "#{") != null) return;
-    if (calc_utils.recordCalcIncompatibleTermsMessage(ctx.a, inner)) return error.SassError;
+    calc_utils.last_incompatible_sum = "";
+    if (calc_utils.recordCalcIncompatibleTermsMessage(ctx.a, inner)) {
+        // The sum that fails is where the error is.
+        const sum = calc_utils.last_incompatible_sum;
+        const source = ctx.ast.source;
+        if (sum.len != 0 and @intFromPtr(sum.ptr) >= @intFromPtr(source.ptr) and @intFromPtr(sum.ptr) + sum.len <= @intFromPtr(source.ptr) + source.len) {
+            const start: u32 = @intCast(@intFromPtr(sum.ptr) - @intFromPtr(source.ptr));
+            error_format.recordErrorSpan(start, start + @as(u32, @intCast(sum.len)), 0);
+        }
+        return error.SassError;
+    }
 }
 
 fn resolveCssSpecialCallExprFromSourceText(ctx: *Ctx, raw_text: []const u8, span: Span) ResolveError!?ExprIndex {
@@ -8425,7 +9122,7 @@ fn resolveCssSpecialCallExprFromSourceText(ctx: *Ctx, raw_text: []const u8, span
         return null;
     }
     // `CALC()` is the calculation `calc()` is, however it is written.
-    if (std.ascii.eqlIgnoreCase(raw_name, "calc") and !has_interpolation) return null;
+    if (std.ascii.eqlIgnoreCase(raw_name, "calc")) return null;
 
     if (url_eval_mode == .structured) {
         const inner_expr = parseSubExpr(ctx, normalized_inner, span) catch |err| blk: {
@@ -8998,12 +9695,336 @@ fn resolveCssIfValueExpr(ctx: *Ctx, text: []const u8, span: Span) ResolveError!E
 /// when it is `null`).
 const legacy_if_missing_condition = "Missing argument $condition.";
 const legacy_if_missing_if_true = "Missing argument $if-true.";
+const legacy_if_missing_if_false = "Missing argument $if-false.";
+
+pub fn isLegacyIfMissingMessage(msg: []const u8) bool {
+    return std.mem.eql(u8, msg, legacy_if_missing_condition) or std.mem.eql(u8, msg, legacy_if_missing_if_true) or
+        std.mem.eql(u8, msg, legacy_if_missing_if_false);
+}
+
+/// The text of the Sass if()'s declaration.
+pub const legacy_if_declaration = "@function if($condition, $if-true, $if-false) {";
+
+/// An error in the arguments of the Sass if() shows its declaration.
+fn noteLegacyIfDeclaration() void {
+    const text = legacy_if_declaration;
+    const prefix = "@function ";
+    var frame: error_format.ErrorTraceFrame = .{};
+    error_format.fillTraceFrame(&frame, "", "", 1, prefix.len + 1, 1, text.len - 1, text);
+    error_format.error_state.secondary = frame;
+    error_format.error_state.has_secondary = true;
+    error_format.error_state.callee_label_len = 0;
+}
 
 /// An `if()` default argument whose arguments are missing fails when it is
 /// used; a fatal deprecation it raised stays.
 fn clearLegacyIfArgumentMessage() void {
     const msg = error_format.currentContextMessage() orelse return;
-    if (std.mem.eql(u8, msg, legacy_if_missing_condition) or std.mem.eql(u8, msg, legacy_if_missing_if_true)) error_format.clearContextMessage();
+    if (std.mem.eql(u8, msg, legacy_if_missing_condition) or std.mem.eql(u8, msg, legacy_if_missing_if_true) or
+        std.mem.eql(u8, msg, legacy_if_missing_if_false))
+    {
+        error_format.clearContextMessage();
+        error_format.error_state.has_secondary = false;
+    }
+}
+
+/// What Sass reports as it parses a file, before anything in it is
+/// evaluated: a misplaced `@import`, then in source order the deprecation
+/// of each `@import` of a Sass file and of each `@-moz-document` other than
+/// the `url-prefix()` browsers still support.
+fn resolverWarnOnParse(ctx: *Ctx) ResolveError!void {
+    return warnOnParse(ctx);
+}
+
+fn warnOnParse(ctx: *Ctx) ResolveError!void {
+    try checkImportPlacement(ctx);
+    const loader = ctx.loader orelse return;
+    const opts = loader.deprecation_opts orelse return;
+    const Warning = struct { start: u32, end: u32, kind: deprecation_mod.DeprecationKind, node: NodeIndex = .none, rest: [2]u32 = .{ 0, 0 } };
+    var warnings: std.ArrayListUnmanaged(Warning) = .empty;
+    defer warnings.deinit(ctx.a);
+    for (ctx.ast.moz_document_rules.items) |rule| try warnings.append(ctx.a, .{ .start = rule[0], .end = rule[1], .kind = .moz_document });
+    for (ctx.ast.misplaced_rest_args.items) |args| try warnings.append(ctx.a, .{ .start = args[0], .end = args[1], .kind = .misplaced_rest, .rest = .{ args[2], args[3] } });
+    if (!isPlainCssStylesheetPath(ctx.module_path)) {
+        for (ctx.ast.nodes.items(.tag), 0..) |tag, idx| {
+            if (tag != .stmt_import) continue;
+            const stmt = ctx.ast.getNode(@fromBackingInt(@intCast(idx)));
+            const url_node: NodeIndex = @fromBackingInt(@intCast(ctx.ast.getExtraU32(stmt.payload)));
+            if (!importUrlIsDeprecated(ctx, stmt, url_node)) continue;
+            const url_ast = ctx.ast.getNode(url_node);
+            try warnings.append(ctx.a, .{ .start = url_ast.span_start, .end = url_ast.span_end, .kind = .import });
+        }
+        for (ctx.ast.nodes.items(.tag), 0..) |tag, idx| {
+            if (tag != .expr_binary_op) continue;
+            const node: NodeIndex = @fromBackingInt(@intCast(idx));
+            if (strictUnaryOperator(ctx.ast, node) == null) continue;
+            const n = ctx.ast.getNode(node);
+            try warnings.append(ctx.a, .{ .start = n.span_start, .end = n.span_end, .kind = .strict_unary, .node = node });
+        }
+        // The legacy if() is warned about as it is read.
+        if (deprecation_mod.mayReport(opts, .if_function)) {
+            for (ctx.ast.nodes.items(.tag), 0..) |tag, idx| {
+                if (tag != .expr_func_call) continue;
+                const node: NodeIndex = @fromBackingInt(@intCast(idx));
+                if (!isLegacyIfCall(ctx.ast, ctx, ctx.ast.getNode(node))) continue;
+                const n = ctx.ast.getNode(node);
+                try warnings.append(ctx.a, .{ .start = n.span_start, .end = n.span_end, .kind = .if_function, .node = node });
+            }
+        }
+    }
+    if (warnings.items.len == 0) return;
+    // In source order, except that what an expression holds is warned
+    // about before it, as it is read first: an operation before one it is
+    // the left side of, a call's arguments before the call.
+    std.mem.sort(Warning, warnings.items, {}, struct {
+        fn lessThan(_: void, a: Warning, b: Warning) bool {
+            const a_in_b = b.start <= a.start and a.end <= b.end and (a.start != b.start or a.end != b.end);
+            const b_in_a = a.start <= b.start and b.end <= a.end and (a.start != b.start or a.end != b.end);
+            if (a_in_b) return true;
+            if (b_in_a) return false;
+            return a.start < b.start;
+        }
+    }.lessThan);
+    const file_source = if (ctx.file_source.len > 0) ctx.file_source else ctx.ast.source;
+    if (ctx.warning_source.ptr != file_source.ptr or ctx.warning_source.len != file_source.len) {
+        ctx.warning_line_starts = try buildLineStarts(ctx.a, file_source);
+        ctx.warning_source = file_source;
+    }
+    ctx.legacy_if_warned_on_parse = true;
+    for (warnings.items) |w| {
+        if (w.kind == .if_function) {
+            const n = ctx.ast.getNode(w.node);
+            try warnLegacyIfFunction(ctx.ast, ctx, n.payload, ctx.ast.getExtraU32(n.payload + 2), .{ .start = n.span_start, .end = n.span_end });
+            continue;
+        }
+        const pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, w.start);
+        const end_pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, w.end);
+        var unary_buf: std.Io.Writer.Allocating = .init(ctx.a);
+        defer unary_buf.deinit();
+        if (w.kind == .misplaced_rest) {
+            // Beside the named argument, the rest argument it follows.
+            const rest_pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, w.rest[0]);
+            const rest_end = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, w.rest[1]);
+            const line_start = ctx.warning_line_starts[rest_pos.line - 1];
+            const line_end = error_format.lineTextEnd(file_source, line_start);
+            error_format.fillTraceFrame(&error_format.error_state.secondary, ctx.module_path, "", rest_pos.line, rest_pos.col, rest_end.line, rest_end.col, file_source[line_start..line_end]);
+            error_format.error_state.has_secondary = true;
+            error_format.setSpanLabelsSharedBox("named argument", "rest argument");
+        }
+        const msg = switch (w.kind) {
+            .misplaced_rest => "Named arguments must come before rest arguments.\nThis will be an error in Dart Sass 2.0.0.",
+            .moz_document => "@-moz-document is deprecated and support will be removed in Dart Sass 2.0.0.\n\nFor details, see https://sass-lang.com/d/moz-document.",
+            .strict_unary => blk: {
+                writeStrictUnaryMessage(ctx.ast, ctx.pool, w.node, &unary_buf.writer) catch return error.OutOfMemory;
+                break :blk unary_buf.written();
+            },
+            else => "Sass @import rules are deprecated and will be removed in Dart Sass 3.0.0.\n\nMore info and automated migrator: https://sass-lang.com/d/import",
+        };
+        deprecation_mod.emitDeprecationSpan(opts, w.kind, msg, ctx.module_path, pos.line, pos.col, end_pos.line, end_pos.col) catch |err| switch (err) {
+            error.FatalDeprecation => {
+                error_format.recordErrorSpan(w.start, w.end, 0);
+                return error.SassError;
+            },
+            else => return error.SassError,
+        };
+    }
+}
+
+/// The `+` or `-` of an operation written with whitespace before it and
+/// none after, which reads as the sign of the right operand.
+fn strictUnaryOperator(ast: *const ast_flat.Ast, node: NodeIndex) ?u8 {
+    const n = ast.getNode(node);
+    const off: ExtraIndex = n.payload;
+    const op: AstBinOp = @fromBackingInt(@intCast(@as(u8, @truncate(ast.getExtraU32(off + 2)))));
+    if (op != .add and op != .sub) return null;
+    const lhs: NodeIndex = @fromBackingInt(@intCast(ast.getExtraU32(off)));
+    const source = ast.source;
+    var i: usize = ast.getNode(lhs).span_end;
+    if (i == 0 or i >= source.len) return null;
+    while (i < source.len and std.ascii.isWhitespace(source[i])) i += 1;
+    if (i == ast.getNode(lhs).span_end) return null;
+    if (i + 1 >= source.len or (source[i] != '+' and source[i] != '-')) return null;
+    if (std.ascii.isWhitespace(source[i + 1])) return null;
+    return source[i];
+}
+
+fn writeStrictUnaryOperand(ast: *const ast_flat.Ast, pool: anytype, node: NodeIndex, w: *std.Io.Writer) !void {
+    const n = ast.getNode(node);
+    if ((n.tag == .expr_number_literal or n.tag == .expr_number_immediate) and n.span_start < n.span_end and n.span_end <= ast.source.len) {
+        var text = ast.source[n.span_start..n.span_end];
+        if (text[0] == '+') text = text[1..];
+        if (text.len > 0 and text[0] == '.') try w.writeByte('0');
+        if (text.len > 1 and text[0] == '-' and text[1] == '.') {
+            try w.writeAll("-0");
+            text = text[1..];
+        }
+        return w.writeAll(text);
+    }
+    try writeExprAsSass(ast, pool, node, w);
+}
+
+fn writeStrictUnaryMessage(ast: *const ast_flat.Ast, pool: anytype, node: NodeIndex, w: *std.Io.Writer) !void {
+    const op = strictUnaryOperator(ast, node) orelse return;
+    const n = ast.getNode(node);
+    const lhs: NodeIndex = @fromBackingInt(@intCast(ast.getExtraU32(n.payload)));
+    const rhs: NodeIndex = @fromBackingInt(@intCast(ast.getExtraU32(n.payload + 1)));
+    var left: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
+    defer left.deinit();
+    try writeStrictUnaryOperand(ast, pool, lhs, &left.writer);
+    var right: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
+    defer right.deinit();
+    // A number read with the operator as its sign is shown without it.
+    const rn = ast.getNode(rhs);
+    if ((rn.tag == .expr_number_literal or rn.tag == .expr_number_immediate) and rn.span_start < ast.source.len and
+        (ast.source[rn.span_start] == '+' or ast.source[rn.span_start] == '-'))
+    {
+        var text = ast.source[rn.span_start + 1 .. rn.span_end];
+        if (text.len > 0 and text[0] == '.') try right.writer.writeByte('0');
+        try right.writer.writeAll(text);
+        text = "";
+    } else {
+        try writeStrictUnaryOperand(ast, pool, rhs, &right.writer);
+    }
+    try w.print(
+        "This operation is parsed as:\n\n    {s} {c} {s}\n\nbut you may have intended it to mean:\n\n    {s} ({c}{s})\n\n" ++
+            "Add a space after {c} to clarify that it's meant to be a binary operation, or wrap\n" ++
+            "it in parentheses to make it a unary operation. This will be an error in future\n" ++
+            "versions of Sass.\n\nMore info and automated migrator: https://sass-lang.com/d/strict-unary",
+        .{ left.written(), op, right.written(), left.written(), op, right.written(), op },
+    );
+}
+
+/// A Sass `@import` in control flow or a callable fails the parse, before
+/// anything is evaluated or warned about.
+fn checkImportPlacement(ctx: *Ctx) ResolveError!void {
+    if (isPlainCssStylesheetPath(ctx.module_path)) return;
+    const tags = ctx.ast.nodes.items(.tag);
+    for (tags, 0..) |tag, idx| {
+        if (tag != .stmt_import) continue;
+        const stmt = ctx.ast.getNode(@fromBackingInt(@intCast(idx)));
+        if (importStmtIsCssOnly(ctx, stmt)) continue;
+        for (tags, ctx.ast.nodes.items(.span_start), ctx.ast.nodes.items(.span_end)) |outer, start, end| {
+            switch (outer) {
+                .stmt_if, .stmt_each, .stmt_for, .stmt_while, .stmt_mixin_decl, .stmt_function_decl => {},
+                else => continue,
+            }
+            if (!(start < stmt.span_start and stmt.span_end <= end)) continue;
+            var stmt_end = stmt.span_end;
+            if (stmt_end > stmt.span_start and stmt_end <= ctx.ast.source.len and ctx.ast.source[stmt_end - 1] == ';') stmt_end -= 1;
+            error_format.recordErrorSpan(stmt.span_start, stmt_end, 0);
+            error_format.setContextMessage("This at-rule is not allowed here.");
+            return error.SassError;
+        }
+    }
+}
+
+/// Whether an `@import` URL loads a Sass file, which is deprecated: no
+/// media query follows it, and it is no plain CSS import. An interpolated
+/// quoted URL is one too.
+fn importUrlIsDeprecated(ctx: *Ctx, stmt: AstNode, url_node: NodeIndex) bool {
+    _ = url_node;
+    return !importStmtIsCssOnly(ctx, stmt);
+}
+
+/// An expression as Sass writes it back: operators with a space on each
+/// side, list items after `, ` or ` `, and anything else as written.
+fn writeExprAsSass(ast: *const ast_flat.Ast, pool: anytype, node: NodeIndex, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    const n = ast.getNode(node);
+    const source = ast.source;
+    switch (n.tag) {
+        .expr_binary_op, .expr_slash_expr => {
+            const off: ExtraIndex = n.payload;
+            const lhs: NodeIndex = @fromBackingInt(@intCast(ast.getExtraU32(off)));
+            const rhs: NodeIndex = @fromBackingInt(@intCast(ast.getExtraU32(off + 1)));
+            const op_text: []const u8 = if (n.tag == .expr_slash_expr) "/" else switch (@as(AstBinOp, @fromBackingInt(@intCast(@as(u8, @truncate(ast.getExtraU32(off + 2))))))) {
+                .log_or => "or",
+                .log_and => "and",
+                .eq => "==",
+                .ne => "!=",
+                .gt => ">",
+                .lt => "<",
+                .ge => ">=",
+                .le => "<=",
+                .add => "+",
+                .sub => "-",
+                .mul => "*",
+                .div => "/",
+                .mod => "%",
+                .single_eq => "=",
+            };
+            try writeExprAsSass(ast, pool, lhs, w);
+            try w.print(" {s} ", .{op_text});
+            // `1+2` is read with the operator as the sign of the number.
+            const rn = ast.getNode(rhs);
+            var op_at: usize = ast.getNode(lhs).span_end;
+            while (op_at < source.len and std.ascii.isWhitespace(source[op_at])) op_at += 1;
+            if ((rn.tag == .expr_number_literal or rn.tag == .expr_number_immediate) and rn.span_start == op_at and
+                rn.span_start < rn.span_end and rn.span_end <= source.len and
+                (source[rn.span_start] == '+' or source[rn.span_start] == '-'))
+            {
+                try w.writeAll(source[rn.span_start + 1 .. rn.span_end]);
+            } else {
+                try writeExprAsSass(ast, pool, rhs, w);
+            }
+        },
+        .expr_paren => {
+            const inner: NodeIndex = @fromBackingInt(@intCast(n.payload));
+            try w.writeByte('(');
+            try writeExprAsSass(ast, pool, inner, w);
+            try w.writeByte(')');
+        },
+        .expr_bracketed_list => {
+            const raw = readChildList(ast, n.payload);
+            try w.writeByte('[');
+            for (raw, 0..) |u, i| {
+                if (i != 0) try w.writeAll(", ");
+                try writeExprAsSass(ast, pool, @fromBackingInt(@intCast(u)), w);
+            }
+            try w.writeByte(']');
+        },
+        .expr_func_call => {
+            const off: ExtraIndex = n.payload;
+            const argc = ast.getExtraU32(off + 2);
+            const text = if (n.span_start <= n.span_end and n.span_end <= source.len) source[n.span_start..n.span_end] else "";
+            const open = std.mem.indexOfScalar(u8, text, '(') orelse return w.writeAll(text);
+            try w.writeAll(text[0 .. open + 1]);
+            const arg_nodes_start: ExtraIndex = off + 3;
+            for (0..argc) |i| {
+                if (i != 0) try w.writeAll(", ");
+                const name: InternId = @fromBackingInt(@intCast(ast.getExtraU32(arg_nodes_start + argc + @as(u32, @intCast(i)))));
+                if (name != .none) try w.print("${s}: ", .{pool.get(name)});
+                try writeExprAsSass(ast, pool, @fromBackingInt(@intCast(ast.getExtraU32(arg_nodes_start + @as(u32, @intCast(i))))), w);
+            }
+            try w.writeByte(')');
+        },
+        .expr_comma_list, .expr_space_list => {
+            const raw = readChildList(ast, n.payload);
+            const parenthesized = n.tag == .expr_comma_list and n.span_start < source.len and source[n.span_start] == '(';
+            if (parenthesized) try w.writeByte('(');
+            for (raw, 0..) |u, i| {
+                if (i != 0) try w.writeAll(if (n.tag == .expr_comma_list) ", " else " ");
+                try writeExprAsSass(ast, pool, @fromBackingInt(@intCast(u)), w);
+            }
+            if (parenthesized) try w.writeByte(')');
+        },
+        else => {
+            if (n.span_start > n.span_end or n.span_end > source.len) return;
+            try w.writeAll(std.mem.trim(u8, source[n.span_start..n.span_end], " \t\r\n"));
+        },
+    }
+}
+
+fn isLegacyIfCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode) bool {
+    const ns_id: InternId = @fromBackingInt(@intCast(ast.getExtraU32(n.payload + 1)));
+    const name_id: InternId = @fromBackingInt(@intCast(ast.getExtraU32(n.payload)));
+    if (ns_id != .none or !identifierEq(ctx.pool.get(name_id), "if")) return false;
+    // The CSS if() syntax is no Sass if().
+    if (ast.getExtraU32(n.payload + 2) == 0) return false;
+    if (n.span_start >= n.span_end or n.span_end > ast.source.len) return false;
+    const call_text = std.mem.trim(u8, ast.source[n.span_start..n.span_end], " \t\r\n");
+    const open_idx = std.mem.indexOfScalar(u8, call_text, '(') orelse return false;
+    const close_idx = findMatchingParenSimple(call_text, open_idx) orelse return true;
+    return !isCssIfSyntax(call_text[open_idx + 1 .. close_idx]);
 }
 
 fn warnLegacyIfFunction(ast: *const ast_flat.Ast, ctx: *Ctx, call_extra: ExtraIndex, arg_count: u32, span: Span) ResolveError!void {
@@ -9019,13 +10040,21 @@ fn warnLegacyIfFunction(ast: *const ast_flat.Ast, ctx: *Ctx, call_extra: ExtraIn
         const arg_nodes_start: ExtraIndex = call_extra + 3;
         const arg_names_start: ExtraIndex = arg_nodes_start + arg_count;
         var texts: [3][]const u8 = undefined;
+        var owned_texts: [3]?[]const u8 = .{ null, null, null };
+        defer for (owned_texts) |t| if (t) |text| ctx.a.free(text);
         var positional = true;
         for (0..3) |i| {
             const name: InternId = @fromBackingInt(@intCast(ast.getExtraU32(arg_names_start + @as(u32, @intCast(i)))));
             if (name != .none) positional = false;
             const node = ast.getNode(@fromBackingInt(@intCast(ast.getExtraU32(arg_nodes_start + @as(u32, @intCast(i))))));
             if (node.span_end > source.len or node.span_start > node.span_end) positional = false;
-            if (positional) texts[i] = std.mem.trim(u8, source[node.span_start..node.span_end], " \t\r\n");
+            if (positional) {
+                var aw = std.Io.Writer.Allocating.init(ctx.a);
+                errdefer aw.deinit();
+                writeExprAsSass(ast, ctx.pool, @fromBackingInt(@intCast(ast.getExtraU32(arg_nodes_start + @as(u32, @intCast(i))))), &aw.writer) catch return error.OutOfMemory;
+                texts[i] = try aw.toOwnedSlice();
+                owned_texts[i] = texts[i];
+            }
         }
         if (positional) {
             suggestion = if (std.mem.eql(u8, texts[2], "null"))
@@ -9049,7 +10078,7 @@ fn warnLegacyIfFunction(ast: *const ast_flat.Ast, ctx: *Ctx, call_extra: ExtraIn
     }
     const pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, start);
     const end_pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, end);
-    deprecation_mod.emitDeprecationSpan(opts, .if_function, msg, ctx.module_path, pos.line, pos.col, if (end_pos.line == pos.line) end_pos.col else 0) catch |err| switch (err) {
+    deprecation_mod.emitDeprecationSpan(opts, .if_function, msg, ctx.module_path, pos.line, pos.col, end_pos.line, end_pos.col) catch |err| switch (err) {
         error.FatalDeprecation => {
             error_format.recordErrorSpan(start, end, 0);
             return error.SassError;
@@ -9177,19 +10206,21 @@ fn resolveLegacyIfBuiltinExpr(
         return error.SassError;
     }
 
-    if (condition_expr == null) {
-        error_format.setContextMessage(legacy_if_missing_condition);
-        return error.SassError;
-    }
-    if (if_true_expr == null) {
-        error_format.setContextMessage(legacy_if_missing_if_true);
+    const missing: ?[]const u8 = if (condition_expr == null)
+        legacy_if_missing_condition
+    else if (if_true_expr == null)
+        legacy_if_missing_if_true
+    else if (if_false_expr == null)
+        legacy_if_missing_if_false
+    else
+        null;
+    if (missing) |msg| {
+        error_format.setContextMessage(msg);
+        noteLegacyIfDeclaration();
         return error.SassError;
     }
 
-    const else_expr = if (if_false_expr) |v|
-        v
-    else
-        try appendNullLiteralExpr(ctx, span);
+    const else_expr = if_false_expr.?;
 
     return appendIfBuiltinExpr(ctx, condition_expr.?, if_true_expr.?, else_expr, span);
 }
@@ -9301,6 +10332,16 @@ fn resolveCssIfSyntaxExpr(ctx: *Ctx, raw_call: []const u8, span: Span) ResolveEr
     const close_idx = findMatchingParenSimple(call_text, open_idx) orelse return null;
     if (close_idx != call_text.len - 1) return null;
     const args = call_text[open_idx + 1 .. close_idx];
+    const css_only = !std.mem.eql(u8, call_text[0..open_idx], "if");
+    if (css_only or isCssIfSyntax(args)) {
+        if (cssIfConditionProblem(args)) |problem| {
+            error_format.setContextMessage(problem.message);
+            const lead: u32 = @intCast(raw_call.len - std.mem.trimStart(u8, raw_call, " \t\r\n").len);
+            const pos: u32 = span.start + lead + @as(u32, @intCast(open_idx + 1 + problem.offset));
+            error_format.recordErrorSpan(pos, pos, 0);
+            return error.SassError;
+        }
+    }
     if (!isCssIfSyntax(args)) return null;
     if (!(try validateCssIfArguments(ctx.a, args))) {
         // spec: malformed css-if operator / substitution layout is rejected
@@ -9816,6 +10857,7 @@ fn resolveErrorStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
 }
 
 fn resolveDebugStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
+    ctx.has_runtime_diagnostics = true;
     const expr_node: NodeIndex = @fromBackingInt(@intCast(n.payload));
     const expr_idx = try resolveExpr(ctx.ast, ctx, expr_node);
     const idx: StmtIndex = @intCast(ctx.prog.stmts.items.len);
@@ -9829,6 +10871,7 @@ fn resolveDebugStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
 }
 
 fn resolveWarnStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
+    ctx.has_runtime_diagnostics = true;
     const expr_node: NodeIndex = @fromBackingInt(@intCast(n.payload));
     const expr_idx = try resolveExpr(ctx.ast, ctx, expr_node);
     const idx: StmtIndex = @intCast(ctx.prog.stmts.items.len);
@@ -10088,7 +11131,7 @@ fn resolveCommentStmt(ctx: *Ctx, span: Span) ResolveError!StmtIndex {
 
 fn sourceColumn(source: []const u8, offset_u32: u32) u32 {
     const offset: usize = @min(source.len, @as(usize, offset_u32));
-    const line_start: usize = if (std.mem.lastIndexOfScalar(u8, source[0..offset], '\n')) |nl| nl + 1 else 0;
+    const line_start: usize = error_format.lineStartBefore(source, offset);
     return @intCast(offset - line_start);
 }
 
@@ -10466,6 +11509,7 @@ fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtI
     // SAFETY: each control-flow path that continues past `handled_flow_local_fallback` assigns `val_e`.
     var val_e: ExprIndex = undefined;
     var handled_flow_local_fallback = false;
+    var writes_outer = false;
 
     // Case where "a new local is created but a var with the same name is visible in outer" in Flow-control:
     // RHS refers to local slot, undeclared first read uses outer slot fallback.
@@ -10482,14 +11526,14 @@ fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtI
                 if (slot != fallback_slot) {
                     try setFlowLocalFallback(ctx.prog, ctx.a, slot, fallback_slot);
                 }
-                val_e = try resolveExpr(ctx.ast, ctx, val_n);
+                val_e = try resolveBoundExpr(ctx.ast, ctx, val_n);
                 handled_flow_local_fallback = true;
             }
         }
     }
 
     if (!handled_flow_local_fallback) {
-        val_e = try resolveExpr(ctx.ast, ctx, val_n);
+        val_e = try resolveBoundExpr(ctx.ast, ctx, val_n);
         slot = if (needs_global_path) blk: {
             try ctx.markDeclaredGlobal(name_id);
             // to public var reached via `@import` / import-through-`@forward`
@@ -10523,7 +11567,12 @@ fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtI
             if (ctx.flow_control_depth > 0) {
                 if (ctx.lookupFlowControlAssignSlot(name_id)) |s| break :blk s;
             }
-            if (ctx.lookupScopedSlot(name_id)) |s| break :blk s;
+            if (ctx.lookupScopedSlot(name_id)) |s| {
+                // A callable that sets a variable of the style rule it is
+                // declared in sets it there.
+                if (ctx.in_callable and ctx.scopedSlotIsOutsideCallable(name_id)) writes_outer = true;
+                break :blk s;
+            }
             break :blk try ctx.declareLocal(name_id);
         };
     }
@@ -10574,7 +11623,7 @@ fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtI
         .slot = slot,
         .value_expr = val_e,
         .default = is_default,
-        .global = is_global,
+        .global = is_global or writes_outer,
     });
     try ctx.prog.stmts.append(ctx.a, .{
         .kind = .assign_var,
@@ -10591,7 +11640,7 @@ fn resolveReturnStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
         return error.Unsupported;
     }
     const val_n: NodeIndex = @fromBackingInt(@intCast(n.payload));
-    const val_e = try resolveExpr(ctx.ast, ctx, val_n);
+    const val_e = try resolveBoundExpr(ctx.ast, ctx, val_n);
     const idx: StmtIndex = @intCast(ctx.prog.stmts.items.len);
     const ridx: u32 = @intCast(ctx.prog.return_stmts.items.len);
     try ctx.prog.return_stmts.append(ctx.a, .{ .value_expr = val_e });
@@ -10760,7 +11809,8 @@ fn resolveForStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
     const step_slot = try ctx.declareLocal(try ctx.pool.intern("__zsass_for_step"));
     // The bounds are checked as the loop starts: `to` with `from`, which
     // is in the cursor by then.
-    const fe = try wrapForBoundCheck(ctx, &.{try resolveExpr(ctx.ast, ctx, from_n)}, span);
+    const from_value = try resolveExpr(ctx.ast, ctx, from_n);
+    const fe = try wrapForBoundCheck(ctx, &.{from_value}, span);
     const from_ref = try appendExpr(ctx.prog, ctx.a, .{ .kind = .var_ref, .payload = cursor_slot, .span = span });
     const te = try wrapForBoundCheck(ctx, &.{ from_ref, try resolveExpr(ctx.ast, ctx, to_n) }, span);
     const body = try resolveStmtListInFlowControl(ctx, body_ex);
@@ -10784,6 +11834,7 @@ fn resolveForStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
         .to_slot = to_slot,
         .step_slot = step_slot,
         .from_expr = fe,
+        .from_value_expr = from_value,
         .to_expr = te,
         .through = through,
         .body_start = fb_start,
@@ -10817,7 +11868,7 @@ fn resolveEachStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
     }
     const list_n: NodeIndex = @fromBackingInt(@intCast(ctx.ast.getExtraU32(after_vars)));
     const body_ex = ctx.ast.getExtraU32(after_vars + 1);
-    const le = try resolveExpr(ctx.ast, ctx, list_n);
+    const le = try resolveBoundExpr(ctx.ast, ctx, list_n);
 
     q = var_ids_start;
     var vi: u32 = 0;
@@ -10959,6 +12010,7 @@ fn resolveStmtRecorded(ctx: *Ctx, n: ast_flat.AstNode, span: Span) ResolveError!
             else => {},
         }
     }
+    if (ctx.callable_decl_context == .function) try checkFunctionBodyStmt(ctx, n.tag, span);
     switch (n.tag) {
         .stmt_comment => return try resolveCommentStmt(ctx, span),
         .stmt_declaration => return try resolveDeclarationStmt(ctx, n, span, in_plain_css_module),
@@ -10997,6 +12049,7 @@ fn resolveStmtRecorded(ctx: *Ctx, n: ast_flat.AstNode, span: Span) ResolveError!
 }
 
 const ModuleStmtDeps = struct {
+    pub const warnOnParse = resolverWarnOnParse;
     pub const parseWithConfigEntries = resolverParseWithConfigEntries;
     pub const requireModuleLoader = resolverRequireModuleLoader;
     pub const requireModuleBasePath = resolverRequireModuleBasePath;
@@ -11108,6 +12161,7 @@ const AtRuleStmtDeps = struct {
     pub const stripMediaSourceComments = resolverStripMediaSourceComments;
     pub const resolveMediaPreludeExpr = resolverResolveMediaPreludeExpr;
     pub const resolveMediaPreludeExprAt = resolverResolveMediaPreludeExprAt;
+    pub const resolveAtRootQueryExpr = resolverResolveAtRootQueryExpr;
     pub const resolveSupportsPreludeExpr = resolverResolveSupportsPreludeExpr;
     pub const resolveExpr = resolverResolveExpr;
     pub const appendExpr = resolverAppendExpr;
@@ -11122,6 +12176,7 @@ const resolverMediaPreludeNeedsEvaluation = mediaPreludeNeedsEvaluation;
 const resolverStripMediaSourceComments = stripMediaSourceComments;
 const resolverResolveMediaPreludeExpr = resolveMediaPreludeExpr;
 const resolverResolveMediaPreludeExprAt = resolveMediaPreludeExprAt;
+const resolverResolveAtRootQueryExpr = resolveAtRootQueryExpr;
 const resolverResolveSupportsPreludeExpr = resolveSupportsPreludeExpr;
 const resolverResolveExpr = resolveExpr;
 const resolverResolveStmt = resolveStmt;
@@ -11353,6 +12408,9 @@ fn resolveIncludeArgsFromSource(ctx: *Ctx, inner_src: []const u8) ResolveError!R
             try arg_names.append(ctx.a, call_arg_splat_sentinel);
             continue;
         }
+        // A mixin binds its arguments to its parameters.
+        sub_ctx.slash_bound = arg_node.tag == .expr_slash_expr;
+        defer sub_ctx.slash_bound = false;
         try args.append(ctx.a, try resolveExprMaybeStaticLiteral(&sub_ast, &sub_ctx, arg_node_index));
         try arg_names.append(ctx.a, raw_name);
     }
@@ -11557,6 +12615,10 @@ fn staticMissingMixinArgument(ctx: *Ctx, mid: MixinId, callee_module: anytype, a
 /// Whether the mixin declares a default for the parameter: defaults are
 /// resolved later, and one that fails stays unresolved.
 fn mixinParamHasDefault(ctx: *Ctx, mixin_id: u32, param_index: u32) bool {
+    if (mixin_id < ctx.prog.mixins.items.len) {
+        const declared = ctx.prog.mixins.items[mixin_id].defaults;
+        if (param_index < declared.len and declared[param_index] != null) return true;
+    }
     for (ctx.pending_callable_defaults.items) |pending| {
         if (pending.kind == .mixin and pending.callable_id == mixin_id and pending.param_index == param_index) return true;
     }
@@ -11679,10 +12741,57 @@ fn resolveCallableParams(
             try out_defaults.append(ctx.a, null);
             try out_default_nodes.append(ctx.a, null);
         } else {
-            try out_defaults.append(ctx.a, null);
-            try out_default_nodes.append(ctx.a, @fromBackingInt(@intCast(def_or_max)));
+            const default_node: NodeIndex = @fromBackingInt(@intCast(def_or_max));
+            if (had_outer_scope and try defaultReadsEnclosingLocal(ctx, default_node)) {
+                // A variable of the rule the callable is declared in is
+                // only in scope here; the default is resolved now, with
+                // the parameters before it.
+                const saved_in_callable = ctx.in_callable;
+                const saved_resolving_default = ctx.resolving_callable_default;
+                ctx.in_callable = true;
+                ctx.resolving_callable_default = true;
+                defer {
+                    ctx.in_callable = saved_in_callable;
+                    ctx.resolving_callable_default = saved_resolving_default;
+                }
+                // The parameter itself is not in scope of its default.
+                const param_name = ctx.pool.get(name_id);
+                const own = ctx.currentScope().fetchRemove(param_name);
+                const resolved = resolveExpr(ast, ctx, default_node);
+                if (own) |entry| try ctx.currentScope().put(ctx.a, entry.key, entry.value);
+                try out_defaults.append(ctx.a, try resolved);
+                try out_default_nodes.append(ctx.a, null);
+            } else {
+                try out_defaults.append(ctx.a, null);
+                try out_default_nodes.append(ctx.a, default_node);
+            }
         }
     }
+}
+
+/// Whether the default at `node` names a variable that a scope around the
+/// callable declares, other than the callable's own.
+fn defaultReadsEnclosingLocal(ctx: *Ctx, node: NodeIndex) !bool {
+    const n = ctx.ast.getNode(node);
+    if (n.span_start > n.span_end or n.span_end > ctx.ast.source.len) return false;
+    const text = ctx.ast.source[n.span_start..n.span_end];
+    if (ctx.scopes.items.len < 2) return false;
+    const outer = ctx.scopes.items[0 .. ctx.scopes.items.len - 1];
+    var cursor: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, text, cursor, '$')) |dollar| {
+        var end = dollar + 1;
+        while (end < text.len and (std.ascii.isAlphanumeric(text[end]) or text[end] == '_' or text[end] == '-' or text[end] >= 0x80)) : (end += 1) {}
+        cursor = end;
+        if (end == dollar + 1) continue;
+        // A name after a dot belongs to a module.
+        if (dollar > 0 and text[dollar - 1] == '.') continue;
+        const raw_id = try ctx.pool.intern(text[dollar + 1 .. end]);
+        const name = ctx.pool.get(try internIdentifierDashCanonical(ctx.pool, ctx.a, raw_id));
+        for (outer) |*scope| {
+            if (lookupSlotInsensitive(scope, name) != null) return true;
+        }
+    }
+    return false;
 }
 
 fn dupExprNodeTextTrimmed(ctx: *Ctx, node_idx: NodeIndex) ![]const u8 {
@@ -11895,18 +13004,66 @@ const not_allowed_here_message = "This at-rule is not allowed here.";
 
 /// The official CLI's error for a mixin or function declared where it may
 /// not be: in a function, in a mixin, or in a control directive.
-fn misplacedCallableDecl(ctx: *const Ctx, comptime plural: []const u8, comptime kind: []const u8) ResolveError {
+fn misplacedCallableDecl(ctx: *const Ctx, span: Span, comptime plural: []const u8, comptime kind: []const u8) ResolveError {
     const msg = switch (ctx.callable_decl_context) {
         .function => not_allowed_here_message,
         .mixin => "Mixins may not contain " ++ kind ++ " declarations.",
         else => if (ctx.in_callable) not_allowed_here_message else plural ++ " may not be declared in control directives.",
     };
+    // The error is at the rule's name and parameters, with the whitespace
+    // after a name that has none; a rule not allowed at all, with the
+    // whitespace after its parameters too.
+    const source = ctx.ast.source;
+    var end: usize = callableDeclSpan(source, span).end;
+    if (end > 0 and end <= source.len and (source[end - 1] != ')' or msg.ptr == not_allowed_here_message.ptr)) {
+        while (end < source.len and std.ascii.isWhitespace(source[end])) end += 1;
+    }
+    if (end > span.start and end <= span.end) error_format.recordErrorSpan(span.start, @intCast(end), 0);
     error_format.setContextMessage(msg);
     return error.Unsupported;
 }
 
+/// A callable's name and parameter list in its declaration, which errors
+/// about its arguments show.
+fn callableDeclSpan(source: []const u8, span: Span) Span {
+    var i: usize = span.start;
+    if (i >= source.len) return span;
+    if (source[i] == '@') {
+        i += 1;
+        while (i < source.len and std.ascii.isAlphabetic(source[i])) i += 1;
+    } else if (source[i] == '=') {
+        i += 1;
+    }
+    while (i < source.len and std.ascii.isWhitespace(source[i])) i += 1;
+    const name_start = i;
+    while (i < source.len) {
+        const c = source[i];
+        if (c == '\\' and i + 1 < source.len) {
+            i += 2;
+        } else if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c >= 0x80) {
+            i += 1;
+        } else break;
+    }
+    var end = i;
+    var j = i;
+    while (j < source.len and std.ascii.isWhitespace(source[j])) j += 1;
+    if (j < source.len and source[j] == '(') {
+        var depth: u32 = 0;
+        while (j < source.len) : (j += 1) {
+            if (source[j] == '(') depth += 1 else if (source[j] == ')') {
+                depth -= 1;
+                if (depth == 0) {
+                    end = j + 1;
+                    break;
+                }
+            }
+        }
+    }
+    return .{ .start = @intCast(name_start), .end = @intCast(end) };
+}
+
 fn resolveMixinDecl(ctx: *Ctx, n: AstNode, span: Span) !void {
-    if (ctx.flow_control_depth > 0 or ctx.in_callable) return misplacedCallableDecl(ctx, "Mixins", "mixin");
+    if (ctx.flow_control_depth > 0 or ctx.in_callable) return misplacedCallableDecl(ctx, span, "Mixins", "mixin");
     const off: ExtraIndex = n.payload;
     const name_id: InternId = @fromBackingInt(@intCast(ctx.ast.getExtraU32(off)));
     const params_ex = ctx.ast.getExtraU32(off + 1);
@@ -11962,8 +13119,13 @@ fn resolveMixinDecl(ctx: *Ctx, n: AstNode, span: Span) !void {
     var default_nodes: std.ArrayListUnmanaged(?NodeIndex) = .empty;
     defer default_nodes.deinit(ctx.a);
     var has_rest = false;
-    const global_slot_base = ctx.prog.next_global_slot;
     const had_outer_scope = ctx.scopes.items.len > 0 or ctx.nested_stmt_depth > 0;
+    // The locals of the style rule a mixin is declared in are in the band
+    // it sees of its caller's frame.
+    const global_slot_base = if (had_outer_scope and !ctx.in_callable)
+        @max(ctx.prog.next_global_slot, saved_next_local_slot)
+    else
+        ctx.prog.next_global_slot;
 
     const saved_in_callable = ctx.in_callable;
     const saved_callable_decl_context = ctx.callable_decl_context;
@@ -12013,16 +13175,17 @@ fn resolveMixinDecl(ctx: *Ctx, n: AstNode, span: Span) !void {
         .body_roots = roots_buf,
         .accepts_content = ctx.mixin_accepts_content,
         .captures_callers_locals = had_outer_scope,
+        .decl_start = callableDeclSpan(ctx.ast.source, span).start,
+        .decl_end = callableDeclSpan(ctx.ast.source, span).end,
     };
     try ensureMixinsLen(ctx, @as(usize, @intCast(mid)) + 1);
     ctx.prog.mixins.items[mid] = resolved;
     reserveGlobalSlotPrefix(ctx, local_count);
     try queueCallableDefaultNodes(ctx, .mixin, mid, default_nodes.items);
-    _ = span;
 }
 
 fn resolveFunctionDecl(ctx: *Ctx, n: AstNode, span: Span) !void {
-    if (ctx.flow_control_depth > 0 or ctx.in_callable) return misplacedCallableDecl(ctx, "Functions", "function");
+    if (ctx.flow_control_depth > 0 or ctx.in_callable) return misplacedCallableDecl(ctx, span, "Functions", "function");
     const off: ExtraIndex = n.payload;
     const name_id: InternId = @fromBackingInt(@intCast(ctx.ast.getExtraU32(off)));
     const params_ex = ctx.ast.getExtraU32(off + 1);
@@ -12105,12 +13268,13 @@ fn resolveFunctionDecl(ctx: *Ctx, n: AstNode, span: Span) !void {
         .local_count = local_count,
         .body_roots = fn_roots,
         .captures_callers_locals = had_outer_scope,
+        .decl_start = callableDeclSpan(ctx.ast.source, span).start,
+        .decl_end = callableDeclSpan(ctx.ast.source, span).end,
     };
     try ensureFunctionsLen(ctx, @as(usize, @intCast(fid)) + 1);
     ctx.prog.functions.items[fid] = resolved;
     reserveGlobalSlotPrefix(ctx, local_count);
     try queueCallableDefaultNodes(ctx, .function, fid, default_nodes.items);
-    _ = span;
 }
 
 const ResolvedModuleTemp = struct {
@@ -12178,7 +13342,14 @@ fn importStmtIsCssOnly(ctx: *Ctx, n: AstNode) bool {
     const off: ExtraIndex = n.payload;
     const url_node: NodeIndex = @fromBackingInt(@intCast(ctx.ast.getExtraU32(off)));
     const cond_slot = ctx.ast.getExtraU32(off + 1);
-    const url_static = astTextNodeStaticText(ctx.ast, ctx.pool, url_node) orelse return true;
+    // A quoted URL with interpolation is loaded by its text as written.
+    const url_static = astTextNodeStaticText(ctx.ast, ctx.pool, url_node) orelse blk: {
+        const url_ast = ctx.ast.getNode(url_node);
+        if (url_ast.span_start >= url_ast.span_end or url_ast.span_end > ctx.ast.source.len) return true;
+        const text = ctx.ast.source[url_ast.span_start..url_ast.span_end];
+        if (text[0] != '"' and text[0] != '\'') return true;
+        break :blk text;
+    };
     const url_raw = std.mem.trim(u8, url_static, " \t\n\r");
     const url_inner = stripOuterQuotes(url_raw);
     const has_conds = cond_slot != std.math.maxInt(u32);
@@ -12212,6 +13383,200 @@ fn appendResolvedRootStmt(
     }
 }
 
+/// A function's body holds no style rule and no at-rule that writes CSS
+/// or takes a block of a mixin. The error spans a style rule whole, and an
+/// at-rule up to its block or its end.
+fn checkFunctionBodyStmt(ctx: *Ctx, tag: ast_flat.AstTag, span: Span) ResolveError!void {
+    const message = switch (tag) {
+        .stmt_style_rule => "@function rules may not contain style rules.",
+        .stmt_include_rule, .stmt_content, .stmt_extend, .stmt_at_root, .stmt_at_rule => not_allowed_here_message,
+        else => return,
+    };
+    const source = ctx.ast.source;
+    if (span.end > source.len or span.start >= span.end) {
+        error_format.setContextMessage(message);
+        return error.SassError;
+    }
+    // An interpolated name is reported as the at-rule is resolved.
+    if (tag == .stmt_at_rule and span.start + 1 < source.len and source[span.start + 1] == '#') return;
+    var end: usize = span.end;
+    if (tag != .stmt_style_rule) {
+        if (selector_helpers.selectorBlockStart(source, span.start, span.end)) |brace| {
+            end = brace;
+        } else {
+            while (end > span.start and (std.ascii.isWhitespace(source[end - 1]) or source[end - 1] == ';')) end -= 1;
+            // A block the span leaves out is still the end.
+            var after = end;
+            while (after < source.len and std.ascii.isWhitespace(source[after])) after += 1;
+            if (after < source.len and source[after] == '{') end = after;
+        }
+    }
+    error_format.recordErrorSpan(span.start, @intCast(end), 0);
+    error_format.setContextMessage(message);
+    return error.SassError;
+}
+
+/// An error Sass reports as it parses the file, before anything runs: one
+/// of syntax, or of a rule where it may not be.
+fn isParseTimeError() bool {
+    const msg = error_format.currentContextMessage() orelse return false;
+    return std.ascii.startsWithIgnoreCase(msg, "expected ") or
+        std.mem.eql(u8, msg, not_allowed_here_message) or
+        std.mem.eql(u8, msg, "@function rules may not contain declarations.") or
+        std.mem.eql(u8, msg, "@function rules may not contain style rules.") or
+        std.mem.eql(u8, msg, "Invalid function name.") or
+        std.mem.startsWith(u8, msg, "Mixins may not contain ") or
+        std.mem.endsWith(u8, msg, " may not be declared in control directives.");
+}
+
+/// The error of the first of `rest` that Sass would report as it parses
+/// the file, with the error state left as that error's; null, with the
+/// state as it was, when there is none. Rules that load other files are
+/// passed over.
+/// The first rule from `start` to `end` that is where it may not be, which
+/// Sass reports as it parses the file: a mixin or function declared in
+/// another callable or a control directive, or what a function's body may
+/// not hold. Its error is made current.
+fn structuralParseTimeError(ctx: *Ctx, start: u32, end: u32) ?ResolveError {
+    const ast = ctx.ast;
+    const tags = ast.nodes.items(.tag);
+    // The rules others may be within.
+    var containers: std.ArrayListUnmanaged(NodeIndex) = .empty;
+    defer containers.deinit(ctx.a);
+    for (tags, 0..) |tag, idx| switch (tag) {
+        .stmt_mixin_decl, .stmt_function_decl, .stmt_if, .stmt_for, .stmt_each, .stmt_while => {
+            const node: NodeIndex = @fromBackingInt(@intCast(idx));
+            const n = ast.getNode(node);
+            if (n.span_end <= start or n.span_start >= end) continue;
+            containers.append(ctx.a, node) catch return error.OutOfMemory;
+        },
+        else => {},
+    };
+    if (containers.items.len == 0) return null;
+    var best: ?NodeIndex = null;
+    var best_start: u32 = std.math.maxInt(u32);
+    var best_callable: CallableDeclContext = .none;
+    var best_in_control = false;
+    for (tags, 0..) |tag, idx| {
+        switch (tag) {
+            .stmt_mixin_decl, .stmt_function_decl, .stmt_style_rule, .stmt_include_rule, .stmt_content, .stmt_extend, .stmt_at_root, .stmt_at_rule, .stmt_declaration => {},
+            else => continue,
+        }
+        const node: NodeIndex = @fromBackingInt(@intCast(idx));
+        const n = ast.getNode(node);
+        if (n.span_start < start or n.span_end > end or n.span_start >= best_start) continue;
+        // The innermost callable it is in, and whether a control directive
+        // is between.
+        var callable: CallableDeclContext = .none;
+        var callable_start: u32 = 0;
+        var in_control = false;
+        for (containers.items) |c| {
+            if (c == node) continue;
+            const cn = ast.getNode(c);
+            if (!(cn.span_start <= n.span_start and n.span_end <= cn.span_end) or (cn.span_start == n.span_start and cn.span_end == n.span_end)) continue;
+            switch (cn.tag) {
+                .stmt_mixin_decl, .stmt_function_decl => if (callable == .none or cn.span_start >= callable_start) {
+                    callable = if (cn.tag == .stmt_mixin_decl) .mixin else .function;
+                    callable_start = cn.span_start;
+                },
+                else => in_control = true,
+            }
+        }
+        const misplaced = switch (tag) {
+            .stmt_mixin_decl, .stmt_function_decl => callable != .none or in_control,
+            else => callable == .function,
+        };
+        if (!misplaced) continue;
+        best = node;
+        best_start = n.span_start;
+        best_callable = callable;
+        best_in_control = in_control;
+    }
+    const node = best orelse return null;
+    const n = ast.getNode(node);
+    const span: Span = .{ .start = n.span_start, .end = n.span_end };
+    error_format.clearErrorContext();
+    const saved_context = ctx.callable_decl_context;
+    const saved_in_callable = ctx.in_callable;
+    defer {
+        ctx.callable_decl_context = saved_context;
+        ctx.in_callable = saved_in_callable;
+    }
+    ctx.callable_decl_context = best_callable;
+    ctx.in_callable = best_callable != .none;
+    return switch (n.tag) {
+        .stmt_mixin_decl => misplacedCallableDecl(ctx, span, "Mixins", "mixin"),
+        .stmt_function_decl => misplacedCallableDecl(ctx, span, "Functions", "function"),
+        .stmt_declaration => blk: {
+            // Its span, as the resolver reports it.
+            var scratch: std.ArrayListUnmanaged(StmtIndex) = .empty;
+            defer scratch.deinit(ctx.a);
+            _ = resolveStmt(ctx, node) catch |err| break :blk err;
+            break :blk error.SassError;
+        },
+        else => blk: {
+            checkFunctionBodyStmt(ctx, n.tag, span) catch |err| break :blk err;
+            break :blk null;
+        },
+    };
+}
+
+fn laterParseTimeError(ctx: *Ctx, rest: []const u32) ?ResolveError {
+    if (rest.len == 0) return null;
+    const saved_state = error_format.error_state;
+    var scratch: std.ArrayListUnmanaged(StmtIndex) = .empty;
+    defer scratch.deinit(ctx.a);
+    for (rest) |raw| {
+        const node: NodeIndex = @fromBackingInt(@intCast(raw));
+        switch (ctx.ast.getNode(node).tag) {
+            .stmt_import, .stmt_use, .stmt_forward => continue,
+            else => {},
+        }
+        error_format.clearErrorContext();
+        appendResolvedRootStmt(ctx, &scratch, node, false) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            if (isParseTimeError()) return err;
+            // What is where it may not be after where this one failed.
+            const n = ctx.ast.getNode(node);
+            if (structuralParseTimeError(ctx, n.span_start, n.span_end)) |inner| return inner;
+        };
+    }
+    error_format.error_state = saved_state;
+    return null;
+}
+
+/// A statement that fails to resolve fails when the compile reaches it, as
+/// Sass evaluates it there: what comes before it is still written.
+fn appendResolvedRootStmtOrDeferError(
+    ctx: *Ctx,
+    out: *std.ArrayListUnmanaged(StmtIndex),
+    node: NodeIndex,
+    merge_import_forwards: bool,
+    rest: []const u32,
+) ResolveError!void {
+    appendResolvedRootStmt(ctx, out, node, merge_import_forwards) catch |err| {
+        if (err == error.OutOfMemory or isParseTimeError()) return err;
+        // Sass parses the whole file before it runs any of it.
+        {
+            const saved_state = error_format.error_state;
+            const n = ctx.ast.getNode(node);
+            if (structuralParseTimeError(ctx, n.span_start, n.span_end)) |inner| return inner;
+            error_format.error_state = saved_state;
+        }
+        if (laterParseTimeError(ctx, rest)) |later| return later;
+        if (!ctx.has_runtime_diagnostics or !error_format.deferCurrentError(err)) return err;
+        ctx.root_halted = true;
+        const idx: StmtIndex = @intCast(ctx.prog.stmts.items.len);
+        try ctx.prog.stmts.append(ctx.a, .{
+            .kind = .deferred_error,
+            .payload = 0,
+            .span = .{ .start = 0, .end = 0 },
+            .origin_id = ctx.currentOrigin(),
+        });
+        try out.append(ctx.a, idx);
+    };
+}
+
 fn resolveRootStmtSequence(
     ctx: *Ctx,
     raw: []const u32,
@@ -12223,7 +13588,7 @@ fn resolveRootStmtSequence(
         const node: NodeIndex = @fromBackingInt(@intCast(raw[i]));
         const n = ctx.ast.getNode(node);
         if (n.tag != .stmt_import) {
-            try appendResolvedRootStmt(ctx, out, node, merge_import_forwards);
+            try appendResolvedRootStmtOrDeferError(ctx, out, node, merge_import_forwards, raw[i + 1 ..]);
             i += 1;
             continue;
         }
@@ -12240,7 +13605,7 @@ fn resolveRootStmtSequence(
         }
 
         if (group_end == i + 1) {
-            try appendResolvedRootStmt(ctx, out, node, merge_import_forwards);
+            try appendResolvedRootStmtOrDeferError(ctx, out, node, merge_import_forwards, raw[group_end..]);
             i = group_end;
             continue;
         }
@@ -12253,7 +13618,7 @@ fn resolveRootStmtSequence(
                 const import_node: NodeIndex = @fromBackingInt(@intCast(raw[j]));
                 const import_stmt = ctx.ast.getNode(import_node);
                 if (importStmtIsCssOnly(ctx, import_stmt) != want_css_only) continue;
-                try appendResolvedRootStmt(ctx, out, import_node, merge_import_forwards);
+                try appendResolvedRootStmtOrDeferError(ctx, out, import_node, merge_import_forwards, raw[group_end..]);
             }
         }
 
@@ -12285,6 +13650,9 @@ pub const PreambleCheckpointStore = data_mod.PreambleCheckpointStore;
 /// Per-entry wiring or per-entry source metadata; never cloned.
 const preamble_prog_skip = [_][]const u8{
     "arena",
+    // Checkpoints are not used while values are noted for source maps.
+    "paren_var_refs",
+    "paren_starts",
     "value_number_pool",
     "value_list_meta_pool",
     "value_string_flags_pool",
@@ -12292,12 +13660,14 @@ const preamble_prog_skip = [_][]const u8{
     "module_path",
     "line_starts",
     "source_len",
+    "source",
     // Built from top_list at end of module; empty at the boundary.
     "top_stmts",
 };
 
 /// Append-only arrays of POD rows (u32 indices / InternIds / pool handles).
 const preamble_prog_pod_lists = [_][]const u8{
+    "static_error_spans",
     "exprs",
     "binary_exprs",
     "unary_exprs",
@@ -12353,6 +13723,7 @@ const preamble_prog_string_maps = .{
     .{ "global_slots_mixed_alias", SlotId },
     .{ "declared_global_names", void },
     .{ "default_vars", SlotId },
+    .{ "use_spans", data_mod.UseSpan },
     .{ "star_vars", VarTarget },
     .{ "ambiguous_star_vars", void },
     .{ "star_mixins", CallableTarget },
@@ -12404,6 +13775,7 @@ const preamble_ctx_default_only = [_][]const u8{
     "deferred_callable_default_use_bindings",
     "in_callable",
     "resolving_callable_default",
+    "legacy_if_warned_on_parse",
     "flow_control_depth",
     "while_body_depth",
     "callable_decl_context",
@@ -12416,6 +13788,7 @@ const preamble_ctx_default_only = [_][]const u8{
     "allow_unknown_var_literal",
     "calc_arg_mode",
     "in_calculation_args",
+    "calc_issue_values_only",
     "in_strict_calculation_args",
     "strict_calculation_sums",
     "sub_source_delta",
@@ -12426,9 +13799,14 @@ const preamble_ctx_default_only = [_][]const u8{
     "in_declaration_value",
     "slash_paren_depth",
     "slash_sim",
+    "slash_operand",
+    "slash_bound",
+    "in_lazy_branch",
+    "fallback_calculation",
     "plain_css_validate_values",
     "mixin_accepts_content",
     "root_halted",
+    "has_runtime_diagnostics",
 };
 
 const preamble_ctx_string_maps = .{
@@ -12967,6 +14345,7 @@ fn capturePreambleCheckpoint(
         const rows = try arena.dupe(origin_mod.CssOrigin, mr.import_origins_ptr.items);
         for (rows) |*row| {
             row.source_path = try arena.dupe(u8, row.source_path);
+            row.line_starts = try arena.dupe(u32, row.line_starts);
         }
         break :blk rows;
     };
@@ -13166,6 +14545,8 @@ fn resolveSingleAst(
     prog.module_path = try a2.dupe(u8, module_path);
     prog.line_starts = try buildLineStarts(a2, ast.source);
     prog.source_len = @intCast(ast.source.len);
+    // The loader may free the text it parsed before the module compiles.
+    prog.source = try a2.dupe(u8, ast.source);
 
     var ctx: Ctx = .{
         .ast = ast,
@@ -13194,6 +14575,7 @@ fn resolveSingleAst(
     ctx.next_function_id = @intCast(ctx.prog.function_names.count());
     try predeclareTopLevelCallables(&ctx, raw);
     try checkModuleRulePlacement(&ctx, raw);
+    try warnOnParse(&ctx);
     var top_list: std.ArrayListUnmanaged(StmtIndex) = .empty;
     defer top_list.deinit(a2);
     const rest = try resolvePreambleCheckpointPrefix(&ctx, mr, raw, &top_list);
@@ -13276,7 +14658,7 @@ fn resolveParsedModule(self: *ModuleResolver, ast: *const ast_flat.Ast, module_p
     // Scheduled to be distinguished in subsequent phases. Even if the resolve is successful, pop it and return the stack to empty.
     // (stack represents only active resolve chain). In the case of an error, use the catch path of the driver.
     // Flush with clearErrorContext after reading stack.
-    const _label: []const u8 = if (error_format.error_state.error_stack_len == 0) "root stylesheet" else "@use";
+    const _label: []const u8 = if (error_format.error_state.error_stack_len == 0) "root stylesheet" else self.load_label;
     error_format.pushFrame(module_path, ast.source, _label);
     defer error_format.popFrame();
 
@@ -14104,6 +15486,9 @@ test "defaultNamespaceForUse strips dotted suffix and leading underscore" {
     try std.testing.expectEqualStrings("other", defaultNamespaceForUse("other.scss"));
     try std.testing.expectEqualStrings("other", defaultNamespaceForUse("other.foo.bar.scss"));
     try std.testing.expectEqualStrings("other", defaultNamespaceForUse("_other.foo.sass"));
+    try std.testing.expectEqualStrings("theme", defaultNamespaceForUse("theme?rev=1"));
+    try std.testing.expectEqualStrings("theme", defaultNamespaceForUse("dir/theme#x"));
+    try std.testing.expectEqualStrings("theme", defaultNamespaceForUse("pkg:theme"));
 }
 
 test "@use with arithmetic expression lowers to config seed" {
@@ -14466,15 +15851,16 @@ test "resolver: include name starting with -- errors even with __ declaration" {
     ));
 }
 
-test "resolver: empty @at-root query emits no at-rule statement" {
+test "resolver: the query of an empty @at-root is kept to be evaluated" {
+    // Verified with the official CLI: `@at-root (with: 1) {}` is an error.
     var bundle = try parseAndResolve(std.testing.allocator,
         \\@at-root (without: media) {}
     );
     defer bundle.deinit();
     const pr = &bundle.modules[bundle.root_index];
-    try std.testing.expectEqual(@as(usize, 0), pr.at_rule_stmts.items.len);
-    try std.testing.expectEqual(@as(usize, 1), pr.top_stmts.len);
-    try std.testing.expect(pr.stmts.items[pr.top_stmts[0]].kind == .noop);
+    try std.testing.expectEqual(@as(usize, 1), pr.at_rule_stmts.items.len);
+    try std.testing.expect(pr.at_rule_stmts.items[0].at_root_is_query);
+    try std.testing.expectEqual(@as(usize, 0), pr.at_rule_stmts.items[0].body_direct.len);
 }
 
 test "resolver: literal nested property rule is marked as property namespace" {
@@ -14815,8 +16201,8 @@ test "resolver: nested !global member stays exported" {
 
 fn sourceLineCol(source: []const u8, offset: u32) struct { line: u32, col: u32 } {
     const end = @min(@as(usize, offset), source.len);
-    const line_start = if (std.mem.lastIndexOfScalar(u8, source[0..end], '\n')) |nl| nl + 1 else 0;
-    return .{ .line = @intCast(std.mem.count(u8, source[0..line_start], "\n") + 1), .col = @intCast(end - line_start + 1) };
+    const line_start = error_format.lineStartBefore(source, end);
+    return .{ .line = @intCast(error_format.lineNumberAt(source, line_start)), .col = @intCast(end - line_start + 1) };
 }
 
 test "if warning source positions use the module line index" {

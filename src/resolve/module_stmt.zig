@@ -84,17 +84,13 @@ pub fn resolveUseStmt(ctx: anytype, n: AstNode, span: Span, is_top_level_stmt: b
                 }
             }
             try ctx.prog.use_map.put(ctx.a, ns_key, .{ .builtin_module = mod_path });
+            try ctx.prog.use_spans.put(ctx.a, ns_key, .{ .span = span, .origin = ctx.currentOrigin() });
         }
         return try deps.appendNoop(ctx, span);
     }
 
     if (!as_star and namespace_id == .none) {
-        // A URL's scheme is not part of its namespace (`pkg:a` is `a`).
-        const path_part = if (std.mem.indexOfScalar(u8, url, ':')) |colon|
-            (if (std.mem.indexOfScalar(u8, url[0..colon], '/') == null) url[colon + 1 ..] else url)
-        else
-            url;
-        const default_ns = defaultNamespaceForUse(path_part);
+        const default_ns = defaultNamespaceForUse(url);
         if (!isSassIdentifier(default_ns)) {
             var buf: [512]u8 = undefined;
             const msg = std.fmt.bufPrint(&buf, "The default namespace \"{s}\" is not a valid Sass identifier.", .{default_ns}) catch return error.SassError;
@@ -109,6 +105,7 @@ pub fn resolveUseStmt(ctx: anytype, n: AstNode, span: Span, is_top_level_stmt: b
     const saved_pending_config = loader.pending_next_config_entries;
     if (config_entries.len > 0) loader.pending_next_config_entries = config_entries;
     defer loader.pending_next_config_entries = saved_pending_config;
+    loader.load_label = "@use";
     const mid = deps.resolveUserModule(loader, module_path, url) catch |err| return noteModuleLoop(err);
     // A namespace taken is reported once the module is found, before its
     // configuration is checked unless that configures a module already
@@ -143,9 +140,9 @@ pub fn resolveUseStmt(ctx: anytype, n: AstNode, span: Span, is_top_level_stmt: b
             defaultNamespaceForUse(url);
         if (lookupUseBinding(&ctx.prog.use_map, ns_key)) |existing| {
             switch (existing) {
-                .builtin_module => return reportNamespaceTaken(ns_key),
+                .builtin_module => return appendNamespaceTaken(ctx, ns_key, span),
                 .user_module => |existing_mid| {
-                    if (existing_mid != mid) return reportNamespaceTaken(ns_key);
+                    if (existing_mid != mid) return appendNamespaceTaken(ctx, ns_key, span);
                     if (config_entries.len != 0) return error.SassError;
                     if (ctx.visiting_imports.items.len != 0) {
                         return try appendModuleDep(ctx, mid, span, true, false);
@@ -155,6 +152,7 @@ pub fn resolveUseStmt(ctx: anytype, n: AstNode, span: Span, is_top_level_stmt: b
             }
         }
         try ctx.prog.use_map.put(ctx.a, ns_key, .{ .user_module = mid });
+        try ctx.prog.use_spans.put(ctx.a, ns_key, .{ .span = span, .origin = ctx.currentOrigin() });
     }
     const rerun_each_call = ctx.visiting_imports.items.len != 0;
     return try appendModuleDep(ctx, mid, span, rerun_each_call, false);
@@ -206,14 +204,13 @@ fn appendNamespaceTaken(ctx: anytype, namespace: []const u8, span: Span) Resolve
         .span = span,
         .origin_id = ctx.currentOrigin(),
     });
+    // Beside it, the @use that took the namespace, when in the same file.
+    if (ctx.prog.use_spans.get(namespace)) |taken| {
+        if (taken.origin == ctx.currentOrigin()) {
+            try ctx.prog.static_error_spans.append(ctx.a, .{ .stmt = idx, .span = taken.span });
+        }
+    }
     return idx;
-}
-
-fn reportNamespaceTaken(namespace: []const u8) ResolveError {
-    var buf: [256]u8 = undefined;
-    const msg = std.fmt.bufPrint(&buf, "There's already a module with namespace \"{s}\".", .{namespace}) catch return error.SassError;
-    error_format.setContextMessage(msg);
-    return error.SassError;
 }
 
 /// The name a forwarded member `forwarded` has inside the forwarded module,
@@ -255,7 +252,7 @@ fn forwardedInitialConfig(
                 if (!identifierEq(target_name, entry.name)) continue;
                 // Configuring a variable with `null` leaves its default in place.
                 if (up.value.kind() != .nil) {
-                    merged = .{ .name = entry.name, .value = up.value, .is_default = up.is_default };
+                    merged = .{ .name = entry.name, .value = up.value, .is_default = up.is_default, .origin = up.origin };
                 }
                 break;
             }
@@ -269,7 +266,7 @@ fn forwardedInitialConfig(
             if (identifierEq(entry.name, target_name)) break true;
         } else false;
         if (covered) continue;
-        out.appendAssumeCapacity(.{ .name = target_name, .value = up.value, .is_default = up.is_default });
+        out.appendAssumeCapacity(.{ .name = target_name, .value = up.value, .is_default = up.is_default, .origin = up.origin });
     }
     return try out.toOwnedSlice(ctx.a);
 }
@@ -318,6 +315,7 @@ pub fn resolveForwardStmt(ctx: anytype, n: AstNode, span: Span, is_top_level_stm
     const forward_initial_entries = try forwardedInitialConfig(ctx, config_entries, prefix, show, hide);
     if (forward_initial_entries.len > 0) loader.pending_next_config_entries = forward_initial_entries;
     defer loader.pending_next_config_entries = saved_pending_config;
+    loader.load_label = "@forward";
     const mid = deps.resolveUserModule(loader, module_path, url) catch |err| return noteModuleLoop(err);
     if (config_entries.len > 0) {
         try deps.applyUseOrForwardConfig(loader, mid, config_entries, known_before_count, false);
@@ -424,7 +422,9 @@ pub fn resolveImportStmt(ctx: anytype, n: AstNode, span: Span, comptime deps: an
             return error.SassError;
         }
     }
-    const css_only = in_plain_css_module or has_conds or url_has_dynamic or isPlainCssImport(url_raw, url_inner);
+    // A quoted URL is loaded by its text as written, interpolation and all.
+    const url_quoted = url_raw.len != 0 and (url_raw[0] == '"' or url_raw[0] == '\'');
+    const css_only = in_plain_css_module or has_conds or (url_has_dynamic and !url_quoted) or isPlainCssImport(url_raw, url_inner);
     if (!css_only) {
         if (ctx.flow_control_depth > 0 or ctx.in_callable) {
             error_format.setContextMessage("This at-rule is not allowed here.");
@@ -570,6 +570,7 @@ fn emitImportAtRuleCssOnly(
         .is_plain_css = in_plain_css_module,
         .body_direct = &.{},
         .had_block = false,
+        .map_start = ctx.ast.getNode(url_node).span_start,
     });
     try ctx.prog.stmts.append(ctx.a, .{
         .kind = .at_rule,

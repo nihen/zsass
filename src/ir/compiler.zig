@@ -45,7 +45,6 @@ const UnaryOp = resolver.UnaryOp;
 const StmtKind = resolver.StmtKind;
 const RuleData = resolver.RuleData;
 const ResolvedBundle = resolver.ResolvedBundle;
-const AtRootBehavior = resolver.AtRootBehavior;
 pub const CompileError = error{ OutOfMemory, Unsupported, ProgramTooLarge };
 const meta_call_builtin_id: u32 = 77;
 const meta_apply_builtin_id: u32 = 78;
@@ -54,9 +53,9 @@ const rule_flag_plain_css_combine_parent: u16 = 1 << 1;
 const rule_flag_selector_validation_failed: u16 = 1 << 2;
 const calc_interp_marker = calc_utils.calc_interp_marker;
 const calc_interp_preserve_start = calc_utils.calc_interp_preserve_start;
-const at_root_bubble_media_mask: u8 = rule_ir_mod.at_root_bubble_media_mask;
-const at_root_bubble_supports_mask: u8 = rule_ir_mod.at_root_bubble_supports_mask;
-const at_root_bubble_layer_mask: u8 = rule_ir_mod.at_root_bubble_layer_mask;
+const at_root_bubble_media_mask: u32 = rule_ir_mod.at_root_bubble_media_mask;
+const at_root_bubble_supports_mask: u32 = rule_ir_mod.at_root_bubble_supports_mask;
+const at_root_bubble_layer_mask: u32 = rule_ir_mod.at_root_bubble_layer_mask;
 
 fn checkedU16(value: u32, comptime what: []const u8) CompileError!u16 {
     if (value > std.math.maxInt(u16)) {
@@ -75,6 +74,31 @@ fn checkedU16FromUsize(value: usize, comptime what: []const u8) CompileError!u16
 }
 
 pub const Chunk = struct {
+    /// Where the value an instruction takes comes from: the expression
+    /// that gives it, or the variable it reads.
+    pub const ValueOrigin = struct {
+        pc: u32 = 0,
+        /// The argument of a call, or 0.
+        arg: u32 = 0,
+        kind: Kind,
+        file: u32 = 0,
+        start: u32 = 0,
+        module: u32 = 0,
+        slot: u32 = 0,
+
+        pub const Kind = enum(u8) {
+            /// The expression at `start`.
+            span,
+            /// What the variable at `module` and `slot` comes from, or the
+            /// reference at `start` without it.
+            variable,
+            /// The stored variable keeps where it comes from.
+            keep,
+            /// Where the variable at `slot` comes from.
+            copy_slot,
+        };
+    };
+
     pub const SourceLoc = struct {
         module_id: u32,
         start: u32,
@@ -94,6 +118,9 @@ pub const Chunk = struct {
         global_call: bool = false,
         /// min(), max(), round(), or abs() as the Sass function.
         sass_function: bool = false,
+        /// A CSS calculation function called by its global name, whose
+        /// CSS call it gives is a calculation.
+        calculation_call: bool = false,
     };
 
     /// Slot bundle for one fused `@for` loop (for_test / for_step operand).
@@ -264,11 +291,18 @@ pub const Chunk = struct {
     string_pool: []InternId,
     builtin_call_meta: []BuiltinCallMeta,
     builtin_call_arg_names: []InternId,
+    /// Where each argument of a built-in call is written, by the same index
+    /// as its name.
+    builtin_call_arg_spans: []const [2]u32 = &.{},
     for_loop_meta: []ForLoopMeta = &.{},
     each_loop_meta: []EachLoopMeta = &.{},
     fused_cmp_meta: []FusedCmpMeta = &.{},
     fused_binop_meta: []FusedBinopMeta = &.{},
     source_locs: []SourceLoc = &.{},
+    /// By instruction, then argument; empty unless values are noted.
+    value_origins: []const ValueOrigin = &.{},
+    /// Where each parameter's default comes from, when noted.
+    param_default_origins: []const ValueOrigin = &.{},
     param_names: []InternId,
     /// formal parameter defaults (len = argc).
     /// - `.none`: default None / currently unsupported expression kind
@@ -285,6 +319,9 @@ pub const Chunk = struct {
     has_content: bool = false,
     captures_callers_locals: bool = false,
     global_slot_base: u32 = 0,
+    /// Where a user-defined callable's name and parameters are declared.
+    decl_start: u32 = 0,
+    decl_end: u32 = 0,
     /// True when this chunk's bytecode can observe the module-global slot
     /// band [0, global_slot_base) of its own frame (directly, via fallback
     /// slots, via meta variable probes, or by capturing the frame for
@@ -312,6 +349,8 @@ pub const ModuleChunks = struct {
     line_starts: []u32 = &.{},
     /// Source byte length (for source-map offset clamping).
     source_len: u32 = 0,
+    /// The source text, for an error that points past its span.
+    source: []const u8 = "",
     /// local slot undeclared Fallback slot when reading (no fallback if index=slot, value=maxInt(u32)).
     local_fallback_slots: []u32 = &.{},
     /// Slots the resolver made for a variable a callable used that nothing
@@ -329,6 +368,8 @@ pub const ModuleChunks = struct {
 
     /// Modules named by a literal `meta.load()` URL (see ResolvedProgram.meta_load_deps).
     meta_load_deps: []const u32 = &.{},
+    /// Spans an error shows beside its own (`emit_error` with arg_a 3).
+    static_error_spans: []const @import("../resolve/data.zig").StaticErrorSpan = &.{},
 
     /// introspection metadata: name -> slot
     global_slots: std.StringHashMapUnmanaged(u32) = .empty,
@@ -436,17 +477,23 @@ const ChunkBuilder = struct {
     string_pool: std.ArrayListUnmanaged(InternId) = .empty,
     builtin_call_meta: std.ArrayListUnmanaged(Chunk.BuiltinCallMeta) = .empty,
     builtin_call_arg_names: std.ArrayListUnmanaged(InternId) = .empty,
+    builtin_call_arg_spans: std.ArrayListUnmanaged([2]u32) = .empty,
     for_loop_meta: std.ArrayListUnmanaged(Chunk.ForLoopMeta) = .empty,
     each_loop_meta: std.ArrayListUnmanaged(Chunk.EachLoopMeta) = .empty,
     source_locs: std.ArrayListUnmanaged(Chunk.SourceLoc) = .empty,
+    value_origins: std.ArrayListUnmanaged(Chunk.ValueOrigin) = .empty,
+    param_default_origins: std.ArrayListUnmanaged(Chunk.ValueOrigin) = .empty,
 
     fn deinit(self: *ChunkBuilder, alloc: std.mem.Allocator) void {
+        self.value_origins.deinit(alloc);
+        self.param_default_origins.deinit(alloc);
         self.code.deinit(alloc);
         self.code_origin.deinit(alloc);
         self.const_pool.deinit(alloc);
         self.string_pool.deinit(alloc);
         self.builtin_call_meta.deinit(alloc);
         self.builtin_call_arg_names.deinit(alloc);
+        self.builtin_call_arg_spans.deinit(alloc);
         self.for_loop_meta.deinit(alloc);
         self.each_loop_meta.deinit(alloc);
         self.source_locs.deinit(alloc);
@@ -463,9 +510,12 @@ const ChunkBuilder = struct {
         self.string_pool.clearRetainingCapacity();
         self.builtin_call_meta.clearRetainingCapacity();
         self.builtin_call_arg_names.clearRetainingCapacity();
+        self.builtin_call_arg_spans.clearRetainingCapacity();
         self.for_loop_meta.clearRetainingCapacity();
         self.each_loop_meta.clearRetainingCapacity();
         self.source_locs.clearRetainingCapacity();
+        self.value_origins.clearRetainingCapacity();
+        self.param_default_origins.clearRetainingCapacity();
     }
 
     fn setSourceSpan(cb: *ChunkBuilder, span: resolver.Span) void {
@@ -515,9 +565,12 @@ const ChunkBuilder = struct {
         const string_pool = try arena.dupe(InternId, cb.string_pool.items);
         const builtin_call_meta = try arena.dupe(Chunk.BuiltinCallMeta, cb.builtin_call_meta.items);
         const builtin_call_arg_names = try arena.dupe(InternId, cb.builtin_call_arg_names.items);
+        const builtin_call_arg_spans = try arena.dupe([2]u32, cb.builtin_call_arg_spans.items);
         const for_loop_meta = try arena.dupe(Chunk.ForLoopMeta, cb.for_loop_meta.items);
         const each_loop_meta = try arena.dupe(Chunk.EachLoopMeta, cb.each_loop_meta.items);
         const source_locs = try arena.dupe(Chunk.SourceLoc, cb.source_locs.items);
+        const value_origins = try arena.dupe(Chunk.ValueOrigin, cb.value_origins.items);
+        const param_default_origins = try arena.dupe(Chunk.ValueOrigin, cb.param_default_origins.items);
         const chunk_param_names = try arena.dupe(InternId, param_names);
         const defaults = try arena.dupe(Chunk.ParamDefault, param_defaults);
         return .{
@@ -527,9 +580,12 @@ const ChunkBuilder = struct {
             .string_pool = string_pool,
             .builtin_call_meta = builtin_call_meta,
             .builtin_call_arg_names = builtin_call_arg_names,
+            .builtin_call_arg_spans = builtin_call_arg_spans,
             .for_loop_meta = for_loop_meta,
             .each_loop_meta = each_loop_meta,
             .source_locs = source_locs,
+            .value_origins = value_origins,
+            .param_default_origins = param_default_origins,
             .param_names = chunk_param_names,
             .param_defaults = defaults,
             .local_count = local_count,
@@ -742,6 +798,8 @@ fn topChunkIsCrossEntryPure(top: *const Chunk) bool {
             .pop_at_root_scope,
             .push_at_root_bubble,
             .pop_at_root_bubble,
+            .push_at_root_query,
+            .pop_at_root_query,
             .push_prop_namespace,
             .pop_prop_namespace,
             .emit_decl,
@@ -1276,6 +1334,7 @@ fn peepholeFuseSuperinstructions(
 }
 
 fn applySuperinstructionPeephole(temp_alloc: std.mem.Allocator, arena: std.mem.Allocator, chunk: *Chunk) CompileError!void {
+    if (chunk.value_origins.len != 0) return;
     const old_code_len = chunk.code.len;
     const old_source_locs = chunk.source_locs;
     const old_code_origin = chunk.code_origin;
@@ -1674,8 +1733,9 @@ fn atRootPreludeLooksLikeQuery(resolved: *const ResolvedProgram, pool: *InternPo
     return trimmed.len > 0 and trimmed[0] == '(';
 }
 
-fn atRootPreludeIsWithoutAllQuery(resolved: *const ResolvedProgram, pool: *InternPool, maybe_expr: ?ExprIndex) bool {
-    const raw = staticPreludeText(resolved, pool, maybe_expr) orelse return false;
+fn atRootPreludeIsWithoutAllQuery(pool: *InternPool, raw_id: InternId) bool {
+    if (raw_id == .none) return false;
+    const raw = pool.get(raw_id);
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len < 2 or trimmed[0] != '(' or trimmed[trimmed.len - 1] != ')') return false;
 
@@ -1701,76 +1761,62 @@ fn atRootPreludeIsWithoutAllQuery(resolved: *const ResolvedProgram, pool: *Inter
     return false;
 }
 
-fn atRootBehaviorKeepsRule(behavior: AtRootBehavior) bool {
-    return switch (behavior) {
-        .without_media,
-        .without_layer,
-        .without_supports,
-        .without_media_supports,
-        .with_rule,
-        .with_all,
-        => true,
-        else => false,
+/// `@at-root` with a query: the query's text is evaluated and read when the
+/// rule runs, and says then which rules the body leaves.
+/// Whether a query written in the prelude leaves @keyframes.
+fn staticAtRootQueryLeavesKeyframes(ctx: CompileCtx, query_raw: InternId) bool {
+    if (query_raw == .none) return false;
+    const raw = ctx.pool.get(query_raw);
+    if (std.mem.indexOf(u8, raw, "#{") != null) return false;
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    var names: std.ArrayListUnmanaged([]const u8) = .empty;
+    const result = css_utils.parseAtRootQueryText(arena.allocator(), raw, &names) catch return false;
+    const query = switch (result) {
+        .query => |q| q,
+        .failure => return false,
     };
+    if (query.all) return !query.include;
+    var named = false;
+    for (names.items) |name| {
+        if (std.ascii.eqlIgnoreCase(name, "keyframes")) named = true;
+    }
+    return query.include != named;
 }
 
-fn atRootBehaviorBubbleMask(behavior: AtRootBehavior) u8 {
-    return switch (behavior) {
-        .without_media => at_root_bubble_media_mask,
-        .without_layer => at_root_bubble_layer_mask,
-        .without_supports => at_root_bubble_supports_mask,
-        .without_media_supports => at_root_bubble_media_mask | at_root_bubble_supports_mask,
-        .without_all, .with_rule => at_root_bubble_media_mask | at_root_bubble_supports_mask | at_root_bubble_layer_mask,
-        .with_media => at_root_bubble_supports_mask | at_root_bubble_layer_mask,
-        .with_layer => at_root_bubble_media_mask | at_root_bubble_supports_mask,
-        .with_supports => at_root_bubble_media_mask | at_root_bubble_layer_mask,
-        .with_media_supports => at_root_bubble_layer_mask,
-        .with_all, .none => 0,
-    };
-}
-
-fn tryCompileFilteredAtRoot(ctx: CompileCtx, ar: anytype) CompileError!bool {
-    const raw_name = atRuleNameRaw(ctx.pool.get(ar.name_intern));
-    if (!std.mem.eql(u8, raw_name, "at-root")) return false;
-    if (ar.at_root_behavior == .none) return false;
-
-    const keep_rule = atRootBehaviorKeepsRule(ar.at_root_behavior);
-    const bubble_mask = atRootBehaviorBubbleMask(ar.at_root_behavior);
-
-    if (!keep_rule) {
-        try ctx.cb.emit(.push_at_root_scope, 1, 0);
-        errdefer ctx.cb.emit(.pop_at_root_scope, 0, 0) catch |err| {
-            std.debug.panic("tryCompileFilteredAtRoot: failed to unwind at-root scope: {s}", .{@errorName(err)});
-        };
-    }
-    if (bubble_mask != 0) {
-        try ctx.cb.emit(.push_at_root_bubble, bubble_mask, 0);
-        errdefer ctx.cb.emit(.pop_at_root_bubble, 0, 0) catch |err| {
-            std.debug.panic("tryCompileFilteredAtRoot: failed to unwind at-root bubble: {s}", .{@errorName(err)});
-        };
+fn tryCompileFilteredAtRoot(ctx_in: CompileCtx, ar: anytype) CompileError!bool {
+    if (!ar.at_root_is_query) return false;
+    const prelude_expr = ar.prelude_expr orelse return false;
+    var ctx = ctx_in;
+    // What leaves @keyframes is written outside it.
+    if (ctx.in_keyframes_context and staticAtRootQueryLeavesKeyframes(ctx, ar.at_root_query_raw)) {
+        ctx.in_keyframes_context = false;
+        ctx.keyframe_block_depth = 0;
     }
 
-    if (keep_rule and stmtSliceCanUseSimpleSourceOrderLowering(ctx.resolved, ar.body_direct)) {
+    try compileExpr(ctx, prelude_expr);
+    try ctx.cb.emit(.push_at_root_query, 0, 0);
+    if (stmtSliceCanUseSimpleSourceOrderLowering(ctx.resolved, ar.body_direct)) {
         try compileCurrentSelectorSourceOrderedMaybe(ctx, ar.body_direct);
     } else {
         for (ar.body_direct) |child_si| {
             try compileStmt(ctx, child_si);
         }
     }
-
-    if (bubble_mask != 0) {
-        try ctx.cb.emit(.pop_at_root_bubble, 0, 0);
-    }
-    if (!keep_rule) {
-        try ctx.cb.emit(.pop_at_root_scope, 0, 0);
-    }
+    try ctx.cb.emit(.pop_at_root_query, 0, 0);
     return true;
 }
 
 fn tryCompileHoistedAtRoot(ctx: CompileCtx, ar: anytype) CompileError!bool {
     const raw_name = atRuleNameRaw(ctx.pool.get(ar.name_intern));
     if (!std.mem.eql(u8, raw_name, "at-root")) return false;
-    if (atRootPreludeLooksLikeQuery(ctx.resolved, ctx.pool, ar.prelude_expr)) return false;
+    if (ar.at_root_is_query) return false;
+    // A selector written after @at-root in a keyframe block is a style rule
+    // there.
+    if (ar.prelude_expr != null and ctx.in_keyframes_context and ctx.keyframe_block_depth > 0) {
+        try emitSassErrorMessage(ctx, "Style rules may not be used within keyframe blocks.");
+        return true;
+    }
 
     try ctx.cb.emit(.push_at_root_scope, 0, 0);
     errdefer ctx.cb.emit(.pop_at_root_scope, 0, 0) catch |err| {
@@ -1778,6 +1824,12 @@ fn tryCompileHoistedAtRoot(ctx: CompileCtx, ar: anytype) CompileError!bool {
     };
 
     if (ar.prelude_expr) |prelude_expr| {
+        // A source map shows the rule where its selector is written.
+        const saved_span = ctx.cb.current_span;
+        defer ctx.cb.current_span = saved_span;
+        if (resolver.note_value_origins and ar.at_root_selector_start > saved_span.start) {
+            ctx.cb.setSourceSpan(.{ .start = ar.at_root_selector_start, .end = saved_span.end });
+        }
         try compileHoistedAtRootDynamicBody(ctx, prelude_expr, ar.body_direct);
     } else {
         for (ar.body_direct) |child_si| {
@@ -1885,7 +1937,7 @@ fn atRuleIsKeyframes(raw_name: []const u8) bool {
 }
 
 fn atRuleClearsParentSelectorContext(raw_name: []const u8) bool {
-    return std.mem.eql(u8, raw_name, "font-face") or atRuleIsKeyframes(raw_name);
+    return atRuleIsKeyframes(raw_name);
 }
 
 fn exprAt(resolved: *const ResolvedProgram, idx: ExprIndex) ResolvedExpr {
@@ -2319,6 +2371,7 @@ fn mapBinOpcode(op: BinOp) Opcode {
         .ge => .ge,
         .and_op => .and_op,
         .or_op => .or_op,
+        .single_eq => .single_eq,
     };
 }
 
@@ -2411,7 +2464,17 @@ fn mapUnaryOpcode(op: UnaryOp) Opcode {
         .slash_prefix => .slash_prefix,
         .not_op => .not_op,
         .css_text => .css_text,
+        .calc_paren => .calc_paren,
+        .calc_list_paren => .calc_list_paren,
+        .css_check => .css_text,
     };
+}
+
+fn argSpan(ctx: CompileCtx, expr: anytype) [2]u32 {
+    const idx: usize = if (@typeInfo(@TypeOf(expr)) == .@"enum") @intCast(@backingInt(expr)) else @intCast(expr);
+    if (idx >= ctx.resolved.exprs.items.len) return .{ 0, 0 };
+    const span = ctx.resolved.exprs.items[idx].span;
+    return .{ span.start, span.end };
 }
 
 fn addBuiltinCallMeta(ctx: CompileCtx, arg_start: u32, arg_count: u32, local_slot_hint: u32) CompileError!u32 {
@@ -2419,8 +2482,10 @@ fn addBuiltinCallMeta(ctx: CompileCtx, arg_start: u32, arg_count: u32, local_slo
     const names_start: u32 = std.math.cast(u32, ctx.cb.builtin_call_arg_names.items.len) orelse return error.ProgramTooLarge;
     try ctx.cb.builtin_call_arg_names.ensureUnusedCapacity(ctx.cb.alloc, @intCast(arg_count));
     var i: u32 = 0;
+    try ctx.cb.builtin_call_arg_spans.ensureUnusedCapacity(ctx.cb.alloc, @intCast(arg_count));
     while (i < arg_count) : (i += 1) {
         ctx.cb.builtin_call_arg_names.appendAssumeCapacity(ctx.resolved.call_arg_names.items[arg_start + i]);
+        ctx.cb.builtin_call_arg_spans.appendAssumeCapacity(argSpan(ctx, ctx.resolved.call_args.items[arg_start + i]));
     }
     try ctx.cb.builtin_call_meta.append(ctx.cb.alloc, .{
         .argc = arg_count,
@@ -2434,8 +2499,10 @@ fn addBuiltinCallMetaFromIndices(ctx: CompileCtx, indices: []const u32, local_sl
     const meta_idx: u32 = std.math.cast(u32, ctx.cb.builtin_call_meta.items.len) orelse return error.ProgramTooLarge;
     const names_start: u32 = std.math.cast(u32, ctx.cb.builtin_call_arg_names.items.len) orelse return error.ProgramTooLarge;
     try ctx.cb.builtin_call_arg_names.ensureUnusedCapacity(ctx.cb.alloc, indices.len);
+    try ctx.cb.builtin_call_arg_spans.ensureUnusedCapacity(ctx.cb.alloc, indices.len);
     for (indices) |idx| {
         ctx.cb.builtin_call_arg_names.appendAssumeCapacity(ctx.resolved.call_arg_names.items[idx]);
+        ctx.cb.builtin_call_arg_spans.appendAssumeCapacity(argSpan(ctx, ctx.resolved.call_args.items[idx]));
     }
     try ctx.cb.builtin_call_meta.append(ctx.cb.alloc, .{
         .argc = @intCast(indices.len),
@@ -2488,6 +2555,87 @@ fn appendForwardedMetaArgIndices(
     }
 }
 
+/// Where the value of `e` comes from: the variable it reads, or itself.
+fn valueOriginOf(ctx: CompileCtx, e: ExprIndex) Chunk.ValueOrigin {
+    const ex = exprAt(ctx.resolved, e);
+    // Code a stylesheet `@import` inlines is in that stylesheet's file.
+    const origin_id = @backingInt(ctx.cb.current_origin);
+    const file = if (ctx.cb.current_origin.isValid() and origin_id != 0) origin_id - 1 else ctx.cb.module_id;
+    var origin: Chunk.ValueOrigin = .{ .kind = .span, .file = file, .start = ex.span.start };
+    if (ctx.resolved.paren_var_refs.contains(e)) return origin;
+    if (ctx.resolved.paren_starts.get(e)) |start| {
+        origin.start = start;
+        return origin;
+    }
+    switch (ex.kind) {
+        .var_ref => {
+            origin.kind = .variable;
+            origin.module = ctx.cb.module_id;
+            origin.slot = remapLocalSlot(ctx, ex.payload);
+        },
+        .cross_var_ref => {
+            const c = ctx.resolved.cross_var_refs.items[ex.payload];
+            origin.kind = .variable;
+            origin.module = c.module_id;
+            origin.slot = c.slot;
+        },
+        else => {},
+    }
+    return origin;
+}
+
+/// Notes where each part of a selector the next instruction joins starts:
+/// a source map shows the rule where the text of its selector starts.
+fn noteSelectorPartStarts(ctx: CompileCtx, parts_start: u32, parts_count: u32) CompileError!void {
+    if (!resolver.note_value_origins) return;
+    // The text between interpolations starts after the `}` before it, and
+    // an interpolation at its `#{`.
+    var text_start = ctx.cb.current_span.start;
+    var pi: u32 = 0;
+    while (pi < parts_count) : (pi += 1) {
+        const e = ctx.resolved.selector_part_exprs.items[parts_start + pi];
+        const ex = exprAt(ctx.resolved, e);
+        var origin = valueOriginOf(ctx, e);
+        origin.kind = .span;
+        if (ex.kind == .literal_string) {
+            origin.start = text_start;
+        } else {
+            origin.start = ex.span.start -| 2;
+            text_start = ex.span.end + 1;
+        }
+        try noteValueOrigin(ctx, origin, pi);
+    }
+}
+
+/// The argument a note of a splat is for.
+pub const splat_origin_arg: u32 = std.math.maxInt(u32);
+
+/// Notes for the next instruction where its value, or its argument `arg`,
+/// comes from.
+fn noteValueOrigin(ctx: CompileCtx, origin: Chunk.ValueOrigin, arg: u32) CompileError!void {
+    if (!resolver.note_value_origins) return;
+    var note = origin;
+    note.pc = std.math.cast(u32, ctx.cb.code.items.len) orelse return error.ProgramTooLarge;
+    note.arg = arg;
+    try ctx.cb.value_origins.append(ctx.cb.alloc, note);
+}
+
+/// Notes where each argument of the next call comes from.
+fn noteCallArgOrigins(ctx: CompileCtx, arg_start: u32, arg_count: u32) CompileError!void {
+    if (!resolver.note_value_origins) return;
+    var i: u32 = 0;
+    while (i < arg_count) : (i += 1) {
+        const e = ctx.resolved.call_args.items[arg_start + i];
+        // What a splat passes comes from where the splatted value does; the
+        // arguments it expands to are numbered past it.
+        if (ctx.resolved.call_arg_names.items[arg_start + i] == resolver.call_arg_splat_sentinel) {
+            try noteValueOrigin(ctx, valueOriginOf(ctx, e), splat_origin_arg);
+            return;
+        }
+        try noteValueOrigin(ctx, valueOriginOf(ctx, e), i);
+    }
+}
+
 fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
     try stack_guard.check();
     const resolved = ctx.resolved;
@@ -2517,10 +2665,15 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
                     return;
                 }
             }
-            const val = if (s.raw_text and !s.quoted)
+            const plain_val = if (s.raw_text and !s.quoted)
                 Value.stringPreservingAmpersand(normalized_id, false).withPreserveDeclText()
             else
                 Value.stringWithFlagsEx(normalized_id, s.quoted, false, s.named_color_literal);
+            // A calculation the resolver wrote out as its text is one still.
+            const val = if (!s.quoted and css_utils.isCalculationCallText(calc_utils.stripCalcArgMarker(ctx.pool.get(normalized_id))))
+                plain_val.withCalculation()
+            else
+                plain_val;
             const idx = try ctx.cb.addConst(val);
             try ctx.cb.emit(.load_const, 0, idx);
         },
@@ -2543,13 +2696,26 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
                 // The error a calculation's arguments make when it runs.
                 const msg_idx = try ctx.cb.addConst(Value.string(@fromBackingInt(ex.payload), false));
                 try ctx.cb.emit(.load_const, 0, msg_idx);
-                try ctx.cb.emit(.emit_error, 1, 0);
+                // One about the arguments of the Sass if() shows its
+                // declaration.
+                const legacy_if = resolver.isLegacyIfMissingMessage(ctx.pool.get(@fromBackingInt(ex.payload)));
+                try ctx.cb.emit(.emit_error, if (legacy_if) 2 else 1, 0);
             } else {
                 try emitForcedSassError(ctx);
             }
         },
         .var_ref => {
-            try ctx.cb.emit(.load_local, 0, remapLocalSlot(ctx, ex.payload));
+            // A variable that may never be set fails where it is written.
+            const saved_span = ctx.cb.current_span;
+            var flags: u16 = 0;
+            for (resolved.unknown_global_slots.items) |unknown| {
+                if (unknown == ex.payload and ex.span.end > ex.span.start) {
+                    ctx.cb.setSourceSpan(ex.span);
+                    flags = opcode_mod.load_local_flag_own_span;
+                }
+            }
+            defer ctx.cb.current_span = saved_span;
+            try ctx.cb.emit(.load_local, flags, remapLocalSlot(ctx, ex.payload));
         },
         .binary => {
             const b = resolved.binary_exprs.items[ex.payload];
@@ -2587,7 +2753,9 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
             try compileExpr(ctx, b.rhs);
             const direct_value = b.op == .div and ctx.direct_value != null and ctx.direct_value.? == e;
             const div_flags: u32 = @as(u32, @intFromBool(direct_value)) |
-                (@as(u32, @intFromBool(b.op == .div and b.in_calculation)) << 1);
+                (@as(u32, @intFromBool(b.op == .div and b.in_calculation)) << 1) |
+                (@as(u32, @intFromBool(b.op == .div and b.slash_bound)) << 2) |
+                (@as(u32, b.fallback_calculation) << 4);
             try ctx.cb.emit(mapBinOpcode(b.op), @intFromBool(b.op == .div and b.lhs_written_slash), div_flags);
             if (b.in_calculation) ctx.cb.code.items[ctx.cb.code.items.len - 1].flags |= opcode_mod.instruction_flag_in_calculation;
             if (b.strict_sum) ctx.cb.code.items[ctx.cb.code.items.len - 1].flags |= opcode_mod.instruction_flag_strict_calculation_sum;
@@ -2595,7 +2763,14 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
         .unary => {
             const u = resolved.unary_exprs.items[ex.payload];
             try compileExpr(ctx, u.operand);
-            try ctx.cb.emit(mapUnaryOpcode(u.op), 0, 0);
+            // A value that is no CSS is reported where it is written.
+            const saved_span = ctx.cb.current_span;
+            if (u.op == .css_text or u.op == .css_check) {
+                const operand_span = exprAt(resolved, u.operand).span;
+                if (operand_span.end > operand_span.start) ctx.cb.setSourceSpan(operand_span);
+            }
+            try ctx.cb.emit(mapUnaryOpcode(u.op), if (u.op == .css_check) 1 else 0, 0);
+            ctx.cb.current_span = saved_span;
         },
         .call => {
             const c = resolved.call_exprs.items[ex.payload];
@@ -2636,6 +2811,7 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
                 try compileExpr(ctx, ai);
             }
             const meta_idx = try addBuiltinCallMeta(ctx, c.arg_start, c.arg_count, std.math.maxInt(u32));
+            if (!c.callee_is_css) try noteCallArgOrigins(ctx, c.arg_start, c.arg_count);
             try ctx.cb.emit(.call_indirect, 0, meta_idx);
         },
         .builtin_call => {
@@ -2696,6 +2872,8 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
                 if (!c.calculation) ctx.cb.builtin_call_meta.items[meta_idx].global_replacement = builtin_mod.globalBuiltinRow(ctx.pool.get(c.global_name));
                 ctx.cb.builtin_call_meta.items[meta_idx].global_call = true;
                 ctx.cb.builtin_call_meta.items[meta_idx].sass_function = c.sass_function;
+                ctx.cb.builtin_call_meta.items[meta_idx].calculation_call = !c.sass_function and
+                    css_utils.isCalculationFunctionName(ctx.pool.get(c.global_name));
             }
             try ctx.cb.emit(.call_builtin, try checkedU16(c.builtin_id, "builtin id"), meta_idx);
         },
@@ -2875,7 +3053,7 @@ fn compileAtRuleBody(
                     const child_ar = ctx.resolved.at_rule_stmts.items[child_st.payload];
                     const child_name = atRuleNameRaw(ctx.pool.get(child_ar.name_intern));
                     if (std.mem.eql(u8, child_name, "at-root") and
-                        atRootPreludeIsWithoutAllQuery(ctx.resolved, ctx.pool, child_ar.prelude_expr))
+                        atRootPreludeIsWithoutAllQuery(ctx.pool, child_ar.at_root_query_raw))
                     {
                         hoisted_keyframe_at_root_children.appendAssumeCapacity(child_si);
                         continue;
@@ -3072,7 +3250,25 @@ fn tryCompileMergedMediaBody(
             );
         } else {
             changed = true;
-            // Empty intersection: drop only the child branch.
+            // Empty intersection: drop only the child branch. A
+            // declaration written directly in it outside every style rule
+            // is still an error of the source.
+            if (!ctx.has_selector_context) {
+                for (child_ar.body_direct) |grand_si| {
+                    if (grand_si >= ctx.resolved.stmts.items.len) continue;
+                    const grand = ctx.resolved.stmts.items[grand_si];
+                    if (grand.kind != .declaration) continue;
+                    const prev_span = ctx.cb.current_span;
+                    defer ctx.cb.current_span = prev_span;
+                    // The `{` it lacks is looked for where it ends.
+                    var at_end = grand.span;
+                    at_end.start = error_format.missingBraceOffset(ctx.resolved.source, grand.span.end);
+                    at_end.end = at_end.start + 1;
+                    ctx.cb.setSourceSpan(at_end);
+                    try emitSassErrorMessage(ctx, "expected \"{\".");
+                    break;
+                }
+            }
         }
     }
 
@@ -3242,6 +3438,7 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
                         if (raw_info.has_interp and (d.emit_decl_flags & opcode_mod.emit_decl_flag_value_single_interp) != 0) {
                             flag |= opcode_mod.emit_raw_decl_flag_value_single_interp;
                         }
+                        try noteValueOrigin(ctx, valueOriginOf(ctx, d.value_expr), 0);
                         try ctx.cb.emit(.emit_raw_decl, flag, @backingInt(d.prop_intern));
                         return;
                     }
@@ -3266,6 +3463,7 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
                     if (moduleIsPlainCss(ctx)) {
                         emit_decl_flags |= opcode_mod.emit_decl_flag_plain_css_origin;
                     }
+                    try noteValueOrigin(ctx, valueOriginOf(ctx, d.value_expr), 0);
                     try ctx.cb.emit(.emit_decl, emit_decl_flags, @backingInt(d.prop_intern));
                 },
                 .dynamic => {
@@ -3291,6 +3489,8 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
                         try compileDeclValueExpr(custom_ctx, d.value_expr);
                     } else {
                         try compileDeclValueExpr(ctx, d.value_expr);
+                        // A custom property's value is not mapped apart.
+                        try noteValueOrigin(ctx, valueOriginOf(ctx, d.value_expr), 0);
                     }
                     try ctx.cb.emit(.emit_decl_dynamic, d.emit_decl_flags, 0);
                 },
@@ -3301,6 +3501,11 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
             if (!ar.is_plain_css and try tryCompileMergedMediaAtRule(ctx, ar)) return;
             if (try tryCompileFilteredAtRoot(ctx, ar)) return;
             if (try tryCompileHoistedAtRoot(ctx, ar)) return;
+            const saved_span = ctx.cb.current_span;
+            defer ctx.cb.current_span = saved_span;
+            if (resolver.note_value_origins and ar.map_start > saved_span.start) {
+                ctx.cb.setSourceSpan(.{ .start = ar.map_start, .end = saved_span.end });
+            }
             try compileAtRuleBody(ctx, ar.name_intern, ar.prelude_expr, null, ar.media_flags, ar.body_direct, ar.had_block, false);
         },
         .rule => {
@@ -3351,6 +3556,7 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
                         const ei = resolved.selector_part_exprs.items[r.dynamic_parts_start + pi];
                         try compileExpr(ctx, ei);
                     }
+                    try noteSelectorPartStarts(ctx, r.dynamic_parts_start, r.dynamic_parts_count);
                     try ctx.cb.emit(.make_selector, try checkedU16(r.dynamic_parts_count, "rule dynamic parts"), 0);
                     if (use_push_only) {
                         try ctx.cb.emit(.push_selector_scope_dynamic, 0, 0);
@@ -3641,6 +3847,8 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
         .for_loop => {
             const f = resolved.for_stmts.items[st.payload];
             try compileExpr(ctx, f.from_expr);
+            // The loop variable comes from where its first value does.
+            try noteValueOrigin(ctx, valueOriginOf(ctx, f.from_value_expr), 0);
             try ctx.cb.emit(.store_local, 0, remapLocalSlot(ctx, f.cursor_slot));
             try compileExpr(ctx, f.to_expr);
             try ctx.cb.emit(.store_local, 0, remapLocalSlot(ctx, f.to_slot));
@@ -3741,6 +3949,7 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
             const j_end = ctx.cb.code.items.len;
             try ctx.cb.emit(.jmp_if_false, 0, 0);
             try ctx.cb.emit(.load_local, 0, remapLocalSlot(ctx, f.cursor_slot));
+            try noteValueOrigin(ctx, .{ .kind = .copy_slot, .slot = remapLocalSlot(ctx, f.cursor_slot) }, 0);
             try ctx.cb.emit(.store_local, 0, remapLocalSlot(ctx, f.slot));
             // Top-level direct loop leaves stmt_gap marker for each iter (first time has_output=false
             // treats the writer as no-op, and inserts a blank from the second time onwards). The loop inside the rule body is hoisted
@@ -3752,6 +3961,7 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
             try ctx.cb.emit(.load_local, 0, remapLocalSlot(ctx, f.cursor_slot));
             try ctx.cb.emit(.load_local, 0, remapLocalSlot(ctx, f.step_slot));
             try ctx.cb.emit(.add, 0, 0);
+            try noteValueOrigin(ctx, .{ .kind = .keep }, 0);
             try ctx.cb.emit(.store_local, 0, remapLocalSlot(ctx, f.cursor_slot));
             const j_back = ctx.cb.code.items.len;
             try ctx.cb.emit(.jmp, 0, 0);
@@ -3771,6 +3981,8 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
             const e = resolved.each_stmts.items[st.payload];
             // Space / comma list both iterate over the "elements of the outer list" (isomorphic to for-loop).
             try compileExpr(ctx, e.list_expr);
+            // Each variable comes from where the list does.
+            try noteValueOrigin(ctx, valueOriginOf(ctx, e.list_expr), 0);
             try ctx.cb.emit(.store_local, 0, remapLocalSlot(ctx, e.list_temp_slot));
             const zc = try ctx.cb.addConst(Value.numberUnitless(0));
             try ctx.cb.emit(.load_const, 0, zc);
@@ -3806,7 +4018,15 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
                 j_end = ctx.cb.code.items.len;
                 try ctx.cb.emit(.each_test, meta_idx, 0);
                 if (e.slot_count == 1) {
-                    try ctx.cb.emit(.each_bind, meta_idx, 0);
+                    // A division the list keeps as written warns, at the
+                    // list, when it is bound.
+                    const saved_span = ctx.cb.current_span;
+                    const list_ex = exprAt(ctx.resolved, e.list_expr);
+                    ctx.cb.setSourceSpan(list_ex.span);
+                    // A variable's list warns where it was written.
+                    const from_variable: u32 = @intFromBool(list_ex.kind == .var_ref or list_ex.kind == .cross_var_ref);
+                    try ctx.cb.emit(.each_bind, meta_idx, from_variable);
+                    ctx.cb.current_span = saved_span;
                 } else {
                     try ctx.cb.emit(.load_local, 0, list_slot);
                     try ctx.cb.emit(.load_local, 0, index_slot);
@@ -3815,6 +4035,7 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
                     var uj: u32 = e.slot_count;
                     while (uj > 0) {
                         uj -= 1;
+                        try noteValueOrigin(ctx, .{ .kind = .copy_slot, .slot = list_slot }, 0);
                         try ctx.cb.emit(.store_local, 0, remapLocalSlot(ctx, resolved.each_slots.items[e.slot_start + uj]));
                     }
                 }
@@ -3832,12 +4053,14 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
                 try ctx.cb.emit(.list_item, row_arity, 0);
 
                 if (e.slot_count == 1) {
+                    try noteValueOrigin(ctx, .{ .kind = .copy_slot, .slot = list_slot }, 0);
                     try ctx.cb.emit(.store_local, 0, single_var_slot);
                 } else {
                     try ctx.cb.emit(.unpack, try checkedU16(e.slot_count, "each slot count"), 0);
                     var uj: u32 = e.slot_count;
                     while (uj > 0) {
                         uj -= 1;
+                        try noteValueOrigin(ctx, .{ .kind = .copy_slot, .slot = list_slot }, 0);
                         try ctx.cb.emit(.store_local, 0, remapLocalSlot(ctx, resolved.each_slots.items[e.slot_start + uj]));
                     }
                 }
@@ -3857,6 +4080,7 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
                 const one = try ctx.cb.addConst(Value.numberUnitless(1));
                 try ctx.cb.emit(.load_const, 0, one);
                 try ctx.cb.emit(.add, 0, 0);
+                try noteValueOrigin(ctx, .{ .kind = .keep }, 0);
                 try ctx.cb.emit(.store_local, 0, index_slot);
                 j_back = ctx.cb.code.items.len;
                 try ctx.cb.emit(.jmp, 0, 0);
@@ -3994,6 +4218,7 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
                     try compileExpr(ctx, ai);
                 }
                 const meta_idx = try addBuiltinCallMeta(ctx, inc.arg_start, inc.arg_count, std.math.maxInt(u32));
+                try noteCallArgOrigins(ctx, inc.arg_start, inc.arg_count);
                 try ctx.cb.emit(.call_indirect, 1, meta_idx);
             }
         },
@@ -4045,6 +4270,7 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
                 const j_else = ctx.cb.code.items.len;
                 try ctx.cb.emit(.jmp_if_false, 0, 0);
                 try compileExpr(assignValueCtx(ctx, a.value_expr), a.value_expr);
+                try noteValueOrigin(ctx, valueOriginOf(ctx, a.value_expr), 0);
                 try ctx.cb.emit(store_op, 0, remapLocalSlot(ctx, a.slot));
                 const j_after = ctx.cb.code.items.len;
                 try ctx.cb.emit(.jmp, 0, 0);
@@ -4053,6 +4279,7 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
                 // Must be "declared" even if !default is skipped, so
                 // Self-assign the existing value and pass it through store_local.
                 try ctx.cb.emit(.load_local, opcode_mod.load_local_flag_unset_ok, remapLocalSlot(ctx, a.slot));
+                try noteValueOrigin(ctx, .{ .kind = .keep }, 0);
                 try ctx.cb.emit(store_op, 0, remapLocalSlot(ctx, a.slot));
 
                 const after_pc = ctx.cb.code.items.len;
@@ -4060,6 +4287,7 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
                 ctx.cb.patchJmp(j_after, after_pc);
             } else {
                 try compileExpr(assignValueCtx(ctx, a.value_expr), a.value_expr);
+                try noteValueOrigin(ctx, valueOriginOf(ctx, a.value_expr), 0);
                 try ctx.cb.emit(store_op, 0, remapLocalSlot(ctx, a.slot));
             }
         },
@@ -4068,6 +4296,8 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
             try compileExpr(ctx, value_expr);
             try ctx.cb.emit(.emit_debug, 0, 0);
         },
+        .stderr_text => try ctx.cb.emit(.emit_stderr_text, 0, st.payload),
+        .deferred_error => try ctx.cb.emit(.raise_deferred_error, 0, 0),
         .warn_stmt => {
             const value_expr: ExprIndex = st.payload;
             try compileExpr(ctx, value_expr);
@@ -4081,7 +4311,9 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
         .static_error => {
             const msg_idx = try ctx.cb.addConst(Value.string(@fromBackingInt(st.payload), false));
             try ctx.cb.emit(.load_const, 0, msg_idx);
-            try ctx.cb.emit(.emit_error, 1, 0);
+            for (ctx.resolved.static_error_spans.items, 0..) |note, i| {
+                if (note.stmt == si) break try ctx.cb.emit(.emit_error, 3, @intCast(i));
+            } else try ctx.cb.emit(.emit_error, 1, 0);
         },
     }
 }
@@ -4117,6 +4349,7 @@ fn emitRuleOpen(ctx: CompileCtx, r: RuleData, use_push_only: bool) CompileError!
                 const ei = ctx.resolved.selector_part_exprs.items[r.dynamic_parts_start + pi];
                 try compileExpr(ctx, ei);
             }
+            try noteSelectorPartStarts(ctx, r.dynamic_parts_start, r.dynamic_parts_count);
             try ctx.cb.emit(.make_selector, try checkedU16(r.dynamic_parts_count, "at-rule dynamic parts"), 0);
             if (use_push_only) {
                 try ctx.cb.emit(.push_selector_scope_dynamic, flags, 0);
@@ -4290,7 +4523,7 @@ fn compileSourceOrderedBody(
                 // is a reopen and must suppress the top-level fallback blank.
                 state.suppress_blank_on_next_parent_open = true;
             },
-            .assign_var, .noop, .extend, .debug_stmt, .warn_stmt, .error_stmt, .static_error => {
+            .assign_var, .noop, .extend, .debug_stmt, .stderr_text, .deferred_error, .warn_stmt, .error_stmt, .static_error => {
                 try compileStmt(ctx, child_si);
             },
             .module_dep => {
@@ -4964,16 +5197,15 @@ fn analyzeAtRootStmtShape(
     content_analysis: MixinAnalysis,
     depth: u8,
 ) MixinAnalysis {
-    if (at_rule.at_root_behavior != .none) {
-        if (atRootBehaviorKeepsRule(at_rule.at_root_behavior)) {
-            return analyzeStmtRange(modules, pool, resolved, module_id, at_rule.body_direct, content_analysis, depth + 1);
-        }
+    if (at_rule.at_root_is_query) {
+        // What the query excludes is known when it runs: the body may
+        // write into the open rule, or leave it.
+        const body = analyzeStmtRange(modules, pool, resolved, module_id, at_rule.body_direct, content_analysis, depth + 1);
         return .{
-            .may_emit_decl = false,
+            .may_emit_decl = body.may_emit_decl,
             .needs_mid_close = true,
         };
     }
-
     if (!atRootPreludeLooksLikeQuery(resolved, pool, at_rule.prelude_expr)) {
         return .{
             .may_emit_decl = false,
@@ -5217,6 +5449,14 @@ fn compileChunkIntoArena(
         .callable_local_slot_bias = slot_bias,
         .in_function_body = ret == .value_ret,
     };
+    // Defaults are written where the body is, which may be a stylesheet
+    // `@import` inlines.
+    if (body_roots.len != 0) {
+        const first = resolved.stmts.items[body_roots[0]];
+        if (first.origin_id.isValid()) {
+            cb.current_origin = @fromBackingInt(@intCast(modules.len + 1 + @backingInt(first.origin_id)));
+        }
+    }
     var default_vals = try parent_alloc.alloc(Chunk.ParamDefault, argc);
     defer parent_alloc.free(default_vals);
     var any_deferred_default = false;
@@ -5231,12 +5471,23 @@ fn compileChunkIntoArena(
                 continue;
             };
             default_vals[di] = try compileParamDefault(ctx, e);
+            if (resolver.note_value_origins) {
+                while (cb.param_default_origins.items.len < di) try cb.param_default_origins.append(cb.alloc, .{ .kind = .keep });
+                try cb.param_default_origins.append(cb.alloc, valueOriginOf(ctx, e));
+            }
             switch (default_vals[di]) {
                 // A value or a variable has nothing to evaluate. Anything
                 // else may call a function of the stylesheet that assigns a
                 // global variable a later default or the body reads, and
                 // which slashes of a list divide follows how it is written.
-                .value, .local_slot, .cross_slot => {},
+                .value, .cross_slot => {},
+                // One that may never be set fails where it is written, in
+                // the callee.
+                .local_slot => |slot| {
+                    for (resolved.unknown_global_slots.items) |unknown| {
+                        if (unknown == slot) any_deferred_default = true;
+                    }
+                },
                 else => any_deferred_default = true,
             }
         }
@@ -5256,6 +5507,7 @@ fn compileChunkIntoArena(
             // A division written with a slash is its quotient once it is
             // the value of a variable.
             try cb.emit(.coerce_slash_free, 0, 0);
+            try noteValueOrigin(default_ctx, valueOriginOf(ctx, e), 0);
             try cb.emit(.store_local, 0, slot);
             cb.patchJmp(skip_pc, cb.code.items.len);
         }
@@ -5549,6 +5801,8 @@ fn compileOneModule(
             &cb_scratch,
         );
         ch.has_content = m.accepts_content;
+        ch.decl_start = m.decl_start;
+        ch.decl_end = m.decl_end;
         ch.captures_callers_locals = m.captures_callers_locals;
         ch.global_slot_base = m.global_slot_base;
         if (!ch.has_content and !ch.captures_callers_locals) {
@@ -5585,6 +5839,8 @@ fn compileOneModule(
             false,
             &cb_scratch,
         );
+        ch.decl_start = f.decl_start;
+        ch.decl_end = f.decl_end;
         ch.captures_callers_locals = f.captures_callers_locals;
         ch.global_slot_base = f.global_slot_base;
         if (!ch.captures_callers_locals) {
@@ -5723,11 +5979,13 @@ fn compileOneModule(
         .global_slot_count = resolved.next_global_slot,
         .max_slot = resolved.max_slot,
         .line_starts = try arena.dupe(u32, resolved.line_starts),
+        .source = try arena.dupe(u8, resolved.source),
         .source_len = resolved.source_len,
         .local_fallback_slots = local_fallback_slots,
         .unknown_global_slots = unknown_global_slots,
         .cross_entry_pure_top = topChunkIsCrossEntryPure(&top),
         .meta_load_deps = try arena.dupe(u32, resolved.meta_load_deps.items),
+        .static_error_spans = try arena.dupe(@import("../resolve/data.zig").StaticErrorSpan, resolved.static_error_spans.items),
     };
 
     // Copy metadata maps

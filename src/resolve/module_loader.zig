@@ -1,5 +1,6 @@
 const std = @import("std");
 const error_format = @import("../runtime/error_format.zig");
+const deprecation_mod = @import("../runtime/deprecation.zig");
 
 const perf = @import("../runtime/perf.zig");
 const lexer_mod = @import("../frontend/lexer.zig");
@@ -68,6 +69,54 @@ fn refuseSharedRecordsIfConfiguring(self: *ModuleResolver, source: []const u8) R
     return error.UsermoduleIoFailure;
 }
 
+/// Standard input has no URL of its own, so a file it loads relative to it
+/// is found in the working directory, which Sass warns is deprecated.
+pub fn warnCwdLoad(self: *ModuleResolver, from_path: []const u8, url: []const u8, label: []const u8) ResolveError!void {
+    if (!std.mem.eql(u8, from_path, "<stdin>")) return;
+    const opts = self.deprecation_opts orelse return;
+    const is_import = std.mem.eql(u8, label, "@import");
+    // Files the compilation may not read are not looked for.
+    const probe_opts: @import("module.zig").ResolveOptions = .{ .file_access = resource_budget.ResourceBudget.fileAccess(self.budget) };
+    const in_cwd = (if (is_import)
+        path_resolution.resolveImportModulePathWithPolicy(self.alloc, from_path, url, &.{}, true, probe_opts)
+    else
+        resolveUserModulePath(self.alloc, from_path, url, &.{}, probe_opts)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    } orelse return;
+    defer self.alloc.free(in_cwd);
+    const key = try std.mem.concat(self.meta, u8, &.{ if (is_import) "i" else "u", in_cwd });
+    const seen = try self.cwd_warned.getOrPut(self.meta, key);
+    if (seen.found_existing) return;
+    const st = &error_format.error_state;
+    if (st.error_stack_len == 0) return;
+    const top = st.error_stack[st.error_stack_len - 1];
+    if (!top.has_span) return;
+    const start = lineColOf(top.source, top.span_start);
+    const end = lineColOf(top.source, top.span_end);
+    error_format.pushFrame(top.path, top.source, label);
+    error_format.setTopFrameSpan(top.span_start, top.span_end);
+    deprecation_mod.emitDeprecationSpan(opts, .fs_importer_cwd, "Using the current working directory as an implicit load path is deprecated. Either add it as an explicit load path or importer, or load this stylesheet from a different URL.", top.path, start.line, start.col, end.line, end.col) catch {
+        // The error is reported inside the load, as Sass reports it.
+        error_format.recordErrorSpan(top.span_start, top.span_end, 0);
+        return error.SassError;
+    };
+    error_format.popFrame();
+}
+
+fn lineColOf(source: []const u8, offset: u32) struct { line: u32, col: u32 } {
+    var line: u32 = 1;
+    var line_start: usize = 0;
+    const end = @min(@as(usize, offset), source.len);
+    for (0..end) |i| {
+        if (error_format.endsLineAt(source, i)) {
+            line += 1;
+            line_start = i + 1;
+        }
+    }
+    return .{ .line = line, .col = @intCast(end - line_start + 1) };
+}
+
 pub fn resolveUserModule(self: *ModuleResolver, from_path: []const u8, url: []const u8, resolve_parsed: ResolveParsedModuleFn) ResolveError!u32 {
     if (url.len == 0) return error.UsermodulePathEmpty;
     const t_path = perf.timeBegin();
@@ -84,6 +133,8 @@ pub fn resolveUserModule(self: *ModuleResolver, from_path: []const u8, url: []co
     };
     defer self.alloc.free(resolved);
     perf.timeEnd(.resolve_path_lookup_ns, t_path);
+    const label = self.load_label;
+    if (self.id_by_path_ptr.get(resolved) == null) try warnCwdLoad(self, from_path, url, label);
     if (self.id_by_path_ptr.get(resolved)) |id| {
         perf.note(.resolve_record_hit);
         return id;
@@ -102,7 +153,7 @@ pub fn resolveUserModule(self: *ModuleResolver, from_path: []const u8, url: []co
         defer source_for_cache.deinit(self.alloc);
         try checkSourceBytes(self, source_for_cache.source.len);
         try refuseSharedRecordsIfConfiguring(self, source_for_cache.source);
-        error_format.pushFrame(resolved, source_for_cache.source, "@use");
+        error_format.pushFrame(resolved, source_for_cache.source, label);
         const entry = ac.getOrParse(resolved, source_for_cache.source, maxSyntaxDepth(self)) catch |err| {
             error_format.popFrame();
             return switch (err) {
@@ -153,7 +204,7 @@ pub fn resolveUserModule(self: *ModuleResolver, from_path: []const u8, url: []co
     defer parser.deinit();
     // A syntax error is shown in the loaded file, under the frame of the
     // rule that loaded it.
-    error_format.pushFrame(resolved, source, "@use");
+    error_format.pushFrame(resolved, source, label);
     var ast = parser.parse() catch |err| {
         error_format.popFrame();
         return parseFailure(err, error.UsermoduleParseFailure);
