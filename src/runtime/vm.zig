@@ -4738,7 +4738,7 @@ pub const VM = struct {
                 try self.coerceSlashFreeValue(resolved);
         }
         // Spread arguments are bound once expanded, below.
-        if (meta.global_replacement != 0 and !names_seen.splat) try self.warnGlobalBuiltin(builtin_id, meta.global_replacement, args, arg_names);
+        if (meta.global_replacement != 0 and !meta.quiet_global and !names_seen.splat) try self.warnGlobalBuiltin(builtin_id, meta.global_replacement, args, arg_names);
         if (meta.calculation_call and argc == 1 and !names_seen.splat and !names_seen.named) try self.warnRoundWithUnit(builtin_id, args[0]);
         const saved_call_name = self.current_builtin_call_name;
         self.current_builtin_call_name = if (meta.global_replacement != 0) builtin_mod.globalBuiltinName(meta.global_replacement) else "";
@@ -4761,7 +4761,7 @@ pub const VM = struct {
         } else {
             const expanded = try self.expandCallArgsWithSplat(args, arg_names);
             defer self.freeExpandedCallArgs(expanded);
-            if (meta.global_replacement != 0) try self.warnGlobalBuiltin(builtin_id, meta.global_replacement, expanded.args, expanded.arg_names);
+            if (meta.global_replacement != 0 and !meta.quiet_global) try self.warnGlobalBuiltin(builtin_id, meta.global_replacement, expanded.args, expanded.arg_names);
             const raw_out = try self.dispatchBuiltinArgs(builtin_id, expanded.args, expanded.arg_names);
             const out = try self.maybeSerializeDirectBuiltinColorWithSplat(builtin_id, true, raw_out);
             try self.push(out);

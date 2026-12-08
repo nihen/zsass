@@ -5872,6 +5872,37 @@ test "api: forwarded built-in conflicts fail even when the module shadows the na
     try expectCompileFails("@use \"cf\";\na {b: cf.length(1)}\n", entry_path);
 }
 
+test "api: top-level code calls a star-imported member until the local declaration runs" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{.{ "_dep.scss", "@mixin m { x: y }\n@function g() { @return 1 }\n" }}, "@use \"dep\" as *;\na {@include m; c: g()}\n@mixin m { q: r }\n@function g() { @return 2 }\nb {@include m; c: g()}\n", "a {\n  x: y;\n  c: 1;\n}\n\nb {\n  q: r;\n  c: 2;\n}\n");
+}
+
+test "api: a callable sees a top-level declaration further on only once it has run" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{.{ "_dep.scss", "@mixin m { x: y }\n@function g() { @return 1 }\n" }}, "@use \"dep\" as *;\n@mixin k { @include m; c: g(); .x-#{g()} { y: z } }\na {@include k}\n@mixin m { q: r }\n@function g() { @return 2 }\nb {@include k}\n", "a {\n  x: y;\n  c: 1;\n}\na .x-1 {\n  y: z;\n}\n\nb {\n  q: r;\n  c: 2;\n}\nb .x-2 {\n  y: z;\n}\n");
+    try expectCompilesTo("@function k() { @return abs(-3) function-exists(\"f\") }\na {c: k()}\n@function abs($x) { @return 2 }\n@function f() { @return 1 }\nb {c: k()}\n", "a {\n  c: 3 false;\n}\n\nb {\n  c: 2 true;\n}\n");
+    try expectCompileFails("@mixin k { @include m }\na {@include k}\n@mixin m { q: r }\n", "/tmp/in.scss");
+    // Built-ins, dynamic names, declarations in a style rule, and variables
+    // of any name.
+    try expectCompilesTo("@use \"sass:math\" as *;\na {x: div(6, 3)}\n@function div($a, $b) { @return 99 }\nb {x: div(6, 3)}\n", "a {\n  x: 2;\n}\n\nb {\n  x: 99;\n}\n");
+    try expectCompilesTo("a {x: abs(var(--x))}\n@function abs($x) { @return 99 }\n", "a {\n  x: abs(var(--x));\n}\n");
+    try expectCompilesTo("@function k($n) { @return function-exists($n) mixin-exists(\"m\") }\na {c: k(\"f\"); @mixin m {}}\n@function f() { @return 1 }\n@mixin m {}\nb {c: k(\"f\")}\n", "a {\n  c: false false;\n}\n\nb {\n  c: true true;\n}\n");
+    try expectCompilesTo("@function h($x: g()) { @return $x }\na {v: h()}\n@function g() { @return 2 }\nb {v: h()}\n", "a {\n  v: g();\n}\n\nb {\n  v: 2;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_sg.scss", "@function g() { @return 1 }\n" }}, "@use \"sg\" as *;\n@mixin emit($x) { v: $x }\n@mixin k { @include emit(g()) }\na {@include k}\n@function g() { @return 2 }\n", "a {\n  v: 1;\n}\n");
+    try expectCompilesTo("a {v: f()}\n@function f() { @return 2 }\nb {v: f()}\n", "a {\n  v: f();\n}\n\nb {\n  v: 2;\n}\n");
+    try expectCompilesTo("a {v: min(1px + 1%, 2px)}\n@function min($args...) { @return 99 }\n", "a {\n  v: min(1px + 1%, 2px);\n}\n");
+    try expectCompileFails("a {@include m}\n@mixin m { x: y }\n", "/tmp/in.scss");
+    try expectCompilesTo("@if false { a {@include m} }\n@mixin m { x: y }\nb {@include m}\n", "b {\n  x: y;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_dep.scss", "@function f() { @return 1 }\n" }}, "@import \"dep\";\n@function k($n) { @return function-exists($n) }\na {v: k(\"f\")}\n@function f() { @return 2 }\n", "a {\n  v: true;\n}\n");
+    try expectCompilesTo("$-zsass-declared-function-g: 7;\n@function g() { @return 1 }\na {v: $-zsass-declared-function-g}\n", "a {\n  v: 7;\n}\n");
+}
+
+test "api: blank lines and rules around a module run in a nested import" {
+    // Verified with the official CLI.
+    try expectCompilesTo("p { @at-root { #a { x: y } @media print { b { c: d } } #e { f: g } } }\n", "#a {\n  x: y;\n}\n\n@media print {\n  b {\n    c: d;\n  }\n}\n#e {\n  f: g;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_m1.scss", "@import \"m2\";\n" }, .{ "_m2.scss", "@use \"up\";\n@mixin b { c: d }\n@include b;\n" }, .{ "_up.scss", "// empty\n" } }, ".a { @import \"m1\"; }\n", ".a {\n  c: d;\n}\n");
+}
+
 test "api: a module's own function shadows a forwarded built-in one" {
     // Verified with the official CLI.
     try expectFilesCompileTo(&.{.{ "_fd.scss", "@forward \"sass:math\";\n@function div($a, $b) { @return 0 }\n" }}, "@use \"sass:meta\";\n@use \"fd\";\na {b: fd.div(1, 2); c: fd.abs(-1); d: length(meta.module-functions(fd))}\n", "a {\n  b: 0;\n  c: 1;\n  d: 24;\n}\n");

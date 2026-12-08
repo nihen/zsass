@@ -199,6 +199,15 @@ pub fn runTopModuleWithSelectorPrefix(self: anytype, module_id: u32, selector_pr
         self.prebound_top_locals = null;
         self.prebound_top_declared = null;
     }
+    // The rules open around this run are not this module's to close.
+    const outer_open_rule_depth = self.open_rule_depth;
+    const outer_open_block_depth = self.open_block_depth;
+    self.open_rule_depth = 0;
+    self.open_block_depth = 0;
+    defer {
+        self.open_rule_depth = outer_open_rule_depth;
+        self.open_block_depth = outer_open_block_depth;
+    }
     try self.runLoopTop();
     if (!rerun_each_call and module_id < self.executed_modules.len) {
         self.executed_modules[module_id] = true;

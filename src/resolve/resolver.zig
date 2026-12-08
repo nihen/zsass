@@ -386,6 +386,8 @@ const PendingCallableDefault = struct {
     /// Where `expr_text` starts in the module's source.
     expr_offset: u32 = 0,
     use_bindings: []const PendingUseBinding,
+    /// Declared in the file itself, not in one it imports.
+    in_file: bool = false,
 };
 
 const CallableDeclContext = enum(u2) {
@@ -548,6 +550,11 @@ const Ctx = struct {
     /// How far `ast.source` is from the source spans refer to, inside a
     /// sub-parse: a position there plus this is one in the module's source.
     sub_source_delta: i64 = 0,
+    /// The AST of the file a sub-expression was parsed from.
+    file_ast: ?*const ast_flat.Ast = null,
+    /// A default resolved after the file, of a callable the file itself
+    /// declares: what it refers to is checked against where it is written.
+    deferred_default_in_file: bool = false,
     /// The source of the file being resolved: the module's, or that of a
     /// file an @import brought in, which the module's line table is not for.
     file_source: []const u8 = "",
@@ -1048,16 +1055,44 @@ const Ctx = struct {
 };
 
 fn hasFutureTopLevelMixinDecl(ctx: *Ctx, name_slice: []const u8, after_span_start: u32) ResolveError!bool {
-    const root = ctx.ast.root;
-    const root_node = ctx.ast.getNode(root);
+    return hasFutureTopLevelCallableDecl(ctx, .stmt_mixin_decl, name_slice, after_span_start);
+}
+
+/// Whether a callable may run before the top-level declaration of `name`
+/// further on in the file being resolved, outside any `@import`.
+fn callableRefersAhead(ctx: *Ctx, kind: CallableDeclKind, name_slice: []const u8, at: u32) ResolveError!bool {
+    if (!ctx.in_callable or ctx.visiting_imports.items.len != 0) return false;
+    if (ctx.resolving_callable_default) {
+        // Resolved after the whole file: only where it is written tells.
+        if (!ctx.deferred_default_in_file) return false;
+    } else {
+        const seen = switch (kind) {
+            .function => &ctx.seen_function_decls,
+            .mixin => &ctx.seen_mixin_decls,
+        };
+        if (lookupVoidFlagInsensitive(seen, name_slice)) return false;
+    }
+    return switch (kind) {
+        .function => try hasFutureTopLevelCallableDecl(ctx, .stmt_function_decl, name_slice, at),
+        .mixin => try hasFutureTopLevelCallableDecl(ctx, .stmt_mixin_decl, name_slice, at),
+    };
+}
+
+fn hasFutureTopLevelCallableDecl(ctx: *Ctx, comptime tag: anytype, name_slice: []const u8, after_span_start: u32) ResolveError!bool {
+    // A sub-expression is parsed into an AST of its own, with no root.
+    const ast = ctx.file_ast orelse ctx.ast;
+    const at: u32 = @intCast(@max(0, @as(i64, after_span_start) + ctx.sub_source_delta));
+    const root = ast.root;
+    if (@backingInt(root) >= ast.nodes.len) return false;
+    const root_node = ast.getNode(root);
     if (root_node.tag != .stylesheet_root) return false;
-    const root_children = readChildList(ctx.ast, root_node.payload);
+    const root_children = readChildList(ast, root_node.payload);
     for (root_children) |u| {
         const child_idx: NodeIndex = @fromBackingInt(@intCast(u));
-        const child = ctx.ast.getNode(child_idx);
-        if (child.tag != .stmt_mixin_decl) continue;
-        if (child.span_start <= after_span_start) continue;
-        const child_name_id: InternId = @fromBackingInt(@intCast(ctx.ast.getExtraU32(child.payload)));
+        const child = ast.getNode(child_idx);
+        if (child.tag != tag) continue;
+        if (child.span_start <= at) continue;
+        const child_name_id: InternId = @fromBackingInt(@intCast(ast.getExtraU32(child.payload)));
         const raw_child_name = ctx.pool.get(child_name_id);
         const unescaped_child_name = try css_utils.unescapeSassIdentifier(ctx.a, raw_child_name);
         defer if (unescaped_child_name.ptr != raw_child_name.ptr) ctx.a.free(unescaped_child_name);
@@ -2747,6 +2782,8 @@ fn tryResolvePreboundMetaCallable(
             if (css) return out;
         }
         const fid = lookupIdentifierIdInsensitive(&ctx.prog.function_names, name) orelse return out;
+        // One declared further on is found when the call runs, if it has by then.
+        if (!lookupVoidFlagInsensitive(&ctx.seen_function_decls, name)) return out;
         out.kind = .function;
         out.id = fid;
         out.captures_callers_locals = functionCapturesCallersLocalsById(ctx, fid);
@@ -2755,6 +2792,7 @@ fn tryResolvePreboundMetaCallable(
     }
 
     const mid = lookupIdentifierIdInsensitive(&ctx.prog.mixin_names, name) orelse return out;
+    if (!lookupVoidFlagInsensitive(&ctx.seen_mixin_decls, name)) return out;
     out.kind = .mixin;
     out.id = mid;
     out.accepts_content = mixinAcceptsContentById(ctx, mid);
@@ -3589,7 +3627,10 @@ fn tryFoldMetaBuiltinExists(
                 if (lookupVoidFlagInsensitive(&ctx.seen_function_decls, query_name)) {
                     break :blk try appendBoolLiteralExpr(ctx, true, span);
                 }
-                if (ctx.in_callable) return null;
+                if (ctx.in_callable) {
+                    if (try callableRefersAhead(ctx, .function, query_name, span.start)) _ = try callableDeclaredSlot(ctx, .function, query_name);
+                    return null;
+                }
             }
             if (lookupVoidFlagInsensitive(&ctx.ambiguous_star_functions, query_name)) {
                 error_format.setContextMessage(ambiguous_star_function_message);
@@ -3611,7 +3652,10 @@ fn tryFoldMetaBuiltinExists(
                 if (lookupVoidFlagInsensitive(&ctx.seen_mixin_decls, query_name)) {
                     break :blk try appendBoolLiteralExpr(ctx, true, span);
                 }
-                if (ctx.in_callable) return null;
+                if (ctx.in_callable) {
+                    if (try callableRefersAhead(ctx, .mixin, query_name, span.start)) _ = try callableDeclaredSlot(ctx, .mixin, query_name);
+                    return null;
+                }
             }
             if (lookupVoidFlagInsensitive(&ctx.ambiguous_star_mixins, query_name)) {
                 error_format.setContextMessage(ambiguous_star_mixin_message);
@@ -4221,9 +4265,12 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
     // name as written.
     const name_slice = if (ns_id == .none) canonicalCalculationFunctionName(unescaped_name) orelse unescaped_name else unescaped_name;
     const lookup_name = unescaped_name;
+    // Top-level code runs in order: a local function is no binding until
+    // its declaration has run.
+    const local_function_declared = lookupIdentifierIdInsensitive(&ctx.prog.function_names, lookup_name) != null and
+        (ctx.in_callable or lookupVoidFlagInsensitive(&ctx.seen_function_decls, lookup_name));
     const has_custom_function_binding = ns_id == .none and
-        (lookupIdentifierIdInsensitive(&ctx.prog.function_names, lookup_name) != null or
-            ctx.lookupStarFunction(lookup_name) != null);
+        (local_function_declared or ctx.lookupStarFunction(lookup_name) != null);
     // A module's function brought in by `@use ... as *` is no calculation.
     const is_calculation_call = ns_id == .none and !has_custom_function_binding and !raw_name_is_interpolated and
         lookupIdentifierIdInsensitive(&ctx.star_builtin_fns, lookup_name) == null;
@@ -4691,7 +4738,24 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
             return try appendExpr(ctx.prog, ctx.a, .{ .kind = .sass_error, .payload = @backingInt(msg_id), .span = span });
         };
     }
-    const local_fid = lookupIdentifierIdInsensitive(&ctx.prog.function_names, lookup_name);
+    var local_fid = lookupIdentifierIdInsensitive(&ctx.prog.function_names, lookup_name);
+    // A global a local declaration further on replaces does not warn.
+    var gated_top_level = false;
+    // Top-level code runs in order: until a local declaration runs, the
+    // call is to whatever else has that name, or plain CSS.
+    if (local_fid != null and !ctx.in_callable and
+        !lookupVoidFlagInsensitive(&ctx.seen_function_decls, lookup_name))
+    {
+        gated_top_level = true;
+        local_fid = null;
+    }
+    // A callable may run before a top-level declaration further on: the
+    // local function is called only once that has run.
+    var gated_fid: ?FunctionId = null;
+    if (local_fid != null and try callableRefersAhead(ctx, .function, lookup_name, span.start)) {
+        gated_fid = local_fid;
+        local_fid = null;
+    }
     const astart = try appendCallArgsWithNames(ctx.prog, ctx.a, arg_buf.items, arg_name_buf.items);
     if (local_fid) |fid| {
         const cidx: u32 = @intCast(ctx.prog.call_exprs.items.len);
@@ -4705,66 +4769,22 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         });
         return try appendExpr(ctx.prog, ctx.a, .{ .kind = .call, .payload = cidx, .span = span });
     }
-    if (lookupVoidFlagInsensitive(&ctx.ambiguous_star_functions, lookup_name)) {
-        error_format.setContextMessage(ambiguous_star_function_message);
-        return error.SassError;
-    }
-    if (ctx.lookupStarFunction(lookup_name)) |target| {
-        const cidx: u32 = @intCast(ctx.prog.call_exprs.items.len);
-        try ctx.prog.call_exprs.append(ctx.a, .{
-            .callee_module = target.module_id,
-            .callee_id = target.id,
-            .arg_start = astart,
-            .arg_count = @intCast(arg_buf.items.len),
-        });
-        return try appendExpr(ctx.prog, ctx.a, .{ .kind = .call, .payload = cidx, .span = span });
-    }
-    if (lookupIdentifierIdInsensitive(&ctx.star_builtin_fns, lookup_name)) |bid| {
-        const bidx: u32 = @intCast(ctx.prog.builtin_calls.items.len);
-        const prebound = tryResolvePreboundMetaCallable(ctx, bid, astart, @intCast(arg_buf.items.len));
-        try ctx.prog.builtin_calls.append(ctx.a, .{
-            .builtin_id = bid,
-            .arg_start = astart,
-            .arg_count = @intCast(arg_buf.items.len),
-            .span_start = span.start,
-            .span_end = span.end,
-            .local_slot_hint = resolveBuiltinLocalSlotHint(ctx, bid, astart, @intCast(arg_buf.items.len)),
-            .prebound_kind = prebound.kind,
-            .prebound_module = prebound.module_id,
-            .prebound_id = prebound.id,
-            .prebound_accepts_content = prebound.accepts_content,
-            .prebound_capture_callers_locals = prebound.captures_callers_locals,
-            .prebound_name = prebound.name,
-        });
-        return try appendExpr(ctx.prog, ctx.a, .{
-            .kind = .builtin_call,
-            .payload = bidx,
-            .span = span,
-        });
-    } else {
-        // min(), max(), round(), and abs() are the Sass functions when their
-        // arguments are no calculation; they warn as such.
-        const sass_fallback = is_calculation_call and isCssCalculationFunctionName(name_slice) and
-            !isStrictCalculationFunctionName(name_slice) and calculationArgsHaveIssue(ast, ctx, off, arg_count);
-        // The Sass functions are named in lower case: in any other case
-        // the call is a plain CSS function.
-        const not_the_sass_function = sass_fallback and !std.mem.eql(u8, unescaped_name, name_slice);
-        if (if (calc_passthrough or not_the_sass_function) null else globalBuiltinForCall(name_slice, sass_fallback)) |bid| {
-            if (try tryFoldMetaBuiltinExists(ctx, bid, arg_buf.items, arg_name_buf.items, span)) |folded| {
-                // The global name still warns when the call runs.
-                const fstart = try appendCallArgsWithNames(ctx.prog, ctx.a, &.{folded}, &.{.none});
-                const fidx: u32 = @intCast(ctx.prog.builtin_calls.items.len);
-                try ctx.prog.builtin_calls.append(ctx.a, .{
-                    .builtin_id = builtin_mod.known_value_id,
-                    .arg_start = fstart,
-                    .arg_count = 1,
-                    .span_start = span.start,
-                    .span_end = span.end,
-                    .global_name = try ctx.pool.intern(name_slice),
-                });
-                return try appendExpr(ctx.prog, ctx.a, .{ .kind = .builtin_call, .payload = fidx, .span = span });
-            }
-            try noteMetaLoadTarget(ctx, bid, arg_buf.items, arg_name_buf.items);
+    const fallback_expr: ExprIndex = fb: {
+        if (lookupVoidFlagInsensitive(&ctx.ambiguous_star_functions, lookup_name)) {
+            error_format.setContextMessage(ambiguous_star_function_message);
+            return error.SassError;
+        }
+        if (ctx.lookupStarFunction(lookup_name)) |target| {
+            const cidx: u32 = @intCast(ctx.prog.call_exprs.items.len);
+            try ctx.prog.call_exprs.append(ctx.a, .{
+                .callee_module = target.module_id,
+                .callee_id = target.id,
+                .arg_start = astart,
+                .arg_count = @intCast(arg_buf.items.len),
+            });
+            break :fb try appendExpr(ctx.prog, ctx.a, .{ .kind = .call, .payload = cidx, .span = span });
+        }
+        if (lookupIdentifierIdInsensitive(&ctx.star_builtin_fns, lookup_name)) |bid| {
             const bidx: u32 = @intCast(ctx.prog.builtin_calls.items.len);
             const prebound = tryResolvePreboundMetaCallable(ctx, bid, astart, @intCast(arg_buf.items.len));
             try ctx.prog.builtin_calls.append(ctx.a, .{
@@ -4780,40 +4800,103 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
                 .prebound_accepts_content = prebound.accepts_content,
                 .prebound_capture_callers_locals = prebound.captures_callers_locals,
                 .prebound_name = prebound.name,
-                // abs() with a rest argument is no calculation, so text it
-                // is given is not passed on as CSS.
-                .global_name = try ctx.pool.intern(name_slice),
-                .calculation = is_calculation_call and isCssCalculationFunctionName(name_slice) and
-                    !isStrictCalculationFunctionName(name_slice) and !sass_fallback,
-                .sass_function = sass_fallback,
             });
-            return try appendExpr(ctx.prog, ctx.a, .{
+            break :fb try appendExpr(ctx.prog, ctx.a, .{
                 .kind = .builtin_call,
                 .payload = bidx,
                 .span = span,
             });
+        } else {
+            // min(), max(), round(), and abs() are the Sass functions when their
+            // arguments are no calculation; they warn as such.
+            const sass_fallback = is_calculation_call and isCssCalculationFunctionName(name_slice) and
+                !isStrictCalculationFunctionName(name_slice) and calculationArgsHaveIssue(ast, ctx, off, arg_count);
+            // The Sass functions are named in lower case: in any other case
+            // the call is a plain CSS function.
+            const not_the_sass_function = sass_fallback and !std.mem.eql(u8, unescaped_name, name_slice);
+            if (if (calc_passthrough or not_the_sass_function) null else globalBuiltinForCall(name_slice, sass_fallback)) |bid| {
+                if (try tryFoldMetaBuiltinExists(ctx, bid, arg_buf.items, arg_name_buf.items, span)) |folded| {
+                    // The global name still warns when the call runs.
+                    const fstart = try appendCallArgsWithNames(ctx.prog, ctx.a, &.{folded}, &.{.none});
+                    const fidx: u32 = @intCast(ctx.prog.builtin_calls.items.len);
+                    try ctx.prog.builtin_calls.append(ctx.a, .{
+                        .builtin_id = builtin_mod.known_value_id,
+                        .arg_start = fstart,
+                        .arg_count = 1,
+                        .span_start = span.start,
+                        .span_end = span.end,
+                        .global_name = try ctx.pool.intern(name_slice),
+                    });
+                    break :fb try appendExpr(ctx.prog, ctx.a, .{ .kind = .builtin_call, .payload = fidx, .span = span });
+                }
+                try noteMetaLoadTarget(ctx, bid, arg_buf.items, arg_name_buf.items);
+                const bidx: u32 = @intCast(ctx.prog.builtin_calls.items.len);
+                const prebound = tryResolvePreboundMetaCallable(ctx, bid, astart, @intCast(arg_buf.items.len));
+                try ctx.prog.builtin_calls.append(ctx.a, .{
+                    .builtin_id = bid,
+                    .arg_start = astart,
+                    .arg_count = @intCast(arg_buf.items.len),
+                    .span_start = span.start,
+                    .span_end = span.end,
+                    .local_slot_hint = resolveBuiltinLocalSlotHint(ctx, bid, astart, @intCast(arg_buf.items.len)),
+                    .prebound_kind = prebound.kind,
+                    .prebound_module = prebound.module_id,
+                    .prebound_id = prebound.id,
+                    .prebound_accepts_content = prebound.accepts_content,
+                    .prebound_capture_callers_locals = prebound.captures_callers_locals,
+                    .prebound_name = prebound.name,
+                    // abs() with a rest argument is no calculation, so text it
+                    // is given is not passed on as CSS. A global that a local
+                    // declaration further on replaces does not warn.
+                    .global_name = try ctx.pool.intern(name_slice),
+                    .quiet_global = gated_fid != null or gated_top_level,
+                    .calculation = is_calculation_call and isCssCalculationFunctionName(name_slice) and
+                        !isStrictCalculationFunctionName(name_slice) and !sass_fallback,
+                    .sass_function = sass_fallback,
+                });
+                break :fb try appendExpr(ctx.prog, ctx.a, .{
+                    .kind = .builtin_call,
+                    .payload = bidx,
+                    .span = span,
+                });
+            }
+            // A plain CSS call prints its name with every escape decoded.
+            const printed_name = try css_utils.decodeSassIdentifierOutsideInterpolation(ctx.a, raw_name_for_if);
+            defer if (printed_name.ptr != raw_name_for_if.ptr) ctx.a.free(printed_name);
+            // A calculation left to the browser is written in lower case.
+            const css_name_id = try ctx.pool.intern(if (calc_passthrough) name_slice else printed_name);
+            const cidx: u32 = @intCast(ctx.prog.call_exprs.items.len);
+            try ctx.prog.call_exprs.append(ctx.a, .{
+                .callee_module = 0,
+                .callee_id = 0,
+                .callee_name = css_name_id,
+                .callee_is_css = true,
+                .callee_css_late_sass_resolution = ctx.in_callable and !ctx.resolving_callable_default and gated_fid == null,
+                .arg_start = astart,
+                .arg_count = @intCast(arg_buf.items.len),
+            });
+            break :fb try appendExpr(ctx.prog, ctx.a, .{
+                .kind = .call,
+                .payload = cidx,
+                .span = span,
+            });
         }
-        // A plain CSS call prints its name with every escape decoded.
-        const printed_name = try css_utils.decodeSassIdentifierOutsideInterpolation(ctx.a, raw_name_for_if);
-        defer if (printed_name.ptr != raw_name_for_if.ptr) ctx.a.free(printed_name);
-        // A calculation left to the browser is written in lower case.
-        const css_name_id = try ctx.pool.intern(if (calc_passthrough) name_slice else printed_name);
+    };
+    if (gated_fid) |fid| {
         const cidx: u32 = @intCast(ctx.prog.call_exprs.items.len);
         try ctx.prog.call_exprs.append(ctx.a, .{
-            .callee_module = 0,
-            .callee_id = 0,
-            .callee_name = css_name_id,
-            .callee_is_css = true,
-            .callee_css_late_sass_resolution = ctx.in_callable and !ctx.resolving_callable_default,
+            .callee_module = local_module_id_sentinel,
+            .callee_id = fid,
+            .callee_name = name_id,
+            .callee_capture_callers_locals = functionCapturesCallersLocalsById(ctx, fid),
             .arg_start = astart,
             .arg_count = @intCast(arg_buf.items.len),
         });
-        return try appendExpr(ctx.prog, ctx.a, .{
-            .kind = .call,
-            .payload = cidx,
-            .span = span,
-        });
+        const local_call = try appendExpr(ctx.prog, ctx.a, .{ .kind = .call, .payload = cidx, .span = span });
+        const declared = try appendExpr(ctx.prog, ctx.a, .{ .kind = .var_ref, .payload = try callableDeclaredSlot(ctx, .function, lookup_name), .span = span });
+        return try appendIfBuiltinExpr(ctx, declared, local_call, fallback_expr, span);
     }
+    return fallback_expr;
 }
 
 fn resolveExpr(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) ResolveError!ExprIndex {
@@ -6667,6 +6750,12 @@ fn parseSubExprAt(ctx: *Ctx, inner: []const u8, outer_span: Span, base: ?u32) Re
         .mixin_accepts_content = ctx.mixin_accepts_content,
         .sub_source_delta = subSourceDelta(ctx, inner, 0, base),
         .file_source = ctx.file_source,
+        .file_ast = ctx.file_ast orelse ctx.ast,
+        .deferred_default_in_file = ctx.deferred_default_in_file,
+        // Read only: what has been declared, for a callable that refers ahead.
+        .seen_function_decls = ctx.seen_function_decls,
+        .seen_mixin_decls = ctx.seen_mixin_decls,
+        .visiting_imports = ctx.visiting_imports,
     };
     const expr_base = ctx.prog.exprs.items.len;
     const call_base = ctx.prog.builtin_calls.items.len;
@@ -10197,6 +10286,37 @@ fn warnLegacyIfFunction(ast: *const ast_flat.Ast, ctx: *Ctx, call_extra: ExtraIn
     };
 }
 
+const CallableDeclKind = enum { function, mixin };
+
+fn callableDeclaredSlotName(ctx: *Ctx, kind: CallableDeclKind, name: []const u8) ResolveError!InternId {
+    // A private name with a NUL in it, which no Sass code can write.
+    const hidden = try std.fmt.allocPrint(ctx.a, "-\x00declared-{s}-{s}", .{ @tagName(kind), name });
+    defer ctx.a.free(hidden);
+    return try ctx.pool.intern(hidden);
+}
+
+/// The hidden global that becomes true when the top-level declaration of
+/// a function or mixin runs, for a callable that refers to it before.
+fn callableDeclaredSlot(ctx: *Ctx, kind: CallableDeclKind, name: []const u8) ResolveError!SlotId {
+    return try ctx.declareGlobal(try callableDeclaredSlotName(ctx, kind, name));
+}
+
+/// A top-level declaration runs where it is written: it sets its hidden
+/// global there, for what looks it up before.
+fn appendCallableDeclaredStmt(ctx: *Ctx, kind: CallableDeclKind, n: AstNode, span: Span) ResolveError!StmtIndex {
+    // One an `@import` at the top level brings in is declared there too.
+    if (!isFileRootStmt(ctx) or (ctx.visiting_imports.items.len != 0 and ctx.style_rule_depth != 0)) return try appendNoop(ctx, span);
+    const raw_name = ctx.pool.get(@fromBackingInt(@intCast(ctx.ast.getExtraU32(n.payload))));
+    const name = try css_utils.unescapeSassIdentifier(ctx.a, raw_name);
+    const slot = try callableDeclaredSlot(ctx, kind, name);
+    const value_expr = try appendBoolLiteralExpr(ctx, true, span);
+    const idx: StmtIndex = @intCast(ctx.prog.stmts.items.len);
+    const aidx: u32 = @intCast(ctx.prog.assign_stmts.items.len);
+    try ctx.prog.assign_stmts.append(ctx.a, .{ .slot = slot, .value_expr = value_expr, .default = false, .global = true });
+    try ctx.prog.stmts.append(ctx.a, .{ .kind = .assign_var, .payload = aidx, .span = span, .origin_id = ctx.currentOrigin() });
+    return idx;
+}
+
 fn appendIfBuiltinExpr(ctx: *Ctx, cond: ExprIndex, if_true: ExprIndex, if_false: ExprIndex, span: Span) ResolveError!ExprIndex {
     const astart: u32 = @intCast(ctx.prog.call_args.items.len);
     try ctx.prog.call_args.append(ctx.a, cond);
@@ -12209,11 +12329,11 @@ fn resolveStmtRecorded(ctx: *Ctx, n: ast_flat.AstNode, span: Span) ResolveError!
         .stmt_warn => return try resolveWarnStmt(ctx, n, span),
         .stmt_mixin_decl => {
             try resolveMixinDecl(ctx, n, span);
-            return try appendNoop(ctx, span);
+            return try appendCallableDeclaredStmt(ctx, .mixin, n, span);
         },
         .stmt_function_decl => {
             try resolveFunctionDecl(ctx, n, span);
-            return try appendNoop(ctx, span);
+            return try appendCallableDeclaredStmt(ctx, .function, n, span);
         },
         .stmt_use => return try module_stmt.resolveUseStmt(ctx, n, span, is_top_level_stmt, isFileRootStmt(ctx), ModuleStmtDeps),
         .stmt_forward => return try module_stmt.resolveForwardStmt(ctx, n, span, is_top_level_stmt, isFileRootStmt(ctx), ModuleStmtDeps),
@@ -12523,6 +12643,7 @@ fn resolveExprFromSourceText(ctx: *Ctx, raw_src: []const u8) ResolveError!ExprIn
     if (ppos < parser.tokens.len and parser.tokens[ppos].tag != .eof) return error.SassError;
 
     var sub_ctx = ctx.*;
+    sub_ctx.file_ast = ctx.file_ast orelse ctx.ast;
     sub_ctx.ast = &sub_ast;
     sub_ctx.sub_source_delta = subSourceDelta(ctx, raw_src, 0, null);
     const expr_base = ctx.prog.exprs.items.len;
@@ -12570,6 +12691,7 @@ fn resolveIncludeArgsFromSource(ctx: *Ctx, inner_src: []const u8) ResolveError!R
     if (root.tag != .expr_func_call) return error.SassError;
 
     var sub_ctx = ctx.*;
+    sub_ctx.file_ast = ctx.file_ast orelse ctx.ast;
     sub_ctx.ast = &sub_ast;
     sub_ctx.sub_source_delta = subSourceDelta(ctx, inner_src, "__zsass_include(".len, null);
     const expr_base = ctx.prog.exprs.items.len;
@@ -12634,6 +12756,7 @@ fn resolveIncludeStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex 
     var callee_module = local_module_id_sentinel;
     // SAFETY: initialized before first read in this scope.
     var mid: MixinId = undefined;
+    var gated_mid: ?MixinId = null;
     if (namespace_id != .none) {
         const ns = ctx.pool.get(namespace_id);
         const binding = lookupUseBindingInContext(ctx, ns) orelse {
@@ -12675,7 +12798,22 @@ fn resolveIncludeStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex 
             },
         }
     } else {
-        if (lookupIdentifierIdInsensitive(&ctx.prog.mixin_names, name_slice)) |local_mid| {
+        // Top-level code runs in order: until a local declaration runs, a
+        // star-imported mixin of that name is the one included.
+        // Top-level code runs in order: until a local declaration runs,
+        // the include is of whatever else has that name, or fails.
+        const local_shadowed_by_star = !ctx.in_callable and
+            !lookupVoidFlagInsensitive(&ctx.seen_mixin_decls, name_slice) and
+            lookupIdentifierIdInsensitive(&ctx.prog.mixin_names, name_slice) != null;
+        // A callable may run before a top-level declaration further on: the
+        // local mixin is included only once that has run.
+        if (try callableRefersAhead(ctx, .mixin, name_slice, span.start)) {
+            if (lookupIdentifierIdInsensitive(&ctx.prog.mixin_names, name_slice)) |local_mid| {
+                const local_idx: usize = @intCast(local_mid);
+                if (local_idx >= ctx.prog.mixins.items.len or ctx.prog.mixins.items[local_idx].name == .none) gated_mid = local_mid;
+            }
+        }
+        if (if (local_shadowed_by_star or gated_mid != null) null else lookupIdentifierIdInsensitive(&ctx.prog.mixin_names, name_slice)) |local_mid| {
             if (ctx.in_callable) {
                 const local_idx: usize = @intCast(local_mid);
                 const local_is_resolved = local_idx < ctx.prog.mixins.items.len and
@@ -12697,6 +12835,10 @@ fn resolveIncludeStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex 
             callee_module = target.module_id;
         } else if (builtin_mod.resolveLegacyGlobalMixin(name_slice)) |bid| {
             mid = builtinMixinIdToSentinel(bid) orelse return error.UnknownMixin;
+            callee_module = local_module_id_sentinel;
+        } else if (gated_mid != null or local_shadowed_by_star) {
+            // Nothing else of that name: an error if it runs before.
+            mid = std.math.maxInt(MixinId);
             callee_module = local_module_id_sentinel;
         } else if (ctx.in_callable or ctx.flow_control_depth > 0) {
             // The include may be skipped at runtime when it lives in flow
@@ -12757,6 +12899,58 @@ fn resolveIncludeStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex 
         return err;
     };
 
+    if (gated_mid) |local_mid| {
+        const local_idx = try appendIncludeStmt(ctx, local_module_id_sentinel, local_mid, name_id, arg_start, arg_count, content_block, span);
+        const fallback_idx = if (mid == std.math.maxInt(MixinId))
+            try appendUndefinedMixinStmt(ctx, span)
+        else
+            try appendIncludeStmt(ctx, callee_module, mid, name_id, arg_start, arg_count, content_block, span);
+        const declared = try appendExpr(ctx.prog, ctx.a, .{ .kind = .var_ref, .payload = try callableDeclaredSlot(ctx, .mixin, name_slice), .span = span });
+        const bstart: u32 = @intCast(ctx.prog.if_branches.items.len);
+        try ctx.prog.if_branches.append(ctx.a, .{ .cond_expr = declared, .body_start = local_idx, .body_len = 1 });
+        try ctx.prog.if_branches.append(ctx.a, .{ .cond_expr = null, .body_start = fallback_idx, .body_len = 1 });
+        const idx: StmtIndex = @intCast(ctx.prog.stmts.items.len);
+        const if_idx: u32 = @intCast(ctx.prog.if_stmts.items.len);
+        try ctx.prog.if_stmts.append(ctx.a, .{ .branches_start = bstart, .branches_count = 2 });
+        try ctx.prog.stmts.append(ctx.a, .{ .kind = .if_chain, .payload = if_idx, .span = span, .origin_id = ctx.currentOrigin() });
+        return idx;
+    }
+    if (mid == std.math.maxInt(MixinId)) return try appendUndefinedMixinStmt(ctx, span);
+    return try appendIncludeStmt(ctx, callee_module, mid, name_id, arg_start, arg_count, content_block, span);
+}
+
+/// `Undefined mixin.` when the include runs: it may be in a branch that
+/// does not.
+fn appendUndefinedMixinStmt(ctx: *Ctx, span: Span) ResolveError!StmtIndex {
+    const sidx: StmtIndex = @intCast(ctx.prog.stmts.items.len);
+    // The official CLI marks the spaces after the include as well.
+    var err_span = span;
+    while (err_span.end < ctx.ast.source.len and (ctx.ast.source[err_span.end] == ' ' or ctx.ast.source[err_span.end] == '\t')) err_span.end += 1;
+    // ... or its content block.
+    if (err_span.end < ctx.ast.source.len and ctx.ast.source[err_span.end] == '{') {
+        if (findMatchingParenSimpleBrace(ctx.ast.source, err_span.end)) |close| err_span.end = @intCast(close + 1);
+    }
+    try ctx.prog.stmts.append(ctx.a, .{ .kind = .static_error, .payload = @backingInt(try ctx.pool.intern("Undefined mixin.")), .span = err_span, .origin_id = ctx.currentOrigin() });
+    return sidx;
+}
+
+fn findMatchingParenSimpleBrace(src: []const u8, open: usize) ?usize {
+    var depth: usize = 0;
+    var i = open;
+    while (i < src.len) : (i += 1) {
+        switch (src[i]) {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if (depth == 0) return i;
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+fn appendIncludeStmt(ctx: *Ctx, callee_module: u32, mid: MixinId, name_id: InternId, arg_start: u32, arg_count: u32, content_block: anytype, span: Span) ResolveError!StmtIndex {
     const idx: StmtIndex = @intCast(ctx.prog.stmts.items.len);
     const iidx: u32 = @intCast(ctx.prog.include_stmts.items.len);
     try ctx.prog.include_stmts.append(ctx.a, .{
@@ -13017,6 +13211,7 @@ fn queueCallableDefaultNodes(
             .expr_text = text,
             .expr_offset = @intCast(@as(i64, node_start) + @as(i64, @intCast(leading)) + ctx.sub_source_delta),
             .use_bindings = use_bindings,
+            .in_file = ctx.visiting_imports.items.len == 0,
         });
     }
 }
@@ -13066,7 +13261,10 @@ fn resolveDeferredCallableDefaultExpr(
 }
 
 fn resolvePendingCallableDefaults(ctx: *Ctx) ResolveError!void {
+    const saved_in_file = ctx.deferred_default_in_file;
+    defer ctx.deferred_default_in_file = saved_in_file;
     for (ctx.pending_callable_defaults.items) |pending| {
+        ctx.deferred_default_in_file = pending.in_file;
         const param_idx: usize = @intCast(pending.param_index);
         switch (pending.kind) {
             .mixin => {
@@ -13983,6 +14181,8 @@ const preamble_ctx_default_only = [_][]const u8{
     "in_strict_calculation_args",
     "strict_calculation_sums",
     "sub_source_delta",
+    "file_ast",
+    "deferred_default_in_file",
     "file_source",
     "warning_source",
     "warning_line_starts",

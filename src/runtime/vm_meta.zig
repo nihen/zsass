@@ -152,6 +152,17 @@ fn moduleDeclaredVarExists(vm: *VM, module_id: u32, name: []const u8) bool {
     return vm.isModuleGlobalDeclared(module_id, local.value);
 }
 
+/// Whether the top-level declaration of a function or mixin named `name`
+/// has not run yet, for one a callable refers to before it.
+fn callableDeclarationPending(ctx: *BuiltinContext, kind: []const u8, name: []const u8) BuiltinError!bool {
+    const vm = getVM(ctx);
+    const mod = &vm.program.modules[vm.current_module];
+    const hidden = try std.fmt.allocPrint(ctx.allocator, "-\x00declared-{s}-{s}", .{ kind, name });
+    defer ctx.allocator.free(hidden);
+    const slot = lookupIdentifierId(&mod.global_slots, hidden) orelse return false;
+    return !vm.isModuleGlobalDeclared(vm.current_module, slot.value);
+}
+
 fn internDisplayIdentifier(ctx: *BuiltinContext, raw: []const u8) BuiltinError!InternId {
     if (std.mem.findScalar(u8, raw, '_') == null) return internString(ctx, raw);
     const buf = try ctx.allocator.dupe(u8, raw);
@@ -1241,7 +1252,9 @@ fn resolveCurrentFunctionCallable(ctx: *BuiltinContext, name: []const u8) Builti
     const builtin_mod = @import("../builtin/mod.zig");
 
     if (lookupIdentifierId(&mod.function_names, name)) |entry| {
-        return try makeUserFunctionCallable(ctx, vm.current_module, entry.value, entry.key);
+        if (!try callableDeclarationPending(ctx, "function", name)) {
+            return try makeUserFunctionCallable(ctx, vm.current_module, entry.value, entry.key);
+        }
     }
     if (voidMapContainsIdentifier(&mod.ambiguous_star_functions, name)) {
         return reportAmbiguousGlobal("function");
@@ -1305,7 +1318,9 @@ fn resolveCurrentMixinCallable(ctx: *BuiltinContext, name: []const u8) BuiltinEr
     const vm = getVM(ctx);
     const mod = &vm.program.modules[vm.current_module];
     if (lookupIdentifierId(&mod.mixin_names, name)) |entry| {
-        return try makeUserMixinCallable(ctx, vm.current_module, entry.value, entry.key, mixinAcceptsContent(vm, vm.current_module, entry.value));
+        if (!try callableDeclarationPending(ctx, "mixin", name)) {
+            return try makeUserMixinCallable(ctx, vm.current_module, entry.value, entry.key, mixinAcceptsContent(vm, vm.current_module, entry.value));
+        }
     }
     if (voidMapContainsIdentifier(&mod.ambiguous_star_mixins, name)) {
         return reportAmbiguousGlobal("mixin");

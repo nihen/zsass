@@ -114,6 +114,7 @@ pub const Chunk = struct {
         /// 1 + the row in `global_builtins.rows` when it is called by a
         /// global name that warns; 0 otherwise.
         global_replacement: u16 = 0,
+        quiet_global: bool = false,
         /// Called by a global name (`acos()`, not `math.acos()`).
         global_call: bool = false,
         /// min(), max(), round(), or abs() as the Sass function.
@@ -2881,6 +2882,7 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
             const meta_idx = try addBuiltinCallMeta(ctx, c.arg_start, c.arg_count, remapLocalSlotHint(ctx, c.local_slot_hint));
             if (c.global_name != .none) {
                 if (!c.calculation) ctx.cb.builtin_call_meta.items[meta_idx].global_replacement = builtin_mod.globalBuiltinRow(ctx.pool.get(c.global_name));
+                ctx.cb.builtin_call_meta.items[meta_idx].quiet_global = c.quiet_global;
                 ctx.cb.builtin_call_meta.items[meta_idx].global_call = true;
                 ctx.cb.builtin_call_meta.items[meta_idx].sass_function = c.sass_function;
                 ctx.cb.builtin_call_meta.items[meta_idx].calculation_call = !c.sass_function and
