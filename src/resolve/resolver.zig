@@ -256,6 +256,7 @@ const UndoMapId = enum(u8) {
     star_functions,
     star_placeholders,
     star_builtin_fns,
+    star_builtin_vars,
     import_star_vars,
     ambiguous_star_vars,
     ambiguous_star_mixins,
@@ -299,7 +300,7 @@ fn UndoMapMeta(comptime map_id: UndoMapId) type {
     const Value = switch (map_id) {
         .star_vars => CrossVarTarget,
         .star_mixins, .star_functions => CrossCallableTarget,
-        .star_placeholders, .star_builtin_fns, .prog_mixin_names, .prog_function_names => u32,
+        .star_placeholders, .star_builtin_fns, .star_builtin_vars, .prog_mixin_names, .prog_function_names => u32,
         .import_star_vars => bool,
         .ambiguous_star_vars, .ambiguous_star_mixins, .ambiguous_star_functions, .seen_mixin_decls, .seen_function_decls => void,
     };
@@ -315,6 +316,7 @@ fn UndoMapMeta(comptime map_id: UndoMapId) type {
                 .star_functions => &ctx.star_functions,
                 .star_placeholders => &ctx.star_placeholders,
                 .star_builtin_fns => &ctx.star_builtin_fns,
+                .star_builtin_vars => &ctx.star_builtin_vars,
                 .import_star_vars => &ctx.import_star_vars,
                 .ambiguous_star_vars => &ctx.ambiguous_star_vars,
                 .ambiguous_star_mixins => &ctx.ambiguous_star_mixins,
@@ -328,7 +330,7 @@ fn UndoMapMeta(comptime map_id: UndoMapId) type {
             return switch (map_id) {
                 .star_vars => .{ .var_target = val },
                 .star_mixins, .star_functions => .{ .callable_target = val },
-                .star_placeholders, .star_builtin_fns, .prog_mixin_names, .prog_function_names => .{ .u32_v = val },
+                .star_placeholders, .star_builtin_fns, .star_builtin_vars, .prog_mixin_names, .prog_function_names => .{ .u32_v = val },
                 .import_star_vars => .{ .bool_v = val },
                 .ambiguous_star_vars, .ambiguous_star_mixins, .ambiguous_star_functions, .seen_mixin_decls, .seen_function_decls => .{ .void_v = {} },
             };
@@ -338,7 +340,7 @@ fn UndoMapMeta(comptime map_id: UndoMapId) type {
             return switch (map_id) {
                 .star_vars => prev.var_target,
                 .star_mixins, .star_functions => prev.callable_target,
-                .star_placeholders, .star_builtin_fns, .prog_mixin_names, .prog_function_names => prev.u32_v,
+                .star_placeholders, .star_builtin_fns, .star_builtin_vars, .prog_mixin_names, .prog_function_names => prev.u32_v,
                 .import_star_vars => prev.bool_v,
                 .ambiguous_star_vars, .ambiguous_star_mixins, .ambiguous_star_functions, .seen_mixin_decls, .seen_function_decls => {},
             };
@@ -444,6 +446,11 @@ const Ctx = struct {
     /// A `sass:math` variable in the global scope -> its index in
     /// `builtin_mod.math_variable_names`.
     star_builtin_vars: std.StringHashMapUnmanaged(u32) = .empty,
+    /// The built-in members `@use`d `as *` anywhere in the file, imported
+    /// files included, which leave no scope: what run-time lookups such as
+    /// `meta.get-function($name)` find.
+    runtime_star_builtin_fns: std.StringHashMapUnmanaged(u32) = .empty,
+    runtime_star_builtin_vars: std.StringHashMapUnmanaged(u32) = .empty,
     /// Var name exposed from `@forward` via `@import`.
     /// value=true means that the original variable comes from the `!default` declaration, and the top-level bare assign is
     /// Used to determine whether to treat it as a local shadow without write-through.
@@ -594,6 +601,8 @@ const Ctx = struct {
         self.ambiguous_star_functions.deinit(alloc);
         self.star_placeholders.deinit(alloc);
         self.star_builtin_fns.deinit(alloc);
+        self.runtime_star_builtin_fns.deinit(alloc);
+        self.runtime_star_builtin_vars.deinit(alloc);
         self.star_builtin_vars.deinit(alloc);
         self.import_star_vars.deinit(alloc);
         self.forward_rules.deinit(alloc);
@@ -786,7 +795,7 @@ const Ctx = struct {
         }
     }
 
-    inline fn recordMapMut(self: *Ctx, alloc: std.mem.Allocator, comptime map_id: UndoMapId, key: []const u8) !void {
+    pub inline fn recordMapMut(self: *Ctx, alloc: std.mem.Allocator, comptime map_id: UndoMapId, key: []const u8) !void {
         if (self.undo_layers.items.len == 0) return;
         const top = &self.undo_layers.items[self.undo_layers.items.len - 1];
         const Meta = UndoMapMeta(map_id);
@@ -3143,7 +3152,10 @@ fn mergeStarUserModule(ctx: *Ctx, module_id: u32) !void {
         }
     }
     var bvit = ex.builtin_vars.iterator();
-    while (bvit.next()) |e| try ctx.star_builtin_vars.put(ctx.a, e.key_ptr.*, e.value_ptr.*);
+    while (bvit.next()) |e| {
+        try ctx.recordMapMut(ctx.a, .star_builtin_vars, e.key_ptr.*);
+        try ctx.star_builtin_vars.put(ctx.a, e.key_ptr.*, e.value_ptr.*);
+    }
 }
 
 fn rebindUnassignedGlobalVarRefsToCrossTarget(
@@ -3194,6 +3206,7 @@ fn mergeForwardRuleIntoImportScope(ctx: *Ctx, fr: ForwardRuleResolved, remove_lo
             if (std.mem.eql(u8, module_name, "math")) for (builtin_mod.math_variable_names, 0..) |vname, index| {
                 const out_name = try withForwardPrefix(ctx.prog, fr.prefix, vname);
                 if (!forwardAllowsVar(out_name, fr.show, fr.hide)) continue;
+                try ctx.recordMapMut(ctx.a, .star_builtin_vars, out_name);
                 try ctx.star_builtin_vars.put(ctx.a, out_name, @intCast(index));
             };
         },
@@ -3304,6 +3317,7 @@ fn mergeForwardRuleIntoImportScope(ctx: *Ctx, fr: ForwardRuleResolved, remove_lo
             while (bvit.next()) |e| {
                 const out_name = try withForwardPrefix(ctx.prog, fr.prefix, e.key_ptr.*);
                 if (!forwardAllowsVar(out_name, fr.show, fr.hide)) continue;
+                try ctx.recordMapMut(ctx.a, .star_builtin_vars, out_name);
                 try ctx.star_builtin_vars.put(ctx.a, out_name, e.value_ptr.*);
             }
 
@@ -11610,7 +11624,8 @@ fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtI
         if (is_default) return appendNoop(ctx, span);
         var end = span.end;
         if (end > span.start and end <= ctx.ast.source.len and ctx.ast.source[end - 1] == ';') end -= 1;
-        if (ctx.in_callable) {
+        // In a flow block it is an error only if it runs.
+        if (ctx.in_callable or !is_top_level_decl) {
             const idx: StmtIndex = @intCast(ctx.prog.stmts.items.len);
             try ctx.prog.stmts.append(ctx.a, .{
                 .kind = .static_error,
@@ -12352,6 +12367,9 @@ fn predeclareGlobalSlotsInStmt(ctx: *Ctx, node: NodeIndex) ResolveError!void {
             const name = ctx.pool.get(name_id);
             try ctx.markDeclaredGlobal(name_id);
             if (lookupGlobalSlot(ctx.prog, name) != null) return;
+            // Setting a built-in module's variable is an error, reported
+            // when the declaration is resolved.
+            if (lookupIdentifierIdInsensitive(&ctx.star_builtin_vars, name) != null) return;
             // Only a `!global` in a flow block declares it, which may not run.
             const slot = try ctx.declareGlobal(name_id);
             try ctx.prog.unknown_global_slots.append(ctx.a, slot);
@@ -13955,6 +13973,8 @@ const preamble_ctx_string_maps = .{
     .{ "star_placeholders", u32 },
     .{ "star_builtin_fns", u32 },
     .{ "star_builtin_vars", u32 },
+    .{ "runtime_star_builtin_fns", u32 },
+    .{ "runtime_star_builtin_vars", u32 },
     .{ "import_star_vars", bool },
     .{ "seen_mixin_decls", void },
     .{ "seen_function_decls", void },
@@ -14728,6 +14748,12 @@ fn resolveSingleAst(
         try copyStringSetWithOwnedKeys(a2, &prog.ambiguous_star_mixins, &ctx.ambiguous_star_mixins);
         try copyStringMapWithOwnedKeys(CrossCallableTarget, a2, &prog.star_functions, &ctx.star_functions);
         try copyStringSetWithOwnedKeys(a2, &prog.ambiguous_star_functions, &ctx.ambiguous_star_functions);
+        {
+            var rit = ctx.runtime_star_builtin_fns.iterator();
+            while (rit.next()) |e| if (!ctx.star_builtin_fns.contains(e.key_ptr.*)) try ctx.star_builtin_fns.put(ctx.a, e.key_ptr.*, e.value_ptr.*);
+            var rvit = ctx.runtime_star_builtin_vars.iterator();
+            while (rvit.next()) |e| if (!ctx.star_builtin_vars.contains(e.key_ptr.*)) try ctx.star_builtin_vars.put(ctx.a, e.key_ptr.*, e.value_ptr.*);
+        }
         try copyStringMapWithOwnedKeys(u32, a2, &prog.star_builtin_fns, &ctx.star_builtin_fns);
         try copyStringMapWithOwnedKeys(u32, a2, &prog.star_builtin_vars, &ctx.star_builtin_vars);
     }

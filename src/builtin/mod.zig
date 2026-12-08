@@ -113,7 +113,7 @@ pub fn addModuleToStarMap(
     }
 }
 
-fn identifierEqSassCase(raw: []const u8, expected: []const u8) bool {
+pub fn identifierEqSassCase(raw: []const u8, expected: []const u8) bool {
     if (raw.len != expected.len) return false;
     for (raw, expected) |rc, ec| {
         if (rc == ec) continue;
@@ -240,7 +240,6 @@ pub fn resolveLegacyGlobal(name: []const u8) ?Id {
     if (shared.identifierEq(name, "unitless")) {
         return resolve("math", "is-unitless");
     }
-    if (shared.identifierEq(name, "math-div")) return resolve("math", "div");
     if (shared.identifierEq(name, "round")) return resolve("math", "math-round");
     if (shared.identifierEq(name, "map-get")) return resolve("map", "get");
     if (shared.identifierEq(name, "map-merge")) return resolve("map", "merge");
@@ -249,12 +248,10 @@ pub fn resolveLegacyGlobal(name: []const u8) ?Id {
     if (shared.identifierEq(name, "map-values")) return resolve("map", "values");
     if (shared.identifierEq(name, "map-has-key")) return resolve("map", "has-key");
     if (shared.identifierEq(name, "list-separator")) return resolve("list", "separator");
-    if (shared.identifierEq(name, "list-slash")) return resolve("list", "slash");
     if (shared.identifierEq(name, "str-slice")) return resolve("string", "slice");
     if (shared.identifierEq(name, "str-length")) return resolve("string", "length");
     if (shared.identifierEq(name, "str-insert")) return resolve("string", "insert");
     if (shared.identifierEq(name, "str-index")) return resolve("string", "index");
-    if (shared.identifierEq(name, "str-split")) return resolve("string", "split");
     if (shared.identifierEq(name, "selector-append")) return resolve("selector", "append");
     if (shared.identifierEq(name, "selector-nest")) return resolve("selector", "nest");
     if (shared.identifierEq(name, "selector-extend")) return resolve("selector", "extend");
@@ -263,16 +260,19 @@ pub fn resolveLegacyGlobal(name: []const u8) ?Id {
     if (shared.identifierEq(name, "selector-parse")) return resolve("selector", "parse");
     if (shared.identifierEq(name, "is-superselector")) return resolve("selector", "is-superselector");
     if (shared.identifierEq(name, "simple-selectors")) return resolve("selector", "simple-selectors");
-    if (shared.identifierEq(name, "color-space")) return resolve("color", "space");
-    if (shared.identifierEq(name, "color-channel")) return resolve("color", "channel");
-    if (shared.identifierEq(name, "color-is-missing")) return resolve("color", "is-missing");
 
     // Legacy global meta builtins are Sass identifiers: `_` and `-` are
     // equivalent, while ASCII case is significant. Keep `TYPE-OF()` as a
     // plain CSS function, but resolve `type_of()` like `type-of()`.
     for (meta_dispatch_abi.meta_builtin_specs) |spec| {
         if (isMixinOnlyId(spec.id)) continue;
-        if (identifierEqSassCase(name, spec.name)) return spec.id;
+        if (identifierEqSassCase(name, spec.name)) {
+            // Only in sass:meta.
+            for ([_][]const u8{ "calc-name", "calc-args", "accepts-content" }) |only| {
+                if (std.mem.eql(u8, spec.name, only)) return null;
+            }
+            return spec.id;
+        }
     }
 
     const order = [_][]const u8{
@@ -284,14 +284,31 @@ pub fn resolveLegacyGlobal(name: []const u8) ?Id {
         "meta",
         "selector",
     };
+    // Only the functions Sass also defines globally; `div()` or `split()`
+    // alone is a plain CSS function.
+    if (globalBuiltinRow(name) == 0 and !isUnwarnedGlobal(name)) return null;
+    // `_` and `-` are the same in a Sass name.
+    var hyphen_buf: [64]u8 = undefined;
+    const hyphenated: []const u8 = if (name.len <= hyphen_buf.len) blk: {
+        for (name, 0..) |c, i| hyphen_buf[i] = if (c == '_') '-' else c;
+        break :blk hyphen_buf[0..name.len];
+    } else name;
     for (order) |mod| {
-        if (resolveCaseSensitive(mod, name)) |id| {
+        if (resolveCaseSensitive(mod, hyphenated)) |id| {
             // Sass module-only functions (math.log/sin/...) do not resolve to legacy global.
             if (std.mem.eql(u8, mod, "math") and id >= 11 and id <= 21) continue;
             return id;
         }
     }
     return null;
+}
+
+/// Global functions that warn of no deprecation.
+fn isUnwarnedGlobal(name: []const u8) bool {
+    for ([_][]const u8{ "rgb", "rgba", "hsl", "hsla", "color", "lab", "lch", "oklab", "oklch", "ie-hex-str" }) |n| {
+        if (shared.identifierEq(name, n)) return true;
+    }
+    return false;
 }
 
 /// A case-sensitive version of `resolve`. Legacy global lookup keeps CSS

@@ -81,6 +81,16 @@ fn findUseBinding(
     return null;
 }
 
+/// The value of `name` in `map`, `_` and `-` being the same.
+fn sassNameIn(comptime V: type, map: *const std.StringHashMapUnmanaged(V), name: []const u8) ?V {
+    if (map.get(name)) |v| return v;
+    var it = map.iterator();
+    while (it.next()) |entry| {
+        if (@import("../builtin/mod.zig").identifierEqSassCase(entry.key_ptr.*, name)) return entry.value_ptr.*;
+    }
+    return null;
+}
+
 fn voidMapContainsIdentifier(map: *const std.StringHashMapUnmanaged(void), name: []const u8) bool {
     if (map.contains(name)) return true;
     var it = map.iterator();
@@ -1174,6 +1184,11 @@ fn meta_variable_exists(ctx: *BuiltinContext, args: []const Value, arg_names: []
             return Value.true_v;
         }
     }
+    // A `sass:math` variable `@use`d `as *`.
+    var bit = mod.star_builtin_vars.iterator();
+    while (bit.next()) |entry| {
+        if (@import("../builtin/mod.zig").identifierEqSassCase(name, entry.key_ptr.*)) return Value.true_v;
+    }
     return Value.false_v;
 }
 
@@ -1466,6 +1481,8 @@ fn meta_module_variables(ctx: *BuiltinContext, args: []const Value, arg_names: [
                 var it = mod.exported_vars.iterator();
                 while (it.next()) |entry| {
                     if (voidMapContainsIdentifier(&mod.ambiguous_export_vars, entry.key_ptr.*)) continue;
+                    // Listed in the place of the built-in variable it shadows.
+                    if (sassNameIn(u32, &mod.exported_builtin_vars, entry.key_ptr.*) != null) continue;
                     const target = entry.value_ptr.*;
                     const value = if (target.module_id < vm.mod_globals_bufs.len) blk: {
                         const globals = vm.mod_globals_bufs[target.module_id];
@@ -1480,10 +1497,16 @@ fn meta_module_variables(ctx: *BuiltinContext, args: []const Value, arg_names: [
                 var bit = mod.exported_builtin_vars.iterator();
                 while (bit.next()) |entry| {
                     const name = builtin_mod.math_variable_names[entry.value_ptr.*];
-                    const v = resolver.resolveBuiltinModuleVariableNumber("math", name) orelse continue;
+                    // A variable of the module itself gives its value in the
+                    // built-in one's place.
+                    const value = if (sassNameIn(resolver.VarTarget, &mod.exported_vars, entry.key_ptr.*)) |target| blk: {
+                        if (target.module_id >= vm.mod_globals_bufs.len) break :blk Value.nil_v;
+                        const globals = vm.mod_globals_bufs[target.module_id];
+                        break :blk if (target.slot < globals.len) globals[target.slot] else Value.nil_v;
+                    } else Value.numberUnitless(resolver.resolveBuiltinModuleVariableNumber("math", name) orelse continue);
                     try pairs.append(ctx.allocator, .{
                         .key = Value.string(try internDisplayIdentifier(ctx, entry.key_ptr.*), true),
-                        .value = Value.numberUnitless(v),
+                        .value = value,
                     });
                     try orders.append(ctx.allocator, forwardedBuiltinOrder(mid, 23 + entry.value_ptr.*));
                 }

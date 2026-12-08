@@ -5816,6 +5816,19 @@ test "api: adjacent compound selectors warn of adjacent-compounds" {
     try expectDeprecationCodes("[a] b {c: d}\n", "");
 }
 
+test "api: module-only functions and sass:math members as the official CLI treats them" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {b: div(1, 2); c: split(\"a b\", \" \"); d: channel(red, \"red\")}\n", "a {\n  b: div(1, 2);\n  c: split(\"a b\", \" \");\n  d: channel(red, \"red\");\n}\n");
+    try expectCompilesTo("a {b: ie_hex_str(red)}\n", "a {\n  b: #FFFF0000;\n}\n");
+    try expectCompilesTo("@use \"sass:meta\";\na {b: meta.call(meta.get-function(\"alpha\"), c=d, e=f)}\n", "a {\n  b: alpha(c=d, e=f);\n}\n");
+    try expectCompilesTo("@use \"sass:math\" as *;\n@use \"sass:meta\";\n@function f($n) {@return meta.variable-exists($n)}\na {b: f(pi)}\n", "a {\n  b: true;\n}\n");
+    try expectCompileErrorMessage("@use \"sass:math\" as *;\n@if true { $pi: 1 !global; }\n", "/tmp/in.scss", "Cannot modify built-in variable.");
+    // Only a branch that runs sets it.
+    try expectCompilesTo("@use \"sass:math\" as *;\n@use \"sass:meta\";\n@if not meta.global-variable-exists(\"pi\") { $pi: 3 !global; }\na {b: $pi}\n", "a {\n  b: 3.1415926536;\n}\n");
+    try expectCompilesTo("@use \"sass:math\" as *;\n@use \"sass:meta\";\n@function f($n) {@return meta.variable-exists($n)}\na {b: f(\"PI\"); c: f(\"max_number\")}\n", "a {\n  b: false;\n  c: true;\n}\n");
+    try expectCompilesTo("a {a: math-div(4, 2); b: str-split(\"a b\", \" \"); c: accepts-content(f)}\n", "a {\n  a: math-div(4, 2);\n  b: str-split(\"a b\", \" \");\n  c: accepts-content(f);\n}\n");
+}
+
 test "api: extend and keyframe selector errors" {
     // Verified with the official CLI.
     try expectCompileErrorStart("x {@extend a, b c !optional;}\n", 14);

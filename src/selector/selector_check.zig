@@ -5,6 +5,7 @@
 //! check does not understand is left to the selector parser.
 
 const std = @import("std");
+const stack_guard = @import("../runtime/stack_guard.zig");
 
 pub const Problem = struct {
     message: []const u8,
@@ -113,6 +114,8 @@ const Parser = struct {
 
     /// A list of complex selectors up to `)` or the end.
     fn selectorList(self: *Parser, in_parens: bool) error{Invalid}!void {
+        // Pseudo-class arguments nest without bound.
+        if (stack_guard.overflowed()) return error.Invalid;
         var first = true;
         while (true) {
             _ = self.skipWhitespace();

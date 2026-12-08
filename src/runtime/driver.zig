@@ -2774,6 +2774,7 @@ fn runEnd2EndWithBudget(
     cross_entry_states: ?*cross_entry_state_mod.CrossEntryModuleStates,
     budget: *resource_budget.ResourceBudget,
 ) !void {
+    error_format.diagnostics_written = false;
     // A report a previous entry wrote must not hide this entry's errors,
     // which can come before the error context is cleared (the CSS cache).
     error_format.error_state.reported = false;

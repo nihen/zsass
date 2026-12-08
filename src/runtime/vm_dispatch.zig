@@ -202,8 +202,12 @@ fn declaresParameter(text: []const u8, param: []const u8) bool {
 fn isLegacyAlphaFilterCall(self: anytype, builtin_id: u32, args: []const Value) bool {
     if (args.len < 2) return false;
     const name = self.current_builtin_call_name;
-    if (!std.mem.eql(u8, name, "alpha")) return false;
-    _ = builtin_id;
+    // A function reference is called with no name.
+    const is_alpha = if (name.len == 0)
+        builtin_id == (builtin_mod.resolveGlobalFunctionReference("alpha") orelse return false)
+    else
+        std.mem.eql(u8, name, "alpha");
+    if (!is_alpha) return false;
     for (args) |a| {
         if (a.kind() != .string or a.stringQuoted(&.{})) return false;
         if (!builtin_mod.isLegacyAlphaFilterSyntax(self.intern_pool.get(a.stringIntern()))) return false;

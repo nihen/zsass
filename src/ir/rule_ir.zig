@@ -13158,7 +13158,7 @@ pub const RuleIR = struct {
 
     /// The index in its selector list of the `@extend` target last checked,
     /// the one an error is about.
-    pub var extend_error_part: usize = 0;
+    pub threadlocal var extend_error_part: usize = 0;
 
     fn validateExtendTargetBranch(allocator: std.mem.Allocator, target_branch: []const u8) !void {
         const trimmed = std.mem.trim(u8, target_branch, " \t\r\n");

@@ -27,6 +27,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   selector, and the compound error suggests the simple selectors to extend.
 - A keyframe selector that starts with no name or number reports
   `Expected number.`.
+- A function only a built-in module defines, such as `div()`, `split()`
+  or `channel()`, is a plain CSS function when called without a
+  namespace, and a global function is found by a name written with `_`.
+- `meta.call()` of `meta.get-function("alpha")` passes Microsoft filter
+  syntax through; `meta.variable-exists()` sees a `sass:math` variable
+  `@use`d `as *` when the name is computed; setting such a variable with
+  `!global` in a flow block is an error; `meta.module-variables()` gives a
+  module's own variable in the place of the `sass:math` one it shadows; and
+  the members of a built-in module `@use`d `as *` in an imported file stay
+  in that file.
 - A compile that writes a warning, a `@debug` message or a deprecation is
   not served from the CSS cache, so running it again writes them again.
 - An absolute path in a trace is shown relative to the working directory

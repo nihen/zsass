@@ -66,8 +66,21 @@ pub fn resolveUseStmt(ctx: anytype, n: AstNode, span: Span, is_top_level_stmt: b
         if (has_config) return reportBuiltinConfigured();
         if (as_star) {
             ctx.markScopeRestoreDirty();
-            try builtin_mod.addModuleToStarMap(mod_path, &ctx.star_builtin_fns, ctx.a);
+            // Recorded, so the members leave with the scope of an imported file.
+            var added: std.StringHashMapUnmanaged(u32) = .empty;
+            defer added.deinit(ctx.a);
+            try builtin_mod.addModuleToStarMap(mod_path, &added, ctx.a);
+            var it = added.iterator();
+            while (it.next()) |e| {
+                try ctx.runtime_star_builtin_fns.put(ctx.a, e.key_ptr.*, e.value_ptr.*);
+                // An earlier member keeps its name.
+                if (ctx.star_builtin_fns.contains(e.key_ptr.*)) continue;
+                try ctx.recordMapMut(ctx.a, .star_builtin_fns, e.key_ptr.*);
+                try ctx.star_builtin_fns.put(ctx.a, e.key_ptr.*, e.value_ptr.*);
+            }
             if (std.mem.eql(u8, mod_path, "math")) for (builtin_mod.math_variable_names, 0..) |name, index| {
+                try ctx.runtime_star_builtin_vars.put(ctx.a, name, @intCast(index));
+                try ctx.recordMapMut(ctx.a, .star_builtin_vars, name);
                 try ctx.star_builtin_vars.put(ctx.a, name, @intCast(index));
             };
         } else {
