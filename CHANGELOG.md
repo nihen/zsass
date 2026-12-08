@@ -37,6 +37,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   module's own variable in the place of the `sass:math` one it shadows; and
   the members of a built-in module `@use`d `as *` in an imported file stay
   in that file.
+- A built-in module has only the members the official CLI lists:
+  `list.list-separator()` or `color.rgb()` is undefined, and neither
+  `@use ... as *` nor `@forward` makes such a name available.
+- `meta.module-functions()` lists the functions of `sass:meta` forwarded
+  and every function of a module forwarded with a prefix, and
+  `meta.get-function()` names a forwarded function as its member.
+- A folded global call such as `function-exists("abs")` warns also under
+  `not` and in a CSS `if()` `sass()` condition.
 - A compile that writes a warning, a `@debug` message or a deprecation is
   not served from the CSS cache, so running it again writes them again.
 - An absolute path in a trace is shown relative to the working directory

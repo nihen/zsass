@@ -556,14 +556,14 @@ fn builtinFunctionExistsCompat(ctx: *BuiltinContext, module_name: []const u8, fu
 
 fn builtinFunctionIdCompat(ctx: *BuiltinContext, module_name: []const u8, function_name: []const u8) BuiltinError!?u32 {
     const builtin_mod = @import("../builtin/mod.zig");
-    if (builtin_mod.resolve(module_name, function_name)) |id| return id;
+    if (builtin_mod.resolveMember(module_name, function_name)) |id| return id;
     if (std.mem.findScalar(u8, function_name, '_') != null) {
         const normalized = try ctx.allocator.dupe(u8, function_name);
         defer ctx.allocator.free(normalized);
         for (normalized) |*ch| {
             if (ch.* == '_') ch.* = '-';
         }
-        if (builtin_mod.resolve(module_name, normalized)) |id| return id;
+        if (builtin_mod.resolveMember(module_name, normalized)) |id| return id;
     }
     return null;
 }
@@ -1278,7 +1278,9 @@ fn resolveSpecificFunctionCallable(ctx: *BuiltinContext, module_info: ModuleId, 
                 return try makeUserFunctionCallable(ctx, entry.value.module_id, entry.value.id, entry.key);
             }
             if (lookupIdentifierId(&mod.exported_builtin_fns, name)) |entry| {
-                return try makeBuiltinFunctionCallable(ctx, entry.value, entry.key, false);
+                // Named as the member it is, not as it is forwarded.
+                const member_name = if (@import("../builtin/mod.zig").forwardedMember(entry.value, entry.key)) |m| m.name else entry.key;
+                return try makeBuiltinFunctionCallable(ctx, entry.value, member_name, false);
             }
             return null;
         },

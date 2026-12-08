@@ -101,6 +101,8 @@ pub fn addModuleToStarMap(
     for (table) |row| {
         if (!std.mem.eql(u8, row.m, module)) continue;
         if (isMixinOnlyId(row.id)) continue;
+        // Internal names such as `list-separator` are no members.
+        if (memberOrder(row.m, row.n) >= 1000) continue;
         if (out.contains(row.n)) continue;
         out.putAssumeCapacity(row.n, row.id);
     }
@@ -190,6 +192,10 @@ pub const for_bound_check_id: Id = 202;
 /// Its one argument, which is a value the resolver already knows: a global
 /// call so folded warns as the call would have.
 pub const known_value_id: Id = 203;
+
+/// How many folded global calls have been read: a condition that read one
+/// still runs for the warning the call gives.
+pub threadlocal var known_value_reads: u32 = 0;
 /// The legacy `if()` as a function value: `meta.get-function(if)`.
 pub const legacy_if_id: Id = 204;
 /// sass:color's stand-ins for the global color functions it lacks, which
@@ -309,6 +315,13 @@ fn isUnwarnedGlobal(name: []const u8) bool {
         if (shared.identifierEq(name, n)) return true;
     }
     return false;
+}
+
+/// The member `name` of the built-in `module`, as `module.name` finds it:
+/// none of the internal names `resolve` also knows.
+pub fn resolveMember(module: []const u8, name: []const u8) ?Id {
+    if (memberOrder(module, name) >= 1000) return null;
+    return resolve(module, name);
 }
 
 /// A case-sensitive version of `resolve`. Legacy global lookup keeps CSS
@@ -971,6 +984,8 @@ pub fn fillBuiltinFunctionNameToIdMap(
     for (table) |row| {
         if (!std.mem.eql(u8, row.m, module)) continue;
         if (isMixinOnlyId(row.id)) continue;
+        // Internal names such as `list-separator` are no members.
+        if (memberOrder(row.m, row.n) >= 1000) continue;
         if (out.contains(row.n)) continue;
         out.putAssumeCapacity(row.n, row.id);
     }
@@ -1152,7 +1167,10 @@ pub fn dispatch(ctx: *BuiltinContext, id: Id, args: []const Value, arg_names: []
         global_hwb_id => color.global_hwb(ctx, args, arg_names),
         calc_value_check_id => math.calcValueCheck(ctx, args),
         for_bound_check_id => math.forBoundCheck(ctx, args),
-        known_value_id => if (args.len == 1) args[0] else error.BuiltinArity,
+        known_value_id => blk: {
+            known_value_reads += 1;
+            break :blk if (args.len == 1) args[0] else error.BuiltinArity;
+        },
         legacy_if_id => legacyIf(ctx, args, arg_names),
         193...201 => color.notInColorModule(ctx, args, arg_names, not_in_color_module_names[id - not_in_color_module_first_id]),
         60 => list.list_append(ctx, args, arg_names),
@@ -1260,16 +1278,26 @@ pub fn forwardedMember(id: Id, key: []const u8) ?struct { name: []const u8, orde
     const table = buildResolveTable();
     var best: ?[]const u8 = null;
     var best_module: []const u8 = "";
+    // The longest member name `key` ends with that the official CLI lists:
+    // an internal alias such as `list-slash` is no member.
     for (table) |row| {
         if (row.id != id or !std.mem.endsWith(u8, key, row.n)) continue;
+        if (memberOrder(row.m, row.n) >= 1000) continue;
         if (best == null or row.n.len > best.?.len) {
             best = row.n;
             best_module = row.m;
         }
     }
+    for (meta_dispatch_abi.meta_builtin_specs) |spec| {
+        if (spec.id != id or !std.mem.endsWith(u8, key, spec.name)) continue;
+        if (memberOrder("meta", spec.name) >= 1000) continue;
+        if (best == null or spec.name.len > best.?.len) {
+            best = spec.name;
+            best_module = "meta";
+        }
+    }
     const name = best orelse return null;
     const order = memberOrder(best_module, name);
-    if (order >= 1000) return null;
     // Grouped by module; the order of the modules themselves is not kept.
     var module_rank: u32 = 0;
     for (member_orders, 0..) |row, i| {

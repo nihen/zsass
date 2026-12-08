@@ -423,6 +423,8 @@ pub fn buildModuleExports(
                 var fbit = builtin_functions.iterator();
                 while (fbit.next()) |e| {
                     const name = e.key_ptr.*;
+                    // Internal aliases such as `list-separator` are no members.
+                    if (builtin_mod.memberOrder(module_name, name) >= 1000) continue;
                     const out_name = try withForwardPrefix(prog, fr.prefix, name);
                     if (!forwardAllowsPlain(out_name, fr.show, fr.hide)) continue;
                     if (lookupIdentifierIdInsensitive(&out.builtin_functions, out_name)) |existing| {

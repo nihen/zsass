@@ -2532,6 +2532,15 @@ fn literalBoolValue(ctx: *Ctx, e: ExprIndex) ?bool {
     return literalBoolValueWithConfigDefaults(ctx, e, false);
 }
 
+/// Whether the condition `e` reads a folded global call, whose warning
+/// it must still give when it is known in advance.
+fn conditionReadsKnownValue(ctx: *Ctx, e: ExprIndex) bool {
+    if (isKnownValueCall(ctx, e)) return true;
+    const before = builtin_mod.known_value_reads;
+    _ = literalBoolValueForFlowControl(ctx, e);
+    return builtin_mod.known_value_reads != before;
+}
+
 fn isKnownValueCall(ctx: *Ctx, e: ExprIndex) bool {
     if (e >= ctx.prog.exprs.items.len or ctx.prog.exprs.items[e].kind != .builtin_call) return false;
     const p = ctx.prog.exprs.items[e].payload;
@@ -4556,7 +4565,7 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         };
         switch (binding) {
             .builtin_module => |mod| {
-                const bid = builtin_mod.resolve(mod, name_slice) orelse {
+                const bid = builtin_mod.resolveMember(mod, name_slice) orelse {
                     if (ctx.in_callable and !ctx.resolving_callable_default) {
                         return try appendSassErrorExpr(ctx, span);
                     }
@@ -9577,6 +9586,8 @@ fn evalCssIfAtomSymbolic(ctx: *Ctx, text: []const u8, span: Span) ResolveError!?
         if (end_idx == trimmed.len - 1) {
             const inner = std.mem.trim(u8, trimmed[5..end_idx], " \t\r\n");
             const expr_idx = parseSubExpr(ctx, inner, span) catch return null;
+            // A folded global call still runs for its warning.
+            if (conditionReadsKnownValue(ctx, expr_idx)) return .{ .sass_expr = expr_idx };
             if (literalBoolValue(ctx, expr_idx)) |cond| {
                 return if (cond) .sass_true else .sass_false;
             }
@@ -11838,7 +11849,7 @@ fn resolveIfStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
                 } else {
                     if (stmtListContainsContentCall(ctx.ast, then_body)) ctx.mixin_accepts_content = true;
                     // The condition still runs for the warning it gives.
-                    if (isKnownValueCall(ctx, cond_e)) try own_branches.append(ctx.a, .{ .cond_expr = cond_e, .body_start = 0, .body_len = 0 });
+                    if (conditionReadsKnownValue(ctx, cond_e)) try own_branches.append(ctx.a, .{ .cond_expr = cond_e, .body_start = 0, .body_len = 0 });
                 }
             } else {
                 const then_res = try resolveStmtListInFlowControlScope(ctx, then_body);
@@ -11882,7 +11893,7 @@ fn resolveIfStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
             if (literalBoolValueForFlowControl(ctx, ec_e)) |cond| {
                 if (!cond) {
                     if (stmtListContainsContentCall(ctx.ast, eb)) ctx.mixin_accepts_content = true;
-                    if (isKnownValueCall(ctx, ec_e)) try own_branches.append(ctx.a, .{ .cond_expr = ec_e, .body_start = 0, .body_len = 0 });
+                    if (conditionReadsKnownValue(ctx, ec_e)) try own_branches.append(ctx.a, .{ .cond_expr = ec_e, .body_start = 0, .body_len = 0 });
                     continue;
                 }
                 const eb_res = try resolveStmtListInFlowControlScope(ctx, eb);

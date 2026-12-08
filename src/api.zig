@@ -5829,6 +5829,37 @@ test "api: module-only functions and sass:math members as the official CLI treat
     try expectCompilesTo("a {a: math-div(4, 2); b: str-split(\"a b\", \" \"); c: accepts-content(f)}\n", "a {\n  a: math-div(4, 2);\n  b: str-split(\"a b\", \" \");\n  c: accepts-content(f);\n}\n");
 }
 
+fn expectFilesCompileTo(files: []const [2][]const u8, entry: []const u8, want: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    for (files) |f| try writeApiTmpFileAll(&tmp_dir, f[0], f[1]);
+    const tmp_path = try zsass_io.realPathAlloc(tmp_dir.dir, ".", alloc);
+    defer alloc.free(tmp_path);
+    const entry_path = try std.fs.path.join(alloc, &.{ tmp_path, "entry.scss" });
+    defer alloc.free(entry_path);
+    const css = try compileSourceToCss(alloc, entry, entry_path, &.{}, .{ .quiet = true });
+    defer alloc.free(css);
+    try std.testing.expectEqualStrings(want, css);
+}
+
+test "api: forwarded built-in modules list and find their members as the official CLI does" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{.{ "_l.scss", "@forward \"sass:list\" as list-*;\n" }}, "@use \"sass:meta\";\n@use \"l\";\na {b: meta.inspect(map-keys(meta.module-functions(l))); c: meta.inspect(meta.get-function(\"list-slash\", $module: \"l\"))}\n", "a {\n  b: \"list-length\", \"list-nth\", \"list-set-nth\", \"list-join\", \"list-append\", \"list-zip\", \"list-index\", \"list-is-bracketed\", \"list-separator\", \"list-slash\";\n  c: get-function(\"slash\");\n}\n");
+    try expectFilesCompileTo(&.{.{ "_m.scss", "@forward \"sass:meta\";\n" }}, "@use \"sass:meta\";\n@use \"m\";\na {b: length(meta.module-functions(m))}\n", "a {\n  b: 20;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_x.scss", "@forward \"sass:math\";\n" }}, "@import \"x\";\na {b: math-round(1.5)}\n", "a {\n  b: math-round(1.5);\n}\n");
+    try expectFilesCompileTo(&.{.{ "_x.scss", "@use \"sass:math\" as *;\n" }}, "@import \"x\";\na {b: div(1, 2)}\n", "a {\n  b: div(1, 2);\n}\n");
+    try expectCompileFails("@use \"sass:list\";\na {b: list.list-separator(a b)}\n", "/tmp/in.scss");
+}
+
+test "api: a folded global exists call warns in a negated condition" {
+    // Verified with the official CLI.
+    try expectDeprecationCodes("@if not function-exists(\"abs\") { a { b: c } }\n", "global-builtin");
+    try expectDeprecationCodes("a {b: if(sass(function-exists(\"abs\")): 1; else: 2)}\n", "global-builtin");
+    // The branch that does not run is not resolved.
+    try expectCompilesTo("@if not function-exists(\"abs\") { a { b: $undefined; } }\na {v: ok}\n", "a {\n  v: ok;\n}\n");
+}
+
 test "api: extend and keyframe selector errors" {
     // Verified with the official CLI.
     try expectCompileErrorStart("x {@extend a, b c !optional;}\n", 14);
