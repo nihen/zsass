@@ -844,6 +844,7 @@ fn warningKey(kind: DeprecationKind, msg: []const u8, path: []const u8, line: u3
 /// compilation is done, when any were.
 pub fn writeOmittedSummary(opts: *const DeprecationOpts) void {
     if (opts.omitted == 0 or opts.quiet) return;
+    error_format.diagnostics_written = true;
     var err_file = std.Io.File.stderr();
     var err_buf: [256]u8 = undefined;
     var err_w = err_file.writerStreaming(zsass_io.io, err_buf[0..]);

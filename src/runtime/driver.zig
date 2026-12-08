@@ -147,6 +147,7 @@ const USAGE =
 const SourceMapMode = enum { off, file, @"inline", auto };
 
 fn cliErrPrint(comptime fmt: []const u8, args: anytype) void {
+    error_format.diagnostics_written = true;
     if (error_format.stderr_capture) |capture| {
         capture.writer.print(fmt, args) catch {};
         return;
@@ -2324,6 +2325,7 @@ fn runCompileOnlyWithLoadPaths(allocator: std.mem.Allocator, input_path: []const
 }
 
 fn writeStderrAll(io: std.Io, bytes: []const u8) !void {
+    error_format.diagnostics_written = true;
     var err_file = std.Io.File.stderr();
     var err_buf: [2048]u8 = undefined;
     // Streaming (write(2)) honors the kernel's stdio file position so
@@ -3367,6 +3369,12 @@ fn cssCacheEligible(input_path: []const u8, output_path: []const u8, opts: RunOp
     return true;
 }
 
+/// A hit writes only the CSS, so a compile that wrote or kept back a
+/// warning or a message must run again.
+fn cssCacheStorable(opts: RunOpts) bool {
+    return !error_format.diagnostics_written and !opts.deprecation.quiet and opts.deprecation.silenced.count() == 0;
+}
+
 fn cssCacheRoot(allocator: std.mem.Allocator) ![]const u8 {
     if (std.c.getenv("ZSASS_CSS_CACHE_DIR")) |raw_z| {
         const raw = std.mem.sliceTo(raw_z, 0);
@@ -3584,6 +3592,7 @@ fn storeCssCache(
     program: *const compiler_mod.Program,
 ) !void {
     if (!cssCacheEligible(input_path, output_path, opts)) return;
+    if (!cssCacheStorable(opts)) return;
     const paths = try cssCachePaths(allocator, input_path, opts);
     defer allocator.free(paths.root);
     defer allocator.free(paths.css);
@@ -4300,6 +4309,21 @@ test "currentLocalTimestamp reads the C library's clock and calendar" {
     try std.testing.expect(hour <= 23);
     try std.testing.expect(minute <= 59);
     try std.testing.expect(second <= 60);
+}
+
+test "css cache keeps no compile that wrote or kept back a diagnostic" {
+    const saved = error_format.diagnostics_written;
+    defer error_format.diagnostics_written = saved;
+    error_format.diagnostics_written = false;
+    try std.testing.expect(cssCacheStorable(.{}));
+    var quiet: RunOpts = .{};
+    quiet.deprecation.quiet = true;
+    try std.testing.expect(!cssCacheStorable(quiet));
+    var silenced: RunOpts = .{};
+    silenced.deprecation.silenced.insert(.import);
+    try std.testing.expect(!cssCacheStorable(silenced));
+    error_format.stderrPrint("{s}", .{""});
+    try std.testing.expect(!cssCacheStorable(.{}));
 }
 
 test "css cache key depends on the output style and on where paths lead" {

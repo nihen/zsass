@@ -13,7 +13,11 @@ const stack_guard = @import("stack_guard.zig");
 /// of a file loaded before its turn, written when the compile reaches it.
 pub threadlocal var stderr_capture: ?*std.Io.Writer.Allocating = null;
 
+/// Set once a compile writes a diagnostic: its CSS alone does not replay it.
+pub threadlocal var diagnostics_written: bool = false;
+
 pub fn stderrPrint(comptime fmt: []const u8, args: anytype) void {
+    diagnostics_written = true;
     if (stderr_capture) |capture| {
         capture.writer.print(fmt, args) catch {};
         return;
@@ -59,6 +63,7 @@ fn unicodeDiagnosticsEnabled() bool {
 
 /// User-facing diagnostics (dart-compatible frames). Avoid std.debug.print (zlint no-print).
 fn eprint(comptime fmt: []const u8, args: anytype) void {
+    diagnostics_written = true;
     if (stderr_capture) |capture| {
         capture.writer.print(fmt, args) catch {};
         return;

@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   selector, and the compound error suggests the simple selectors to extend.
 - A keyframe selector that starts with no name or number reports
   `Expected number.`.
+- A compile that writes a warning, a `@debug` message or a deprecation is
+  not served from the CSS cache, so running it again writes them again.
 - An absolute path in a trace is shown relative to the working directory
   when that is shorter, as the official CLI shows it.
 - A built-in function checks its arguments as the official CLI does:
