@@ -427,8 +427,6 @@ pub fn buildModuleExports(
                     if (builtin_mod.memberOrder(module_name, name) >= 1000) continue;
                     const out_name = try withForwardPrefix(prog, fr.prefix, name);
                     if (!forwardAllowsPlain(out_name, fr.show, fr.hide)) continue;
-                    // The module's own member shadows a forwarded built-in one.
-                    if (lookupIdentifierIdInsensitive(&prog.function_names, out_name) != null) continue;
                     if (lookupIdentifierIdInsensitive(&out.builtin_functions, out_name)) |existing| {
                         if (existing == e.value_ptr.*) continue;
                         if (fr.from_import) {
@@ -444,8 +442,6 @@ pub fn buildModuleExports(
                     const name = e.key_ptr.*;
                     const out_name = try withForwardPrefix(prog, fr.prefix, name);
                     if (!forwardAllowsPlain(out_name, fr.show, fr.hide)) continue;
-                    // The module's own member shadows a forwarded built-in one.
-                    if (lookupIdentifierIdInsensitive(&prog.mixin_names, out_name) != null) continue;
                     if (lookupIdentifierIdInsensitive(&out.builtin_mixins, out_name)) |existing| {
                         if (existing == e.value_ptr.*) continue;
                         if (fr.from_import) {
@@ -558,8 +554,6 @@ pub fn buildModuleExports(
                     const name = e.key_ptr.*;
                     const out_name = try withForwardPrefix(prog, fr.prefix, name);
                     if (!forwardAllowsPlain(out_name, fr.show, fr.hide)) continue;
-                    // The module's own member shadows a forwarded built-in one.
-                    if (lookupIdentifierIdInsensitive(&prog.function_names, out_name) != null) continue;
                     if (lookupIdentifierIdInsensitive(&out.builtin_functions, out_name)) |existing| {
                         if (existing == e.value_ptr.*) continue;
                         if (fr.from_import) {
@@ -581,8 +575,6 @@ pub fn buildModuleExports(
                     const name = e.key_ptr.*;
                     const out_name = try withForwardPrefix(prog, fr.prefix, name);
                     if (!forwardAllowsPlain(out_name, fr.show, fr.hide)) continue;
-                    // The module's own member shadows a forwarded built-in one.
-                    if (lookupIdentifierIdInsensitive(&prog.mixin_names, out_name) != null) continue;
                     if (lookupIdentifierIdInsensitive(&out.builtin_mixins, out_name)) |existing| {
                         if (existing == e.value_ptr.*) continue;
                         if (fr.from_import) {
@@ -602,6 +594,20 @@ pub fn buildModuleExports(
                     try out.placeholders.put(meta_alloc, out_name, {});
                 }
             },
+        }
+    }
+
+    // The module's own members shadow forwarded built-in ones, once the
+    // forwards have been checked for conflicts.
+    for ([_]struct { own: *const std.StringHashMapUnmanaged(u32), fwd: *std.StringHashMapUnmanaged(u32) }{
+        .{ .own = &prog.function_names, .fwd = &out.builtin_functions },
+        .{ .own = &prog.mixin_names, .fwd = &out.builtin_mixins },
+    }) |pair| {
+        var fwd_it = pair.fwd.iterator();
+        while (fwd_it.next()) |e| {
+            if (lookupIdentifierIdInsensitive(pair.own, e.key_ptr.*) == null) continue;
+            pair.fwd.removeByPtr(e.key_ptr);
+            fwd_it = pair.fwd.iterator();
         }
     }
 
