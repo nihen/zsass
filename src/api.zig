@@ -5887,6 +5887,8 @@ test "api: a callable sees a top-level declaration further on only once it has r
     try expectCompilesTo("@use \"sass:math\" as *;\na {x: div(6, 3)}\n@function div($a, $b) { @return 99 }\nb {x: div(6, 3)}\n", "a {\n  x: 2;\n}\n\nb {\n  x: 99;\n}\n");
     try expectCompilesTo("a {x: abs(var(--x))}\n@function abs($x) { @return 99 }\n", "a {\n  x: abs(var(--x));\n}\n");
     try expectCompilesTo("@function k($n) { @return function-exists($n) mixin-exists(\"m\") }\na {c: k(\"f\"); @mixin m {}}\n@function f() { @return 1 }\n@mixin m {}\nb {c: k(\"f\")}\n", "a {\n  c: false false;\n}\n\nb {\n  c: true true;\n}\n");
+    try expectCompilesTo("@function h($x: g()) { @return $x }\na {v: h()}\n@function g() { @return 2 }\nb {v: h()}\n", "a {\n  v: g();\n}\n\nb {\n  v: 2;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_sg.scss", "@function g() { @return 1 }\n" }}, "@use \"sg\" as *;\n@mixin emit($x) { v: $x }\n@mixin k { @include emit(g()) }\na {@include k}\n@function g() { @return 2 }\n", "a {\n  v: 1;\n}\n");
     try expectCompilesTo("a {v: f()}\n@function f() { @return 2 }\nb {v: f()}\n", "a {\n  v: f();\n}\n\nb {\n  v: 2;\n}\n");
     try expectCompilesTo("a {v: min(1px + 1%, 2px)}\n@function min($args...) { @return 99 }\n", "a {\n  v: min(1px + 1%, 2px);\n}\n");
     try expectCompileFails("a {@include m}\n@mixin m { x: y }\n", "/tmp/in.scss");

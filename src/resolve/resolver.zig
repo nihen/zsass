@@ -386,6 +386,8 @@ const PendingCallableDefault = struct {
     /// Where `expr_text` starts in the module's source.
     expr_offset: u32 = 0,
     use_bindings: []const PendingUseBinding,
+    /// Declared in the file itself, not in one it imports.
+    in_file: bool = false,
 };
 
 const CallableDeclContext = enum(u2) {
@@ -550,6 +552,9 @@ const Ctx = struct {
     sub_source_delta: i64 = 0,
     /// The AST of the file a sub-expression was parsed from.
     file_ast: ?*const ast_flat.Ast = null,
+    /// A default resolved after the file, of a callable the file itself
+    /// declares: what it refers to is checked against where it is written.
+    deferred_default_in_file: bool = false,
     /// The source of the file being resolved: the module's, or that of a
     /// file an @import brought in, which the module's line table is not for.
     file_source: []const u8 = "",
@@ -1056,12 +1061,17 @@ fn hasFutureTopLevelMixinDecl(ctx: *Ctx, name_slice: []const u8, after_span_star
 /// Whether a callable may run before the top-level declaration of `name`
 /// further on in the file being resolved, outside any `@import`.
 fn callableRefersAhead(ctx: *Ctx, kind: CallableDeclKind, name_slice: []const u8, at: u32) ResolveError!bool {
-    if (!ctx.in_callable or ctx.resolving_callable_default or ctx.visiting_imports.items.len != 0) return false;
-    const seen = switch (kind) {
-        .function => &ctx.seen_function_decls,
-        .mixin => &ctx.seen_mixin_decls,
-    };
-    if (lookupVoidFlagInsensitive(seen, name_slice)) return false;
+    if (!ctx.in_callable or ctx.visiting_imports.items.len != 0) return false;
+    if (ctx.resolving_callable_default) {
+        // Resolved after the whole file: only where it is written tells.
+        if (!ctx.deferred_default_in_file) return false;
+    } else {
+        const seen = switch (kind) {
+            .function => &ctx.seen_function_decls,
+            .mixin => &ctx.seen_mixin_decls,
+        };
+        if (lookupVoidFlagInsensitive(seen, name_slice)) return false;
+    }
     return switch (kind) {
         .function => try hasFutureTopLevelCallableDecl(ctx, .stmt_function_decl, name_slice, at),
         .mixin => try hasFutureTopLevelCallableDecl(ctx, .stmt_mixin_decl, name_slice, at),
@@ -6741,6 +6751,7 @@ fn parseSubExprAt(ctx: *Ctx, inner: []const u8, outer_span: Span, base: ?u32) Re
         .sub_source_delta = subSourceDelta(ctx, inner, 0, base),
         .file_source = ctx.file_source,
         .file_ast = ctx.file_ast orelse ctx.ast,
+        .deferred_default_in_file = ctx.deferred_default_in_file,
         // Read only: what has been declared, for a callable that refers ahead.
         .seen_function_decls = ctx.seen_function_decls,
         .seen_mixin_decls = ctx.seen_mixin_decls,
@@ -12632,6 +12643,7 @@ fn resolveExprFromSourceText(ctx: *Ctx, raw_src: []const u8) ResolveError!ExprIn
     if (ppos < parser.tokens.len and parser.tokens[ppos].tag != .eof) return error.SassError;
 
     var sub_ctx = ctx.*;
+    sub_ctx.file_ast = ctx.file_ast orelse ctx.ast;
     sub_ctx.ast = &sub_ast;
     sub_ctx.sub_source_delta = subSourceDelta(ctx, raw_src, 0, null);
     const expr_base = ctx.prog.exprs.items.len;
@@ -12679,6 +12691,7 @@ fn resolveIncludeArgsFromSource(ctx: *Ctx, inner_src: []const u8) ResolveError!R
     if (root.tag != .expr_func_call) return error.SassError;
 
     var sub_ctx = ctx.*;
+    sub_ctx.file_ast = ctx.file_ast orelse ctx.ast;
     sub_ctx.ast = &sub_ast;
     sub_ctx.sub_source_delta = subSourceDelta(ctx, inner_src, "__zsass_include(".len, null);
     const expr_base = ctx.prog.exprs.items.len;
@@ -13198,6 +13211,7 @@ fn queueCallableDefaultNodes(
             .expr_text = text,
             .expr_offset = @intCast(@as(i64, node_start) + @as(i64, @intCast(leading)) + ctx.sub_source_delta),
             .use_bindings = use_bindings,
+            .in_file = ctx.visiting_imports.items.len == 0,
         });
     }
 }
@@ -13247,7 +13261,10 @@ fn resolveDeferredCallableDefaultExpr(
 }
 
 fn resolvePendingCallableDefaults(ctx: *Ctx) ResolveError!void {
+    const saved_in_file = ctx.deferred_default_in_file;
+    defer ctx.deferred_default_in_file = saved_in_file;
     for (ctx.pending_callable_defaults.items) |pending| {
+        ctx.deferred_default_in_file = pending.in_file;
         const param_idx: usize = @intCast(pending.param_index);
         switch (pending.kind) {
             .mixin => {
@@ -14165,6 +14182,7 @@ const preamble_ctx_default_only = [_][]const u8{
     "strict_calculation_sums",
     "sub_source_delta",
     "file_ast",
+    "deferred_default_in_file",
     "file_source",
     "warning_source",
     "warning_line_starts",
