@@ -233,6 +233,26 @@ fn containsStringMapIdentifierInsensitive(
     return false;
 }
 
+/// Like `lookupStringMapIdentifierInsensitive`, for a map whose keys may mix
+/// `-` and `_`. `underscore_keys` holds at least every key with a `_`,
+/// spelled with `-`; a name none of them spells skips the scan of every key.
+pub fn lookupStringMapIdentifierInsensitiveFiltered(
+    comptime V: type,
+    map: *const std.StringHashMapUnmanaged(V),
+    name: []const u8,
+    underscore_keys: *const std.StringHashMapUnmanaged(void),
+) ?V {
+    if (lookupStringMapIdentifierInsensitiveEx(V, map, name, false)) |value| return value;
+    if (!hasMultipleIdentifierAliasChars(name)) return null;
+    var scratch: [insensitive_lookup_scratch_len]u8 = undefined;
+    if (canonicalAliasKey(name, &scratch)) |canonical| {
+        // A key without `_` that the name spells is its `-` spelling,
+        // which the lookup above has tried.
+        if (!underscore_keys.contains(canonical)) return null;
+    }
+    return lookupStringMapIdentifierInsensitiveEx(V, map, name, true);
+}
+
 pub fn lookupConfigVarTargetInsensitive(
     map: *const std.StringHashMapUnmanaged(VarTarget),
     name: []const u8,
