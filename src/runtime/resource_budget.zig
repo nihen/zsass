@@ -451,6 +451,89 @@ pub const SharedLimitedAllocator = struct {
         self.release(memory.len);
         self.child.rawFree(memory, alignment, ret_addr);
     }
+
+    /// A view of `shared` for one thread. It takes the allowance from
+    /// `shared` in chunks, so the threads do not contend on its counter
+    /// for every allocation. Call `deinit` to give back what it holds.
+    pub const Local = struct {
+        shared: *SharedLimitedAllocator,
+        credit: usize = 0,
+        chunk: usize,
+
+        pub fn init(shared: *SharedLimitedAllocator) Local {
+            return .{ .shared = shared, .chunk = @min(256 * 1024, shared.limit / 64) };
+        }
+
+        pub fn deinit(self: *Local) void {
+            self.shared.release(self.credit);
+            self.credit = 0;
+        }
+
+        pub fn allocator(self: *Local) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = localAlloc, .resize = localResize, .remap = localRemap, .free = localFree } };
+        }
+
+        fn take(self: *Local, n: usize) bool {
+            if (n <= self.credit) {
+                self.credit -= n;
+                return true;
+            }
+            const want = std.math.add(usize, n - self.credit, self.chunk) catch n - self.credit;
+            if (self.shared.reserve(want)) {
+                self.credit += want - n;
+                return true;
+            }
+            // Near the limit: take no more than is needed.
+            if (!self.shared.reserve(n - self.credit)) return false;
+            self.credit = 0;
+            return true;
+        }
+
+        fn give(self: *Local, n: usize) void {
+            self.credit += n;
+            if (self.credit > 2 * self.chunk) {
+                self.shared.release(self.credit - self.chunk);
+                self.credit = self.chunk;
+            }
+        }
+
+        fn localAlloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *Local = @ptrCast(@alignCast(ctx));
+            if (!self.take(len)) return null;
+            return self.shared.child.rawAlloc(len, alignment, ret_addr) orelse {
+                self.give(len);
+                return null;
+            };
+        }
+
+        fn localResize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *Local = @ptrCast(@alignCast(ctx));
+            if (new_len > memory.len and !self.take(new_len - memory.len)) return false;
+            if (!self.shared.child.rawResize(memory, alignment, new_len, ret_addr)) {
+                if (new_len > memory.len) self.give(new_len - memory.len);
+                return false;
+            }
+            if (new_len < memory.len) self.give(memory.len - new_len);
+            return true;
+        }
+
+        fn localRemap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *Local = @ptrCast(@alignCast(ctx));
+            if (new_len > memory.len and !self.take(new_len - memory.len)) return null;
+            const ptr = self.shared.child.rawRemap(memory, alignment, new_len, ret_addr) orelse {
+                if (new_len > memory.len) self.give(new_len - memory.len);
+                return null;
+            };
+            if (new_len < memory.len) self.give(memory.len - new_len);
+            return ptr;
+        }
+
+        fn localFree(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *Local = @ptrCast(@alignCast(ctx));
+            self.give(memory.len);
+            self.shared.child.rawFree(memory, alignment, ret_addr);
+        }
+    };
 };
 
 /// Forwards bytes to `child` and fails with `error.WriteFailed` once the
@@ -639,4 +722,18 @@ test "released selector candidates still consume cumulative execution fuel" {
         b.releaseSelectorCandidates(10);
     }
     try std.testing.expectError(error.ExecutionLimit, b.chargeSelectorCandidates(1));
+}
+
+test "SharedLimitedAllocator.Local keeps the shared limit" {
+    var sla = SharedLimitedAllocator.init(std.testing.allocator, 64 * 1024);
+    var local = SharedLimitedAllocator.Local.init(&sla);
+    const a = local.allocator();
+    const first = try a.alloc(u8, 60 * 1024);
+    try std.testing.expectError(error.OutOfMemory, a.alloc(u8, 8 * 1024));
+    try std.testing.expectError(error.MemoryLimit, sla.mapError(error.OutOfMemory));
+    a.free(first);
+    const again = try a.alloc(u8, 60 * 1024);
+    a.free(again);
+    local.deinit();
+    try std.testing.expectEqual(@as(usize, 0), sla.used.load(.monotonic));
 }

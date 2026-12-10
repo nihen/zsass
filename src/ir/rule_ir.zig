@@ -6485,12 +6485,12 @@ pub const RuleIR = struct {
             }
             // In plain CSS a number is still a number.
             const literal_text = (stmt_hints & decl_hint_plain_css) == 0;
-            if (std.mem.startsWith(u8, first.items[i..], interp_decl_marker)) {
+            if (first.items[i] == interp_decl_marker[0] and std.mem.startsWith(u8, first.items[i..], interp_decl_marker)) {
                 i += interp_decl_marker.len - 1;
                 if (literal_text) preserve_decl_zero = true;
                 continue;
             }
-            if (std.mem.startsWith(u8, first.items[i..], literal_decl_marker)) {
+            if (first.items[i] == literal_decl_marker[0] and std.mem.startsWith(u8, first.items[i..], literal_decl_marker)) {
                 i += literal_decl_marker.len - 1;
                 if (literal_text) {
                     preserve_decl_zero = true;

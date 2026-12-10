@@ -240,7 +240,7 @@ pub fn compileFiles(
         order: []const usize,
         opts: CompileFilesOptions,
         file_access: *const file_access_mod.FileAccess,
-        shared_limiter: *const resource_budget.SharedLimitedAllocator,
+        shared_limiter: *resource_budget.SharedLimitedAllocator,
         shared_alloc: std.mem.Allocator,
         source_cache: *source_cache_mod.SharedSourceCache,
         results: []CompileFileResult,
@@ -288,7 +288,11 @@ pub fn compileFiles(
                 // parse / resolve work runs on this thread.
                 syntax_override_mod.set(state.syntax_override);
                 defer perf.flushThread();
-                var pool_arena = std.heap.ArenaAllocator.init(state.shared_alloc);
+                // Declared first so that it outlives everything it serves.
+                var local_limiter = resource_budget.SharedLimitedAllocator.Local.init(state.shared_limiter);
+                defer local_limiter.deinit();
+                const local_alloc = local_limiter.allocator();
+                var pool_arena = std.heap.ArenaAllocator.init(local_alloc);
                 defer pool_arena.deinit();
                 const pool_alloc = pool_arena.allocator();
                 var shared_pool = intern_pool_mod.InternPool.init(pool_alloc) catch |err| {
@@ -296,10 +300,10 @@ pub fn compileFiles(
                     return;
                 };
                 defer shared_pool.deinit(pool_alloc);
-                var local_ast_cache = ast_cache_mod.ParsedAstCache.init(state.shared_alloc, &shared_pool);
+                var local_ast_cache = ast_cache_mod.ParsedAstCache.init(local_alloc, &shared_pool);
                 defer local_ast_cache.deinit();
                 var persistent_state = persistent_resolver_mod.PersistentResolverState.init(
-                    state.shared_alloc,
+                    local_alloc,
                     &shared_pool,
                     state.source_cache,
                     &local_ast_cache,
