@@ -6194,6 +6194,10 @@ pub const RuleIR = struct {
         return !std.mem.eql(u8, name, "media") and !std.mem.eql(u8, name, "supports");
     }
 
+    inline fn compressPassTwoWordChar(c: u8) bool {
+        return std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.';
+    }
+
     /// Whether the first pass of `compressCss` copies `text[i]` as it is
     /// and changes none of its state for it.
     inline fn compressPassOnePlain(text: []const u8, i: usize) bool {
@@ -6443,6 +6447,18 @@ pub const RuleIR = struct {
         var next_text_comment: usize = 0;
         i = 0;
         while (i < first.items.len) : (i += 1) {
+            // A word character after another one starts no token and is
+            // part of no number a zero could be dropped from.
+            if (in_string == 0 and i >= zeros_kept_until and out.items.len != 0 and
+                compressPassTwoWordChar(out.items[out.items.len - 1]) and compressPassTwoWordChar(first.items[i]))
+            {
+                zero_form = "";
+                var end = i + 1;
+                while (end < first.items.len and compressPassTwoWordChar(first.items[end])) end += 1;
+                try out.appendSlice(allocator, first.items[i..end]);
+                i = end - 1;
+                continue;
+            }
             // The marker is not text, wherever the statement it leads is
             // taken to start.
             if (first.items[i] == decl_hint_marker[0]) {
