@@ -6,10 +6,21 @@
 
 const std = @import("std");
 
-fn sourceMayConfigureModule(source: []const u8) bool {
+/// True when `source` may configure a module with `@use ... with` or
+/// `@forward ... with`.
+pub fn sourceMayConfigureModule(source: []const u8) bool {
     if (std.mem.indexOf(u8, source, "with") == null) return false;
     return std.mem.indexOf(u8, source, "@use") != null or
         std.mem.indexOf(u8, source, "@forward") != null;
+}
+
+/// True when a module with this source may take a configuration (it has a
+/// `!default` variable), may configure another one, or may bring either in
+/// through Sass `@import`. A module that may not cannot differ from one
+/// entry to the next, so its shared records stay valid for every entry.
+pub fn moduleMayDependOnConfiguration(source: []const u8) bool {
+    if (std.mem.indexOf(u8, source, "!default") != null) return true;
+    return sourceMayReachUnknownConfiguration(source);
 }
 
 pub fn sourceMayReachUnknownConfiguration(source: []const u8) bool {

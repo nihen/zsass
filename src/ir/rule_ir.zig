@@ -6194,6 +6194,17 @@ pub const RuleIR = struct {
         return !std.mem.eql(u8, name, "media") and !std.mem.eql(u8, name, "supports");
     }
 
+    /// Whether the first pass of `compressCss` copies `text[i]` as it is
+    /// and changes none of its state for it.
+    inline fn compressPassOnePlain(text: []const u8, i: usize) bool {
+        return switch (text[i]) {
+            decl_hint_marker[0], '\n', '\\', '"', '\'', '(', ')', '{', '}', ';' => false,
+            '/' => !(i + 1 < text.len and text[i + 1] == '*'),
+            ' ' => !(i + 1 < text.len and text[i + 1] == '{'),
+            else => true,
+        };
+    }
+
     fn compressCss(allocator: std.mem.Allocator, expanded: []const u8) error{OutOfMemory}![]const u8 {
         var first: std.ArrayList(u8) = .empty;
         errdefer first.deinit(allocator);
@@ -6216,6 +6227,15 @@ pub const RuleIR = struct {
         var i: usize = 0;
         while (i < expanded.len) : (i += 1) {
             const c = expanded[i];
+
+            // A run of characters that change no state is copied at once.
+            if (!first_escaped and compressPassOnePlain(expanded, i)) {
+                var j = i + 1;
+                while (j < expanded.len and compressPassOnePlain(expanded, j)) j += 1;
+                try first.appendSlice(allocator, expanded[i..j]);
+                i = j - 1;
+                continue;
+            }
 
             // The texts a hint marker carries are not CSS.
             if (c == decl_hint_marker[0]) {
@@ -10970,15 +10990,26 @@ pub const RuleIR = struct {
         try extend_state.collectFound(engine_found, engine_known);
         // An `@extend` written again in the same rule is the same
         // extension: it found its target when the first one did.
-        for (self.extend_edges.items, 0..) |edge, edge_idx| {
-            if (engine_known[edge_idx]) continue;
-            for (self.extend_edges.items, 0..) |other, other_idx| {
-                if (!engine_known[other_idx]) continue;
-                if (other.source_module != edge.source_module or other.target_module != edge.target_module) continue;
-                if (other.extending_selector != edge.extending_selector or other.target_selector != edge.target_selector) continue;
-                engine_known[edge_idx] = true;
-                engine_found[edge_idx] = engine_found[other_idx];
-                break;
+        {
+            const EdgeKey = struct { source_module: u32, target_module: u32, extending: InternId, target: InternId };
+            const keyOf = struct {
+                fn f(e: ExtendEdge) EdgeKey {
+                    return .{ .source_module = e.source_module, .target_module = e.target_module, .extending = e.extending_selector, .target = e.target_selector };
+                }
+            }.f;
+            var first_known: std.AutoHashMapUnmanaged(EdgeKey, usize) = .empty;
+            for (self.extend_edges.items, 0..) |edge, edge_idx| {
+                if (!engine_known[edge_idx]) continue;
+                const gop = try first_known.getOrPut(temp, keyOf(edge));
+                if (!gop.found_existing) gop.value_ptr.* = edge_idx;
+            }
+            if (first_known.count() > 0) {
+                for (self.extend_edges.items, 0..) |edge, edge_idx| {
+                    if (engine_known[edge_idx]) continue;
+                    const other_idx = first_known.get(keyOf(edge)) orelse continue;
+                    engine_known[edge_idx] = true;
+                    engine_found[edge_idx] = engine_found[other_idx];
+                }
             }
         }
         for (engine_known, 0..) |known, edge_idx| {

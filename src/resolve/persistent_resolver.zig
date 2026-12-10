@@ -107,9 +107,11 @@ pub const PersistentResolverState = struct {
     }
 
     /// The shared-records context for an entry with this source, or null when
-    /// the entry must compile without them.
+    /// the entry must compile without them. An entry that configures a module
+    /// compiles without them; a module or an imported file that may make the
+    /// shared records wrong stops the resolver when it loads.
     pub fn contextFor(self: *PersistentResolverState, source: []const u8) ?compiler_mod.PersistentCompileContext {
-        if (self.config_unsafe or batch_reuse.sourceMayReachUnknownConfiguration(source)) return null;
+        if (self.config_unsafe or batch_reuse.sourceMayConfigureModule(source)) return null;
         return self.compileContext();
     }
 

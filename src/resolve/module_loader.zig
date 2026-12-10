@@ -59,12 +59,13 @@ pub fn resolveEntryAst(self: *ModuleResolver, ast: *const ast_flat.Ast, entry_pa
     return resolve_parsed(self, ast, canonical);
 }
 
-/// A module that configures another, or uses Sass `@import`, changes what
-/// modules loaded after it see. Records shared across entries cannot replay
-/// that, so stop and let the caller compile the entry without them.
-fn refuseSharedRecordsIfConfiguring(self: *ModuleResolver, source: []const u8) ResolveError!void {
+/// A module that may take a configuration, configures another, or uses Sass
+/// `@import` may differ between entries. Records shared across entries
+/// cannot replay that, so stop and let the caller compile the entry without
+/// them.
+pub fn refuseSharedRecordsIfConfiguring(self: *ModuleResolver, source: []const u8) ResolveError!void {
     const flag = self.config_unsafe orelse return;
-    if (!batch_reuse.sourceMayReachUnknownConfiguration(source)) return;
+    if (!batch_reuse.moduleMayDependOnConfiguration(source)) return;
     flag.* = true;
     return error.UsermoduleIoFailure;
 }
