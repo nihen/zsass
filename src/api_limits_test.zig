@@ -838,6 +838,42 @@ test "batch: a module that configures another one is not replayed from shared re
     }
 }
 
+test "batch: entries that import files share records only with modules no import can configure" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "_lib.scss", "$c: blue !default; x { y: $c; }");
+    try writeFile(tmp.dir, "_imp.scss", "@forward \"lib\";");
+    try writeFile(tmp.dir, "_cfgimp.scss", "@use \"lib\" with ($c: orange);");
+    try writeFile(tmp.dir, "_plain.scss", "@function f() { @return 1; } .p { q: f(); }");
+    try writeFile(tmp.dir, "_plainpart.scss", "@use \"plain\"; .i { j: 2; }");
+    try writeFile(tmp.dir, "implicit.scss", "$c: red; @import \"imp\";");
+    try writeFile(tmp.dir, "default.scss", "@import \"imp\";");
+    try writeFile(tmp.dir, "configured.scss", "@import \"cfgimp\";");
+    try writeFile(tmp.dir, "used.scss", "@use \"lib\";");
+    try writeFile(tmp.dir, "onlyimports.scss", "@import \"plainpart\";");
+    const root = try tmpPath(a, &tmp);
+    const names = [_][]const u8{ "implicit.scss", "default.scss", "configured.scss", "used.scss", "onlyimports.scss" };
+    // The official CLI: red, blue, orange, blue, and the plain module once.
+    const expected = [_][]const u8{
+        "x {\n  y: red;\n}\n",
+        "x {\n  y: blue;\n}\n",
+        "x {\n  y: orange;\n}\n",
+        "x {\n  y: blue;\n}\n",
+        ".p {\n  q: 1;\n}\n\n.i {\n  j: 2;\n}\n",
+    };
+    const orders = [_][7]usize{ .{ 4, 0, 1, 2, 3, 4, 0 }, .{ 4, 3, 2, 1, 0, 4, 1 }, .{ 1, 4, 0, 4, 3, 2, 1 } };
+    for (orders) |order| {
+        var paths: [7][]const u8 = undefined;
+        for (order, &paths) |i, *p| p.* = try std.fs.path.join(a, &.{ root, names[i] });
+        const results = try api.compileFiles(a, &paths, .{ .quiet = true, .jobs = 1 });
+        for (order, results) |i, r| try std.testing.expectEqualStrings(expected[i], r.css orelse return error.TestUnexpectedResult);
+    }
+}
+
 test "batch: parallel workers give the same results as one at a time" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
