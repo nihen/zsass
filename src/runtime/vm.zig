@@ -840,6 +840,10 @@ pub const VM = struct {
     /// root VM owns the storage; child VM shares pointer for loaded module globals snapshots.
     load_css_state_owner: std.StringHashMapUnmanaged(LoadCssSavedState) = .empty,
     load_css_state_ptr: ?*std.StringHashMapUnmanaged(LoadCssSavedState) = null,
+    /// The modules of this VM whose globals go into `load_css_state_ptr`
+    /// as they are when a `meta.load-css()` starts or this VM's own
+    /// `meta.load-css()` run ends.
+    load_css_saved_modules: std.ArrayListUnmanaged(u32) = .empty,
     /// root VM owns list backing storage for values stored in `load_css_state_owner`.
     load_css_state_list_pool_owner: std.ArrayListUnmanaged([]Value) = .empty,
     load_css_state_list_pool_ptr: ?*std.ArrayListUnmanaged([]Value) = null,
@@ -1079,6 +1083,7 @@ pub const VM = struct {
             self.clearOwnedLoadCssSavedStates();
             self.load_css_state_owner.deinit(self.allocator);
         }
+        self.load_css_saved_modules.deinit(self.allocator);
         if (self.load_css_state_list_pool_ptr == &self.load_css_state_list_pool_owner) {
             self.clearOwnedLoadCssSavedLists();
             self.load_css_state_list_pool_owner.deinit(self.allocator);
@@ -1716,7 +1721,20 @@ pub const VM = struct {
         }
     }
 
+    /// Notes that the globals of `module_id` are to be saved for
+    /// `meta.load-css()`. They are saved by `flushLoadCssStates`, so a later
+    /// change to them is what a later load sees, as with a shared module.
     pub fn saveCurrentModuleLoadCssState(self: *VM, module_id: u32) VMError!void {
+        if (std.mem.indexOfScalar(u32, self.load_css_saved_modules.items, module_id) != null) return;
+        try self.load_css_saved_modules.append(self.allocator, module_id);
+    }
+
+    pub fn flushLoadCssStates(self: *VM) VMError!void {
+        _ = self.ensureLoadCssStateMap();
+        for (self.load_css_saved_modules.items) |module_id| try self.snapshotModuleLoadCssState(module_id);
+    }
+
+    fn snapshotModuleLoadCssState(self: *VM, module_id: u32) VMError!void {
         if (module_id >= self.program.modules.len) return;
         if (module_id >= self.mod_globals_bufs.len or module_id >= self.mod_global_declared_bufs.len) return;
 
@@ -2492,6 +2510,7 @@ pub const VM = struct {
         if (self.load_css_stack_ptr == &self.load_css_stack_owner) self.load_css_stack_owner.clearRetainingCapacity();
         self.resetOwnedLoadCssLoadedPaths();
         self.resetOwnedLoadCssSavedStates();
+        self.load_css_saved_modules.clearRetainingCapacity();
         self.resetOwnedLoadCssVisibleModules();
         self.arglist_keyword_lists.clearRetainingCapacity();
         self.arglist_keywords_read.clearRetainingCapacity();

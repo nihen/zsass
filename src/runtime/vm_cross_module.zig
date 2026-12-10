@@ -1039,6 +1039,7 @@ pub fn runLoadCssModule(self: anytype, resolved_path: []const u8, config: LoadCs
         is_plain_css_source and
         loadCssNeedsParentWrapper(self, &resolved);
 
+    try self.flushLoadCssStates();
     var child_vm = try self.initLoadCssChildVM(&child_program, is_plain_css_source, parent_selector != null);
     defer child_vm.deinit();
     // A long @error message the module raised is the parent's to print.
@@ -1084,6 +1085,7 @@ pub fn runLoadCssModule(self: anytype, resolved_path: []const u8, config: LoadCs
     } else {
         markRuleIrRangeAsTopLevel(self, start_node_idx);
     }
+    try child_vm.flushLoadCssStates();
     if (opts.sync_state) try self.syncLoadCssChildStates(&child_vm);
 }
 

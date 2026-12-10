@@ -1067,6 +1067,23 @@ test "meta.load-css: a configured number with a unit reaches the module" {
     try std.testing.expectEqualStrings(".a {\n  b: 2px;\n}\n", results[0].css orelse return error.TestUnexpectedResult);
 }
 
+test "meta.load-css: a module sees the current variables of a module already loaded" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "_a.scss", "$x: 1 !default;");
+    try writeFile(tmp.dir, "_b.scss", "@use \"a\"; .b { x: a.$x; }");
+    try writeFile(tmp.dir, "_c.scss", "@use \"a\"; .c { x: a.$x; }");
+    try writeFile(tmp.dir, "main.scss", "@use \"sass:meta\"; @use \"a\"; a.$x: 2; @include meta.load-css(\"b\"); a.$x: 3; @include meta.load-css(\"c\");");
+    const root = try tmpPath(a, &tmp);
+    const main = try std.fs.path.join(a, &.{ root, "main.scss" });
+    const results = try api.compileFiles(a, &.{main}, .{ .quiet = true, .jobs = 1 });
+    try std.testing.expectEqualStrings(".b {\n  x: 2;\n}\n\n.c {\n  x: 3;\n}\n", results[0].css orelse return error.TestUnexpectedResult);
+}
+
 test "variables: a parameter default that reads a variable nothing set is an error" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
