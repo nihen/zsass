@@ -5987,7 +5987,9 @@ pub const RuleIR = struct {
         if (i >= text.len or text[i] == '@') return false;
         var in_string: u8 = 0;
         var depth: usize = 0;
-        while (i < text.len) : (i += 1) {
+        while (true) : (i += 1) {
+            i = indexOfAnyBytePos(text, i, &.{ '\\', '"', '\'', '(', ')', '{', '}', ';' });
+            if (i >= text.len) break;
             const c = text[i];
             if (c == '\\') {
                 i += 1;
@@ -6198,6 +6200,32 @@ pub const RuleIR = struct {
         return std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.';
     }
 
+    /// Every character `compressPassOnePlain` may not copy as it is.
+    const compress_pass_one_stops = [_]u8{ decl_hint_marker[0], '\n', '\\', '"', '\'', '(', ')', '{', '}', ';', '/', ' ' };
+
+    /// The index of the first byte of `text` at or after `start` that is
+    /// one of `set`, or `text.len`.
+    fn indexOfAnyBytePos(text: []const u8, start: usize, comptime set: []const u8) usize {
+        const lanes = 16;
+        const V = @Vector(lanes, u8);
+        var i = start;
+        while (i + lanes <= text.len) : (i += lanes) {
+            const chunk: V = text[i..][0..lanes].*;
+            var hit: @Vector(lanes, bool) = @splat(false);
+            inline for (set) |b| hit = hit | (chunk == @as(V, @splat(b)));
+            if (@reduce(.Or, hit)) {
+                const bits: u16 = @bitCast(hit);
+                return i + @ctz(bits);
+            }
+        }
+        while (i < text.len) : (i += 1) {
+            inline for (set) |b| {
+                if (text[i] == b) return i;
+            }
+        }
+        return text.len;
+    }
+
     /// Whether the first pass of `compressCss` copies `text[i]` as it is
     /// and changes none of its state for it.
     inline fn compressPassOnePlain(text: []const u8, i: usize) bool {
@@ -6234,8 +6262,8 @@ pub const RuleIR = struct {
 
             // A run of characters that change no state is copied at once.
             if (!first_escaped and compressPassOnePlain(expanded, i)) {
-                var j = i + 1;
-                while (j < expanded.len and compressPassOnePlain(expanded, j)) j += 1;
+                var j = indexOfAnyBytePos(expanded, i + 1, &compress_pass_one_stops);
+                while (j < expanded.len and compressPassOnePlain(expanded, j)) j = indexOfAnyBytePos(expanded, j + 1, &compress_pass_one_stops);
                 try first.appendSlice(allocator, expanded[i..j]);
                 i = j - 1;
                 continue;
