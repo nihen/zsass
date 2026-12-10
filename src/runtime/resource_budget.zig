@@ -730,7 +730,7 @@ test "SharedLimitedAllocator.Local keeps the shared limit" {
     const a = local.allocator();
     const first = try a.alloc(u8, 60 * 1024);
     try std.testing.expectError(error.OutOfMemory, a.alloc(u8, 8 * 1024));
-    try std.testing.expectError(error.MemoryLimit, sla.mapError(error.OutOfMemory));
+    try std.testing.expect(sla.mapError(error.OutOfMemory) == error.MemoryLimit);
     a.free(first);
     const again = try a.alloc(u8, 60 * 1024);
     a.free(again);

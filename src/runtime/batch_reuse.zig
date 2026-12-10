@@ -9,9 +9,13 @@ const std = @import("std");
 /// True when `source` may configure a module with `@use ... with` or
 /// `@forward ... with`.
 pub fn sourceMayConfigureModule(source: []const u8) bool {
-    if (std.mem.indexOf(u8, source, "with") == null) return false;
-    return std.mem.indexOf(u8, source, "@use") != null or
-        std.mem.indexOf(u8, source, "@forward") != null;
+    var i: usize = 0;
+    const has_module_rule = while (std.mem.indexOfScalarPos(u8, source, i, '@')) |at| {
+        const rest = source[at + 1 ..];
+        if (std.mem.startsWith(u8, rest, "use") or std.mem.startsWith(u8, rest, "forward")) break true;
+        i = at + 1;
+    } else false;
+    return has_module_rule and std.mem.indexOf(u8, source, "with") != null;
 }
 
 /// True when a module with this source may take a configuration (it has a
