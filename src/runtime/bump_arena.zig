@@ -56,7 +56,7 @@ pub const BumpArena = struct {
     }
 
     /// Bytes the chunks can hold.
-    pub fn capacity(arena: *const BumpArena) usize {
+    pub fn queryCapacity(arena: *const BumpArena) usize {
         var total: usize = 0;
         var it = arena.first;
         while (it) |chunk| : (it = chunk.next) total += chunk.len - @sizeOf(Chunk);
@@ -69,7 +69,7 @@ pub const BumpArena = struct {
     pub fn reset(arena: *BumpArena) void {
         const first = arena.first orelse return;
         if (first.next != null) {
-            const total = arena.capacity();
+            const total = arena.queryCapacity();
             arena.freeChunksFrom(first);
             arena.first = null;
             arena.current = null;
@@ -120,7 +120,7 @@ pub const BumpArena = struct {
     fn allocSlow(arena: *BumpArena, len: usize, alignment: Alignment) ?[*]u8 {
         @branchHint(.cold);
         const padded = std.math.add(usize, len, alignment.toByteUnits()) catch return null;
-        const wanted = @max(padded, min_chunk_len, arena.capacity() / 2);
+        const wanted = @max(padded, min_chunk_len, arena.queryCapacity() / 2);
         const chunk = arena.createChunk(wanted) orelse arena.createChunk(padded) orelse return null;
         if (arena.current) |current| current.next = chunk else arena.first = chunk;
         arena.enter(chunk);
@@ -222,7 +222,7 @@ test "reset keeps the memory and asks for no more when the same work repeats" {
         if (round >= 2) try std.testing.expectEqual(before, counting.allocs);
         arena.reset();
     }
-    try std.testing.expect(arena.capacity() > 0);
+    try std.testing.expect(arena.queryCapacity() > 0);
 }
 
 test "an allocation too large for the chunk that was kept gets its own" {
