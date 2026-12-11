@@ -1054,6 +1054,55 @@ pub fn hasInvalidIdentifierStart(selector: []const u8) bool {
 pub const InvalidIdentifierStart = enum { after_prefix, compound_start };
 
 pub fn invalidIdentifierStart(selector: []const u8) ?InvalidIdentifierStart {
+    if (!mayHaveInvalidIdentifierStart(selector)) return null;
+    return findInvalidIdentifierStart(selector);
+}
+
+/// False only when `findInvalidIdentifierStart` finds nothing. It looks at
+/// each byte without the strings, brackets and escapes around it: what the
+/// full scan reports is always a `#` or `.` in front of a byte that cannot
+/// follow it, or a digit that is first or follows a combinator, a comma or
+/// white space.
+fn mayHaveInvalidIdentifierStart(selector: []const u8) bool {
+    var after_separator = true;
+    for (selector, 0..) |c, i| {
+        const class = identifier_start_classes[c];
+        if (class == .other) {
+            after_separator = false;
+            continue;
+        }
+        switch (class) {
+            .other => unreachable,
+            .separator => {
+                after_separator = true;
+                continue;
+            },
+            .digit => if (after_separator) return true,
+            .hash => if (i + 1 < selector.len and std.ascii.isDigit(selector[i + 1])) return true,
+            .dot => {
+                const next = if (i + 1 < selector.len) selector[i + 1] else 0;
+                const ok = next == '_' or next == '-' or next == '\\' or
+                    std.ascii.isAlphabetic(next) or next >= 0x80;
+                if (!ok) return true;
+            },
+        }
+        after_separator = false;
+    }
+    return false;
+}
+
+const IdentifierStartClass = enum(u8) { other, separator, digit, hash, dot };
+
+const identifier_start_classes: [256]IdentifierStartClass = blk: {
+    var table: [256]IdentifierStartClass = @splat(.other);
+    for (" \t\r\n,+>~") |c| table[c] = .separator;
+    for ("0123456789") |c| table[c] = .digit;
+    table['#'] = .hash;
+    table['.'] = .dot;
+    break :blk table;
+};
+
+fn findInvalidIdentifierStart(selector: []const u8) ?InvalidIdentifierStart {
     var i: usize = 0;
     var in_string: u8 = 0;
     var bracket_depth: u32 = 0;
@@ -3622,6 +3671,22 @@ test "hasInvalidIdentifierStart allows keyframe percentages" {
     try std.testing.expect(!hasInvalidIdentifierStart("0%"));
     try std.testing.expect(!hasInvalidIdentifierStart("12.5%"));
     try std.testing.expect(!hasInvalidIdentifierStart("1e2%"));
+}
+
+test "the quick check for an invalid identifier start never hides one" {
+    const samples = [_][]const u8{
+        "",                 ".a",        ".a > #2b", ".a + .3x",   "1a",       "a 1a",
+        "a,1a",             "a>1a",      "a~1a",     "a+1a",       "0%",       "12.5%",
+        "1e2%",             "10% , 20%", "10%a",     ".",          "a.",       ".-a",
+        ".\\31 a",          "#1",        "#a1",      "[a=\".1\"]", "[a='#1']", ":not(.1)",
+        ":nth-child(2n+1)", "a\\ 1",     "a\\, 1",   "\"1\"",      "a ( 1 )",  "a\t2",
+        "a\n.b",            "..a",       ".a.b#c",   "a\\",        "\\.1",     "a \\31",
+        ".\xc3\xa9",        "@1",        "a . b",    "#",          "a#",       "a +1",
+    };
+    for (samples) |sample| {
+        if (findInvalidIdentifierStart(sample) != null) try std.testing.expect(mayHaveInvalidIdentifierStart(sample));
+        try std.testing.expectEqual(findInvalidIdentifierStart(sample), invalidIdentifierStart(sample));
+    }
 }
 
 test "hasInvalidIdentifierStart flags invalid starts in selector compounds" {
