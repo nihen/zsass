@@ -14,6 +14,7 @@ const batch_reuse = @import("../runtime/batch_reuse.zig");
 
 const ModuleResolver = data.ModuleResolver;
 const ResolveError = data.ResolveError;
+const ModuleRecord = data.ModuleRecord;
 
 const isVisiting = module_resolver_state.isVisiting;
 const loadModuleSource = path_resolution.loadModuleSource;
@@ -124,6 +125,11 @@ fn lineColOf(source: []const u8, offset: u32) struct { line: u32, col: u32 } {
     return .{ .line = line, .col = @intCast(end - line_start + 1) };
 }
 
+fn recordTakesConfiguration(record: *const ModuleRecord) bool {
+    const ex = &record.exports;
+    return ex.default_vars.count() != 0 or ex.private_default_vars.count() != 0 or ex.ambiguous_default_vars.count() != 0;
+}
+
 pub fn resolveUserModule(self: *ModuleResolver, from_path: []const u8, url: []const u8, resolve_parsed: ResolveParsedModuleFn) ResolveError!u32 {
     if (url.len == 0) return error.UsermodulePathEmpty;
     const t_path = perf.timeBegin();
@@ -145,9 +151,11 @@ pub fn resolveUserModule(self: *ModuleResolver, from_path: []const u8, url: []co
     if (self.id_by_path_ptr.get(resolved)) |id| {
         perf.note(.resolve_record_hit);
         // A record another entry left may be of a module, or reach one
-        // through `@forward` or `@use`, that this import can configure.
-        const shared_configurable = if (self.shared_configurable) |shared| shared.* else false;
-        if (self.config_unsafe != null and self.import_depth != 0 and id < self.entry_records_baseline and shared_configurable) {
+        // through `@forward` or `@use`, that this import can configure. An
+        // entry is recorded without that check, so its own exports count.
+        if (self.config_unsafe != null and self.import_depth != 0 and id < self.entry_records_baseline and
+            ((if (self.shared_configurable) |shared| shared.* else false) or recordTakesConfiguration(&self.records_ptr.items[id])))
+        {
             self.config_unsafe.?.* = true;
             return error.UsermoduleIoFailure;
         }

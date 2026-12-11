@@ -900,6 +900,28 @@ test "batch: a module another entry shared is configured by an import that loads
     for (expected, results) |e, r| try std.testing.expectEqualStrings(e, r.css orelse return error.TestUnexpectedResult);
 }
 
+test "batch: an entry another entry imports through a forward is configured by that import" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Larger than the other entry, so that the batch compiles it first.
+    try writeFile(tmp.dir, "a.scss", "$c: blue !default; x { y: $c; }\n// padding padding padding padding padding padding\n");
+    try writeFile(tmp.dir, "_imp.scss", "@forward \"a\";");
+    try writeFile(tmp.dir, "twice.scss", "$c: red; @import \"imp\"; $c: green; @import \"imp\";");
+    const root = try tmpPath(a, &tmp);
+    const paths = [_][]const u8{
+        try std.fs.path.join(a, &.{ root, "a.scss" }),
+        try std.fs.path.join(a, &.{ root, "twice.scss" }),
+    };
+    // The official CLI: blue; red twice.
+    const expected = [_][]const u8{ "x {\n  y: blue;\n}\n", "x {\n  y: red;\n}\n\nx {\n  y: red;\n}\n" };
+    const results = try api.compileFiles(a, &paths, .{ .quiet = true, .jobs = 1 });
+    for (expected, results) |e, r| try std.testing.expectEqualStrings(e, r.css orelse return error.TestUnexpectedResult);
+}
+
 test "batch: parallel workers give the same results as one at a time" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
