@@ -36,4 +36,5 @@ test {
     _ = @import("api_limits_test.zig");
     _ = @import("runtime/float_int.zig");
     _ = @import("runtime/batch_reuse.zig");
+    _ = @import("runtime/bump_arena.zig");
 }

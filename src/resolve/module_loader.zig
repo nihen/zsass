@@ -14,6 +14,7 @@ const batch_reuse = @import("../runtime/batch_reuse.zig");
 
 const ModuleResolver = data.ModuleResolver;
 const ResolveError = data.ResolveError;
+const ModuleRecord = data.ModuleRecord;
 
 const isVisiting = module_resolver_state.isVisiting;
 const loadModuleSource = path_resolution.loadModuleSource;
@@ -60,11 +61,18 @@ pub fn resolveEntryAst(self: *ModuleResolver, ast: *const ast_flat.Ast, entry_pa
 }
 
 /// A module that configures another, or uses Sass `@import`, changes what
-/// modules loaded after it see. Records shared across entries cannot replay
-/// that, so stop and let the caller compile the entry without them.
-fn refuseSharedRecordsIfConfiguring(self: *ModuleResolver, source: []const u8) ResolveError!void {
+/// modules loaded after it see, and one loaded from an imported file may be
+/// configured by the importer's variables. Records shared across entries
+/// cannot replay that, so stop and let the caller compile the entry without
+/// them.
+pub fn refuseSharedRecordsIfConfiguring(self: *ModuleResolver, source: []const u8) ResolveError!void {
     const flag = self.config_unsafe orelse return;
-    if (!batch_reuse.sourceMayReachUnknownConfiguration(source)) return;
+    const configurable = batch_reuse.moduleMayTakeConfiguration(source);
+    if (configurable) {
+        if (self.shared_configurable) |shared| shared.* = true;
+    }
+    if (!batch_reuse.sourceMayReachUnknownConfiguration(source) and
+        !(self.import_depth != 0 and configurable)) return;
     flag.* = true;
     return error.UsermoduleIoFailure;
 }
@@ -117,6 +125,11 @@ fn lineColOf(source: []const u8, offset: u32) struct { line: u32, col: u32 } {
     return .{ .line = line, .col = @intCast(end - line_start + 1) };
 }
 
+fn recordTakesConfiguration(record: *const ModuleRecord) bool {
+    const ex = &record.exports;
+    return ex.default_vars.count() != 0 or ex.private_default_vars.count() != 0 or ex.ambiguous_default_vars.count() != 0;
+}
+
 pub fn resolveUserModule(self: *ModuleResolver, from_path: []const u8, url: []const u8, resolve_parsed: ResolveParsedModuleFn) ResolveError!u32 {
     if (url.len == 0) return error.UsermodulePathEmpty;
     const t_path = perf.timeBegin();
@@ -137,6 +150,15 @@ pub fn resolveUserModule(self: *ModuleResolver, from_path: []const u8, url: []co
     if (self.id_by_path_ptr.get(resolved) == null) try warnCwdLoad(self, from_path, url, label);
     if (self.id_by_path_ptr.get(resolved)) |id| {
         perf.note(.resolve_record_hit);
+        // A record another entry left may be of a module, or reach one
+        // through `@forward` or `@use`, that this import can configure. An
+        // entry is recorded without that check, so its own exports count.
+        if (self.config_unsafe != null and self.import_depth != 0 and id < self.entry_records_baseline and
+            ((if (self.shared_configurable) |shared| shared.* else false) or recordTakesConfiguration(&self.records_ptr.items[id])))
+        {
+            self.config_unsafe.?.* = true;
+            return error.UsermoduleIoFailure;
+        }
         return id;
     }
     perf.note(.resolve_record_miss);

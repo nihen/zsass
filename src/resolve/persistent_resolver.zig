@@ -75,6 +75,8 @@ pub const PersistentResolverState = struct {
     /// Set once an entry reached a module that configures another; from
     /// then on this worker compiles entries without shared records.
     config_unsafe: bool = false,
+    /// See `PersistentResolveContext.shared_configurable`.
+    shared_configurable: bool = false,
 
     pub fn init(
         alloc: std.mem.Allocator,
@@ -103,13 +105,16 @@ pub const PersistentResolverState = struct {
             .import_origins = &self.import_origins,
             .shared_value_pools = &self.shared_value_pools,
             .config_unsafe = &self.config_unsafe,
+            .shared_configurable = &self.shared_configurable,
         };
     }
 
     /// The shared-records context for an entry with this source, or null when
-    /// the entry must compile without them.
+    /// the entry must compile without them. An entry that configures a module
+    /// compiles without them; a module or an imported file that may make the
+    /// shared records wrong stops the resolver when it loads.
     pub fn contextFor(self: *PersistentResolverState, source: []const u8) ?compiler_mod.PersistentCompileContext {
-        if (self.config_unsafe or batch_reuse.sourceMayReachUnknownConfiguration(source)) return null;
+        if (self.config_unsafe or batch_reuse.sourceMayConfigureModule(source)) return null;
         return self.compileContext();
     }
 

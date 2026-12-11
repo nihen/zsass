@@ -443,6 +443,11 @@ const Ctx = struct {
     star_mixins_have_mixed_alias_keys: bool = false,
     /// Same as `star_mixins_have_mixed_alias_keys` for `@use ... as *` function exports.
     star_functions_have_mixed_alias_keys: bool = false,
+    /// Every key of `star_functions` with a `_` there has been, spelled with
+    /// `-`. Keys are never taken out, so it may hold more.
+    star_functions_underscore_keys: std.StringHashMapUnmanaged(void) = .empty,
+    /// Set when `star_functions_underscore_keys` could not take a key.
+    star_functions_underscore_keys_incomplete: bool = false,
     star_placeholders: std.StringHashMapUnmanaged(u32) = .empty,
     star_builtin_fns: std.StringHashMapUnmanaged(u32) = .empty,
     /// A `sass:math` variable in the global scope -> its index in
@@ -605,6 +610,7 @@ const Ctx = struct {
         self.star_mixins.deinit(alloc);
         self.ambiguous_star_mixins.deinit(alloc);
         self.star_functions.deinit(alloc);
+        self.star_functions_underscore_keys.deinit(alloc);
         self.ambiguous_star_functions.deinit(alloc);
         self.star_placeholders.deinit(alloc);
         self.star_builtin_fns.deinit(alloc);
@@ -2386,7 +2392,8 @@ fn lookupStarMixinMapInsensitive(ctx: *const Ctx, name: []const u8) ?CrossCallab
 
 fn lookupStarFunctionMapInsensitive(ctx: *const Ctx, name: []const u8) ?CrossCallableTarget {
     if (ctx.star_functions_have_mixed_alias_keys) {
-        return lookupCallableTargetInsensitive(&ctx.star_functions, name);
+        if (ctx.star_functions_underscore_keys_incomplete) return lookupCallableTargetInsensitive(&ctx.star_functions, name);
+        return name_lookup.lookupStringMapIdentifierInsensitiveFiltered(CrossCallableTarget, &ctx.star_functions, name, &ctx.star_functions_underscore_keys);
     }
     return lookupStringMapIdentifierInsensitiveNoMixedKeys(CrossCallableTarget, &ctx.star_functions, name);
 }
@@ -2397,6 +2404,14 @@ fn noteStarMixinMapKey(ctx: *Ctx, key: []const u8) void {
 
 fn noteStarFunctionMapKey(ctx: *Ctx, key: []const u8) void {
     if (hasMixedIdentifierAliasChars(key)) ctx.star_functions_have_mixed_alias_keys = true;
+    if (std.mem.indexOfScalar(u8, key, '_') == null or ctx.star_functions_underscore_keys_incomplete) return;
+    const canonical = name_lookup.canonicalAliasKeyAlloc(ctx.a, key) catch {
+        ctx.star_functions_underscore_keys_incomplete = true;
+        return;
+    };
+    ctx.star_functions_underscore_keys.put(ctx.a, canonical, {}) catch {
+        ctx.star_functions_underscore_keys_incomplete = true;
+    };
 }
 
 fn lookupCapturedUseBinding(
@@ -6739,6 +6754,8 @@ fn parseSubExprAt(ctx: *Ctx, inner: []const u8, outer_span: Span, base: ?u32) Re
         .ambiguous_star_functions = ctx.ambiguous_star_functions,
         .star_mixins_have_mixed_alias_keys = ctx.star_mixins_have_mixed_alias_keys,
         .star_functions_have_mixed_alias_keys = ctx.star_functions_have_mixed_alias_keys,
+        .star_functions_underscore_keys = ctx.star_functions_underscore_keys,
+        .star_functions_underscore_keys_incomplete = ctx.star_functions_underscore_keys_incomplete,
         .star_placeholders = ctx.star_placeholders,
         .star_builtin_fns = ctx.star_builtin_fns,
         .star_builtin_vars = ctx.star_builtin_vars,
@@ -14207,6 +14224,7 @@ const preamble_ctx_string_maps = .{
     .{ "ambiguous_star_mixins", void },
     .{ "star_functions", CrossCallableTarget },
     .{ "ambiguous_star_functions", void },
+    .{ "star_functions_underscore_keys", void },
     .{ "star_placeholders", u32 },
     .{ "star_builtin_fns", u32 },
     .{ "star_builtin_vars", u32 },
@@ -14229,6 +14247,7 @@ const preamble_ctx_auto_maps = .{
 const preamble_ctx_scalars = [_][]const u8{
     "star_mixins_have_mixed_alias_keys",
     "star_functions_have_mixed_alias_keys",
+    "star_functions_underscore_keys_incomplete",
     "next_local_slot",
     "next_mixin_id",
     "next_function_id",
@@ -15250,6 +15269,7 @@ fn resolveWithEntryPathImpl(
     if (persistent_ctx) |ps| {
         bindRecordsToPersistent(&mr, ps.records, ps.id_by_path, ps.import_origins);
         mr.config_unsafe = ps.config_unsafe;
+        mr.shared_configurable = ps.shared_configurable;
     } else {
         bindRecordsToSelf(&mr);
         // Import-preamble checkpointing applies only to the non-persistent

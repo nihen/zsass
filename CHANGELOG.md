@@ -6,7 +6,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Changed
+- `compileFiles` is about twice as fast on large projects whose entries
+  share most of their modules, back to the speed of 0.4.1: entries that
+  only `@import` files reuse what other entries left behind, each worker
+  keeps its memory between entries without atomic updates or page
+  mapping, and compressed output and line tables scan bytes in bulk.
+
 ### Fixed
+- `meta.load-css()` sees the current variables of a module that was
+  already loaded.
 - `scripts/install_cli.sh` and `scripts/install_cli.ps1` work with Zig
   0.17: they give Zig the cache directory through `ZIG_GLOBAL_CACHE_DIR`
   instead of the `--global-cache-dir` option `zig build` no longer takes.

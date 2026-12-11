@@ -172,6 +172,18 @@ fn endsLineAt(source: []const u8, i: usize) bool {
 }
 
 pub fn buildLineStarts(allocator: std.mem.Allocator, source: []const u8) ![]u32 {
+    if (std.mem.indexOfScalar(u8, source, '\r') == null) {
+        if (source.len >= std.math.maxInt(u32)) return error.OutOfMemory;
+        const starts = try allocator.alloc(u32, 1 + std.mem.count(u8, source, "\n"));
+        starts[0] = 0;
+        var n: usize = 1;
+        var pos: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, source, pos, '\n')) |nl| : (n += 1) {
+            starts[n] = @intCast(nl + 1);
+            pos = nl + 1;
+        }
+        return starts;
+    }
     var nl_count: usize = 1;
     for (0..source.len) |i| {
         if (endsLineAt(source, i)) nl_count += 1;
@@ -231,4 +243,14 @@ pub fn extractRawAtRuleNameText(source: []const u8, span: Span) ?[]const u8 {
 pub fn preludeLooksLikeCustomCssFunction(raw: []const u8) bool {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     return std.mem.startsWith(u8, trimmed, "--");
+}
+
+test "buildLineStarts with and without carriage returns" {
+    const a = std.testing.allocator;
+    const lf = try buildLineStarts(a, "a\nbc\n\nd");
+    defer a.free(lf);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2, 5, 6 }, lf);
+    const crlf = try buildLineStarts(a, "a\r\nb\rc\n");
+    defer a.free(crlf);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 3, 5, 7 }, crlf);
 }

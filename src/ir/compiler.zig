@@ -12,6 +12,7 @@ const parser_mod = @import("../frontend/parser.zig");
 const value_mod = @import("../runtime/value.zig");
 const observe_mod = @import("../runtime/observe.zig");
 const perf = @import("../runtime/perf.zig");
+const bump_arena_mod = @import("../runtime/bump_arena.zig");
 const origin_mod = @import("../runtime/origin.zig");
 const resolver = @import("../resolve/resolver.zig");
 const deprecation_mod = @import("../runtime/deprecation.zig");
@@ -405,7 +406,8 @@ pub const ModuleChunks = struct {
 };
 
 pub const Program = struct {
-    arena: std.heap.ArenaAllocator,
+    /// Used by the one thread that compiles and runs the program.
+    arena: bump_arena_mod.BumpArena,
     modules: []ModuleChunks,
     root_index: u32,
     origins: []CssOrigin = &.{},
@@ -6176,7 +6178,7 @@ fn compileWithColorAllocAndCache(
 ) CompileError!Program {
     const t = perf.timeBegin();
     defer perf.timeEnd(.phase_compile_ns, t);
-    var arena = std.heap.ArenaAllocator.init(arena_parent_alloc);
+    var arena = bump_arena_mod.BumpArena.init(arena_parent_alloc);
     errdefer arena.deinit();
     const a = arena.allocator();
 

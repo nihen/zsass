@@ -838,6 +838,90 @@ test "batch: a module that configures another one is not replayed from shared re
     }
 }
 
+test "batch: entries that import files share records only with modules no import can configure" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "_lib.scss", "$c: blue !default; x { y: $c; }");
+    try writeFile(tmp.dir, "_imp.scss", "@forward \"lib\";");
+    try writeFile(tmp.dir, "_cfgimp.scss", "@use \"lib\" with ($c: orange);");
+    try writeFile(tmp.dir, "_plain.scss", "@function f() { @return 1; } .p { q: f(); }");
+    try writeFile(tmp.dir, "_plainpart.scss", "@use \"plain\"; .i { j: 2; }");
+    try writeFile(tmp.dir, "implicit.scss", "$c: red; @import \"imp\";");
+    try writeFile(tmp.dir, "default.scss", "@import \"imp\";");
+    try writeFile(tmp.dir, "configured.scss", "@import \"cfgimp\";");
+    try writeFile(tmp.dir, "used.scss", "@use \"lib\";");
+    try writeFile(tmp.dir, "onlyimports.scss", "@import \"plainpart\";");
+    const root = try tmpPath(a, &tmp);
+    const names = [_][]const u8{ "implicit.scss", "default.scss", "configured.scss", "used.scss", "onlyimports.scss" };
+    // The official CLI: red, blue, orange, blue, and the plain module once.
+    const expected = [_][]const u8{
+        "x {\n  y: red;\n}\n",
+        "x {\n  y: blue;\n}\n",
+        "x {\n  y: orange;\n}\n",
+        "x {\n  y: blue;\n}\n",
+        ".p {\n  q: 1;\n}\n\n.i {\n  j: 2;\n}\n",
+    };
+    const orders = [_][7]usize{ .{ 4, 0, 1, 2, 3, 4, 0 }, .{ 4, 3, 2, 1, 0, 4, 1 }, .{ 1, 4, 0, 4, 3, 2, 1 } };
+    for (orders) |order| {
+        var paths: [7][]const u8 = undefined;
+        for (order, &paths) |i, *p| p.* = try std.fs.path.join(a, &.{ root, names[i] });
+        const results = try api.compileFiles(a, &paths, .{ .quiet = true, .jobs = 1 });
+        for (order, results) |i, r| try std.testing.expectEqualStrings(expected[i], r.css orelse return error.TestUnexpectedResult);
+    }
+}
+
+test "batch: a module another entry shared is configured by an import that loads it" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "_lib.scss", "$c: blue !default; x { y: $c; }");
+    try writeFile(tmp.dir, "_mid.scss", "@forward \"lib\";");
+    try writeFile(tmp.dir, "_imp.scss", "@forward \"mid\";");
+    // Larger than the other entries, so that the batch compiles it first.
+    try writeFile(tmp.dir, "used.scss", "@use \"mid\";\n// --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n");
+    try writeFile(tmp.dir, "implicit.scss", "$c: red; @import \"imp\";");
+    try writeFile(tmp.dir, "twice.scss", "$c: red; @import \"imp\"; $c: green; @import \"imp\";");
+    const root = try tmpPath(a, &tmp);
+    const paths = [_][]const u8{
+        try std.fs.path.join(a, &.{ root, "used.scss" }),
+        try std.fs.path.join(a, &.{ root, "implicit.scss" }),
+        try std.fs.path.join(a, &.{ root, "twice.scss" }),
+    };
+    // The official CLI: blue; red; red twice.
+    const expected = [_][]const u8{ "x {\n  y: blue;\n}\n", "x {\n  y: red;\n}\n", "x {\n  y: red;\n}\n\nx {\n  y: red;\n}\n" };
+    const results = try api.compileFiles(a, &paths, .{ .quiet = true, .jobs = 1 });
+    for (expected, results) |e, r| try std.testing.expectEqualStrings(e, r.css orelse return error.TestUnexpectedResult);
+}
+
+test "batch: an entry another entry imports through a forward is configured by that import" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Larger than the other entry, so that the batch compiles it first.
+    try writeFile(tmp.dir, "a.scss", "$c: blue !default; x { y: $c; }\n// padding padding padding padding padding padding\n");
+    try writeFile(tmp.dir, "_imp.scss", "@forward \"a\";");
+    try writeFile(tmp.dir, "twice.scss", "$c: red; @import \"imp\"; $c: green; @import \"imp\";");
+    const root = try tmpPath(a, &tmp);
+    const paths = [_][]const u8{
+        try std.fs.path.join(a, &.{ root, "a.scss" }),
+        try std.fs.path.join(a, &.{ root, "twice.scss" }),
+    };
+    // The official CLI: blue; red twice.
+    const expected = [_][]const u8{ "x {\n  y: blue;\n}\n", "x {\n  y: red;\n}\n\nx {\n  y: red;\n}\n" };
+    const results = try api.compileFiles(a, &paths, .{ .quiet = true, .jobs = 1 });
+    for (expected, results) |e, r| try std.testing.expectEqualStrings(e, r.css orelse return error.TestUnexpectedResult);
+}
+
 test "batch: parallel workers give the same results as one at a time" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1029,6 +1113,23 @@ test "meta.load-css: a configured number with a unit reaches the module" {
     const main = try std.fs.path.join(a, &.{ root, "main.scss" });
     const results = try api.compileFiles(a, &.{main}, .{ .quiet = true, .jobs = 1 });
     try std.testing.expectEqualStrings(".a {\n  b: 2px;\n}\n", results[0].css orelse return error.TestUnexpectedResult);
+}
+
+test "meta.load-css: a module sees the current variables of a module already loaded" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "_a.scss", "$x: 1 !default;");
+    try writeFile(tmp.dir, "_b.scss", "@use \"a\"; .b { x: a.$x; }");
+    try writeFile(tmp.dir, "_c.scss", "@use \"a\"; .c { x: a.$x; }");
+    try writeFile(tmp.dir, "main.scss", "@use \"sass:meta\"; @use \"a\"; a.$x: 2; @include meta.load-css(\"b\"); a.$x: 3; @include meta.load-css(\"c\");");
+    const root = try tmpPath(a, &tmp);
+    const main = try std.fs.path.join(a, &.{ root, "main.scss" });
+    const results = try api.compileFiles(a, &.{main}, .{ .quiet = true, .jobs = 1 });
+    try std.testing.expectEqualStrings(".b {\n  x: 2;\n}\n\n.c {\n  x: 3;\n}\n", results[0].css orelse return error.TestUnexpectedResult);
 }
 
 test "variables: a parameter default that reads a variable nothing set is an error" {

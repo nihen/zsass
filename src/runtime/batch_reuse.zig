@@ -6,10 +6,28 @@
 
 const std = @import("std");
 
-fn sourceMayConfigureModule(source: []const u8) bool {
-    if (std.mem.indexOf(u8, source, "with") == null) return false;
-    return std.mem.indexOf(u8, source, "@use") != null or
-        std.mem.indexOf(u8, source, "@forward") != null;
+fn sourceHasModuleRule(source: []const u8) bool {
+    var i: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, source, i, '@')) |at| {
+        const rest = source[at + 1 ..];
+        if (std.mem.startsWith(u8, rest, "use") or std.mem.startsWith(u8, rest, "forward")) return true;
+        i = at + 1;
+    }
+    return false;
+}
+
+/// True when `source` may configure a module with `@use ... with` or
+/// `@forward ... with`.
+pub fn sourceMayConfigureModule(source: []const u8) bool {
+    return sourceHasModuleRule(source) and std.mem.indexOf(u8, source, "with") != null;
+}
+
+/// True when a module with this source may take a configuration: it has a
+/// `!default` variable. Loaded from a file that Sass `@import` brought in,
+/// the importer's variables may configure it, so it can differ between
+/// entries.
+pub fn moduleMayTakeConfiguration(source: []const u8) bool {
+    return std.mem.indexOf(u8, source, "!default") != null;
 }
 
 pub fn sourceMayReachUnknownConfiguration(source: []const u8) bool {

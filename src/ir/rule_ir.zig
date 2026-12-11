@@ -3,6 +3,7 @@
 const std = @import("std");
 const stack_guard = @import("../runtime/stack_guard.zig");
 const resource_budget = @import("../runtime/resource_budget.zig");
+const bump_arena_mod = @import("../runtime/bump_arena.zig");
 const intern_pool_mod = @import("../runtime/intern_pool.zig");
 const InternPool = intern_pool_mod.InternPool;
 const InternId = intern_pool_mod.InternId;
@@ -1204,6 +1205,10 @@ pub const RuleIR = struct {
     /// Charged for every node an append helper creates. Nodes that are only
     /// moved or reordered were charged when they were created.
     budget: ?*resource_budget.ResourceBudget = null,
+    /// Where a write takes the memory it needs only until it returns. A
+    /// caller that writes one stylesheet after another can pass an arena it
+    /// resets between them, so that each write reuses the pages of the last.
+    write_scratch: ?std.mem.Allocator = null,
 
     comptime {
         std.debug.assert(@sizeOf(Node) == 16);
@@ -5987,7 +5992,9 @@ pub const RuleIR = struct {
         if (i >= text.len or text[i] == '@') return false;
         var in_string: u8 = 0;
         var depth: usize = 0;
-        while (i < text.len) : (i += 1) {
+        while (true) : (i += 1) {
+            i = indexOfAnyBytePos(text, i, &.{ '\\', '"', '\'', '(', ')', '{', '}', ';' });
+            if (i >= text.len) break;
             const c = text[i];
             if (c == '\\') {
                 i += 1;
@@ -6194,6 +6201,47 @@ pub const RuleIR = struct {
         return !std.mem.eql(u8, name, "media") and !std.mem.eql(u8, name, "supports");
     }
 
+    inline fn compressPassTwoWordChar(c: u8) bool {
+        return std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.';
+    }
+
+    /// Every character `compressPassOnePlain` may not copy as it is.
+    const compress_pass_one_stops = [_]u8{ decl_hint_marker[0], '\n', '\\', '"', '\'', '(', ')', '{', '}', ';', '/', ' ' };
+
+    /// The index of the first byte of `text` at or after `start` that is
+    /// one of `set`, or `text.len`.
+    fn indexOfAnyBytePos(text: []const u8, start: usize, comptime set: []const u8) usize {
+        const lanes = 16;
+        const V = @Vector(lanes, u8);
+        var i = start;
+        while (i + lanes <= text.len) : (i += lanes) {
+            const chunk: V = text[i..][0..lanes].*;
+            var hit: @Vector(lanes, bool) = @splat(false);
+            inline for (set) |b| hit = hit | (chunk == @as(V, @splat(b)));
+            if (@reduce(.Or, hit)) {
+                const bits: u16 = @bitCast(hit);
+                return i + @ctz(bits);
+            }
+        }
+        while (i < text.len) : (i += 1) {
+            inline for (set) |b| {
+                if (text[i] == b) return i;
+            }
+        }
+        return text.len;
+    }
+
+    /// Whether the first pass of `compressCss` copies `text[i]` as it is
+    /// and changes none of its state for it.
+    inline fn compressPassOnePlain(text: []const u8, i: usize) bool {
+        return switch (text[i]) {
+            decl_hint_marker[0], '\n', '\\', '"', '\'', '(', ')', '{', '}', ';' => false,
+            '/' => !(i + 1 < text.len and text[i + 1] == '*'),
+            ' ' => !(i + 1 < text.len and text[i + 1] == '{'),
+            else => true,
+        };
+    }
+
     fn compressCss(allocator: std.mem.Allocator, expanded: []const u8) error{OutOfMemory}![]const u8 {
         var first: std.ArrayList(u8) = .empty;
         errdefer first.deinit(allocator);
@@ -6216,6 +6264,15 @@ pub const RuleIR = struct {
         var i: usize = 0;
         while (i < expanded.len) : (i += 1) {
             const c = expanded[i];
+
+            // A run of characters that change no state is copied at once.
+            if (!first_escaped and compressPassOnePlain(expanded, i)) {
+                var j = indexOfAnyBytePos(expanded, i + 1, &compress_pass_one_stops);
+                while (j < expanded.len and compressPassOnePlain(expanded, j)) j = indexOfAnyBytePos(expanded, j + 1, &compress_pass_one_stops);
+                try first.appendSlice(allocator, expanded[i..j]);
+                i = j - 1;
+                continue;
+            }
 
             // The texts a hint marker carries are not CSS.
             if (c == decl_hint_marker[0]) {
@@ -6423,6 +6480,18 @@ pub const RuleIR = struct {
         var next_text_comment: usize = 0;
         i = 0;
         while (i < first.items.len) : (i += 1) {
+            // A word character after another one starts no token and is
+            // part of no number a zero could be dropped from.
+            if (in_string == 0 and i >= zeros_kept_until and out.items.len != 0 and
+                compressPassTwoWordChar(out.items[out.items.len - 1]) and compressPassTwoWordChar(first.items[i]))
+            {
+                zero_form = "";
+                var end = i + 1;
+                while (end < first.items.len and compressPassTwoWordChar(first.items[end])) end += 1;
+                try out.appendSlice(allocator, first.items[i..end]);
+                i = end - 1;
+                continue;
+            }
             // The marker is not text, wherever the statement it leads is
             // taken to start.
             if (first.items[i] == decl_hint_marker[0]) {
@@ -6465,12 +6534,12 @@ pub const RuleIR = struct {
             }
             // In plain CSS a number is still a number.
             const literal_text = (stmt_hints & decl_hint_plain_css) == 0;
-            if (std.mem.startsWith(u8, first.items[i..], interp_decl_marker)) {
+            if (first.items[i] == interp_decl_marker[0] and std.mem.startsWith(u8, first.items[i..], interp_decl_marker)) {
                 i += interp_decl_marker.len - 1;
                 if (literal_text) preserve_decl_zero = true;
                 continue;
             }
-            if (std.mem.startsWith(u8, first.items[i..], literal_decl_marker)) {
+            if (first.items[i] == literal_decl_marker[0] and std.mem.startsWith(u8, first.items[i..], literal_decl_marker)) {
                 i += literal_decl_marker.len - 1;
                 if (literal_text) {
                     preserve_decl_zero = true;
@@ -6798,9 +6867,14 @@ pub const RuleIR = struct {
         _ = opts.source_map_url_override;
         // Extending selectors while writing can take far more memory than
         // the rules themselves; it counts toward the compilation's limit.
-        var write_limiter: ?resource_budget.LimitedAllocator = if (self.budget) |b| resource_budget.LimitedAllocator.init(b, std.heap.page_allocator) else null;
-        const write_alloc: std.mem.Allocator = if (write_limiter) |*l| l.allocator() else std.heap.page_allocator;
-        var temp_arena = std.heap.ArenaAllocator.init(write_alloc);
+        const write_base = self.write_scratch orelse std.heap.page_allocator;
+        // An arena from the caller keeps what the write frees until it is reset.
+        var write_limiter: ?resource_budget.LimitedAllocator = if (self.budget) |b|
+            (if (self.write_scratch != null) resource_budget.LimitedAllocator.initOverArena(b, write_base) else resource_budget.LimitedAllocator.init(b, write_base))
+        else
+            null;
+        const write_alloc: std.mem.Allocator = if (write_limiter) |*l| l.allocator() else write_base;
+        var temp_arena = bump_arena_mod.BumpArena.init(write_alloc);
         defer temp_arena.deinit();
         const temp = temp_arena.allocator();
 
@@ -10970,15 +11044,26 @@ pub const RuleIR = struct {
         try extend_state.collectFound(engine_found, engine_known);
         // An `@extend` written again in the same rule is the same
         // extension: it found its target when the first one did.
-        for (self.extend_edges.items, 0..) |edge, edge_idx| {
-            if (engine_known[edge_idx]) continue;
-            for (self.extend_edges.items, 0..) |other, other_idx| {
-                if (!engine_known[other_idx]) continue;
-                if (other.source_module != edge.source_module or other.target_module != edge.target_module) continue;
-                if (other.extending_selector != edge.extending_selector or other.target_selector != edge.target_selector) continue;
-                engine_known[edge_idx] = true;
-                engine_found[edge_idx] = engine_found[other_idx];
-                break;
+        {
+            const EdgeKey = struct { source_module: u32, target_module: u32, extending: InternId, target: InternId };
+            const keyOf = struct {
+                fn f(e: ExtendEdge) EdgeKey {
+                    return .{ .source_module = e.source_module, .target_module = e.target_module, .extending = e.extending_selector, .target = e.target_selector };
+                }
+            }.f;
+            var first_known: std.AutoHashMapUnmanaged(EdgeKey, usize) = .empty;
+            for (self.extend_edges.items, 0..) |edge, edge_idx| {
+                if (!engine_known[edge_idx]) continue;
+                const gop = try first_known.getOrPut(temp, keyOf(edge));
+                if (!gop.found_existing) gop.value_ptr.* = edge_idx;
+            }
+            if (first_known.count() > 0) {
+                for (self.extend_edges.items, 0..) |edge, edge_idx| {
+                    if (engine_known[edge_idx]) continue;
+                    const other_idx = first_known.get(keyOf(edge)) orelse continue;
+                    engine_known[edge_idx] = true;
+                    engine_found[edge_idx] = engine_found[other_idx];
+                }
             }
         }
         for (engine_known, 0..) |known, edge_idx| {

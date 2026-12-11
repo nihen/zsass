@@ -13,6 +13,7 @@ const import_preamble = @import("import_preamble.zig");
 const module_resolver_state = @import("module_resolver_state.zig");
 const path_resolution = @import("path_resolution.zig");
 const module_loader = @import("module_loader.zig");
+const batch_reuse = @import("../runtime/batch_reuse.zig");
 
 const ExtraIndex = ast_flat.ExtraIndex;
 const Span = data.Span;
@@ -126,6 +127,15 @@ pub fn resolveImportedFile(ctx: anytype, url_text: []const u8, span: Span, url_s
         else => |e| return e,
     };
     defer child_loaded.deinit(ctx.a);
+    // A file imported with shared records may configure a module itself.
+    if (ctx.loader) |ld| {
+        if (ld.config_unsafe) |flag| {
+            if (batch_reuse.sourceMayConfigureModule(child_loaded.source)) {
+                flag.* = true;
+                return error.UsermoduleIoFailure;
+            }
+        }
+    }
 
     if (entering_import_context and importSourceNeedsConfigSnapshot(child_loaded.source)) {
         ctx.truncateStaticConfigVars(saved_static_config_len);
@@ -142,6 +152,10 @@ pub fn resolveImportedFile(ctx: anytype, url_text: []const u8, span: Span, url_s
     const saved_module_directive_locked = ctx.module_directive_locked;
     try ctx.visiting_imports.append(ctx.a, saved_path);
     defer _ = ctx.visiting_imports.pop();
+    if (ctx.loader) |ld| ld.import_depth += 1;
+    defer if (ctx.loader) |ld| {
+        ld.import_depth -= 1;
+    };
 
     const use_map_snapshot = try deps.snapshotStringMap(UseBinding, ctx.a, &ctx.prog.use_map);
     defer ctx.a.free(use_map_snapshot);

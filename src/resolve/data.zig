@@ -879,6 +879,11 @@ pub const ModuleResolver = struct {
     /// Points at `PersistentResolveContext.config_unsafe` while resolving
     /// with shared records; null otherwise.
     config_unsafe: ?*bool = null,
+    /// How many Sass `@import`s deep the file being resolved is.
+    import_depth: u32 = 0,
+    /// Points at `PersistentResolveContext.shared_configurable` while
+    /// resolving with shared records; null otherwise.
+    shared_configurable: ?*bool = null,
     /// records_ptr.items.len at the start of resolve for this entry. In cross-entry persistent mode
     /// Criteria for identifying "modules that were already loaded in the prior entry". module_id < entry_records_baseline
     /// is resolved in another entry, allowing `@use ... with (...)` (in the Sass specification
@@ -1023,6 +1028,9 @@ pub const PersistentResolveContext = struct {
     /// records cannot replay that configuration, so the caller compiles the
     /// entry again without them.
     config_unsafe: *bool,
+    /// Set once a module loaded by `@use` or `@forward` with shared records
+    /// has a `!default` variable, which an importer's variables can set.
+    shared_configurable: *bool,
 };
 
 pub const PreambleCheckpointStore = preamble_checkpoint_mod.PreambleCheckpointStore;

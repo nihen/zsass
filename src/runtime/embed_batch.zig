@@ -30,6 +30,7 @@ const error_format = @import("error_format.zig");
 const resource_budget = @import("resource_budget.zig");
 const stack_guard = @import("stack_guard.zig");
 const batch_reuse = @import("batch_reuse.zig");
+const bump_arena_mod = @import("bump_arena.zig");
 const file_access_mod = @import("../resolve/file_access.zig");
 
 /// Spin-lock-guarded wrapper around an arbitrary `std.mem.Allocator`. Used so
@@ -209,7 +210,7 @@ pub fn compileFiles(
             &ast_cache,
         );
         defer persistent_state.deinit();
-        var work_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        var work_arena = bump_arena_mod.BumpArena.init(std.heap.c_allocator);
         defer work_arena.deinit();
         // In `order`, as the workers take entries.
         for (order) |slot| {
@@ -226,7 +227,7 @@ pub fn compileFiles(
                 &persistent_state,
                 &results[slot],
             );
-            _ = work_arena.reset(.retain_capacity);
+            work_arena.reset();
         }
         return results;
     }
@@ -240,7 +241,7 @@ pub fn compileFiles(
         order: []const usize,
         opts: CompileFilesOptions,
         file_access: *const file_access_mod.FileAccess,
-        shared_limiter: *const resource_budget.SharedLimitedAllocator,
+        shared_limiter: *resource_budget.SharedLimitedAllocator,
         shared_alloc: std.mem.Allocator,
         source_cache: *source_cache_mod.SharedSourceCache,
         results: []CompileFileResult,
@@ -288,7 +289,11 @@ pub fn compileFiles(
                 // parse / resolve work runs on this thread.
                 syntax_override_mod.set(state.syntax_override);
                 defer perf.flushThread();
-                var pool_arena = std.heap.ArenaAllocator.init(state.shared_alloc);
+                // Declared first so that it outlives everything it serves.
+                var local_limiter = resource_budget.SharedLimitedAllocator.Local.init(state.shared_limiter);
+                defer local_limiter.deinit();
+                const local_alloc = local_limiter.allocator();
+                var pool_arena = std.heap.ArenaAllocator.init(local_alloc);
                 defer pool_arena.deinit();
                 const pool_alloc = pool_arena.allocator();
                 var shared_pool = intern_pool_mod.InternPool.init(pool_alloc) catch |err| {
@@ -296,16 +301,16 @@ pub fn compileFiles(
                     return;
                 };
                 defer shared_pool.deinit(pool_alloc);
-                var local_ast_cache = ast_cache_mod.ParsedAstCache.init(state.shared_alloc, &shared_pool);
+                var local_ast_cache = ast_cache_mod.ParsedAstCache.init(local_alloc, &shared_pool);
                 defer local_ast_cache.deinit();
                 var persistent_state = persistent_resolver_mod.PersistentResolverState.init(
-                    state.shared_alloc,
+                    local_alloc,
                     &shared_pool,
                     state.source_cache,
                     &local_ast_cache,
                 );
                 defer persistent_state.deinit();
-                var work_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+                var work_arena = bump_arena_mod.BumpArena.init(std.heap.c_allocator);
                 defer work_arena.deinit();
 
                 while (true) {
@@ -331,7 +336,7 @@ pub fn compileFiles(
                         &persistent_state,
                         &state.results[slot],
                     );
-                    _ = work_arena.reset(.retain_capacity);
+                    work_arena.reset();
                 }
             }
 
@@ -376,7 +381,7 @@ fn compileOnePath(
     defer guard.end();
     // `work_alloc` is an arena that keeps what is freed until the entry ends.
     var limited_alloc = resource_budget.LimitedAllocator.initOverArena(&budget, work_alloc);
-    compileOnePathFallible(out_alloc, limited_alloc.allocator(), input_path, opts, shared_pool, source_cache, ast_cache, persistent_state, out, &budget) catch |caught| {
+    compileOnePathFallible(out_alloc, limited_alloc.allocator(), work_alloc, input_path, opts, shared_pool, source_cache, ast_cache, persistent_state, out, &budget) catch |caught| {
         const err = shared_limiter.mapError(budget.mapError(stack_guard.mapError(caught)));
         if (out.css) |b| {
             out_alloc.free(b);
@@ -441,6 +446,9 @@ fn formatErrorCssAlloc(
 fn compileOnePathFallible(
     out_alloc: std.mem.Allocator,
     work_alloc: std.mem.Allocator,
+    // The worker's arena without the entry's budget on it: the write charges
+    // what it takes from it itself.
+    scratch_arena: std.mem.Allocator,
     input_path: []const u8,
     opts: CompileFilesOptions,
     shared_pool: *intern_pool_mod.InternPool,
@@ -481,6 +489,7 @@ fn compileOnePathFallible(
     try budget.checkCancelled();
     var rule_ir = rule_ir_mod.RuleIR.init();
     rule_ir.budget = budget;
+    rule_ir.write_scratch = scratch_arena;
     defer rule_ir.deinit(work_alloc);
 
     var vm = try vm_mod.VM.init(work_alloc, shared_pool, &borrowed.color_pool, &rule_ir, &borrowed.program);
