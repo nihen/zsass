@@ -380,7 +380,7 @@ fn compileOnePath(
     defer guard.end();
     // `work_alloc` is an arena that keeps what is freed until the entry ends.
     var limited_alloc = resource_budget.LimitedAllocator.initOverArena(&budget, work_alloc);
-    compileOnePathFallible(out_alloc, limited_alloc.allocator(), input_path, opts, shared_pool, source_cache, ast_cache, persistent_state, out, &budget) catch |caught| {
+    compileOnePathFallible(out_alloc, limited_alloc.allocator(), work_alloc, input_path, opts, shared_pool, source_cache, ast_cache, persistent_state, out, &budget) catch |caught| {
         const err = shared_limiter.mapError(budget.mapError(stack_guard.mapError(caught)));
         if (out.css) |b| {
             out_alloc.free(b);
@@ -445,6 +445,9 @@ fn formatErrorCssAlloc(
 fn compileOnePathFallible(
     out_alloc: std.mem.Allocator,
     work_alloc: std.mem.Allocator,
+    // The worker's arena without the entry's budget on it: the write charges
+    // what it takes from it itself.
+    scratch_arena: std.mem.Allocator,
     input_path: []const u8,
     opts: CompileFilesOptions,
     shared_pool: *intern_pool_mod.InternPool,
@@ -485,6 +488,7 @@ fn compileOnePathFallible(
     try budget.checkCancelled();
     var rule_ir = rule_ir_mod.RuleIR.init();
     rule_ir.budget = budget;
+    rule_ir.write_scratch = scratch_arena;
     defer rule_ir.deinit(work_alloc);
 
     var vm = try vm_mod.VM.init(work_alloc, shared_pool, &borrowed.color_pool, &rule_ir, &borrowed.program);

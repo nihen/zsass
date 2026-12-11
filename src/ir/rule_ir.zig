@@ -1204,6 +1204,10 @@ pub const RuleIR = struct {
     /// Charged for every node an append helper creates. Nodes that are only
     /// moved or reordered were charged when they were created.
     budget: ?*resource_budget.ResourceBudget = null,
+    /// Where a write takes the memory it needs only until it returns. A
+    /// caller that writes one stylesheet after another can pass an arena it
+    /// resets between them, so that each write reuses the pages of the last.
+    write_scratch: ?std.mem.Allocator = null,
 
     comptime {
         std.debug.assert(@sizeOf(Node) == 16);
@@ -6862,8 +6866,9 @@ pub const RuleIR = struct {
         _ = opts.source_map_url_override;
         // Extending selectors while writing can take far more memory than
         // the rules themselves; it counts toward the compilation's limit.
-        var write_limiter: ?resource_budget.LimitedAllocator = if (self.budget) |b| resource_budget.LimitedAllocator.init(b, std.heap.page_allocator) else null;
-        const write_alloc: std.mem.Allocator = if (write_limiter) |*l| l.allocator() else std.heap.page_allocator;
+        const write_base = self.write_scratch orelse std.heap.page_allocator;
+        var write_limiter: ?resource_budget.LimitedAllocator = if (self.budget) |b| resource_budget.LimitedAllocator.init(b, write_base) else null;
+        const write_alloc: std.mem.Allocator = if (write_limiter) |*l| l.allocator() else write_base;
         var temp_arena = std.heap.ArenaAllocator.init(write_alloc);
         defer temp_arena.deinit();
         const temp = temp_arena.allocator();
