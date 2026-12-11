@@ -152,6 +152,10 @@ pub fn resolveImportedFile(ctx: anytype, url_text: []const u8, span: Span, url_s
     const saved_module_directive_locked = ctx.module_directive_locked;
     try ctx.visiting_imports.append(ctx.a, saved_path);
     defer _ = ctx.visiting_imports.pop();
+    if (ctx.loader) |ld| ld.import_depth += 1;
+    defer if (ctx.loader) |ld| {
+        ld.import_depth -= 1;
+    };
 
     const use_map_snapshot = try deps.snapshotStringMap(UseBinding, ctx.a, &ctx.prog.use_map);
     defer ctx.a.free(use_map_snapshot);

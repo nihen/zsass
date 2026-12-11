@@ -874,6 +874,29 @@ test "batch: entries that import files share records only with modules no import
     }
 }
 
+test "batch: a module another entry shared is configured by an import that loads it" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "_lib.scss", "$c: blue !default; x { y: $c; }");
+    try writeFile(tmp.dir, "_imp.scss", "@forward \"lib\";");
+    try writeFile(tmp.dir, "used.scss", "@use \"lib\";");
+    try writeFile(tmp.dir, "implicit.scss", "$c: red; @import \"imp\";");
+    const root = try tmpPath(a, &tmp);
+    const paths = [_][]const u8{
+        try std.fs.path.join(a, &.{ root, "used.scss" }),
+        try std.fs.path.join(a, &.{ root, "implicit.scss" }),
+        try std.fs.path.join(a, &.{ root, "used.scss" }),
+    };
+    // The official CLI: blue, red, blue.
+    const expected = [_][]const u8{ "x {\n  y: blue;\n}\n", "x {\n  y: red;\n}\n", "x {\n  y: blue;\n}\n" };
+    const results = try api.compileFiles(a, &paths, .{ .quiet = true, .jobs = 1 });
+    for (expected, results) |e, r| try std.testing.expectEqualStrings(e, r.css orelse return error.TestUnexpectedResult);
+}
+
 test "batch: parallel workers give the same results as one at a time" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

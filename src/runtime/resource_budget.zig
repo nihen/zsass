@@ -397,16 +397,17 @@ pub const SharedLimitedAllocator = struct {
     }
 
     fn reserve(self: *SharedLimitedAllocator, n: usize) bool {
+        if (self.tryReserve(n)) return true;
+        self.exceeded.store(true, .release);
+        return false;
+    }
+
+    /// `reserve` that does not count a refusal as exceeding the limit.
+    fn tryReserve(self: *SharedLimitedAllocator, n: usize) bool {
         var cur = self.used.load(.monotonic);
         while (true) {
-            const total = std.math.add(usize, cur, n) catch {
-                self.exceeded.store(true, .release);
-                return false;
-            };
-            if (total > self.limit) {
-                self.exceeded.store(true, .release);
-                return false;
-            }
+            const total = std.math.add(usize, cur, n) catch return false;
+            if (total > self.limit) return false;
             cur = self.used.cmpxchgWeak(cur, total, .monotonic, .monotonic) orelse return true;
         }
     }
@@ -479,8 +480,11 @@ pub const SharedLimitedAllocator = struct {
                 return true;
             }
             const want = std.math.add(usize, n - self.credit, self.chunk) catch n - self.credit;
-            if (self.shared.reserve(want)) {
-                self.credit += want - n;
+            // Asking for a chunk more than is needed is no refusal.
+            if (self.shared.tryReserve(want)) {
+                // `credit` can exceed `chunk` after a `give`, so `want - n`
+                // alone may be negative.
+                self.credit = want - (n - self.credit);
                 return true;
             }
             // Near the limit: take no more than is needed.
@@ -736,4 +740,30 @@ test "SharedLimitedAllocator.Local keeps the shared limit" {
     a.free(again);
     local.deinit();
     try std.testing.expectEqual(@as(usize, 0), sla.used.load(.monotonic));
+}
+
+test "SharedLimitedAllocator.Local takes more after holding more than a chunk" {
+    var sla = SharedLimitedAllocator.init(std.testing.allocator, 64 * 1024);
+    var local = SharedLimitedAllocator.Local.init(&sla);
+    const a = local.allocator();
+    // The chunk is 1 KiB here; freeing leaves more credit than that.
+    const small = try a.alloc(u8, 100);
+    a.free(small);
+    const large = try a.alloc(u8, 2000);
+    a.free(large);
+    local.deinit();
+    try std.testing.expectEqual(@as(usize, 0), sla.used.load(.monotonic));
+}
+
+test "SharedLimitedAllocator.Local near the limit takes what it needs without marking it exceeded" {
+    var sla = SharedLimitedAllocator.init(std.testing.allocator, 64 * 1024);
+    var local = SharedLimitedAllocator.Local.init(&sla);
+    const a = local.allocator();
+    // Leaves less than a chunk more than the next allocation needs.
+    const first = try a.alloc(u8, 62 * 1024);
+    const second = try a.alloc(u8, 2 * 1024);
+    try std.testing.expect(!sla.exceeded.load(.monotonic));
+    a.free(second);
+    a.free(first);
+    local.deinit();
 }

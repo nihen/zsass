@@ -879,6 +879,8 @@ pub const ModuleResolver = struct {
     /// Points at `PersistentResolveContext.config_unsafe` while resolving
     /// with shared records; null otherwise.
     config_unsafe: ?*bool = null,
+    /// How many Sass `@import`s deep the file being resolved is.
+    import_depth: u32 = 0,
     /// records_ptr.items.len at the start of resolve for this entry. In cross-entry persistent mode
     /// Criteria for identifying "modules that were already loaded in the prior entry". module_id < entry_records_baseline
     /// is resolved in another entry, allowing `@use ... with (...)` (in the Sass specification

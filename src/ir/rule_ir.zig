@@ -6868,7 +6868,11 @@ pub const RuleIR = struct {
         // Extending selectors while writing can take far more memory than
         // the rules themselves; it counts toward the compilation's limit.
         const write_base = self.write_scratch orelse std.heap.page_allocator;
-        var write_limiter: ?resource_budget.LimitedAllocator = if (self.budget) |b| resource_budget.LimitedAllocator.init(b, write_base) else null;
+        // An arena from the caller keeps what the write frees until it is reset.
+        var write_limiter: ?resource_budget.LimitedAllocator = if (self.budget) |b|
+            (if (self.write_scratch != null) resource_budget.LimitedAllocator.initOverArena(b, write_base) else resource_budget.LimitedAllocator.init(b, write_base))
+        else
+            null;
         const write_alloc: std.mem.Allocator = if (write_limiter) |*l| l.allocator() else write_base;
         var temp_arena = bump_arena_mod.BumpArena.init(write_alloc);
         defer temp_arena.deinit();

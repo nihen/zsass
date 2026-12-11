@@ -59,13 +59,15 @@ pub fn resolveEntryAst(self: *ModuleResolver, ast: *const ast_flat.Ast, entry_pa
     return resolve_parsed(self, ast, canonical);
 }
 
-/// A module that may take a configuration, configures another, or uses Sass
-/// `@import` may differ between entries. Records shared across entries
+/// A module that configures another, or uses Sass `@import`, changes what
+/// modules loaded after it see, and one loaded from an imported file may be
+/// configured by the importer's variables. Records shared across entries
 /// cannot replay that, so stop and let the caller compile the entry without
 /// them.
 pub fn refuseSharedRecordsIfConfiguring(self: *ModuleResolver, source: []const u8) ResolveError!void {
     const flag = self.config_unsafe orelse return;
-    if (!batch_reuse.moduleMayDependOnConfiguration(source)) return;
+    if (!batch_reuse.sourceMayReachUnknownConfiguration(source) and
+        !(self.import_depth != 0 and batch_reuse.moduleMayTakeConfiguration(source))) return;
     flag.* = true;
     return error.UsermoduleIoFailure;
 }
@@ -138,6 +140,19 @@ pub fn resolveUserModule(self: *ModuleResolver, from_path: []const u8, url: []co
     if (self.id_by_path_ptr.get(resolved) == null) try warnCwdLoad(self, from_path, url, label);
     if (self.id_by_path_ptr.get(resolved)) |id| {
         perf.note(.resolve_record_hit);
+        // A record another entry left may be of a module that this import
+        // can configure.
+        if (self.config_unsafe != null and self.import_depth != 0 and id < self.entry_records_baseline) {
+            var recorded = loadModuleSource(self.alloc, self.source_cache, resolved) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.UsermoduleIoFailure,
+            };
+            defer recorded.deinit(self.alloc);
+            if (batch_reuse.moduleMayTakeConfiguration(recorded.source)) {
+                self.config_unsafe.?.* = true;
+                return error.UsermoduleIoFailure;
+            }
+        }
         return id;
     }
     perf.note(.resolve_record_miss);
