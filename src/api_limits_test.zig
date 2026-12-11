@@ -882,17 +882,20 @@ test "batch: a module another entry shared is configured by an import that loads
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeFile(tmp.dir, "_lib.scss", "$c: blue !default; x { y: $c; }");
-    try writeFile(tmp.dir, "_imp.scss", "@forward \"lib\";");
-    try writeFile(tmp.dir, "used.scss", "@use \"lib\";");
+    try writeFile(tmp.dir, "_mid.scss", "@forward \"lib\";");
+    try writeFile(tmp.dir, "_imp.scss", "@forward \"mid\";");
+    // Larger than the other entries, so that the batch compiles it first.
+    try writeFile(tmp.dir, "used.scss", "@use \"mid\";\n// --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n");
     try writeFile(tmp.dir, "implicit.scss", "$c: red; @import \"imp\";");
+    try writeFile(tmp.dir, "twice.scss", "$c: red; @import \"imp\"; $c: green; @import \"imp\";");
     const root = try tmpPath(a, &tmp);
     const paths = [_][]const u8{
         try std.fs.path.join(a, &.{ root, "used.scss" }),
         try std.fs.path.join(a, &.{ root, "implicit.scss" }),
-        try std.fs.path.join(a, &.{ root, "used.scss" }),
+        try std.fs.path.join(a, &.{ root, "twice.scss" }),
     };
-    // The official CLI: blue, red, blue.
-    const expected = [_][]const u8{ "x {\n  y: blue;\n}\n", "x {\n  y: red;\n}\n", "x {\n  y: blue;\n}\n" };
+    // The official CLI: blue; red; red twice.
+    const expected = [_][]const u8{ "x {\n  y: blue;\n}\n", "x {\n  y: red;\n}\n", "x {\n  y: red;\n}\n\nx {\n  y: red;\n}\n" };
     const results = try api.compileFiles(a, &paths, .{ .quiet = true, .jobs = 1 });
     for (expected, results) |e, r| try std.testing.expectEqualStrings(e, r.css orelse return error.TestUnexpectedResult);
 }

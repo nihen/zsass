@@ -66,8 +66,12 @@ pub fn resolveEntryAst(self: *ModuleResolver, ast: *const ast_flat.Ast, entry_pa
 /// them.
 pub fn refuseSharedRecordsIfConfiguring(self: *ModuleResolver, source: []const u8) ResolveError!void {
     const flag = self.config_unsafe orelse return;
+    const configurable = batch_reuse.moduleMayTakeConfiguration(source);
+    if (configurable) {
+        if (self.shared_configurable) |shared| shared.* = true;
+    }
     if (!batch_reuse.sourceMayReachUnknownConfiguration(source) and
-        !(self.import_depth != 0 and batch_reuse.moduleMayTakeConfiguration(source))) return;
+        !(self.import_depth != 0 and configurable)) return;
     flag.* = true;
     return error.UsermoduleIoFailure;
 }
@@ -140,18 +144,12 @@ pub fn resolveUserModule(self: *ModuleResolver, from_path: []const u8, url: []co
     if (self.id_by_path_ptr.get(resolved) == null) try warnCwdLoad(self, from_path, url, label);
     if (self.id_by_path_ptr.get(resolved)) |id| {
         perf.note(.resolve_record_hit);
-        // A record another entry left may be of a module that this import
-        // can configure.
-        if (self.config_unsafe != null and self.import_depth != 0 and id < self.entry_records_baseline) {
-            var recorded = loadModuleSource(self.alloc, self.source_cache, resolved) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return error.UsermoduleIoFailure,
-            };
-            defer recorded.deinit(self.alloc);
-            if (batch_reuse.moduleMayTakeConfiguration(recorded.source)) {
-                self.config_unsafe.?.* = true;
-                return error.UsermoduleIoFailure;
-            }
+        // A record another entry left may be of a module, or reach one
+        // through `@forward` or `@use`, that this import can configure.
+        const shared_configurable = if (self.shared_configurable) |shared| shared.* else false;
+        if (self.config_unsafe != null and self.import_depth != 0 and id < self.entry_records_baseline and shared_configurable) {
+            self.config_unsafe.?.* = true;
+            return error.UsermoduleIoFailure;
         }
         return id;
     }

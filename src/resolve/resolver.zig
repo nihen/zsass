@@ -15269,6 +15269,7 @@ fn resolveWithEntryPathImpl(
     if (persistent_ctx) |ps| {
         bindRecordsToPersistent(&mr, ps.records, ps.id_by_path, ps.import_origins);
         mr.config_unsafe = ps.config_unsafe;
+        mr.shared_configurable = ps.shared_configurable;
     } else {
         bindRecordsToSelf(&mr);
         // Import-preamble checkpointing applies only to the non-persistent
