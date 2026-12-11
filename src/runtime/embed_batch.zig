@@ -30,6 +30,7 @@ const error_format = @import("error_format.zig");
 const resource_budget = @import("resource_budget.zig");
 const stack_guard = @import("stack_guard.zig");
 const batch_reuse = @import("batch_reuse.zig");
+const bump_arena_mod = @import("bump_arena.zig");
 const file_access_mod = @import("../resolve/file_access.zig");
 
 /// Spin-lock-guarded wrapper around an arbitrary `std.mem.Allocator`. Used so
@@ -209,7 +210,7 @@ pub fn compileFiles(
             &ast_cache,
         );
         defer persistent_state.deinit();
-        var work_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        var work_arena = bump_arena_mod.BumpArena.init(std.heap.c_allocator);
         defer work_arena.deinit();
         // In `order`, as the workers take entries.
         for (order) |slot| {
@@ -226,7 +227,7 @@ pub fn compileFiles(
                 &persistent_state,
                 &results[slot],
             );
-            _ = work_arena.reset(.retain_capacity);
+            work_arena.reset();
         }
         return results;
     }
@@ -309,7 +310,7 @@ pub fn compileFiles(
                     &local_ast_cache,
                 );
                 defer persistent_state.deinit();
-                var work_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+                var work_arena = bump_arena_mod.BumpArena.init(std.heap.c_allocator);
                 defer work_arena.deinit();
 
                 while (true) {
@@ -335,7 +336,7 @@ pub fn compileFiles(
                         &persistent_state,
                         &state.results[slot],
                     );
-                    _ = work_arena.reset(.retain_capacity);
+                    work_arena.reset();
                 }
             }
 
