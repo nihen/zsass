@@ -40,7 +40,7 @@ pub const BumpArena = struct {
         }
     };
 
-    const min_chunk_len = 64 * 1024;
+    const min_chunk_len = 4096;
 
     pub fn init(child: Allocator) BumpArena {
         return .{ .child = child };

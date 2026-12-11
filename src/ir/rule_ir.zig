@@ -3,6 +3,7 @@
 const std = @import("std");
 const stack_guard = @import("../runtime/stack_guard.zig");
 const resource_budget = @import("../runtime/resource_budget.zig");
+const bump_arena_mod = @import("../runtime/bump_arena.zig");
 const intern_pool_mod = @import("../runtime/intern_pool.zig");
 const InternPool = intern_pool_mod.InternPool;
 const InternId = intern_pool_mod.InternId;
@@ -6869,7 +6870,7 @@ pub const RuleIR = struct {
         const write_base = self.write_scratch orelse std.heap.page_allocator;
         var write_limiter: ?resource_budget.LimitedAllocator = if (self.budget) |b| resource_budget.LimitedAllocator.init(b, write_base) else null;
         const write_alloc: std.mem.Allocator = if (write_limiter) |*l| l.allocator() else write_base;
-        var temp_arena = std.heap.ArenaAllocator.init(write_alloc);
+        var temp_arena = bump_arena_mod.BumpArena.init(write_alloc);
         defer temp_arena.deinit();
         const temp = temp_arena.allocator();
 
