@@ -77,7 +77,7 @@ executes it immediately. A failing invocation will stop the job, so you get
 confidence that the public API stayed stable for consumers.
 
 ## General tips for other CI providers
-- Always set `ZSASS_GLOBAL_CACHE_DIR` (or pass `--global-cache-dir`) to a
+- Always set `ZSASS_GLOBAL_CACHE_DIR` (the install scripts pass it to Zig as `ZIG_GLOBAL_CACHE_DIR`) to a
   location the host can cache between runs (e.g. `/tmp/zig-cache` on Buildkite
   agents). That drops repeated install times sharply.
 - Pair `scripts/install_completions.sh` with your install step when runners

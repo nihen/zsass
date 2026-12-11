@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - `meta.load-css()` sees the current variables of a module that was
   already loaded.
+- `scripts/install_cli.sh` and `scripts/install_cli.ps1` work with Zig
+  0.17: they give Zig the cache directory through `ZIG_GLOBAL_CACHE_DIR`
+  instead of the `--global-cache-dir` option `zig build` no longer takes.
 
 ## 0.5.7 (2026-12-08)
 

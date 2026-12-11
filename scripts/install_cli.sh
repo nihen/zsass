@@ -63,11 +63,11 @@ fi
 
 mkdir -p "$GLOBAL_CACHE_DIR"
 printf '[zsass-install] building optimize=%s\n' "$OPTIMIZE"
-zig build -Doptimize="$OPTIMIZE" --global-cache-dir "$GLOBAL_CACHE_DIR"
+ZIG_GLOBAL_CACHE_DIR="$GLOBAL_CACHE_DIR" zig build -Doptimize="$OPTIMIZE"
 
 printf '[zsass-install] installing to %s\n' "$PREFIX"
 mkdir -p "$PREFIX"
-zig build -Doptimize="$OPTIMIZE" install --prefix "$PREFIX" --global-cache-dir "$GLOBAL_CACHE_DIR"
+ZIG_GLOBAL_CACHE_DIR="$GLOBAL_CACHE_DIR" zig build -Doptimize="$OPTIMIZE" install --prefix "$PREFIX"
 
 BIN_PATH="$PREFIX/bin/zsass"
 if [[ -x "$BIN_PATH" ]]; then

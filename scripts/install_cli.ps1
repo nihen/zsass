@@ -67,11 +67,12 @@ if (-not (Get-Command zig -ErrorAction SilentlyContinue)) {
 New-Item -ItemType Directory -Path $GlobalCacheDir -Force | Out-Null
 New-Item -ItemType Directory -Path $Prefix -Force | Out-Null
 
+$env:ZIG_GLOBAL_CACHE_DIR = $GlobalCacheDir
 Write-Host "[zsass-install] building optimize=$Optimize"
-& zig build ("-Doptimize={0}" -f $Optimize) --global-cache-dir $GlobalCacheDir
+& zig build ("-Doptimize={0}" -f $Optimize)
 
 Write-Host "[zsass-install] installing to $Prefix"
-& zig build ("-Doptimize={0}" -f $Optimize) install --prefix $Prefix --global-cache-dir $GlobalCacheDir
+& zig build ("-Doptimize={0}" -f $Optimize) install --prefix $Prefix
 
 $binDir = Join-Path $Prefix 'bin'
 $candidates = @(
