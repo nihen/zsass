@@ -1575,11 +1575,8 @@ fn hueLostInConversion(source_space: color_mod.ColorSpace, converted: color_mod.
 fn mixModernColors(ctx: *BuiltinContext, c1: Value, c2: Value, weight_percent: f64, method: ParsedMixMethod) BuiltinError!Value {
     // All of one color is that color, transparent or not.
     if (weight_percent >= 100.0) return c1;
+    if (weight_percent <= 0.0) return c2;
     const output_space = declaredColorSpaceFromValue(ctx, c1);
-    // The result is in the first color's space, so only a second color of
-    // that space can be returned as it is.
-    if (weight_percent <= 0.0 and declaredColorSpaceFromValue(ctx, c2) == output_space and
-        colorLegacyFlagFromValue(ctx, c1) == colorLegacyFlagFromValue(ctx, c2)) return c2;
     const left = color_mod.convert(localChannelColor(ctx, c1), method.space);
     const right = color_mod.convert(localChannelColor(ctx, c2), method.space);
 

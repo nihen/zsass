@@ -259,6 +259,8 @@ pub const LocalFallback = struct {
     /// So does one when a global is the one that is set. In a style rule it
     /// makes a local instead.
     assigns_global: bool = true,
+    /// `outer` is a local of the code around the callable this one is in.
+    outer_outside_callable: bool = false,
     /// No assignment that always runs has been resolved yet.
     may_be_unset: bool = true,
 };
@@ -459,6 +461,9 @@ pub const ResolvedProgram = struct {
     /// of one. Any call may do it, so their values are known only when the
     /// module runs: nothing is folded with them.
     callable_set_slots: std.AutoHashMapUnmanaged(SlotId, void) = .empty,
+    /// A root statement fails whenever it runs; those after it are not
+    /// resolved.
+    halts: bool = false,
 
     stmts: std.ArrayListUnmanaged(ResolvedStmt) = .empty,
 
@@ -918,6 +923,9 @@ pub const ModuleResolver = struct {
     /// Points at `PersistentResolveContext.config_unsafe` while resolving
     /// with shared records; null otherwise.
     config_unsafe: ?*bool = null,
+    /// The module being loaded runs when a `meta.load-css()` in a callable or
+    /// a flow block does, so the variables of others may have changed since.
+    runs_later: bool = false,
     /// How many Sass `@import`s deep the file being resolved is.
     import_depth: u32 = 0,
     /// Points at `PersistentResolveContext.shared_configurable` while

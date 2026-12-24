@@ -126,6 +126,7 @@ pub fn resolveUseStmt(ctx: anytype, n: AstNode, span: Span, is_top_level_stmt: b
     defer loader.pending_next_config_entries = saved_pending_config;
     loader.load_label = "@use";
     const mid = deps.resolveUserModule(loader, module_path, url) catch |err| return noteModuleLoop(err);
+    if (moduleHalts(loader, mid)) return appendHaltingDep(ctx, mid, span, false);
     // A namespace taken is reported once the module is found, before its
     // configuration is checked unless that configures a module already
     // loaded. A stylesheet imported twice may @use a module again.
@@ -213,8 +214,49 @@ fn reportBuiltinConfigured() ResolveError {
 
 /// An error raised when the statement runs, after which nothing does.
 fn appendHaltingError(ctx: anytype, message: []const u8, span: Span) ResolveError!StmtIndex {
-    ctx.root_halted = true;
+    ctx.prog.halts = true;
     return appendStaticError(ctx, message, span);
+}
+
+/// Whether a root statement of the module fails whenever it runs. The
+/// module's members after that statement were not resolved.
+fn moduleHalts(loader: *const ModuleResolver, module_id: u32) bool {
+    return loader.records_ptr.items[module_id].prog.halts;
+}
+
+/// Loads a module that `moduleHalts`: nothing after it runs.
+fn appendHaltingDep(ctx: anytype, module_id: u32, span: Span, is_forward: bool) ResolveError!StmtIndex {
+    ctx.prog.halts = true;
+    return appendModuleDep(ctx, module_id, span, ctx.visiting_imports.items.len != 0, is_forward);
+}
+
+/// Whether a `with` clause for `name` configures a module this one forwards
+/// rather than its own `!default` variable, which comes after.
+pub fn forwardTakesConfig(ctx: anytype, name: []const u8) bool {
+    if (ctx.visiting_imports.items.len != 0) return false;
+    const loader = ctx.loader orelse return false;
+    for (ctx.forward_rules.items) |rule| {
+        const module_id = switch (rule.target) {
+            .user_module => |id| id,
+            .builtin_module => continue,
+        };
+        const own = names.stripForwardPrefix(name, rule.prefix) orelse continue;
+        if (!names.forwardAllowsVar(name, rule.show, rule.hide)) continue;
+        const ex = &loader.records_ptr.items[module_id].exports;
+        if (name_lookup.lookupConfigVarTargetInsensitive(&ex.default_vars, own) != null) return true;
+        // One already configured is no longer among them.
+        const target = name_lookup.lookupConfigVarTargetInsensitive(&ex.shadowed_forward_vars, own) orelse
+            name_lookup.lookupConfigVarTargetInsensitive(&ex.vars, own) orelse continue;
+        if (module_exports.loaderHasExplicitConfigForTarget(loader, target)) return true;
+    }
+    return false;
+}
+
+/// Whether the module's own `!default` variable came before the `@forward`
+/// being resolved and took the configured value of that name.
+pub fn ownDefaultTookConfig(ctx: anytype, name: []const u8) bool {
+    if (ctx.visiting_imports.items.len != 0) return false;
+    return name_lookup.lookupIdentifierIdInsensitive(&ctx.prog.default_vars, name) != null;
 }
 
 /// An error raised if the statement runs.
@@ -279,7 +321,7 @@ fn forwardedInitialConfig(
 ) ResolveError![]const WithConfigEntry {
     const upstream: []const WithConfigEntry = ctx.initial_config_entries;
     if (upstream.len == 0) return config_entries;
-    if (config_entries.len == 0 and prefix == null and show == null and hide == null) return upstream;
+    if (config_entries.len == 0 and prefix == null and show == null and hide == null and ctx.prog.default_vars.count() == 0) return upstream;
 
     var out: std.ArrayListUnmanaged(WithConfigEntry) = .empty;
     errdefer out.deinit(ctx.a);
@@ -291,6 +333,7 @@ fn forwardedInitialConfig(
                 if (!names.forwardAllowsVar(up.name, show, hide)) continue;
                 const target_name = names.stripForwardPrefix(up.name, prefix) orelse continue;
                 if (!identifierEq(target_name, entry.name)) continue;
+                if (ownDefaultTookConfig(ctx, up.name)) break;
                 // Configuring a variable with `null` leaves its default in place.
                 if (up.value.kind() != .nil) {
                     merged = .{ .name = entry.name, .value = up.value, .is_default = up.is_default, .origin = up.origin };
@@ -306,7 +349,7 @@ fn forwardedInitialConfig(
         const covered = for (config_entries) |entry| {
             if (identifierEq(entry.name, target_name)) break true;
         } else false;
-        if (covered) continue;
+        if (covered or ownDefaultTookConfig(ctx, up.name)) continue;
         out.appendAssumeCapacity(.{ .name = target_name, .value = up.value, .is_default = up.is_default, .origin = up.origin });
     }
     return try out.toOwnedSlice(ctx.a);
@@ -357,6 +400,7 @@ pub fn resolveForwardStmt(ctx: anytype, n: AstNode, span: Span, is_top_level_stm
     defer loader.pending_next_config_entries = saved_pending_config;
     loader.load_label = "@forward";
     const mid = deps.resolveUserModule(loader, module_path, url) catch |err| return noteModuleLoop(err);
+    if (moduleHalts(loader, mid)) return appendHaltingDep(ctx, mid, span, true);
     if (config_entries.len > 0) {
         try deps.applyUseOrForwardConfig(loader, mid, config_entries, known_before_count, false);
         if (ctx.visiting_imports.items.len != 0) {

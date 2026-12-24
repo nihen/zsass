@@ -844,6 +844,8 @@ pub const VM = struct {
     /// as they are when a `meta.load-css()` starts or this VM's own
     /// `meta.load-css()` run ends.
     load_css_saved_modules: std.ArrayListUnmanaged(u32) = .empty,
+    /// The files `meta.load-css()` read, which `program.modules` lacks.
+    load_css_files: std.StringHashMapUnmanaged(void) = .empty,
     /// root VM owns list backing storage for values stored in `load_css_state_owner`.
     load_css_state_list_pool_owner: std.ArrayListUnmanaged([]Value) = .empty,
     load_css_state_list_pool_ptr: ?*std.ArrayListUnmanaged([]Value) = null,
@@ -1084,6 +1086,9 @@ pub const VM = struct {
             self.load_css_state_owner.deinit(self.allocator);
         }
         self.load_css_saved_modules.deinit(self.allocator);
+        var files = self.load_css_files.keyIterator();
+        while (files.next()) |path| self.allocator.free(path.*);
+        self.load_css_files.deinit(self.allocator);
         if (self.load_css_state_list_pool_ptr == &self.load_css_state_list_pool_owner) {
             self.clearOwnedLoadCssSavedLists();
             self.load_css_state_list_pool_owner.deinit(self.allocator);
@@ -1721,6 +1726,13 @@ pub const VM = struct {
         }
     }
 
+    pub fn noteLoadCssFile(self: *VM, path: []const u8) VMError!void {
+        if (path.len == 0 or self.load_css_files.contains(path)) return;
+        const owned = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(owned);
+        try self.load_css_files.put(self.allocator, owned, {});
+    }
+
     /// Notes that the globals of `module_id` are to be saved for
     /// `meta.load-css()`. They are saved by `flushLoadCssStates`, so a later
     /// change to them is what a later load sees, as with a shared module.
@@ -2082,6 +2094,7 @@ pub const VM = struct {
             @memcpy(dst_declared, saved.declared);
             self.executed_modules[mid] = true;
             try self.markLoadCssModulePathLoaded(mod.module_path);
+            try self.saveCurrentModuleLoadCssState(@intCast(mid));
             perf.note(.cross_entry_seed);
         }
     }
@@ -2434,8 +2447,11 @@ pub const VM = struct {
         return fr.locals[read];
     }
 
-    fn readModuleSlot(self: *const VM, module_id: u32, slot: usize) VMError!Value {
-        if (module_id >= self.mod_globals_bufs.len) return error.BadJump;
+    fn readModuleSlot(self: *VM, module_id: u32, slot: usize) VMError!Value {
+        if (module_id >= self.mod_globals_bufs.len) {
+            const number = resolver_mod.mathVariableAt(module_id, @intCast(slot)) orelse return error.BadJump;
+            return Value.number(number, .none, &self.number_pool, self.allocator);
+        }
         const row = self.mod_globals_bufs[module_id];
         if (slot >= row.len) return error.BadJump;
         return row[slot];

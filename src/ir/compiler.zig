@@ -1428,7 +1428,7 @@ fn slotIsGlobal(ctx: CompileCtx, slot: u32) bool {
 }
 
 fn remapLocalSlot(ctx: CompileCtx, slot: u32) u32 {
-    if (ctx.callable_local_slot_bias == 0) return slot;
+    if (ctx.callable_local_slot_bias == 0 or resolver.decodeCrossAssignSlot(slot) != null) return slot;
     if (slot < ctx.callable_local_slot_base) return slot;
     if (slotIsGlobal(ctx, slot)) return slot;
     return slot + ctx.callable_local_slot_bias;
@@ -1443,8 +1443,7 @@ fn noteLocalFallbacks(ctx: CompileCtx, slot: u32) CompileError!void {
         for (ctx.cb.local_fallbacks.items) |entry| {
             if (entry.slot == from) break :chain;
         }
-        const outer = if (resolver.decodeCrossAssignSlot(fallback.outer) == null) remapLocalSlot(ctx, fallback.outer) else fallback.outer;
-        try ctx.cb.local_fallbacks.append(ctx.cb.alloc, .{ .slot = from, .outer = outer });
+        try ctx.cb.local_fallbacks.append(ctx.cb.alloc, .{ .slot = from, .outer = remapLocalSlot(ctx, fallback.outer) });
         current = fallback.outer;
     }
 }
@@ -1460,18 +1459,20 @@ fn lastFallback(resolved: *const ResolvedProgram, slot: u32) u32 {
 /// sets: the first that is set of those it may stand for, or `slot`.
 fn emitStoreVariable(ctx: CompileCtx, op: Opcode, slot: u32, origin: Chunk.ValueOrigin) CompileError!void {
     var outer = slot;
+    var outer_op = op;
     var done: std.ArrayListUnmanaged(usize) = .empty;
     defer done.deinit(ctx.cb.alloc);
     while (ctx.resolved.local_fallbacks.get(outer)) |fallback| {
         if (!fallback.assigns_outer) break;
-        try emitStoreIfSet(ctx, op, outer, false, origin, &done);
+        try emitStoreIfSet(ctx, outer_op, outer, false, origin, &done);
         outer = fallback.outer;
+        if (fallback.outer_outside_callable) outer_op = .store_local_writeback;
     }
     const own_global = slotIsGlobal(ctx, outer);
     const outer_is_global = own_global or resolver.decodeCrossAssignSlot(outer) != null;
     const assigns_global = if (ctx.resolved.local_fallbacks.get(slot)) |fallback| fallback.assigns_global else true;
     if (outer != slot and (assigns_global or !outer_is_global)) {
-        try emitStoreIfSet(ctx, op, outer, own_global, origin, &done);
+        try emitStoreIfSet(ctx, outer_op, outer, own_global, origin, &done);
     }
     try noteValueOrigin(ctx, origin, 0);
     try ctx.cb.emit(op, 0, remapLocalSlot(ctx, slot));

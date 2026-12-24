@@ -514,6 +514,8 @@ fn evalBuiltinCall(env: anytype, prog: anytype, payload: u32) Error!Value {
         .list_meta_pool = env.listMetaPool(),
         .string_flags_pool = env.stringFlagsPool(),
         .random_state = &random_state,
+        .global_call = call.global_name != .none and !call.sass_function,
+        .sass_function = call.sass_function,
         .vm = @ptrFromInt(1), // dummy, never dereferenced
         .list_parent_sel_none_hook = null,
         .map_lookup_index_cache = null,

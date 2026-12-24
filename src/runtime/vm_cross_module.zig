@@ -208,7 +208,25 @@ pub fn runTopModuleWithSelectorPrefix(self: anytype, module_id: u32, selector_pr
         self.open_rule_depth = outer_open_rule_depth;
         self.open_block_depth = outer_open_block_depth;
     }
+    // Running a module again only writes its CSS again: its variables keep
+    // the values assigned to them since.
+    const kept: ?struct { values: []Value, declared: []bool } = if (already_loaded and rerun_each_call and module_id < self.mod_globals_bufs.len) blk: {
+        const values = try self.allocator.dupe(Value, self.mod_globals_bufs[module_id]);
+        errdefer self.allocator.free(values);
+        break :blk .{ .values = values, .declared = try self.allocator.dupe(bool, self.mod_global_declared_bufs[module_id]) };
+    } else null;
+    defer if (kept) |k| {
+        self.allocator.free(k.values);
+        self.allocator.free(k.declared);
+    };
     try self.runLoopTop();
+    if (kept) |k| {
+        for (k.values, k.declared, 0..) |value, declared, slot| {
+            if (!declared) continue;
+            self.mod_globals_bufs[module_id][slot] = value;
+            self.mod_global_declared_bufs[module_id][slot] = true;
+        }
+    }
     if (!rerun_each_call and module_id < self.executed_modules.len) {
         self.executed_modules[module_id] = true;
         // Snapshot pure-top dependency state right after its top ran, before
@@ -1021,7 +1039,7 @@ pub fn runLoadCssModule(self: anytype, resolved_path: []const u8, config: LoadCs
             deprecation_mod.outer_trace_provider = saved_outer;
             deprecation_mod.outer_root_label = saved_label;
         }
-        break :blk resolver_mod.resolveWithEntryPathColorPoolCachesAndPersistent(self.allocator, &ast, self.intern_pool, resolved_path, self.program.load_paths, self.color_pool, null, null, null, &self.deprecation_opts, null, self.budget) catch |err| return loadCssFailure(err);
+        break :blk resolver_mod.resolveForLoadCss(self.allocator, &ast, self.intern_pool, resolved_path, self.program.load_paths, self.color_pool, &self.deprecation_opts, self.budget) catch |err| return loadCssFailure(err);
     };
     defer resolved.deinit();
 
@@ -1042,6 +1060,7 @@ pub fn runLoadCssModule(self: anytype, resolved_path: []const u8, config: LoadCs
     try self.flushLoadCssStates();
     var child_vm = try self.initLoadCssChildVM(&child_program, is_plain_css_source, parent_selector != null);
     defer child_vm.deinit();
+    for (child_program.modules) |mod| try self.noteLoadCssFile(mod.module_path);
     // A long @error message the module raised is the parent's to print.
     defer if (child_vm.error_message_full) |m| {
         if (self.allocator.dupe(u8, m)) |copy| {
@@ -1085,6 +1104,8 @@ pub fn runLoadCssModule(self: anytype, resolved_path: []const u8, config: LoadCs
     } else {
         markRuleIrRangeAsTopLevel(self, start_node_idx);
     }
+    var nested_files = child_vm.load_css_files.keyIterator();
+    while (nested_files.next()) |path| try self.noteLoadCssFile(path.*);
     try child_vm.flushLoadCssStates();
     if (opts.sync_state) try self.syncLoadCssChildStates(&child_vm);
 }

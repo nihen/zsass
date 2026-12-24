@@ -3353,7 +3353,7 @@ fn runEnd2EndWithBudget(
     }
 
     try failOnRecoveredLimit(budget);
-    try storeCssCache(allocator, input_path, output_path, opts, program_ptr);
+    try storeCssCache(allocator, input_path, output_path, opts, program_ptr, &vm.load_css_files);
 }
 
 fn cssCacheEligible(input_path: []const u8, output_path: []const u8, opts: RunOpts) bool {
@@ -3585,12 +3585,23 @@ fn tryServeCssCache(
     return true;
 }
 
+/// Adds a file the CSS depends on, or returns false when it cannot be read.
+fn appendManifestDep(allocator: std.mem.Allocator, manifest: *std.ArrayListUnmanaged(u8), path: []const u8) !bool {
+    const st = std.Io.Dir.cwd().statFile(zsass_io_mod.io, path, .{}) catch return false;
+    const canon = zsass_io_mod.realPathAlloc(std.Io.Dir.cwd(), path, allocator) catch return false;
+    defer allocator.free(canon);
+    const hash = (fileSha256Hex(allocator, path) catch return false) orelse return false;
+    try manifest.print(allocator, "{d}\t{d}\t{s}\t{s}\n", .{ st.size, st.mtime.nanoseconds, hash, canon });
+    return true;
+}
+
 fn storeCssCache(
     allocator: std.mem.Allocator,
     input_path: []const u8,
     output_path: []const u8,
     opts: RunOpts,
     program: *const compiler_mod.Program,
+    load_css_files: *const std.StringHashMapUnmanaged(void),
 ) !void {
     if (!cssCacheEligible(input_path, output_path, opts)) return;
     if (!cssCacheStorable(opts)) return;
@@ -3605,16 +3616,11 @@ fn storeCssCache(
     try manifest.appendSlice(allocator, "zsass-css-cache-v4\n");
     for (program.modules) |mod| {
         if (mod.module_path.len == 0) continue;
-        const st = std.Io.Dir.cwd().statFile(zsass_io_mod.io, mod.module_path, .{}) catch return;
-        const canon = zsass_io_mod.realPathAlloc(std.Io.Dir.cwd(), mod.module_path, allocator) catch return;
-        defer allocator.free(canon);
-        const hash = (fileSha256Hex(allocator, mod.module_path) catch return) orelse return;
-        try manifest.print(allocator, "{d}\t{d}\t{s}\t{s}\n", .{
-            st.size,
-            st.mtime.nanoseconds,
-            hash,
-            canon,
-        });
+        if (!try appendManifestDep(allocator, &manifest, mod.module_path)) return;
+    }
+    var loaded = load_css_files.keyIterator();
+    while (loaded.next()) |path| {
+        if (!try appendManifestDep(allocator, &manifest, path.*)) return;
     }
 
     try copyWholeFile(allocator, output_path, paths.css);
@@ -4347,4 +4353,33 @@ test "css cache key depends on the output style and on where paths lead" {
     defer alloc.free(absolute);
     const there = try cssCacheKeyHex(alloc, absolute, .{});
     try std.testing.expect(!std.mem.eql(u8, &expanded, &there));
+}
+
+test "css cache sees a change to a file that meta.load-css() read" {
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    const allocator = std.testing.allocator;
+    const saved = error_format.diagnostics_written;
+    defer error_format.diagnostics_written = saved;
+    error_format.diagnostics_written = false;
+
+    const input = try allocator.print(".zig-cache/tmp/{s}/in.scss", .{td.sub_path[0..]});
+    defer allocator.free(input);
+    const loaded = try allocator.print(".zig-cache/tmp/{s}/_b.scss", .{td.sub_path[0..]});
+    defer allocator.free(loaded);
+    const output = try allocator.print(".zig-cache/tmp/{s}/in.css", .{td.sub_path[0..]});
+    defer allocator.free(output);
+    try writeFileAll(input, "@use \"sass:meta\";\n@include meta.load-css(\"b\");\n");
+    const opts: RunOpts = .{ .source_map_mode = .off, .diagnostics_enabled = false };
+    for ([_][]const u8{ "one", "another" }) |value| {
+        const source = try allocator.print("a {{b: {s}}}\n", .{value});
+        defer allocator.free(source);
+        try writeFileAll(loaded, source);
+        try runEnd2End(allocator, input, output, opts);
+        const css = try readFileToStringAlloc(allocator, output);
+        defer allocator.free(css);
+        const want = try allocator.print("a {{\n  b: {s};\n}}\n", .{value});
+        defer allocator.free(want);
+        try std.testing.expectEqualStrings(want, css);
+    }
 }

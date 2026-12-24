@@ -137,7 +137,7 @@ fn configValueEq(loader: *const ModuleResolver, a: value_mod.Value, b: value_mod
 
 const packSeedKey = data.packConfigSeedKey;
 
-fn loaderHasExplicitConfigForTarget(loader: *const ModuleResolver, target: VarTarget) bool {
+pub fn loaderHasExplicitConfigForTarget(loader: *const ModuleResolver, target: VarTarget) bool {
     const key = packSeedKey(target.module_id, target.slot);
     if (loader.config_seed_accum.get(key)) |acc| {
         return acc.explicit_set;
@@ -352,10 +352,12 @@ fn mergeForwardVarExport(
             try putExportSourceModule(alloc, &out.var_source_modules, name, source_module_id);
             return;
         }
+        if (sameVarTarget(existing, target) or sameExportSourceModule(loader, existing.module_id, target.module_id)) return;
         const existing_source_module_id = lookupIdentifierIdInsensitive(&out.var_source_modules, name) orelse existing.module_id;
-        if (sameVarTarget(existing, target) or sameExportSourceModule(loader, existing_source_module_id, source_module_id)) return;
-        // The conflict was reported at the `@forward`.
-        if (!from_import) return;
+        // A variable and the one a module declares over it are no conflict:
+        // the later `@forward` gives its own. Any other conflict was
+        // reported at the `@forward`.
+        if (!from_import and !sameExportSourceModule(loader, existing_source_module_id, source_module_id)) return;
     }
     noteMixedAliasKey(&out.vars_has_mixed_alias_keys, name);
     try out.vars.put(alloc, name, target);
@@ -815,7 +817,8 @@ pub fn applyUseOrForwardConfig(
         if (lookupVoidFlagInsensitive(&ex.ambiguous_default_vars, entry.name)) return error.SassError;
         const target = lookupVarTargetGated(&ex.default_vars, entry.name, ex.default_vars_has_mixed_alias_keys) orelse
             lookupVarTargetGated(&ex.private_default_vars, entry.name, ex.private_default_vars_has_mixed_alias_keys) orelse {
-            const already_configured = lookupVarTargetGated(&ex.vars, entry.name, ex.vars_has_mixed_alias_keys) orelse
+            const already_configured = lookupConfigVarTargetInsensitive(&ex.shadowed_forward_vars, entry.name) orelse
+                lookupVarTargetGated(&ex.vars, entry.name, ex.vars_has_mixed_alias_keys) orelse
                 return notDeclaredDefault();
             if (loaderExplicitConfigValueForTarget(self, already_configured)) |existing| {
                 if (configValueEq(self, existing, entry.value)) continue;
