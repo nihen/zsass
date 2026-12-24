@@ -195,15 +195,18 @@ fn roundWithStrategy(number: f64, step: f64, strategy: RoundStrategy) f64 {
             },
         }
     }
+    // How many steps there are is an integer, which has no negative zero:
+    // `round(-1px, 4px)` is `0px`. A negative step gives a zero its sign.
     const abs_step = @abs(step);
     const ratio = number / abs_step;
-    return switch (strategy) {
-        .nearest => roundNearestAwayFromZero(ratio) * abs_step,
-        .up => @ceil(ratio) * abs_step,
-        .down => @floor(ratio) * abs_step,
-        .to_zero => if (std.math.signbit(step)) @floor(ratio) * abs_step else @trunc(ratio) * abs_step,
-        .from_zero => if (ratio >= 0) @ceil(ratio) * abs_step else @floor(ratio) * abs_step,
+    const steps = switch (strategy) {
+        .nearest => roundNearestAwayFromZero(ratio),
+        .up => @ceil(ratio),
+        .down => @floor(ratio),
+        .to_zero => return if (std.math.signbit(step)) @floor(ratio) * abs_step else canonicalizeSignedZero(@trunc(ratio) * abs_step),
+        .from_zero => return if (ratio >= 0) @ceil(ratio) * abs_step else @floor(ratio) * abs_step,
     };
+    return if (steps == 0) std.math.copysign(@as(f64, 0), step) else steps * abs_step;
 }
 
 fn roundToSignificantDigits(value: f64, digits: u8) f64 {
@@ -962,6 +965,11 @@ fn renderCssMathArg(ctx: *BuiltinContext, arg: Value) BuiltinError![]u8 {
     return normalizeCssMathArgText(ctx, unwrapped);
 }
 
+/// The text of a number without the `calc()` around it.
+fn withoutCalc(text: []const u8) []const u8 {
+    return if (std.mem.startsWith(u8, text, "calc(") and text[text.len - 1] == ')') text[5 .. text.len - 1] else text;
+}
+
 /// When a math-builtin (min/max/clamp/abs/etc.) arg is a single `calc(X)` call
 /// string, official Sass CLI unwraps the outer `calc(`...`)` at serialization.
 ///   calc(1 + 2px)      -> 1 + 2px
@@ -1051,11 +1059,7 @@ fn buildCssMathCall(ctx: *BuiltinContext, name: []const u8, args: []const Value)
                 error_format.setContextMessage(msg);
                 return error.SassError;
             }
-            const inner = if (std.mem.startsWith(u8, number_text, "calc(") and number_text[number_text.len - 1] == ')')
-                number_text[5 .. number_text.len - 1]
-            else
-                number_text;
-            try text.appendSlice(ctx.allocator, inner);
+            try text.appendSlice(ctx.allocator, withoutCalc(number_text));
             continue;
         }
         const rendered_raw = try renderCssMathArg(ctx, arg);
@@ -1078,7 +1082,9 @@ fn buildCssMathCall(ctx: *BuiltinContext, name: []const u8, args: []const Value)
             text_args[text_arg_count] = .{ text.items.len, text.items.len + rendered.len };
             text_arg_count += 1;
         }
-        try text.appendSlice(ctx.allocator, rendered);
+        // Within a calculation infinity and NaN stand without the `calc()`
+        // such a number has on its own.
+        try text.appendSlice(ctx.allocator, if (arg.kind() == .number) withoutCalc(rendered) else rendered);
     }
     try text.append(ctx.allocator, ')');
 
@@ -1164,64 +1170,6 @@ fn hasTopLevelMulOrDiv(text: []const u8) bool {
     return false;
 }
 
-fn previousNonWhitespace(text: []const u8, index: usize) ?u8 {
-    var i = index;
-    while (i > 0) {
-        i -= 1;
-        if (!std.ascii.isWhitespace(text[i])) return text[i];
-    }
-    return null;
-}
-
-fn isIdentChar(c: u8) bool {
-    return std.ascii.isAlphabetic(c) or std.ascii.isDigit(c) or c == '_' or c == '-';
-}
-
-fn hasTopLevelModulo(text: []const u8) bool {
-    var depth: usize = 0;
-    var in_string: u8 = 0;
-    var i: usize = 0;
-    while (i < text.len) : (i += 1) {
-        const c = text[i];
-        if (in_string != 0) {
-            if (c == '\\' and i + 1 < text.len) {
-                i += 1;
-                continue;
-            }
-            if (c == in_string) in_string = 0;
-            continue;
-        }
-        if (c == '"' or c == '\'') {
-            in_string = c;
-            continue;
-        }
-        if (c == '(' or c == '[' or c == '{') {
-            depth += 1;
-            continue;
-        }
-        if ((c == ')' or c == ']' or c == '}') and depth > 0) {
-            depth -= 1;
-            continue;
-        }
-        if (depth != 0 or c != '%') continue;
-
-        const prev = previousNonWhitespace(text, i) orelse continue;
-        var j = i + 1;
-        while (j < text.len and std.ascii.isWhitespace(text[j])) : (j += 1) {}
-        if (j >= text.len) continue;
-        const next = text[j];
-
-        const prev_is_operand = std.ascii.isDigit(prev) or
-            prev == ')' or prev == ']' or prev == '}' or
-            prev == '.' or isIdentChar(prev);
-        const next_is_operand = std.ascii.isDigit(next) or
-            next == '$' or next == '(' or next == '[' or next == '{' or
-            next == '.' or next == '-' or isIdentChar(next);
-        if (prev_is_operand and next_is_operand) return true;
-    }
-    return false;
-}
-
 fn valueHasComplexCalculationText(ctx: *BuiltinContext, value: Value) BuiltinError!bool {
     if (value.kind() == .calc_fragment or value.kind() == .interp_fragment) {
         const rendered = try valueToCssString(ctx, value);
@@ -1233,21 +1181,6 @@ fn valueHasComplexCalculationText(ctx: *BuiltinContext, value: Value) BuiltinErr
         if (value.stringQuoted(ctx.string_flags_pool.items)) return false;
         const raw = std.mem.trim(u8, ctx.intern_pool.get(value.stringIntern()), " \t\n\r");
         return hasTopLevelMulOrDiv(raw);
-    }
-    return false;
-}
-
-fn valueHasTopLevelModulo(ctx: *BuiltinContext, value: Value) BuiltinError!bool {
-    if (value.kind() == .calc_fragment or value.kind() == .interp_fragment) {
-        const rendered = try valueToCssString(ctx, value);
-        defer ctx.allocator.free(rendered);
-        const trimmed = std.mem.trim(u8, rendered, " \t\n\r");
-        return hasTopLevelModulo(trimmed);
-    }
-    if (value.isString()) {
-        if (value.stringQuoted(ctx.string_flags_pool.items)) return false;
-        const raw = std.mem.trim(u8, ctx.intern_pool.get(value.stringIntern()), " \t\n\r");
-        return hasTopLevelModulo(raw);
     }
     return false;
 }
@@ -2734,7 +2667,6 @@ pub fn math_compatible(ctx: *BuiltinContext, args: []const Value) BuiltinError!V
 pub fn math_exp(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
     try expectArity(args, 1);
     const arg = args[0];
-    if (try valueHasTopLevelModulo(ctx, arg)) return error.SassError;
 
     const number = coerceMathNumberValue(ctx, arg) catch |err| switch (err) {
         error.BuiltinType => {
@@ -2751,7 +2683,6 @@ pub fn math_exp(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
 pub fn math_sign(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
     try expectArity(args, 1);
     const arg = args[0];
-    if (try valueHasTopLevelModulo(ctx, arg)) return error.SassError;
     const complex = try valueHasComplexCalculationText(ctx, arg);
 
     const number = coerceMathNumberValue(ctx, arg) catch |err| switch (err) {
@@ -2764,6 +2695,11 @@ pub fn math_sign(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
     };
 
     const raw = number.asF64(ctx.number_pool);
+    // What a percentage stands for can be negative, so its sign is not known.
+    const unit = number.unitId(ctx.number_pool);
+    if (ctx.global_call and !std.math.isNan(raw) and raw != 0 and unit != .none and std.mem.eql(u8, ctx.intern_pool.get(unit), "%")) {
+        return buildCssMathCall(ctx, "sign", args);
+    }
     const result: f64 = if (std.math.isNan(raw))
         std.math.nan(f64)
     else if (raw > 0)
@@ -2775,7 +2711,7 @@ pub fn math_sign(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
     else
         0.0;
 
-    return numberLike(ctx, result, number.unitId(ctx.number_pool));
+    return numberLike(ctx, result, unit);
 }
 
 pub fn math_mod(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
@@ -3121,7 +3057,6 @@ pub fn math_clamp(ctx: *BuiltinContext, args: []const Value, arg_names: []const 
 pub fn math_sqrt(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
     try expectArity(args, 1);
     const arg = args[0];
-    if (try valueHasTopLevelModulo(ctx, arg)) return error.SassError;
     const complex = try valueHasComplexCalculationText(ctx, arg);
 
     const number = coerceMathNumberValue(ctx, arg) catch |err| switch (err) {
@@ -3142,9 +3077,6 @@ pub fn math_pow(ctx: *BuiltinContext, args: []const Value, arg_names: []const In
     const bound = try bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &.{ "base", "exponent" }, 2);
     const base_arg = bound[0].?;
     const exponent_arg = bound[1].?;
-    if (try valueHasTopLevelModulo(ctx, base_arg) or try valueHasTopLevelModulo(ctx, exponent_arg)) {
-        return error.SassError;
-    }
 
     const base = coerceMathNumberValue(ctx, base_arg) catch |err| switch (err) {
         error.BuiltinType => {
@@ -3183,10 +3115,6 @@ pub fn math_log(ctx: *BuiltinContext, args: []const Value, arg_names: []const In
     const bound = try bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &.{ "number", "base" }, 1);
     const number_arg = bound[0].?;
     const base_arg = bound[1];
-    if (try valueHasTopLevelModulo(ctx, number_arg)) return error.SassError;
-    if (base_arg) |base| {
-        if (base.kind() != .nil and try valueHasTopLevelModulo(ctx, base)) return error.SassError;
-    }
 
     const number_complex = try valueHasComplexCalculationText(ctx, number_arg);
     const number_value = coerceMathNumberValue(ctx, number_arg) catch |err| switch (err) {
@@ -3383,7 +3311,6 @@ fn forwardTrig(
 ) BuiltinError!Value {
     try expectArity(args, 1);
     const arg = args[0];
-    if (try valueHasTopLevelModulo(ctx, arg)) return error.SassError;
     const complex = try valueHasComplexCalculationText(ctx, arg);
 
     const number = coerceMathNumberValue(ctx, arg) catch |err| switch (err) {
@@ -3412,7 +3339,6 @@ fn inverseTrig(
 ) BuiltinError!Value {
     try expectArity(args, 1);
     const arg = args[0];
-    if (try valueHasTopLevelModulo(ctx, arg)) return error.SassError;
     const complex = try valueHasComplexCalculationText(ctx, arg);
 
     const number = coerceMathNumberValue(ctx, arg) catch |err| switch (err) {
@@ -3477,7 +3403,6 @@ pub fn math_atan2(ctx: *BuiltinContext, args: []const Value, arg_names: []const 
     const bound = bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &.{ "y", "x" }, 2) catch return error.SassError;
     const y_arg = bound[0] orelse return error.SassError;
     const x_arg = bound[1] orelse return error.SassError;
-    if (try valueHasTopLevelModulo(ctx, y_arg) or try valueHasTopLevelModulo(ctx, x_arg)) return error.SassError;
 
     const y_complex = try valueHasComplexCalculationText(ctx, y_arg);
     const x_complex = try valueHasComplexCalculationText(ctx, x_arg);

@@ -2355,12 +2355,9 @@ pub fn complexIsSuperSelector(super_sel: *const ComplexSelector, sub: *const Com
         return result;
     }
 
-    // Otherwise the compounds are still compared.
-    if (subSelectorSubsetPseudo(super_sel, sub)) |result| {
-        if (result) return true;
-    }
-
-    if (transparentPseudoSelector(super_sel, sub)) |ps| {
+    // Without a pseudo-element, comparing the compounds below compares the
+    // list with all of `sub` too.
+    if (hasPseudoElementLast(sub)) if (transparentPseudoSelector(super_sel, sub)) |ps| {
         if (ps.selector) |sel| {
             for (sel.selectors.items) |inner| {
                 if (complexIsSuperSelector(&inner, sub)) return true;
@@ -2368,7 +2365,7 @@ pub fn complexIsSuperSelector(super_sel: *const ComplexSelector, sub: *const Com
         }
         // The compounds are still compared: one of the same name in the
         // other selector is covered list against list.
-    }
+    };
 
     const super_parts = decomposeComplexSelector(super_sel) orelse return false;
     const sub_parts = decomposeComplexSelector(sub) orelse return false;
@@ -2388,11 +2385,11 @@ pub fn complexIsSuperSelector(super_sel: *const ComplexSelector, sub: *const Com
         var match: usize = last_sub;
         if (super_idx + 1 == super_parts.compound_count) {
             if (last_sub < sub_from) return false;
-            if (!compoundIsSuperSelector(super_parts.compounds[super_idx], sub_parts.compounds[last_sub])) return false;
+            if (!compoundCoversAfter(super_parts.compounds[super_idx], sub_parts.compounds[last_sub], componentsBefore(sub, last_sub))) return false;
         } else {
             match = sub_from;
             while (match < last_sub) : (match += 1) {
-                if (compoundIsSuperSelector(super_parts.compounds[super_idx], sub_parts.compounds[match])) break;
+                if (compoundCoversAfter(super_parts.compounds[super_idx], sub_parts.compounds[match], componentsBefore(sub, match))) break;
             }
             if (match >= last_sub) return false;
         }
@@ -2404,6 +2401,11 @@ pub fn complexIsSuperSelector(super_sel: *const ComplexSelector, sub: *const Com
     }
 
     return true;
+}
+
+fn hasPseudoElementLast(complex: *const ComplexSelector) bool {
+    const compound = lastCompound(complex) orelse return false;
+    return compoundPseudoElementInfo(compound).index != null;
 }
 
 fn transparentPseudoPairIsSuperSelector(super_sel: *const ComplexSelector, sub: *const ComplexSelector) ?bool {
@@ -2434,40 +2436,6 @@ fn transparentPseudoOnly(complex: *const ComplexSelector) ?PseudoSelector {
     };
 }
 
-fn subSelectorSubsetPseudo(super_sel: *const ComplexSelector, sub: *const ComplexSelector) ?bool {
-    if (complexIsSingleNthSelector(super_sel) != null) return null;
-    if (sub.components.items.len != 1) return null;
-    const compound = switch (sub.components.items[0]) {
-        .compound => |c| c,
-        .combinator => return null,
-    };
-    if (compound.simple_selectors.items.len != 1) return null;
-    const pseudo = switch (compound.simple_selectors.items[0]) {
-        .pseudo_class => |ps| ps,
-        else => return null,
-    };
-    const inner = pseudo.selector orelse return null;
-    if (!isNthWithOfPseudo(pseudo.name)) return null;
-
-    var super_list = SelectorList.init(std.heap.page_allocator);
-    defer super_list.deinit();
-    super_list.selectors.append(std.heap.page_allocator, super_sel.clone(std.heap.page_allocator) catch return null) catch return null;
-    return isSuperSelector(&super_list, inner);
-}
-
-fn complexIsSingleNthSelector(complex: *const ComplexSelector) ?PseudoSelector {
-    if (complex.components.items.len != 1) return null;
-    const compound = switch (complex.components.items[0]) {
-        .compound => |c| c,
-        .combinator => return null,
-    };
-    if (compound.simple_selectors.items.len != 1) return null;
-    return switch (compound.simple_selectors.items[0]) {
-        .pseudo_class => |ps| if (isNthWithOfPseudo(ps.name) and ps.selector != null) ps else null,
-        else => null,
-    };
-}
-
 fn isTransparentSelectorPseudo(name: []const u8) bool {
     const base = pseudoBaseName(name);
     return std.ascii.eqlIgnoreCase(base, "is") or
@@ -2481,6 +2449,12 @@ const DecomposedComplexSelector = struct {
     combinators: [63]Combinator,
     compound_count: usize,
 };
+
+/// What stands before a compound of `complex`: compounds and combinators
+/// take turns.
+fn componentsBefore(complex: *const ComplexSelector, index: usize) []const ComplexSelectorComponent {
+    return complex.components.items[0 .. index * 2];
+}
 
 fn decomposeComplexSelector(complex: *const ComplexSelector) ?DecomposedComplexSelector {
     var result = DecomposedComplexSelector{
@@ -2546,10 +2520,16 @@ fn combinatorPathMatches(super_comb: Combinator, sub_parts: *const DecomposedCom
 }
 
 pub fn compoundIsSuperSelector(super_sel: CompoundSelector, sub: CompoundSelector) bool {
+    return compoundCoversAfter(super_sel, sub, &.{});
+}
+
+/// Whether `super_sel` covers `sub` where `parents` stand before it, which
+/// matter to a selector within `super_sel`: `:is(.a .b)` covers `.b` after
+/// `.a`.
+fn compoundCoversAfter(super_sel: CompoundSelector, sub: CompoundSelector, parents: []const ComplexSelectorComponent) bool {
     const super_pseudo = compoundPseudoElementInfo(super_sel);
     const sub_pseudo = compoundPseudoElementInfo(sub);
 
-    if (super_pseudo.invalid or sub_pseudo.invalid) return false;
     if ((super_pseudo.name == null) != (sub_pseudo.name == null)) return false;
     if (super_pseudo.name) |super_name| {
         if (!pseudoElementsCompatible(super_name, sub_pseudo.name.?)) return false;
@@ -2561,65 +2541,53 @@ pub fn compoundIsSuperSelector(super_sel: CompoundSelector, sub: CompoundSelecto
         )) return false;
     }
 
-    // `*` alone covers any compound. With something else beside it, it is
-    // a simple selector the other compound has to have as well.
-    if (super_sel.simple_selectors.items.len == 1 and super_sel.simple_selectors.items[0] == .universal) return true;
-
     // Super selectors before and after a pseudo-element must stay on the same
     // side of that pseudo-element in the sub selector.
     const super_split = super_pseudo.index orelse super_sel.simple_selectors.items.len;
     const sub_split = sub_pseudo.index orelse sub.simple_selectors.items.len;
 
+    if (longerThanCovered(super_sel.simple_selectors.items[0..super_split], sub.simple_selectors.items[0..sub_split])) return false;
     for (super_sel.simple_selectors.items[0..super_split]) |super_ss| {
-        if (super_ss == .universal) {
-            if (!universalHasSimpleOfItsOwn(super_sel.simple_selectors.items[0..super_split], sub.simple_selectors.items[0..sub_split])) return false;
-            continue;
-        }
-        if (!compoundContainsSuperSimpleInRange(super_ss, sub, 0, sub_split)) return false;
+        if (!compoundContainsSuperSimpleInRange(super_ss, sub, 0, sub_split, parents)) return false;
     }
 
     const super_after_start = if (super_pseudo.index) |idx| idx + 1 else super_sel.simple_selectors.items.len;
     const sub_after_start = if (sub_pseudo.index) |idx| idx + 1 else sub.simple_selectors.items.len;
+    if (longerThanCovered(super_sel.simple_selectors.items[super_after_start..], sub.simple_selectors.items[sub_after_start..])) return false;
     for (super_sel.simple_selectors.items[super_after_start..]) |super_ss| {
-        if (!compoundContainsSuperSimpleInRange(super_ss, sub, sub_after_start, sub.simple_selectors.items.len)) return false;
+        if (!compoundContainsSuperSimpleInRange(super_ss, sub, sub_after_start, sub.simple_selectors.items.len, &.{})) return false;
     }
     return true;
 }
 
-/// `*` beside other simple selectors covers a compound that has a simple
-/// selector left for it, one that none of the others is matched with
-/// directly: `*.c` covers `a.c` and `.c.d`, not `.c`. A pseudo-class that
-/// takes a selector looks at the whole compound and takes none.
-fn universalHasSimpleOfItsOwn(super_simples: []const SimpleSelector, sub_simples: []const SimpleSelector) bool {
-    for (sub_simples) |sub_ss| {
-        var taken = false;
-        for (super_simples) |other| {
-            switch (other) {
-                .universal => continue,
-                .pseudo_class => |ps| if (ps.selector != null) continue,
-                else => {},
-            }
-            const matched = if (other == .type_selector)
-                sub_ss == .type_selector and typeSelectorIsSuper(other.type_selector, sub_ss.type_selector)
-            else
-                simpleSelectorEqlForSuper(other, sub_ss);
-            if (matched) {
-                taken = true;
-                break;
-            }
+/// The official CLI takes no compound to cover a shorter one, whatever they
+/// hold: `*.c` and `.c.c` do not cover `.c`. A pseudo-class that takes a
+/// selector, on either side, lifts that.
+fn longerThanCovered(super_simples: []const SimpleSelector, sub_simples: []const SimpleSelector) bool {
+    if (super_simples.len <= sub_simples.len) return false;
+    for ([_][]const SimpleSelector{ super_simples, sub_simples }) |simples| {
+        for (simples) |simple| {
+            if (simple == .pseudo_class and simple.pseudo_class.selector != null) return false;
         }
-        if (!taken) return true;
     }
-    return false;
+    return true;
 }
 
-fn compoundContainsSuperSimple(super_ss: SimpleSelector, sub: CompoundSelector) bool {
-    return compoundContainsSuperSimpleInRange(super_ss, sub, 0, sub.simple_selectors.items.len);
+/// `*` or `*|*`
+pub fn isUniversalInAnyNamespace(simple: SimpleSelector) bool {
+    return switch (simple) {
+        .universal => true,
+        .type_selector => |name| blk: {
+            const ns = parseNs(name);
+            break :blk ns.kind == .any and std.mem.eql(u8, ns.name, "*");
+        },
+        else => false,
+    };
 }
 
-fn compoundContainsSuperSimpleInRange(super_ss: SimpleSelector, sub: CompoundSelector, start: usize, end: usize) bool {
+fn compoundContainsSuperSimpleInRange(super_ss: SimpleSelector, sub: CompoundSelector, start: usize, end: usize, parents: []const ComplexSelectorComponent) bool {
     if (transparentPseudoSimple(super_ss)) |ps| {
-        if (transparentSuperSimpleMatchesRange(ps, sub, start, end)) return true;
+        if (transparentSuperSimpleMatchesRange(ps, sub, start, end, parents)) return true;
         // One of the same name in the compound, list against list.
         for (sub.simple_selectors.items[start..end]) |sub_ss| {
             const sub_ps = transparentPseudoSimple(sub_ss) orelse continue;
@@ -2639,13 +2607,11 @@ fn compoundContainsSuperSimpleInRange(super_ss: SimpleSelector, sub: CompoundSel
 
     for (sub.simple_selectors.items[start..end]) |sub_ss| {
         switch (super_ss) {
-            // Among the simple selectors of a compound,
-            // `compoundIsSuperSelector` sees to `*`.
-            .universal => return true,
-            .type_selector => |super_name| {
-                const super_ns = parseNs(super_name);
-                if (super_ns.kind == .any and std.mem.eql(u8, super_ns.name, "*")) return true;
-                if (sub_ss == .type_selector and typeSelectorIsSuper(super_name, sub_ss.type_selector)) return true;
+            .universal, .type_selector => {
+                const sub_type = typeSelectorText(sub_ss);
+                if (sub_type) |text| {
+                    if (typeSelectorIsSuper(typeSelectorText(super_ss).?, text)) return true;
+                } else if (isUniversalInAnyNamespace(super_ss)) return true;
             },
             else => if (simpleSelectorEqlForSuper(super_ss, sub_ss)) return true,
         }
@@ -2656,6 +2622,14 @@ fn compoundContainsSuperSimpleInRange(super_ss: SimpleSelector, sub: CompoundSel
         }
     }
     return false;
+}
+
+fn typeSelectorText(ss: SimpleSelector) ?[]const u8 {
+    return switch (ss) {
+        .universal => "*",
+        .type_selector => |text| text,
+        else => null,
+    };
 }
 
 /// `:is()` and its kin, and `:nth-child()` with a selector after `of`.
@@ -2678,11 +2652,11 @@ fn notSuperSimpleMatchesRange(
     // `:not(.c):not(.d)` but not `:not(.c)`. What else the compound has
     // does not count, as in the official CLI.
     // A type selector or an id the compound has rules out a different
-    // one: `:not(a)` covers `b`.
+    // one: `:not(a)` covers `b`, and so does `:not(.c a)`.
     const selectors = super_ps.selector orelse return false;
     for (selectors.selectors.items) |*inner_complex| {
         var covered = false;
-        if (singleCompoundFromComplex(inner_complex)) |inner_compound| {
+        if (lastCompound(inner_complex)) |inner_compound| {
             for (inner_compound.simple_selectors.items) |inner_ss| {
                 for (sub.simple_selectors.items[start..end]) |sub_ss| {
                     // `ns|*` is a universal selector, not a type.
@@ -2725,14 +2699,20 @@ fn transparentSuperSimpleMatchesRange(
     sub: CompoundSelector,
     start: usize,
     end: usize,
+    parents: []const ComplexSelectorComponent,
 ) bool {
     const selectors = super_ps.selector orelse return false;
-    var sub_range = cloneCompoundRange(std.heap.page_allocator, sub, start, end) catch return false;
-    defer sub_range.deinit();
+    var whole = ComplexSelector.init(std.heap.page_allocator);
+    defer whole.components.deinit(std.heap.page_allocator);
+    whole.components.ensureTotalCapacityPrecise(std.heap.page_allocator, parents.len + 1) catch return false;
+    whole.components.appendSliceAssumeCapacity(parents);
+    // A view of the part of the compound that is compared.
+    var part = sub;
+    part.simple_selectors = .fromOwnedSlice(sub.simple_selectors.items[start..end]);
+    whole.components.appendAssumeCapacity(.{ .compound = part });
 
-    for (selectors.selectors.items) |inner_complex| {
-        const inner_compound = singleCompoundFromComplex(&inner_complex) orelse continue;
-        if (compoundIsSuperSelector(inner_compound, sub_range)) return true;
+    for (selectors.selectors.items) |*inner_complex| {
+        if (complexIsSuperSelector(inner_complex, &whole)) return true;
     }
     return false;
 }
@@ -2745,28 +2725,15 @@ fn transparentSubSimpleMatches(super_ss: SimpleSelector, sub_ps: PseudoSelector)
     for (selectors.selectors.items) |inner_complex| {
         const parts = decomposeComplexSelector(&inner_complex) orelse return false;
         if (parts.compound_count == 0) return false;
-        if (!compoundContainsSuperSimple(super_ss, parts.compounds[parts.compound_count - 1])) return false;
+        const last = parts.compounds[parts.compound_count - 1];
+        if (!compoundContainsSuperSimpleInRange(super_ss, last, 0, last.simple_selectors.items.len, componentsBefore(&inner_complex, parts.compound_count - 1))) return false;
     }
     return true;
 }
 
-fn cloneCompoundRange(
-    allocator: std.mem.Allocator,
-    compound: CompoundSelector,
-    start: usize,
-    end: usize,
-) !CompoundSelector {
-    var result = CompoundSelector.init(allocator);
-    errdefer result.deinit();
-    for (compound.simple_selectors.items[start..end]) |ss| {
-        try result.simple_selectors.append(allocator, try cloneSimpleSelector(ss, allocator));
-    }
-    return result;
-}
-
-fn singleCompoundFromComplex(complex: *const ComplexSelector) ?CompoundSelector {
-    if (complex.components.items.len != 1) return null;
-    return switch (complex.components.items[0]) {
+fn lastCompound(complex: *const ComplexSelector) ?CompoundSelector {
+    if (complex.components.items.len == 0) return null;
+    return switch (complex.components.items[complex.components.items.len - 1]) {
         .compound => |compound| compound,
         .combinator => null,
     };
@@ -2774,28 +2741,18 @@ fn singleCompoundFromComplex(complex: *const ComplexSelector) ?CompoundSelector 
 
 const CompoundPseudoElementInfo = struct {
     name: ?[]const u8 = null,
-    invalid: bool = false,
     index: ?usize = null,
 };
 
+/// The first pseudo-element of the compound. What follows it may be
+/// anything, another pseudo-element included: the official CLI takes
+/// `::foo` to cover `::foo.baz`.
 fn compoundPseudoElementInfo(compound: CompoundSelector) CompoundPseudoElementInfo {
-    var result = CompoundPseudoElementInfo{};
-
     for (compound.simple_selectors.items, 0..) |ss, idx| {
         const name = simpleSelectorPseudoElementName(ss) orelse continue;
-
-        if (result.name != null) {
-            result.invalid = true;
-            return result;
-        }
-
-        result.name = name;
-        result.index = idx;
+        return .{ .name = name, .index = idx };
     }
-
-    // What follows the pseudo-element may be anything: the official CLI
-    // takes `::foo` to cover `::foo.baz`.
-    return result;
+    return .{};
 }
 
 fn simpleSelectorPseudoElementName(ss: SimpleSelector) ?[]const u8 {

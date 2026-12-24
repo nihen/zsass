@@ -197,6 +197,15 @@ fn formatLegacyRgbFunction(
 /// `color.change(red, $red: 0.000001)` serializes as rgb(...%).
 const hex_integer_tol: f64 = 1e-11;
 
+/// Whether a channel, 0 to 255, is outside its range by more than a margin.
+fn legacyRgbOutOfGamut(channels: [3]f64) bool {
+    const tol = 5e-6;
+    for (channels) |channel| {
+        if (!std.math.isFinite(channel) or channel < -tol or channel > 255.0 + tol) return true;
+    }
+    return false;
+}
+
 fn formatLegacySrgb(alloc: std.mem.Allocator, entry: ColorEntry) std.mem.Allocator.Error![]u8 {
     const primitive = color_mod.Color.init(
         entry.channels[0],
@@ -218,13 +227,9 @@ fn formatLegacySrgb(alloc: std.mem.Allocator, entry: ColorEntry) std.mem.Allocat
     const missing_b = channelMissing(entry.missing, 2);
     const missing_a = channelMissing(entry.missing, 3);
 
-    // Out-of-gamut detection keeps a 5e-6 margin; the hex shorthand needs
-    // channels within `hex_integer_tol` of an integer byte.
-    const channel_tol: f64 = 5e-6;
-    const out_of_gamut = !std.math.isFinite(r_raw) or !std.math.isFinite(g_raw) or !std.math.isFinite(b_raw) or
-        r_raw < -channel_tol or r_raw > 255.0 + channel_tol or
-        g_raw < -channel_tol or g_raw > 255.0 + channel_tol or
-        b_raw < -channel_tol or b_raw > 255.0 + channel_tol;
+    // The hex shorthand needs channels within `hex_integer_tol` of an integer
+    // byte.
+    const out_of_gamut = legacyRgbOutOfGamut(.{ r_raw, g_raw, b_raw });
 
     const r_clamped = clampLegacyByte(r_raw);
     const g_clamped = clampLegacyByte(g_raw);
@@ -235,7 +240,7 @@ fn formatLegacySrgb(alloc: std.mem.Allocator, entry: ColorEntry) std.mem.Allocat
 
     if (entry.inspect_repr != .legacy_rgb_function and
         !missing_r and !missing_g and !missing_b and !missing_a and !out_of_gamut and
-        @abs(alpha - 1.0) < channel_tol and is_integer_byte)
+        @abs(alpha - 1.0) < 5e-6 and is_integer_byte)
     {
         const r = color_mod.clampByte(r_clamped);
         const g = color_mod.clampByte(g_clamped);
@@ -259,17 +264,12 @@ fn formatLegacySrgb(alloc: std.mem.Allocator, entry: ColorEntry) std.mem.Allocat
     }
 
     if (!missing_r and !missing_g and !missing_b and !missing_a and out_of_gamut) {
-        var hsl = color_mod.rgb255ToHsl(r_raw, g_raw, b_raw);
-        if (r_raw <= 0.0 and g_raw <= 0.0 and b_raw <= 0.0) {
-            const abs_hsl = color_mod.rgb255ToHsl(@abs(r_raw), @abs(g_raw), @abs(b_raw));
-            hsl[0] = abs_hsl[0];
-            hsl[1] = @min(100.0, @abs(abs_hsl[1]));
-        }
+        const hsl = color_mod.convert(srgb, .hsl).channels;
         return formatLegacyHslCss(alloc, hsl[0], hsl[1], hsl[2], alpha, false);
     }
 
     if (!missing_r and !missing_g and !missing_b and !missing_a) {
-        if (@abs(alpha - 1.0) < channel_tol and entry.legacy and is_integer_byte and
+        if (@abs(alpha - 1.0) < 5e-6 and entry.legacy and is_integer_byte and
             entry.inspect_repr != .legacy_rgb_function)
         {
             return allocPreferredNamedOrHex(
@@ -317,12 +317,7 @@ fn formatLegacyHwb(alloc: std.mem.Allocator, entry: ColorEntry) std.mem.Allocato
     const g_raw = srgb.channels[1] * 255.0;
     const b_raw = srgb.channels[2] * 255.0;
     const alpha = clampLegacyAlpha(srgb.channels[3]);
-    // Same tolerances as formatLegacySrgb.
-    const channel_tol: f64 = 5e-6;
-    const out_of_gamut = !std.math.isFinite(r_raw) or !std.math.isFinite(g_raw) or !std.math.isFinite(b_raw) or
-        r_raw < -channel_tol or r_raw > 255.0 + channel_tol or
-        g_raw < -channel_tol or g_raw > 255.0 + channel_tol or
-        b_raw < -channel_tol or b_raw > 255.0 + channel_tol;
+    const out_of_gamut = legacyRgbOutOfGamut(.{ r_raw, g_raw, b_raw });
     const r_clamped = clampLegacyByte(r_raw);
     const g_clamped = clampLegacyByte(g_raw);
     const b_clamped = clampLegacyByte(b_raw);
@@ -330,7 +325,7 @@ fn formatLegacyHwb(alloc: std.mem.Allocator, entry: ColorEntry) std.mem.Allocato
         @abs(g_clamped - @round(g_clamped)) <= hex_integer_tol and
         @abs(b_clamped - @round(b_clamped)) <= hex_integer_tol;
 
-    if (entry.missing == 0 and !out_of_gamut and @abs(alpha - 1.0) < channel_tol and is_integer_byte) {
+    if (entry.missing == 0 and !out_of_gamut and @abs(alpha - 1.0) < 5e-6 and is_integer_byte) {
         const r = color_mod.clampByte(r_clamped);
         const g = color_mod.clampByte(g_clamped);
         const b = color_mod.clampByte(b_clamped);
@@ -372,15 +367,16 @@ fn formatLabLike(
     alloc: std.mem.Allocator,
     entry: ColorEntry,
     comptime name: []const u8,
+    prefix: []const u8,
     c0_scale: f64,
-    c0_unit: []const u8,
     c2_unit: []const u8,
 ) std.mem.Allocator.Error![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     defer out.deinit(alloc);
     try out.appendSlice(alloc, name);
     try out.append(alloc, '(');
-    try appendColorChannel(alloc, &out, entry.channels[0], channelMissing(entry.missing, 0), c0_scale, c0_unit);
+    try out.appendSlice(alloc, prefix);
+    try appendColorChannel(alloc, &out, entry.channels[0], channelMissing(entry.missing, 0), c0_scale, "%");
     try out.append(alloc, ' ');
     try appendColorChannel(alloc, &out, entry.channels[1], channelMissing(entry.missing, 1), 1.0, "");
     try out.append(alloc, ' ');
@@ -395,10 +391,20 @@ fn formatLabLike(
     return out.toOwnedSlice(alloc);
 }
 
+/// `prefix` goes before the channels.
+fn formatLabSpace(alloc: std.mem.Allocator, entry: ColorEntry, prefix: []const u8) std.mem.Allocator.Error![]u8 {
+    return switch (entry.space) {
+        .lab => formatLabLike(alloc, entry, "lab", prefix, 1.0, ""),
+        .lch => formatLabLike(alloc, entry, "lch", prefix, 1.0, "deg"),
+        .oklab => formatLabLike(alloc, entry, "oklab", prefix, 100.0, ""),
+        .oklch => formatLabLike(alloc, entry, "oklch", prefix, 100.0, "deg"),
+        else => unreachable,
+    };
+}
+
 fn formatLabLikeOutOfRange(
     alloc: std.mem.Allocator,
     entry: ColorEntry,
-    space: color_mod.ColorSpace,
 ) std.mem.Allocator.Error![]u8 {
     const primitive = color_mod.Color.init(
         entry.channels[0],
@@ -407,6 +413,8 @@ fn formatLabLikeOutOfRange(
         entry.channels[3],
         entry.space,
     );
+    // No color() can stand for a missing channel.
+    if (entry.missing & 0x7 != 0) return formatLabSpace(alloc, entry, "from black ");
     const xyz = color_mod.convert(primitive, .xyz_d65);
     const x = try value_format.formatNumberCore(alloc, xyz.channels[0]);
     defer alloc.free(x);
@@ -415,9 +423,14 @@ fn formatLabLikeOutOfRange(
     const z = try value_format.formatNumberCore(alloc, xyz.channels[2]);
     defer alloc.free(z);
 
+    const alpha = if (channelMissing(entry.missing, 3)) 0 else entry.channels[3];
+    var tail: std.ArrayListUnmanaged(u8) = .empty;
+    defer tail.deinit(alloc);
+    try appendAlphaTail(alloc, &tail, alpha, false, false);
+
     return alloc.print(
-        "color-mix(in {s}, color(xyz {s} {s} {s}) 100%, black)",
-        .{ colorSpaceCssNameForFunction(space), x, y, z },
+        "color-mix(in {s}, color(xyz {s} {s} {s}{s}) 100%, black)",
+        .{ colorSpaceCssNameForFunction(entry.space), x, y, z, tail.items },
     );
 }
 
@@ -443,8 +456,6 @@ pub fn formatColorCss(alloc: std.mem.Allocator, entry: ColorEntry) std.mem.Alloc
         return formatLegacySrgb(alloc, entry);
     }
 
-    const missing_lightness = channelMissing(entry.missing, 0);
-    const lab_tol = 1e-10;
     return switch (entry.space) {
         .srgb => if (entry.legacy)
             formatLegacySrgb(alloc, entry)
@@ -458,22 +469,15 @@ pub fn formatColorCss(alloc: std.mem.Allocator, entry: ColorEntry) std.mem.Alloc
             formatLegacyHwb(alloc, entry)
         else
             formatHslLike(alloc, entry, "hwb", "%", "%", 1.0, 1.0, 1.0),
-        .lab => if (!missing_lightness and (entry.channels[0] < -lab_tol or entry.channels[0] > 100.0 + lab_tol))
-            formatLabLikeOutOfRange(alloc, entry, .lab)
-        else
-            formatLabLike(alloc, entry, "lab", 1.0, "%", ""),
-        .lch => if (!missing_lightness and (entry.channels[0] < -lab_tol or entry.channels[0] > 100.0 + lab_tol))
-            formatLabLikeOutOfRange(alloc, entry, .lch)
-        else
-            formatLabLike(alloc, entry, "lch", 1.0, "%", "deg"),
-        .oklab => if (!missing_lightness and (entry.channels[0] < -lab_tol or entry.channels[0] > 1.0 + lab_tol))
-            formatLabLikeOutOfRange(alloc, entry, .oklab)
-        else
-            formatLabLike(alloc, entry, "oklab", 100.0, "%", ""),
-        .oklch => if (!missing_lightness and (entry.channels[0] < -lab_tol or entry.channels[0] > 1.0 + lab_tol))
-            formatLabLikeOutOfRange(alloc, entry, .oklch)
-        else
-            formatLabLike(alloc, entry, "oklch", 100.0, "%", "deg"),
+        .lab, .lch, .oklab, .oklch => {
+            const lab_tol = 1e-10;
+            const white: f64 = if (entry.space == .lab or entry.space == .lch) 100.0 else 1.0;
+            const lightness = entry.channels[0];
+            if (!channelMissing(entry.missing, 0) and (lightness < -lab_tol or lightness > white + lab_tol)) {
+                return formatLabLikeOutOfRange(alloc, entry);
+            }
+            return formatLabSpace(alloc, entry, "");
+        },
         else => formatColorFunction(alloc, entry),
     };
 }
@@ -492,11 +496,7 @@ pub fn formatColorCssRaw(alloc: std.mem.Allocator, entry: ColorEntry) std.mem.Al
         const g_raw = srgb.channels[1] * 255.0;
         const b_raw = srgb.channels[2] * 255.0;
         const alpha = clampLegacyAlpha(srgb.channels[3]);
-        const channel_tol: f64 = 5e-6;
-        const out_of_gamut = !std.math.isFinite(r_raw) or !std.math.isFinite(g_raw) or !std.math.isFinite(b_raw) or
-            r_raw < -channel_tol or r_raw > 255.0 + channel_tol or
-            g_raw < -channel_tol or g_raw > 255.0 + channel_tol or
-            b_raw < -channel_tol or b_raw > 255.0 + channel_tol;
+        const out_of_gamut = legacyRgbOutOfGamut(.{ r_raw, g_raw, b_raw });
         if (entry.missing != 0 or out_of_gamut) {
             return formatLegacySrgb(alloc, entry);
         }
@@ -527,4 +527,17 @@ pub fn formatColorCssRaw(alloc: std.mem.Allocator, entry: ColorEntry) std.mem.Al
         return formatLegacyRgbFunction(alloc, raw_channels, alpha);
     }
     return formatColorCss(alloc, entry);
+}
+
+/// The text of meta.inspect() and of messages: the channels as they are, also
+/// where CSS has no such color and formatColorCss() writes another one.
+pub fn formatColorInspect(alloc: std.mem.Allocator, entry: ColorEntry) std.mem.Allocator.Error![]u8 {
+    if (entry.legacy and entry.space == .srgb and entry.missing == 0) {
+        const channels = [3]f64{ entry.channels[0] * 255.0, entry.channels[1] * 255.0, entry.channels[2] * 255.0 };
+        if (legacyRgbOutOfGamut(channels)) return formatLegacyRgbFunction(alloc, channels, clampLegacyAlpha(entry.channels[3]));
+    }
+    return switch (entry.space) {
+        .lab, .lch, .oklab, .oklch => formatLabSpace(alloc, entry, ""),
+        else => formatColorCss(alloc, entry),
+    };
 }

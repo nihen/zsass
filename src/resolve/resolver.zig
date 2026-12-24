@@ -121,6 +121,7 @@ fn startsWithUnbalancedAtRuleInterpolationDelimiter(expr: []const u8) bool {
 const meta_variable_exists_builtin_id: u32 = 127;
 
 pub const SlotId = data_mod.SlotId;
+pub const FreshSlots = data_mod.FreshSlots;
 pub const MixinId = data_mod.MixinId;
 const FunctionId = data_mod.FunctionId;
 pub const ExprIndex = data_mod.ExprIndex;
@@ -278,11 +279,19 @@ const UndoMapId = enum(u8) {
     }
 };
 
+const ImportStarVar = struct {
+    /// The variable comes from a `!default` declaration: a bare assignment at
+    /// the top level makes a variable of its own instead of setting it.
+    from_default: bool,
+    /// How many scopes the `@import` was in.
+    depth: u32,
+};
+
 const UndoPrev = union {
     var_target: CrossVarTarget,
     callable_target: CrossCallableTarget,
     u32_v: u32,
-    bool_v: bool,
+    import_star_var: ImportStarVar,
     void_v: void,
 };
 
@@ -301,7 +310,7 @@ fn UndoMapMeta(comptime map_id: UndoMapId) type {
         .star_vars => CrossVarTarget,
         .star_mixins, .star_functions => CrossCallableTarget,
         .star_placeholders, .star_builtin_fns, .star_builtin_vars, .prog_mixin_names, .prog_function_names => u32,
-        .import_star_vars => bool,
+        .import_star_vars => ImportStarVar,
         .ambiguous_star_vars, .ambiguous_star_mixins, .ambiguous_star_functions, .seen_mixin_decls, .seen_function_decls => void,
     };
     return struct {
@@ -331,7 +340,7 @@ fn UndoMapMeta(comptime map_id: UndoMapId) type {
                 .star_vars => .{ .var_target = val },
                 .star_mixins, .star_functions => .{ .callable_target = val },
                 .star_placeholders, .star_builtin_fns, .star_builtin_vars, .prog_mixin_names, .prog_function_names => .{ .u32_v = val },
-                .import_star_vars => .{ .bool_v = val },
+                .import_star_vars => .{ .import_star_var = val },
                 .ambiguous_star_vars, .ambiguous_star_mixins, .ambiguous_star_functions, .seen_mixin_decls, .seen_function_decls => .{ .void_v = {} },
             };
         }
@@ -341,7 +350,7 @@ fn UndoMapMeta(comptime map_id: UndoMapId) type {
                 .star_vars => prev.var_target,
                 .star_mixins, .star_functions => prev.callable_target,
                 .star_placeholders, .star_builtin_fns, .star_builtin_vars, .prog_mixin_names, .prog_function_names => prev.u32_v,
-                .import_star_vars => prev.bool_v,
+                .import_star_vars => prev.import_star_var,
                 .ambiguous_star_vars, .ambiguous_star_mixins, .ambiguous_star_functions, .seen_mixin_decls, .seen_function_decls => {},
             };
         }
@@ -398,6 +407,8 @@ const CallableDeclContext = enum(u2) {
 
 const ScopeFlags = struct {
     is_flow_control: bool = false,
+    /// Its variables last through every pass of the loop.
+    is_loop: bool = false,
     is_callable_boundary: bool = false,
     needs_scope_restore: bool = false,
 };
@@ -459,9 +470,7 @@ const Ctx = struct {
     runtime_star_builtin_fns: std.StringHashMapUnmanaged(u32) = .empty,
     runtime_star_builtin_vars: std.StringHashMapUnmanaged(u32) = .empty,
     /// Var name exposed from `@forward` via `@import`.
-    /// value=true means that the original variable comes from the `!default` declaration, and the top-level bare assign is
-    /// Used to determine whether to treat it as a local shadow without write-through.
-    import_star_vars: std.StringHashMapUnmanaged(bool) = .empty,
+    import_star_vars: std.StringHashMapUnmanaged(ImportStarVar) = .empty,
     forward_rules: std.ArrayListUnmanaged(ForwardRuleResolved) = .empty,
     /// Undo log of map mutation to be undone by Scope push/pop.
     /// Replaced the old `scope_snapshots`(ScopedImportSnapshot) with a log proportional to the number of mutations (P5).
@@ -481,7 +490,6 @@ const Ctx = struct {
     /// about when it was parsed.
     legacy_if_warned_on_parse: bool = false,
     flow_control_depth: u32 = 0,
-    while_body_depth: u32 = 0,
     callable_decl_context: CallableDeclContext = .none,
     seen_mixin_decls: std.StringHashMapUnmanaged(void) = .empty,
     seen_function_decls: std.StringHashMapUnmanaged(void) = .empty,
@@ -509,6 +517,8 @@ const Ctx = struct {
     /// `scopes.items.len` and `nested_stmt_depth` at the top level of the
     /// file being resolved, which an @import nested in a rule raises.
     file_root_scopes: usize = 0,
+    /// The first of `forward_rules` in the file being resolved.
+    file_forward_start: usize = 0,
     file_root_nested_depth: u32 = 0,
     /// enclosing style-rule depth (common to plain-CSS / Sass).
     style_rule_depth: u32 = 0,
@@ -838,14 +848,24 @@ const Ctx = struct {
         return &self.scope_flags.items[self.scope_flags.items.len - 1];
     }
 
-    fn lookupSlot(self: *Ctx, name_id: InternId) ?SlotId {
+    /// Whether the variable of that name in use is one an `@import` in a
+    /// nested scope forwards: no scope inside that one has its own.
+    fn nestedImportHasVar(self: *Ctx, name_id: InternId) bool {
         const name = self.pool.get(name_id);
-        var i: usize = self.scopes.items.len;
-        while (i > 0) {
-            i -= 1;
-            if (lookupSlotInsensitive(&self.scopes.items[i], name)) |s| return s;
+        const depth = (self.lookupImportStarVar(name) orelse return false).depth;
+        if (depth == 0 or depth > self.scopes.items.len) return false;
+        for (self.scopes.items[depth..]) |*scope| {
+            if (lookupSlotInsensitive(scope, name) != null) return false;
         }
-        return lookupGlobalSlot(self.prog, name);
+        return true;
+    }
+
+    fn lookupImportStarVar(self: *const Ctx, name: []const u8) ?ImportStarVar {
+        return name_lookup.lookupStringMapIdentifierInsensitive(ImportStarVar, &self.import_star_vars, name);
+    }
+
+    fn importStarVarIsDefault(self: *const Ctx, name: []const u8) bool {
+        return if (self.lookupImportStarVar(name)) |found| found.from_default else false;
     }
 
     fn lookupScopedSlot(self: *Ctx, name_id: InternId) ?SlotId {
@@ -881,49 +901,15 @@ const Ctx = struct {
         return null;
     }
 
-    fn lookupFlowControlAssignSlot(self: *Ctx, name_id: InternId) ?SlotId {
-        const name = self.pool.get(name_id);
-        var i: usize = self.scopes.items.len;
-        while (i > 0) {
-            i -= 1;
-            if (lookupSlotInsensitive(&self.scopes.items[i], name)) |s| return s;
-            if (self.scope_flags.items[i].is_callable_boundary) break;
-        }
-
-        // The flow-control in the callable falls back to global to match legacy behavior.
-        // (loop can now be stopped consistent with while condition re-evaluation)
-        if (self.in_callable) {
-            if (lookupGlobalSlot(self.prog, name)) |s| return s;
-            return null;
-        }
-
-        // In the `@while` body, the same name global is used because the conditional expression is resolved first.
-        // If not set to fallback, it may become an unstoppable loop.
-        if (self.while_body_depth > 0) {
-            if (lookupGlobalSlot(self.prog, name)) |s| return s;
-        }
-
-        // Assignments in flow-control are bound to the "nearest persistent scope".
-        // If persistent scope exists, implicit global write will not be performed even if global has the same name
-        // (passes global path only when `!global` is specified).
-        if (self.nearestPersistentScopeIndex() == null) {
-            if (lookupGlobalSlot(self.prog, name)) |s| {
-                // A slot a callable's reference made is no variable yet: a
-                // new variable in the block stays the block's own.
-                if (self.isUndeclaredCallableGlobal(s, name)) return null;
-                return s;
-            }
-        }
-        return null;
+    /// Top-level flow control sets the global variables that exist, as code
+    /// outside it does.
+    fn setsGlobalsInFlow(self: *Ctx) bool {
+        return !self.in_callable and self.flow_control_depth > 0 and self.nearestPersistentScopeIndex() == null;
     }
 
-    fn isUndeclaredCallableGlobal(self: *const Ctx, slot: SlotId, name: []const u8) bool {
-        // `$foo-bar` and `$foo_bar` are one variable.
-        if (lookupVoidFlagInsensitive(&self.prog.declared_global_names, name)) return false;
-        for (self.prog.unknown_global_slots.items) |s| {
-            if (s == slot) return true;
-        }
-        return false;
+    /// Whether the global at `slot` is one only code that may not run sets.
+    fn globalMayBeUnset(self: *const Ctx, slot: SlotId) bool {
+        return std.mem.findScalar(u32, self.prog.unknown_global_slots.items, slot) != null;
     }
 
     fn lookupStarVar(self: *Ctx, name_id: InternId) ?CrossVarTarget {
@@ -1013,7 +999,7 @@ const Ctx = struct {
         // Reserve past any locals already allocated in the current resolution
         // context so later globals don't alias top-level nested locals or
         // callable locals that coexist with `!global` writes.
-        const slot = @max(self.prog.next_global_slot, self.next_local_slot);
+        const slot = @max(self.prog.next_global_slot, self.next_local_slot, self.prog.top_level_locals_end);
         self.prog.next_global_slot = slot + 1;
         if (self.next_local_slot < self.prog.next_global_slot) {
             self.next_local_slot = self.prog.next_global_slot;
@@ -1033,12 +1019,39 @@ const Ctx = struct {
         if (!gop.found_existing) gop.key_ptr.* = try self.a.dupe(u8, name);
     }
 
+    /// Whether the code being resolved runs once, before what follows it:
+    /// it is in no callable, flow block or content block.
+    fn runsOnceInOrder(self: *const Ctx) bool {
+        return !self.in_callable and self.flow_control_depth == 0 and self.content_block_depth == 0;
+    }
+
+    fn inLoop(self: *const Ctx) bool {
+        for (self.scope_flags.items) |flags| {
+            if (flags.is_loop) return true;
+        }
+        return false;
+    }
+
     fn slotIsGlobal(self: *const Ctx, slot: SlotId) bool {
         var it = self.prog.global_slots.iterator();
         while (it.next()) |entry| {
             if (entry.value_ptr.* == slot) return true;
         }
         return false;
+    }
+
+    /// Declares a local variable that stands for the one at `outer` while it
+    /// is not set.
+    fn declareLocalOver(self: *Ctx, name_id: InternId, outer: SlotId, assigns_outer: bool) !SlotId {
+        // Past every slot of the module: another callable's would share the
+        // entry.
+        const slot = try self.addLocal(name_id, @max(self.next_local_slot, self.prog.max_slot));
+        try self.prog.local_fallbacks.put(self.a, slot, .{
+            .outer = outer,
+            .assigns_outer = assigns_outer,
+            .assigns_global = self.setsGlobalsInFlow(),
+        });
+        return slot;
     }
 
     pub fn declareLocal(self: *Ctx, name_id: InternId) !SlotId {
@@ -1049,13 +1062,17 @@ const Ctx = struct {
         // scopes.  Local slots must not reuse that global frame slot, otherwise
         // a loop variable can overwrite/clear the global fallback value at run
         // time.
-        while (self.slotIsGlobal(self.next_local_slot)) {
+        while (self.slotIsGlobal(self.next_local_slot) or self.prog.local_fallbacks.contains(self.next_local_slot)) {
             self.next_local_slot += 1;
         }
-        const slot = self.next_local_slot;
-        self.next_local_slot += 1;
+        return self.addLocal(name_id, self.next_local_slot);
+    }
+
+    fn addLocal(self: *Ctx, name_id: InternId, slot: SlotId) !SlotId {
+        self.next_local_slot = slot + 1;
         self.prog.max_slot = @max(self.prog.max_slot, slot + 1);
-        try self.currentScope().put(self.a, name, slot);
+        if (!self.in_callable) self.prog.top_level_locals_end = @max(self.prog.top_level_locals_end, slot + 1);
+        try self.currentScope().put(self.a, self.pool.get(name_id), slot);
         return slot;
     }
 };
@@ -1162,24 +1179,6 @@ fn setStaticSlotValue(prog: *ResolvedProgram, alloc: std.mem.Allocator, slot: Sl
     });
 }
 
-fn setFlowLocalFallback(
-    prog: *ResolvedProgram,
-    alloc: std.mem.Allocator,
-    slot: SlotId,
-    fallback: SlotId,
-) !void {
-    for (prog.flow_local_fallbacks.items) |*entry| {
-        if (entry.slot == slot) {
-            entry.fallback = fallback;
-            return;
-        }
-    }
-    try prog.flow_local_fallbacks.append(alloc, .{
-        .slot = slot,
-        .fallback = fallback,
-    });
-}
-
 fn removeStaticSlotValue(prog: *ResolvedProgram, slot: SlotId) void {
     var i: usize = 0;
     while (i < prog.static_slot_values.items.len) : (i += 1) {
@@ -1187,6 +1186,14 @@ fn removeStaticSlotValue(prog: *ResolvedProgram, slot: SlotId) void {
         _ = prog.static_slot_values.swapRemove(i);
         return;
     }
+}
+
+/// Notes that another module sets the variable of `module_id` when it runs.
+fn noteSetAtRun(loader: *const ModuleResolver, module_id: u32, slot: SlotId) std.mem.Allocator.Error!void {
+    if (module_id >= loader.records_ptr.items.len) return;
+    const prog = &loader.records_ptr.items[module_id].prog;
+    removeStaticSlotValue(prog, slot);
+    try prog.callable_set_slots.put(prog.arena.allocator(), slot, {});
 }
 
 fn effectiveConfigSeedValue(loader: *const ModuleResolver, module_id: u32, slot: SlotId) ?value_mod.Value {
@@ -1211,6 +1218,9 @@ fn lookupModuleStaticOrConfigSeedValue(loader: *const ModuleResolver, module_id:
 const ResolverEvalEnv = struct {
     ctx: *Ctx,
     allow_configurable_defaults: bool = false,
+    /// Set when the value read a variable a callable sets: the run may have
+    /// another one. Without it such a variable has no value.
+    used_callable_set: ?*bool = null,
     /// A failed built-in call keeps its message: the evaluation is the
     /// value's, not a guess the run makes again.
     keep_failure_message: bool = false,
@@ -1317,13 +1327,24 @@ const ResolverEvalEnv = struct {
         // The `!default` variable can be overwritten by a subsequent `@use ... with`, so the
         // Static branch pruning with static values is dangerous. Defer resolution until runtime eval.
         if (!self.allow_configurable_defaults and slotIsConfigurableDefault(self.ctx.prog, slot)) return null;
+        if (!self.mayUseSlot(self.ctx.prog, slot)) return null;
         return lookupStaticSlotValue(self.ctx.prog, slot);
+    }
+
+    /// Whether the value known for `slot` may be used although a callable
+    /// can set it.
+    fn mayUseSlot(self: *const ResolverEvalEnv, prog: *const ResolvedProgram, slot: SlotId) bool {
+        if (!prog.callable_set_slots.contains(slot)) return true;
+        const used = self.used_callable_set orelse return false;
+        used.* = true;
+        return true;
     }
 
     pub fn lookupCrossVar(self: *const ResolverEvalEnv, module_id: u32, slot: SlotId) ?value_mod.Value {
         if (self.ctx.loader) |loader| {
             if (module_id < loader.records_ptr.items.len) {
                 const target_prog = &loader.records_ptr.items[module_id].prog;
+                if (!self.mayUseSlot(target_prog, slot)) return null;
                 if (lookupStaticSlotValue(target_prog, slot)) |value| return value;
                 if (!self.allow_configurable_defaults and slotIsConfigurableDefault(target_prog, slot)) return null;
             }
@@ -1498,7 +1519,7 @@ fn resolveExprMaybeStaticLiteral(ast: *const ast_flat.Ast, ctx: *Ctx, node: Node
     // static_slot_values remains the value at top-level initialization and is not updated, so
     // If static substitution is performed there, it will be inconsistent with the runtime value after reassignment.
     // Example: `$i: 1; @while ... { @include m($i); $i: $i + 1; }` inlines `$i` into literal 1.
-    if (ctx.flow_control_depth > 0 or ctx.in_callable) return expr;
+    if (!ctx.runsOnceInOrder()) return expr;
     const n = ast.getNode(node);
     const span = Span{ .start = n.span_start, .end = n.span_end };
     const static_value = tryStaticEvalValue(ctx, expr) orelse return expr;
@@ -1513,7 +1534,6 @@ const lookupConfigVarTargetInsensitive = name_lookup.lookupConfigVarTargetInsens
 const lookupCallableTargetInsensitive = name_lookup.lookupCallableTargetInsensitive;
 const lookupIdentifierIdInsensitive = name_lookup.lookupIdentifierIdInsensitive;
 const lookupIdentifierIdKeyInsensitive = name_lookup.lookupIdentifierIdKeyInsensitive;
-const lookupBoolFlagInsensitive = name_lookup.lookupBoolFlagInsensitive;
 const lookupVoidFlagInsensitive = name_lookup.lookupVoidFlagInsensitive;
 const lookupUseBinding = name_lookup.lookupUseBinding;
 const lookupStringMapIdentifierInsensitive = name_lookup.lookupStringMapIdentifierInsensitive;
@@ -2172,9 +2192,11 @@ fn parseWithConfigEntries(ctx: *Ctx, config_extra: ExtraIndex) ResolveError![]Wi
             error.UnknownVar => return error.UnknownVar,
             else => return error.SassError,
         };
+        var used_callable_set = false;
         var env: ResolverEvalEnv = .{
             .ctx = ctx,
             .allow_configurable_defaults = true,
+            .used_callable_set = &used_callable_set,
             .keep_failure_message = true,
             .canonical_literals = true,
             .deprecation_opts = if (ctx.loader) |loader| loader.deprecation_opts else null,
@@ -2210,7 +2232,8 @@ fn parseWithConfigEntries(ctx: *Ctx, config_extra: ExtraIndex) ResolveError![]Wi
 fn updateTopLevelStaticConfigValue(ctx: *Ctx, slot: SlotId, value_expr: ExprIndex) ResolveError!void {
     // The stored value is used as is (as a configuration seed, or written
     // back as a literal), so literals are evaluated to their canonical text.
-    var env: ResolverEvalEnv = .{ .ctx = ctx, .allow_configurable_defaults = true, .canonical_literals = true };
+    var used_callable_set = false;
+    var env: ResolverEvalEnv = .{ .ctx = ctx, .allow_configurable_defaults = true, .canonical_literals = true, .used_callable_set = &used_callable_set };
     const value = resolver_eval.eval(&env, ctx.prog, value_expr) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
@@ -2232,9 +2255,11 @@ fn updateTopLevelStaticConfigValue(ctx: *Ctx, slot: SlotId, value_expr: ExprInde
         std.debug.assert(cross.module_id < loader.records_ptr.items.len);
         const target_prog = &loader.records_ptr.items[cross.module_id].prog;
         try setStaticSlotValue(target_prog, target_prog.arena.allocator(), cross.slot, value);
+        if (used_callable_set) try target_prog.callable_set_slots.put(target_prog.arena.allocator(), cross.slot, {});
         return;
     }
     try setStaticSlotValue(ctx.prog, ctx.a, slot, value);
+    if (used_callable_set) try ctx.prog.callable_set_slots.put(ctx.a, slot, {});
 }
 
 fn lookupStaticValueForSlotIncludingCross(ctx: *const Ctx, slot: SlotId) ?value_mod.Value {
@@ -2294,7 +2319,12 @@ fn tryResolveCrossVarStaticExpr(
     // causes runtime BuiltinArity when the default is needed. Late-binding
     // via cross_slot also matches Sass's call-time default-evaluation model.
     if (ctx.resolving_callable_default) return null;
+    // A callable runs later and a loop or content block runs again, when
+    // the variable may have been set.
+    if (ctx.in_callable or ctx.content_block_depth != 0 or ctx.inLoop()) return null;
     const loader = ctx.loader orelse return null;
+    if (cross.module_id < loader.records_ptr.items.len and
+        loader.records_ptr.items[cross.module_id].prog.callable_set_slots.contains(cross.slot)) return null;
     if (lookupModuleStaticSlotValue(loader, cross.module_id, cross.slot)) |value| {
         if (try tryAppendStaticValueExpr(ctx, value, span)) |expr| return expr;
     }
@@ -2321,7 +2351,7 @@ fn captureImportConfigSnapshot(ctx: *Ctx) ResolveError!void {
             const target = entry.value_ptr.*;
             const value = lookupModuleStaticOrConfigSeedValue(loader, target.module_id, target.slot) orelse continue;
             try ctx.appendStaticConfigVarKnownAbsent(name, value);
-            const from_default = lookupBoolFlagInsensitive(&ctx.import_star_vars, name) orelse false;
+            const from_default = ctx.importStarVarIsDefault(name);
             try import_default_sources.put(ctx.a, name, from_default);
         }
     }
@@ -2929,12 +2959,26 @@ fn setNoNamespaceMessage(ns: []const u8) void {
     error_format.setContextMessage(msg);
 }
 
-/// The same error raised when the code runs, inside a callable.
+/// The same error raised when the code runs, where it may not.
 fn appendNoNamespaceErrorExpr(ctx: *Ctx, ns: []const u8, span: Span) !ExprIndex {
     var buf: [256]u8 = undefined;
     const msg = std.fmt.bufPrint(&buf, "There is no module with namespace \"{s}\".", .{ns}) catch return appendSassErrorExpr(ctx, span);
-    const msg_id = try ctx.pool.intern(msg);
-    return try appendExpr(ctx.prog, ctx.a, .{ .kind = .sass_error, .payload = @backingInt(msg_id), .span = span });
+    return appendRuntimeErrorExpr(ctx, msg, span);
+}
+
+/// Whether the code being resolved is in a callable or a flow block, which
+/// may never run: a name it uses that does not exist is an error only then.
+fn mayNotRun(ctx: *const Ctx) bool {
+    return (ctx.in_callable or ctx.flow_control_depth > 0) and !ctx.resolving_callable_default;
+}
+
+/// `message` raised when the expression is evaluated.
+fn appendRuntimeErrorExpr(ctx: *Ctx, message: []const u8, span: Span) !ExprIndex {
+    return try appendExpr(ctx.prog, ctx.a, .{
+        .kind = .sass_error,
+        .payload = @backingInt(try ctx.pool.intern(message)),
+        .span = span,
+    });
 }
 
 fn appendSassErrorExpr(ctx: *Ctx, span: Span) !ExprIndex {
@@ -3311,7 +3355,7 @@ fn mergeForwardRuleIntoImportScope(ctx: *Ctx, fr: ForwardRuleResolved, remove_lo
                     try ctx.star_vars.put(ctx.a, out_name, entry.value_ptr.*);
                 }
                 try ctx.recordMapMut(ctx.a, .import_star_vars, out_name);
-                try ctx.import_star_vars.put(ctx.a, out_name, is_default_export);
+                try ctx.import_star_vars.put(ctx.a, out_name, .{ .from_default = is_default_export, .depth = @intCast(ctx.scopes.items.len) });
                 try rebindUnassignedGlobalVarRefsToCrossTarget(ctx, out_name, entry.value_ptr.*);
             }
             var avit = ex.ambiguous_vars.iterator();
@@ -3617,10 +3661,13 @@ fn tryFoldMetaBuiltinExists(
 
     return switch (builtin_id) {
         meta_variable_exists_id => blk: {
-            if (lookupScopedSlotByName(ctx, query_name) != null) {
+            if (lookupScopedSlotByName(ctx, query_name)) |slot| {
+                // Whether it is set is known when it runs.
+                if (ctx.prog.local_fallbacks.contains(slot)) return null;
                 break :blk try appendBoolLiteralExpr(ctx, true, span);
             }
             if (lookupGlobalSlot(ctx.prog, query_name)) |slot| {
+                if (ctx.globalMayBeUnset(slot)) return null;
                 break :blk try appendBoolLiteralExpr(ctx, hasResolvedAssignToSlot(ctx.prog, slot), span);
             }
             if (lookupVoidFlagInsensitive(&ctx.ambiguous_star_vars, query_name)) {
@@ -3632,6 +3679,9 @@ fn tryFoldMetaBuiltinExists(
             {
                 break :blk try appendBoolLiteralExpr(ctx, true, span);
             }
+            // A later declaration may set it before a callable runs, or in
+            // an earlier pass of the loop.
+            if (ctx.in_callable or ctx.inLoop()) return null;
             break :blk try appendBoolLiteralExpr(ctx, false, span);
         },
         meta_function_exists_id => blk: {
@@ -3694,35 +3744,7 @@ fn resolveExprVariable(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
     }
     const name_id: InternId = @fromBackingInt(@intCast(n.payload));
     const raw_name = ctx.pool.get(name_id);
-    const local_slot = ctx.lookupScopedSlot(name_id);
-    if (lookupBoolFlagInsensitive(&ctx.import_star_vars, raw_name)) |from_import_default| {
-        if (ctx.lookupStarVar(name_id)) |cross| {
-            if (from_import_default) {
-                if (lookupGlobalSlot(ctx.prog, raw_name)) |global_slot| {
-                    if (hasResolvedAssignToSlot(ctx.prog, global_slot)) {
-                        return try appendExpr(ctx.prog, ctx.a, .{
-                            .kind = .var_ref,
-                            .payload = global_slot,
-                            .span = span,
-                        });
-                    }
-                }
-            }
-            if (try tryResolveCrossVarStaticExpr(ctx, cross, span)) |static_expr| {
-                return static_expr;
-            }
-            const cidx: u32 = @intCast(ctx.prog.cross_var_refs.items.len);
-            try ctx.prog.cross_var_refs.append(ctx.a, .{
-                .module_id = cross.module_id,
-                .slot = cross.slot,
-            });
-            return try appendExpr(ctx.prog, ctx.a, .{
-                .kind = .cross_var_ref,
-                .payload = cidx,
-                .span = span,
-            });
-        }
-    }
+    const local_slot = if (ctx.nestedImportHasVar(name_id)) null else ctx.lookupScopedSlot(name_id);
     if (local_slot) |slot| {
         return try appendExpr(ctx.prog, ctx.a, .{ .kind = .var_ref, .payload = slot, .span = span });
     }
@@ -3731,15 +3753,10 @@ fn resolveExprVariable(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         return error.SassError;
     }
     if (ctx.lookupStarVar(name_id)) |cross| {
-        const from_import_default = lookupBoolFlagInsensitive(&ctx.import_star_vars, raw_name) orelse false;
-        if (from_import_default) {
+        if (ctx.importStarVarIsDefault(raw_name)) {
             if (lookupGlobalSlot(ctx.prog, raw_name)) |global_slot| {
                 if (hasResolvedAssignToSlot(ctx.prog, global_slot)) {
-                    return try appendExpr(ctx.prog, ctx.a, .{
-                        .kind = .var_ref,
-                        .payload = global_slot,
-                        .span = span,
-                    });
+                    return try appendExpr(ctx.prog, ctx.a, .{ .kind = .var_ref, .payload = global_slot, .span = span });
                 }
             }
         }
@@ -3765,7 +3782,9 @@ fn resolveExprVariable(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
             return try appendNumberLiteral(ctx.prog, ctx.a, num, .none, span);
         }
     }
-    if (ctx.in_callable or ctx.in_lazy_branch) {
+    // A flow block may never run, so an undefined variable in it is an error
+    // only when it is read.
+    if (ctx.in_callable or ctx.in_lazy_branch or (ctx.flow_control_depth > 0 and !ctx.allow_unknown_var_literal)) {
         const slot = lookupGlobalSlot(ctx.prog, raw_name) orelse blk: {
             const new_slot = try ctx.declareGlobal(name_id);
             try ctx.prog.unknown_global_slots.append(ctx.a, new_slot);
@@ -3813,9 +3832,9 @@ fn resolveExprNamespacedVar(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, spa
     const ns_id: InternId = @fromBackingInt(@intCast(ast.getExtraU32(off)));
     const name_id: InternId = @fromBackingInt(@intCast(ast.getExtraU32(off + 1)));
     const ns = ctx.pool.get(ns_id);
-    const lazy_callable_error = ctx.in_callable and !ctx.resolving_callable_default;
+    const may_not_run = mayNotRun(ctx);
     const binding = lookupUseBindingInContext(ctx, ns) orelse {
-        if (lazy_callable_error) return try appendNoNamespaceErrorExpr(ctx, ns, span);
+        if (may_not_run) return try appendNoNamespaceErrorExpr(ctx, ns, span);
         setNoNamespaceMessage(ns);
         return error.UnknownVar;
     };
@@ -3824,14 +3843,14 @@ fn resolveExprNamespacedVar(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, spa
             if (resolveBuiltinModuleVariableNumber(module_name, ctx.pool.get(name_id))) |num| {
                 return try appendNumberLiteral(ctx.prog, ctx.a, num, .none, span);
             }
-            if (lazy_callable_error) return try appendSassErrorExpr(ctx, span);
+            if (may_not_run) return try appendRuntimeErrorExpr(ctx, "Undefined variable.", span);
             return error.UnknownVar;
         },
         .user_module => |mid| {
             const ldr = try requireModuleLoader(ctx);
             const ex = try requireModuleExports(ldr, mid);
             if (lookupVoidFlagInsensitive(&ex.ambiguous_vars, ctx.pool.get(name_id))) {
-                if (lazy_callable_error) return try appendSassErrorExpr(ctx, span);
+                if (may_not_run) return try appendSassErrorExpr(ctx, span);
                 return error.SassError;
             }
             const target = lookupExportsVarTarget(ex, ctx.pool.get(name_id)) orelse {
@@ -3840,7 +3859,7 @@ fn resolveExprNamespacedVar(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, spa
                         return try appendNumberLiteral(ctx.prog, ctx.a, num, .none, span);
                     }
                 }
-                if (lazy_callable_error) return try appendSassErrorExpr(ctx, span);
+                if (may_not_run) return try appendRuntimeErrorExpr(ctx, "Undefined variable.", span);
                 return error.UnknownVar;
             };
             const cidx: u32 = @intCast(ctx.prog.cross_var_refs.items.len);
@@ -4328,10 +4347,7 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
             calculationArrangementProblem(ast, ctx, off, arg_count)
         else
             null;
-        if (problem orelse arrangement) |p| {
-            const msg_id = try ctx.pool.intern(p.msg);
-            return try appendExpr(ctx.prog, ctx.a, .{ .kind = .sass_error, .payload = @backingInt(msg_id), .span = p.span });
-        }
+        if (problem orelse arrangement) |p| return try appendRuntimeErrorExpr(ctx, p.msg, p.span);
     }
 
     if (ns_id == .none and !has_custom_function_binding and span.start <= span.end and span.end <= ast.source.len and identifierEq(name_slice, "calc")) {
@@ -4644,8 +4660,8 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         const binding = lookupUseBindingInContext(ctx, ns_str) orelse {
             // A private member is reported as such first.
             const private = name_slice.len > 0 and (name_slice[0] == '-' or name_slice[0] == '_');
-            if (ctx.in_callable and !ctx.resolving_callable_default) {
-                if (private) return try appendSassErrorExpr(ctx, span);
+            if (mayNotRun(ctx)) {
+                if (private) return try appendRuntimeErrorExpr(ctx, private_member_message, span);
                 return try appendNoNamespaceErrorExpr(ctx, ns_str, span);
             }
             if (private) error_format.setContextMessage(private_member_message) else setNoNamespaceMessage(ns_str);
@@ -4654,9 +4670,7 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         switch (binding) {
             .builtin_module => |mod| {
                 const bid = builtin_mod.resolveMember(mod, name_slice) orelse {
-                    if (ctx.in_callable and !ctx.resolving_callable_default) {
-                        return try appendSassErrorExpr(ctx, span);
-                    }
+                    if (mayNotRun(ctx)) return try appendRuntimeErrorExpr(ctx, "Undefined function.", span);
                     return error.UnknownFunctionInBuiltinNs;
                 };
                 try ensureMetaModuleLoadedForIntrospection(ctx, bid, arg_buf.items, arg_name_buf.items);
@@ -11633,6 +11647,7 @@ fn resolveDeclarationStmt(ctx: *Ctx, n: AstNode, span: Span, in_plain_css_module
                         lookupExportsVarTarget(ex, namespaced.member) orelse
                         return error.UnknownVar;
                     const val_e = try resolveExpr(ctx.ast, ctx, val_n);
+                    try noteSetAtRun(loader, target.module_id, target.slot);
                     const idx: StmtIndex = @intCast(ctx.prog.stmts.items.len);
                     const aidx: u32 = @intCast(ctx.prog.assign_stmts.items.len);
                     try ctx.prog.assign_stmts.append(ctx.a, .{
@@ -11771,6 +11786,87 @@ fn recordSpanWithoutSemicolon(ctx: *Ctx, span: Span) void {
     error_format.recordErrorSpan(span.start, end, 0);
 }
 
+const LocalAssignTarget = struct {
+    /// The variable set, if there is one already.
+    slot: ?SlotId = null,
+    outside_callable: bool = false,
+    /// A new local that stands for this one while it is not set.
+    outer: ?SlotId = null,
+    assigns_outer: bool = false,
+};
+
+/// What an assignment without `!global` sets, in a scope that is not the
+/// global one. `reads_unset` says that the variable may be read before the
+/// assignment runs.
+fn localAssignTarget(ctx: *Ctx, name_id: InternId, is_default: bool, reads_unset: bool) ResolveError!LocalAssignTarget {
+    const name = ctx.pool.get(name_id);
+    if (ctx.lookupScopedSlot(name_id)) |slot| {
+        const outside = ctx.in_callable and ctx.scopedSlotIsOutsideCallable(name_id);
+        if (!outside and lookupSlotInsensitive(ctx.currentScope(), name) == null) {
+            if (ctx.prog.local_fallbacks.get(slot)) |fallback| {
+                if (fallback.may_be_unset) return .{ .outer = slot, .assigns_outer = true };
+            }
+        }
+        return .{ .slot = slot, .outside_callable = outside };
+    }
+    const global = lookupGlobalSlot(ctx.prog, name);
+    if (ctx.setsGlobalsInFlow()) {
+        if (global) |slot| {
+            if (!ctx.globalMayBeUnset(slot)) return .{ .slot = slot };
+            return .{ .outer = slot, .assigns_outer = true };
+        }
+    }
+    if (ctx.flow_control_depth == 0 and !is_default) return .{};
+    if (global) |slot| return .{ .outer = slot };
+    if (ctx.lookupStarVar(name_id)) |target| return .{ .outer = try encodeCrossAssignSlot(target.module_id, target.slot) };
+    // Another declaration may still set a global before a callable runs.
+    if (!reads_unset and !(ctx.in_callable and is_default)) return .{};
+    const slot = try ctx.declareGlobal(name_id);
+    try ctx.prog.unknown_global_slots.append(ctx.a, slot);
+    return .{ .outer = slot, .assigns_outer = ctx.setsGlobalsInFlow() };
+}
+
+/// Declares the variables the statements of a loop's body set in the loop's
+/// own scope that code before them may read: each pass sees what the one
+/// before set. `from` is where in the source that code starts.
+fn declareLoopVariables(ctx: *Ctx, body_extra: u32, from: u32) ResolveError!FreshSlots {
+    if (!ctx.in_callable and !ctx.inLoop()) try predeclareGlobalSlotsInLoop(ctx, body_extra);
+    ctx.currentScopeFlags().is_loop = true;
+    const start: u32 = @intCast(ctx.prog.each_slots.items.len);
+    ctx.flow_control_depth += 1;
+    defer ctx.flow_control_depth -= 1;
+    for (readChildList(ctx.ast, body_extra)) |child| {
+        const n = ctx.ast.getNode(@fromBackingInt(@intCast(child)));
+        if (n.tag != .stmt_variable_decl) continue;
+        const name_id: InternId = @fromBackingInt(@intCast(ctx.ast.getExtraU32(n.payload)));
+        const flags = ctx.ast.getExtraU32(n.payload + 2);
+        const is_default = (flags & 1) != 0;
+        const name = ctx.pool.get(name_id);
+        if ((flags & 2) != 0 or lookupSlotInsensitive(ctx.currentScope(), name) != null) continue;
+        const read_before = is_default or
+            (from <= n.span_end and n.span_end <= ctx.ast.source.len and mentionsName(ctx.ast.source[from..n.span_end], name, n.span_start - from));
+        if (!read_before and !ctx.setsGlobalsInFlow() and ctx.lookupScopedSlot(name_id) == null) continue;
+        const target = try localAssignTarget(ctx, name_id, is_default, read_before);
+        const outer = target.outer orelse continue;
+        try ctx.prog.each_slots.append(ctx.a, try ctx.declareLocalOver(name_id, outer, target.assigns_outer));
+    }
+    return .{ .start = start, .count = @intCast(ctx.prog.each_slots.items.len - start) };
+}
+
+/// Whether `text` has the name of the variable whose declaration starts at
+/// `decl` in it, other than that one.
+fn mentionsName(text: []const u8, name: []const u8, decl: usize) bool {
+    if (name.len == 0) return false;
+    var i: usize = 0;
+    while (i + name.len <= text.len) : (i += 1) {
+        if (i == decl + 1) continue;
+        if (i > 0 and isIdentifierChar(text[i - 1])) continue;
+        if (i + name.len < text.len and isIdentifierChar(text[i + name.len])) continue;
+        if (identifierEq(text[i..][0..name.len], name)) return true;
+    }
+    return false;
+}
+
 fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
     const off: ExtraIndex = n.payload;
     const name_id: InternId = @fromBackingInt(@intCast(ctx.ast.getExtraU32(off)));
@@ -11785,7 +11881,7 @@ fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtI
     // A variable an @import forwards is that one, not ambiguous.
     if (ctx.scopes.items.len == 0 and lookupGlobalSlot(ctx.prog, name) == null and
         lookupVoidFlagInsensitive(&ctx.ambiguous_star_vars, name) and
-        lookupBoolFlagInsensitive(&ctx.import_star_vars, name) == null)
+        ctx.lookupImportStarVar(name) == null)
     {
         error_format.setContextMessage(ambiguous_star_var_message);
         return error.SassError;
@@ -11800,70 +11896,32 @@ fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtI
         if (end > span.start and end <= ctx.ast.source.len and ctx.ast.source[end - 1] == ';') end -= 1;
         // In a flow block it is an error only if it runs.
         if (ctx.in_callable or !is_top_level_decl) {
-            const idx: StmtIndex = @intCast(ctx.prog.stmts.items.len);
-            try ctx.prog.stmts.append(ctx.a, .{
-                .kind = .static_error,
-                .payload = @backingInt(try ctx.pool.intern("Cannot modify built-in variable.")),
-                .span = .{ .start = span.start, .end = end },
-                .origin_id = ctx.currentOrigin(),
-            });
-            return idx;
+            return module_stmt.appendStaticError(ctx, "Cannot modify built-in variable.", .{ .start = span.start, .end = end });
         }
         recordSpanWithoutSemicolon(ctx, span);
         error_format.setContextMessage("Cannot modify built-in variable.");
         return error.SassError;
     }
     const star_target = ctx.lookupStarVar(name_id);
-    const import_default_flag = lookupBoolFlagInsensitive(&ctx.import_star_vars, name);
-    const from_import_forward = import_default_flag != null;
-    const from_import_default = import_default_flag orelse false;
-    const needs_global_path = ctx.scopes.items.len == 0 or is_global or (star_target != null and from_import_forward);
-    // SAFETY: each control-flow path that continues past `handled_flow_local_fallback` assigns `slot`.
+    const from_import_default = ctx.importStarVarIsDefault(name);
+    const needs_global_path = ctx.scopes.items.len == 0 or is_global or ctx.nestedImportHasVar(name_id);
+    // SAFETY: both branches below assign it.
     var slot: SlotId = undefined;
-    // SAFETY: each control-flow path that continues past `handled_flow_local_fallback` assigns `val_e`.
+    // SAFETY: both branches below assign it.
     var val_e: ExprIndex = undefined;
-    var handled_flow_local_fallback = false;
     var writes_outer = false;
+    var fresh = false;
+    const was_assigned = is_default and if (lookupGlobalSlot(ctx.prog, name)) |existing| hasResolvedAssignToSlot(ctx.prog, existing) else false;
 
-    // Case where "a new local is created but a var with the same name is visible in outer" in Flow-control:
-    // RHS refers to local slot, undeclared first read uses outer slot fallback.
-    if (!needs_global_path and
-        (flags_u & 2) == 0 and
-        !ctx.in_callable and
-        ctx.flow_control_depth > 0 and
-        ctx.lookupFlowControlAssignSlot(name_id) == null and
-        ctx.lookupScopedSlot(name_id) == null)
-    {
-        if (ctx.lookupSlot(name_id)) |fallback_slot| {
-            if (decodeCrossAssignSlot(fallback_slot) == null) {
-                slot = try ctx.declareLocal(name_id);
-                if (slot != fallback_slot) {
-                    try setFlowLocalFallback(ctx.prog, ctx.a, slot, fallback_slot);
-                }
-                val_e = try resolveBoundExpr(ctx.ast, ctx, val_n);
-                handled_flow_local_fallback = true;
-            }
-        }
-    }
-
-    if (!handled_flow_local_fallback) {
+    if (needs_global_path) {
         val_e = try resolveBoundExpr(ctx.ast, ctx, val_n);
-        slot = if (needs_global_path) blk: {
+        slot = blk: {
             try ctx.markDeclaredGlobal(name_id);
-            // to public var reached via `@import` / import-through-`@forward`
-            // bare assign (`$a: ...`) writes-through from importer scope to target module.
+            // The variable another module gives is set there. A `!default`
+            // one an `@import` forwards is not: importing it again would
+            // give CSS made with the new value.
             if (star_target) |target| {
-                const should_cross_assign =
-                    if (is_top_level_decl)
-                        // Top-level bare assign to import-forwarded `!default` var shadows locally.
-                        !(from_import_forward and from_import_default and !is_global)
-                    else
-                        // Nested: `!global` and import-forwarded vars write-through.
-                        // Plain nested assign for `@use ... as *` stays local.
-                        (is_global or from_import_forward);
-                if (should_cross_assign) {
-                    break :blk try encodeCrossAssignSlot(target.module_id, target.slot);
-                }
+                if (!(is_top_level_decl and from_import_default and !is_global)) break :blk try encodeCrossAssignSlot(target.module_id, target.slot);
             }
             const global_slot = lookupGlobalSlot(ctx.prog, name) orelse try ctx.declareGlobal(name_id);
             // Set by an assignment that may never run: reading it unset is
@@ -11873,30 +11931,39 @@ fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtI
                 try ctx.prog.unknown_global_slots.append(ctx.a, global_slot);
             }
             break :blk global_slot;
-        } else blk: {
-            if ((flags_u & 2) != 0) {
-                if (lookupGlobalSlot(ctx.prog, ctx.pool.get(name_id))) |s| break :blk s;
-                break :blk try ctx.declareGlobal(name_id);
-            }
-            if (ctx.flow_control_depth > 0) {
-                if (ctx.lookupFlowControlAssignSlot(name_id)) |s| break :blk s;
-            }
-            if (ctx.lookupScopedSlot(name_id)) |s| {
-                // A callable that sets a variable of the style rule it is
-                // declared in sets it there.
-                if (ctx.in_callable and ctx.scopedSlotIsOutsideCallable(name_id)) writes_outer = true;
-                break :blk s;
-            }
-            break :blk try ctx.declareLocal(name_id);
         };
+    } else {
+        const target = try localAssignTarget(ctx, name_id, is_default, false);
+        if (target.outer) |outer| {
+            slot = try ctx.declareLocalOver(name_id, outer, target.assigns_outer);
+            // One of a loop's body lasts until the loop ends.
+            fresh = !ctx.currentScopeFlags().is_loop;
+            val_e = try resolveBoundExpr(ctx.ast, ctx, val_n);
+        } else {
+            val_e = try resolveBoundExpr(ctx.ast, ctx, val_n);
+            fresh = is_default and target.slot == null and !ctx.currentScopeFlags().is_loop;
+            slot = target.slot orelse try ctx.declareLocal(name_id);
+            // A callable that sets a variable of the style rule it is
+            // declared in sets it there.
+            writes_outer = target.outside_callable;
+        }
+        if (!is_default and lookupSlotInsensitive(ctx.currentScope(), name) == slot) {
+            if (ctx.prog.local_fallbacks.getPtr(slot)) |fallback| {
+                if (!fallback.assigns_outer) fallback.may_be_unset = false;
+            }
+        }
     }
-    const initial_config_value: ?value_mod.Value =
-        if (is_default and is_top_level_decl and decodeCrossAssignSlot(slot) == null)
-            ctx.lookupInitialConfigValue(name)
-        else
-            null;
+    // A `with` clause may give this variable its value.
+    const declares_default = is_default and is_top_level_decl and decodeCrossAssignSlot(slot) == null;
+    const configurable = declares_default and was_assigned and lookupIdentifierIdInsensitive(&ctx.prog.default_vars, name) == null;
+    const initial_config_value: ?value_mod.Value = blk: {
+        if (!declares_default) break :blk null;
+        const configured = ctx.lookupInitialConfigValue(name) orelse break :blk null;
+        // `null` leaves the variable to its own value.
+        break :blk if (configured.kind() == .nil) null else configured;
+    };
 
-    if (!ctx.in_callable and ctx.flow_control_depth == 0) {
+    if (ctx.runsOnceInOrder() and !ctx.prog.local_fallbacks.contains(slot)) {
         const keep_existing_default_static = is_default and blk: {
             const existing = lookupStaticValueForSlotIncludingCross(ctx, slot) orelse break :blk false;
             break :blk existing.kind() != .nil;
@@ -11904,6 +11971,9 @@ fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtI
         if (initial_config_value) |configured| {
             try setStaticSlotValue(ctx.prog, ctx.a, slot, configured);
             try ctx.setStaticConfigVar(name, configured);
+        } else if (was_assigned and lookupStaticValueForSlotIncludingCross(ctx, slot) == null) {
+            // It has a value that is known only when the module runs, which
+            // decides whether this one is used.
         } else if (!keep_existing_default_static) {
             try updateTopLevelStaticConfigValue(ctx, slot, val_e);
         }
@@ -11913,15 +11983,20 @@ fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtI
         // (Example: `$i: 1; @while ... { @include m($i); $i: $i + 1; }` causes `$i` to be inlined to the initial value 1)
         if (decodeCrossAssignSlot(slot)) |cross| {
             if (ctx.loader) |loader| {
-                if (cross.module_id < loader.records_ptr.items.len) {
-                    removeStaticSlotValue(&loader.records_ptr.items[cross.module_id].prog, cross.slot);
-                }
+                try noteSetAtRun(loader, cross.module_id, cross.slot);
             }
         } else {
-            removeStaticSlotValue(ctx.prog, slot);
+            if (ctx.in_callable and needs_global_path) try ctx.prog.callable_set_slots.put(ctx.a, slot, {});
+            var current = slot;
+            removeStaticSlotValue(ctx.prog, current);
+            while (ctx.prog.local_fallbacks.get(current)) |fallback| {
+                if (!fallback.assigns_outer) break;
+                current = fallback.outer;
+                removeStaticSlotValue(ctx.prog, current);
+            }
         }
     }
-    if (is_default and is_top_level_decl and decodeCrossAssignSlot(slot) == null) {
+    if (declares_default) {
         const owned = try ctx.a.dupe(u8, name);
         const gop = try ctx.prog.default_vars.getOrPut(ctx.a, owned);
         if (gop.found_existing) {
@@ -11938,6 +12013,8 @@ fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtI
         .value_expr = val_e,
         .default = is_default,
         .global = is_global or writes_outer,
+        .fresh = fresh,
+        .configurable = configurable,
     });
     try ctx.prog.stmts.append(ctx.a, .{
         .kind = .assign_var,
@@ -11996,7 +12073,7 @@ fn resolveIfStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
     // freeze the first-iteration value and drop runtime output from later loop
     // iterations (for example an @each that sets a sentinel and then tests it
     // on the next pass).
-    const allow_static_pruning = !ctx.in_callable and ctx.flow_control_depth == 0;
+    const allow_static_pruning = ctx.runsOnceInOrder();
 
     {
         const cond_e = try resolveExpr(ctx.ast, ctx, cond_n);
@@ -12132,6 +12209,7 @@ fn resolveForStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
     const fe = try wrapForBoundCheck(ctx, &.{from_value}, nodeSpan(ctx.ast, from_n));
     const from_ref = try appendExpr(ctx.prog, ctx.a, .{ .kind = .var_ref, .payload = cursor_slot, .span = nodeSpan(ctx.ast, from_n) });
     const te = try wrapForBoundCheck(ctx, &.{ from_ref, try resolveExpr(ctx.ast, ctx, to_n) }, nodeSpan(ctx.ast, to_n));
+    const fresh = try declareLoopVariables(ctx, body_ex, n.span_start);
     const body = try resolveStmtListInFlowControl(ctx, body_ex);
     const raw_for_body = readChildList(ctx.ast, body_ex);
     var fb_start = body.start;
@@ -12158,6 +12236,7 @@ fn resolveForStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
         .through = through,
         .body_start = fb_start,
         .body_len = fb_len,
+        .fresh = fresh,
     });
     try ctx.prog.stmts.append(ctx.a, .{
         .kind = .for_loop,
@@ -12201,6 +12280,7 @@ fn resolveEachStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
     const index_name = try ctx.pool.intern("__zsass_each_i");
     const list_temp_slot = try ctx.declareLocal(list_temp_name);
     const index_slot = try ctx.declareLocal(index_name);
+    const fresh = try declareLoopVariables(ctx, body_ex, n.span_start);
     const body = try resolveStmtListInFlowControl(ctx, body_ex);
     const raw_each_body = readChildList(ctx.ast, body_ex);
     var eb_start = body.start;
@@ -12223,6 +12303,7 @@ fn resolveEachStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
         .list_expr = le,
         .body_start = eb_start,
         .body_len = eb_len,
+        .fresh = fresh,
     });
     try ctx.prog.stmts.append(ctx.a, .{
         .kind = .each_loop,
@@ -12237,13 +12318,16 @@ fn resolveWhileStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
     const off: ExtraIndex = n.payload;
     const cond_n: NodeIndex = @fromBackingInt(@intCast(ctx.ast.getExtraU32(off)));
     const body_ex = ctx.ast.getExtraU32(off + 1);
+    try ctx.pushScope(ctx.a);
+    errdefer ctx.popScope(ctx.a);
+    ctx.currentScopeFlags().is_flow_control = true;
+    if (!ctx.in_callable and ctx.next_local_slot < ctx.prog.next_global_slot) {
+        ctx.next_local_slot = ctx.prog.next_global_slot;
+    }
+    // The condition sees what the body set.
+    const fresh = try declareLoopVariables(ctx, body_ex, n.span_start);
     const ce = try resolveExpr(ctx.ast, ctx, cond_n);
-    ctx.while_body_depth += 1;
-    defer ctx.while_body_depth -= 1;
-    const body = if (ctx.in_callable)
-        try resolveStmtListInFlowControl(ctx, body_ex)
-    else
-        try resolveStmtListInFlowControlScope(ctx, body_ex);
+    const body = try resolveStmtListInFlowControl(ctx, body_ex);
     const raw_while_body = readChildList(ctx.ast, body_ex);
     var wb_start = body.start;
     var wb_len = body.len;
@@ -12254,12 +12338,14 @@ fn resolveWhileStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
             wb_len = 1;
         }
     }
+    ctx.popScope(ctx.a);
     const idx: StmtIndex = @intCast(ctx.prog.stmts.items.len);
     const widx: u32 = @intCast(ctx.prog.while_stmts.items.len);
     try ctx.prog.while_stmts.append(ctx.a, .{
         .cond_expr = ce,
         .body_start = wb_start,
         .body_len = wb_len,
+        .fresh = fresh,
     });
     try ctx.prog.stmts.append(ctx.a, .{
         .kind = .while_loop,
@@ -12276,10 +12362,21 @@ fn resolveStmt(ctx: *Ctx, node: NodeIndex) ResolveError!StmtIndex {
     const span = Span{ .start = n.span_start, .end = n.span_end };
     // CLI-FIX-E Step 2: When an error occurs, record the most recent stmt span in thread-local.
     return resolveStmtRecorded(ctx, n, span) catch |err| {
+        if (mayNotRun(ctx) and (err == error.UnknownVar or err == error.UnknownMixin))
+            return appendErrorForRuntime(ctx, err, span);
         error_format.recordErrorSpanIfUnset(span.start, span.end, 0);
         error_format.recordErrorTag(err);
         return err;
     };
+}
+
+/// The statement in place of one that names something undefined.
+fn appendErrorForRuntime(ctx: *Ctx, err: ResolveError, span: Span) ResolveError!StmtIndex {
+    const idx = try module_stmt.appendStaticError(ctx, error_format.errorToUserMessageWithContext(err), span);
+    if (error_format.takeErrorForRuntime()) |at| {
+        ctx.prog.stmts.items[idx].span = .{ .start = at.span_start, .end = at.span_end };
+    }
+    return idx;
 }
 
 fn resolveStmtRecorded(ctx: *Ctx, n: ast_flat.AstNode, span: Span) ResolveError!StmtIndex {
@@ -12527,6 +12624,23 @@ fn predeclareGlobalSlotsInStmtList(ctx: *Ctx, body_extra: u32) ResolveError!void
     const raw = readChildList(ctx.ast, body_extra);
     for (raw) |u| {
         try predeclareGlobalSlotsInStmt(ctx, @fromBackingInt(@intCast(u)));
+    }
+}
+
+/// Declares the globals set anywhere in a loop's body: an assignment before
+/// that place sets the global from the second pass on.
+fn predeclareGlobalSlotsInLoop(ctx: *Ctx, body_extra: u32) ResolveError!void {
+    if (body_extra == std.math.maxInt(u32)) return;
+    const children = readChildList(ctx.ast, body_extra);
+    if (children.len == 0) return;
+    const start = ctx.ast.getNode(@fromBackingInt(@intCast(children[0]))).span_start;
+    const end = ctx.ast.getNode(@fromBackingInt(@intCast(children[children.len - 1]))).span_end;
+    if (start > end or end > ctx.ast.source.len) return;
+    if (std.mem.indexOf(u8, ctx.ast.source[start..end], "global") == null) return;
+    const nodes = ctx.ast.nodes.slice();
+    for (nodes.items(.tag), nodes.items(.span_start), nodes.items(.span_end), 0..) |tag, node_start, node_end, i| {
+        if (tag != .stmt_variable_decl or node_start < start or node_end > end) continue;
+        try predeclareGlobalSlotsInStmt(ctx, @fromBackingInt(@intCast(i)));
     }
 }
 
@@ -12939,7 +13053,6 @@ fn resolveIncludeStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex 
 /// `Undefined mixin.` when the include runs: it may be in a branch that
 /// does not.
 fn appendUndefinedMixinStmt(ctx: *Ctx, span: Span) ResolveError!StmtIndex {
-    const sidx: StmtIndex = @intCast(ctx.prog.stmts.items.len);
     // The official CLI marks the spaces after the include as well.
     var err_span = span;
     while (err_span.end < ctx.ast.source.len and (ctx.ast.source[err_span.end] == ' ' or ctx.ast.source[err_span.end] == '\t')) err_span.end += 1;
@@ -12947,8 +13060,7 @@ fn appendUndefinedMixinStmt(ctx: *Ctx, span: Span) ResolveError!StmtIndex {
     if (err_span.end < ctx.ast.source.len and ctx.ast.source[err_span.end] == '{') {
         if (findMatchingParenSimpleBrace(ctx.ast.source, err_span.end)) |close| err_span.end = @intCast(close + 1);
     }
-    try ctx.prog.stmts.append(ctx.a, .{ .kind = .static_error, .payload = @backingInt(try ctx.pool.intern("Undefined mixin.")), .span = err_span, .origin_id = ctx.currentOrigin() });
-    return sidx;
+    return module_stmt.appendStaticError(ctx, "Undefined mixin.", err_span);
 }
 
 fn findMatchingParenSimpleBrace(src: []const u8, open: usize) ?usize {
@@ -14085,7 +14197,6 @@ const preamble_prog_pod_lists = [_][]const u8{
     "number_pool",
     "color_literals",
     "static_slot_values",
-    "flow_local_fallbacks",
     "unknown_global_slots",
     "stmts",
     "selector_part_exprs",
@@ -14149,6 +14260,7 @@ const preamble_prog_string_maps = .{
 const preamble_prog_scalars = [_][]const u8{
     "next_global_slot",
     "max_slot",
+    "top_level_locals_end",
 };
 
 // "use_map" is special: UseBinding.builtin_module holds a slice.
@@ -14181,10 +14293,10 @@ const preamble_ctx_default_only = [_][]const u8{
     "resolving_callable_default",
     "legacy_if_warned_on_parse",
     "flow_control_depth",
-    "while_body_depth",
     "callable_decl_context",
     "nested_stmt_depth",
     "file_root_scopes",
+    "file_forward_start",
     "file_root_nested_depth",
     "style_rule_depth",
     "plain_css_style_rule_depth",
@@ -14230,7 +14342,7 @@ const preamble_ctx_string_maps = .{
     .{ "star_builtin_vars", u32 },
     .{ "runtime_star_builtin_fns", u32 },
     .{ "runtime_star_builtin_vars", u32 },
-    .{ "import_star_vars", bool },
+    .{ "import_star_vars", ImportStarVar },
     .{ "seen_mixin_decls", void },
     .{ "seen_function_decls", void },
     .{ "pending_next_mixin_bindings", MixinId },
@@ -14242,6 +14354,11 @@ const preamble_ctx_auto_maps = .{
     .{ "literal_selector_syntax_cache", InternId, bool },
     .{ "user_function_lookup_cache", u64, CallableTarget },
     .{ "user_mixin_lookup_cache", u64, CallableTarget },
+};
+
+const preamble_prog_auto_maps = .{
+    .{ "local_fallbacks", SlotId, data_mod.LocalFallback },
+    .{ "callable_set_slots", SlotId, void },
 };
 
 const preamble_ctx_scalars = [_][]const u8{
@@ -14277,6 +14394,9 @@ comptime {
             if (std.mem.eql(u8, n, field_name)) hits += 1;
         }
         for (preamble_prog_string_maps) |entry| {
+            if (std.mem.eql(u8, entry[0], field_name)) hits += 1;
+        }
+        for (preamble_prog_auto_maps) |entry| {
             if (std.mem.eql(u8, entry[0], field_name)) hits += 1;
         }
         for (preamble_prog_scalars) |n| {
@@ -14372,6 +14492,7 @@ const PreambleDeprecation = struct {
 const PreambleCheckpoint = struct {
     prog_lists: PreambleListsSnapshot(ResolvedProgram, &preamble_prog_pod_lists),
     prog_maps: PreambleMapsSnapshot(preamble_prog_string_maps),
+    prog_auto_maps: PreambleAutoMapsSnapshot(preamble_prog_auto_maps),
     prog_scalars: PreambleScalarsSnapshot(ResolvedProgram, &preamble_prog_scalars),
     rule_stmts: []const PreambleListElem(ResolvedProgram, "rule_stmts"),
     at_rule_stmts: []const PreambleListElem(ResolvedProgram, "at_rule_stmts"),
@@ -14677,7 +14798,7 @@ fn preambleBoundaryValid(
     if (ctx.visiting_imports.items.len != 0) return false;
     if (ctx.pending_extra_top.items.len != 0) return false;
     if (ctx.in_callable or ctx.resolving_callable_default) return false;
-    if (ctx.flow_control_depth != 0 or ctx.while_body_depth != 0) return false;
+    if (ctx.flow_control_depth != 0) return false;
     if (ctx.callable_decl_context != .none) return false;
     if (ctx.nested_stmt_depth != 0 or ctx.style_rule_depth != 0) return false;
     if (ctx.plain_css_style_rule_depth != 0 or ctx.property_namespace_depth != 0) return false;
@@ -14727,6 +14848,9 @@ fn capturePreambleCheckpoint(
 
     inline for (preamble_ctx_string_maps) |entry| {
         @field(cp.ctx_maps, entry[0]) = try preambleSnapshotStringMap(entry[1], arena, &@field(ctx, entry[0]));
+    }
+    inline for (preamble_prog_auto_maps) |entry| {
+        @field(cp.prog_auto_maps, entry[0]) = try preambleSnapshotAutoMap(entry[1], entry[2], arena, &@field(ctx.prog, entry[0]));
     }
     inline for (preamble_ctx_auto_maps) |entry| {
         @field(cp.ctx_auto_maps, entry[0]) = try preambleSnapshotAutoMap(entry[1], entry[2], arena, &@field(ctx, entry[0]));
@@ -14843,6 +14967,9 @@ fn forkPreambleCheckpoint(
 
     inline for (preamble_ctx_string_maps) |entry| {
         try preambleRestoreStringMap(entry[1], a, &@field(ctx, entry[0]), @field(cp.ctx_maps, entry[0]));
+    }
+    inline for (preamble_prog_auto_maps) |entry| {
+        try preambleRestoreAutoMap(entry[1], entry[2], a, &@field(ctx.prog, entry[0]), @field(cp.prog_auto_maps, entry[0]));
     }
     inline for (preamble_ctx_auto_maps) |entry| {
         try preambleRestoreAutoMap(entry[1], entry[2], a, &@field(ctx, entry[0]), @field(cp.ctx_auto_maps, entry[0]));
@@ -16486,7 +16613,7 @@ test "resolver: local callables shadow star imported callables" {
     try std.testing.expectEqual(@as(usize, 0), root.ambiguous_star_functions.count());
 }
 
-test "resolver: forward export conflicting members stay eager SassError" {
+test "resolver: conflicting forwarded members are an error at the later @forward" {
     const allocator = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
@@ -16512,10 +16639,15 @@ test "resolver: forward export conflicting members stay eager SassError" {
     const entry_path = try std.fs.path.join(allocator, &.{ tmp_path, "mods", "entry.scss" });
     defer allocator.free(entry_path);
 
-    try std.testing.expectError(error.SassError, parseAndResolveWithPath(allocator,
+    var bundle = try parseAndResolveWithPath(allocator,
         \\@forward "a";
         \\@forward "b";
-    , entry_path));
+    , entry_path);
+    defer bundle.deinit();
+    const root = &bundle.modules[bundle.root_index];
+    try std.testing.expectEqual(1, root.static_error_spans.items.len);
+    try std.testing.expectEqual(.forward, root.static_error_spans.items[0].rule);
+    try std.testing.expectEqual(0, root.static_error_spans.items[0].span.start);
 }
 
 test "resolver: forward export diamond remains usable" {

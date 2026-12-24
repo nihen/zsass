@@ -168,12 +168,165 @@ fn putExportSourceModule(
     try map.put(alloc, name, source_module_id);
 }
 
-/// `Two forwarded modules both define a variable named $a.`
-fn reportForwardConflict(comptime kind: []const u8, comptime sigil: []const u8, name: []const u8) ResolveError {
-    var buf: [256]u8 = undefined;
-    const msg = std.fmt.bufPrint(&buf, "Two forwarded modules both define a " ++ kind ++ " named " ++ sigil ++ "{s}.", .{name}) catch return error.SassError;
-    error_format.setContextMessage(msg);
-    return error.SassError;
+pub const MemberKind = enum { variable, function, mixin };
+
+/// A member two `@forward`s give, by the name they give it.
+pub const ForwardConflict = struct { kind: MemberKind, name: []const u8 };
+
+/// What a forwarded name is: a member of the module that first declares it,
+/// or a built-in one.
+const ForwardedMember = struct {
+    const no_module = std.math.maxInt(u32);
+    module: u32,
+    id: u32,
+
+    fn same(a: ForwardedMember, b: ForwardedMember, loader: *const ModuleResolver) bool {
+        if (a.module == no_module or b.module == no_module) return a.module == b.module and a.id == b.id;
+        return sameExportSourceModule(loader, a.module, b.module);
+    }
+};
+
+/// The members of one kind a `@forward` gives, before its prefix, `show`,
+/// and `hide`.
+const ForwardedMembers = struct {
+    rule: ForwardRuleResolved,
+    kind: MemberKind,
+    exports: ?*const ModuleExports = null,
+    builtins: std.StringHashMapUnmanaged(u32) = .empty,
+    owns_builtins: bool = false,
+
+    fn init(alloc: std.mem.Allocator, loader: *const ModuleResolver, rule: ForwardRuleResolved, kind: MemberKind) ResolveError!ForwardedMembers {
+        var self: ForwardedMembers = .{ .rule = rule, .kind = kind };
+        switch (rule.target) {
+            .user_module => |id| {
+                const exports = try requireModuleExports(loader, id);
+                self.exports = exports;
+                self.builtins = switch (kind) {
+                    .variable => exports.builtin_vars,
+                    .function => exports.builtin_functions,
+                    .mixin => exports.builtin_mixins,
+                };
+            },
+            .builtin_module => |module| {
+                self.owns_builtins = true;
+                errdefer self.builtins.deinit(alloc);
+                switch (kind) {
+                    .variable => if (std.mem.eql(u8, module, "math")) {
+                        for (builtin_mod.math_variable_names, 0..) |name, index| try self.builtins.put(alloc, name, @intCast(index));
+                    },
+                    .function => try builtin_mod.fillBuiltinFunctionNameToIdMap(alloc, module, &self.builtins),
+                    .mixin => try builtin_mod.fillBuiltinMixinNameToIdMap(alloc, module, &self.builtins),
+                }
+            },
+        }
+        return self;
+    }
+
+    fn deinit(self: *ForwardedMembers, alloc: std.mem.Allocator) void {
+        if (self.owns_builtins) self.builtins.deinit(alloc);
+    }
+
+    fn count(self: *const ForwardedMembers) usize {
+        const exports = self.exports orelse return self.builtins.count();
+        return self.builtins.count() + switch (self.kind) {
+            .variable => exports.vars.count(),
+            .function => exports.functions.count(),
+            .mixin => exports.mixins.count(),
+        };
+    }
+
+    fn allows(self: *const ForwardedMembers, name: []const u8) bool {
+        return if (self.kind == .variable)
+            forwardAllowsVar(name, self.rule.show, self.rule.hide)
+        else
+            forwardAllowsPlain(name, self.rule.show, self.rule.hide);
+    }
+
+    /// The member forwarded as `name`.
+    fn get(self: *const ForwardedMembers, name: []const u8) ?ForwardedMember {
+        const own = names.stripForwardPrefix(name, self.rule.prefix) orelse return null;
+        const found = self.getOwn(own) orelse return null;
+        return if (self.allows(name)) found else null;
+    }
+
+    fn getOwn(self: *const ForwardedMembers, name: []const u8) ?ForwardedMember {
+        if (self.exports) |exports| switch (self.kind) {
+            .variable => if (lookupVarTargetGated(&exports.vars, name, exports.vars_has_mixed_alias_keys)) |target| {
+                return .{ .module = lookupIdentifierIdInsensitive(&exports.var_source_modules, name) orelse target.module_id, .id = target.slot };
+            },
+            inline .function, .mixin => |kind| {
+                const map = if (kind == .function) &exports.functions else &exports.mixins;
+                const mixed = if (kind == .function) exports.functions_has_mixed_alias_keys else exports.mixins_has_mixed_alias_keys;
+                const sources = if (kind == .function) &exports.function_source_modules else &exports.mixin_source_modules;
+                if (lookupCallableTargetGated(map, name, mixed)) |target| {
+                    return .{ .module = lookupIdentifierIdInsensitive(sources, name) orelse target.module_id, .id = target.id };
+                }
+            },
+        };
+        const id = lookupIdentifierIdInsensitive(&self.builtins, name) orelse return null;
+        return .{ .module = ForwardedMember.no_module, .id = id };
+    }
+
+    /// The first of `these` names, as declared, that `other` gives to
+    /// something else.
+    fn firstConflict(self: *const ForwardedMembers, prog: *ResolvedProgram, loader: *const ModuleResolver, other: *const ForwardedMembers) ResolveError!?[]const u8 {
+        var first: ?[]const u8 = null;
+        var first_id: u32 = std.math.maxInt(u32);
+        if (self.exports) |exports| switch (self.kind) {
+            .variable => try self.conflictIn(prog, loader, other, &exports.vars, &first, &first_id),
+            .function => try self.conflictIn(prog, loader, other, &exports.functions, &first, &first_id),
+            .mixin => try self.conflictIn(prog, loader, other, &exports.mixins, &first, &first_id),
+        };
+        if (first == null) try self.conflictIn(prog, loader, other, &self.builtins, &first, &first_id);
+        return first;
+    }
+
+    fn conflictIn(
+        self: *const ForwardedMembers,
+        prog: *ResolvedProgram,
+        loader: *const ModuleResolver,
+        other: *const ForwardedMembers,
+        map: anytype,
+        first: *?[]const u8,
+        first_id: *u32,
+    ) ResolveError!void {
+        var it = map.iterator();
+        while (it.next()) |e| {
+            const key = e.key_ptr.*;
+            // Most names are in no conflict and need no copy that stays.
+            var buf: [256]u8 = undefined;
+            const name = if (self.rule.prefix) |prefix|
+                std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, key }) catch try withForwardPrefix(prog, prefix, key)
+            else
+                key;
+            const theirs = other.get(name) orelse continue;
+            const ours = self.get(name) orelse continue;
+            if (ours.same(theirs, loader)) continue;
+            if (first.* != null and ours.id >= first_id.*) continue;
+            first.* = try withForwardPrefix(prog, self.rule.prefix, key);
+            first_id.* = ours.id;
+        }
+    }
+};
+
+/// A member both `old` and `new` forward that is not the same in each.
+pub fn forwardConflict(
+    alloc: std.mem.Allocator,
+    prog: *ResolvedProgram,
+    loader: *const ModuleResolver,
+    old: ForwardRuleResolved,
+    new: ForwardRuleResolved,
+) ResolveError!?ForwardConflict {
+    for ([_]MemberKind{ .variable, .function, .mixin }) |kind| {
+        var a = try ForwardedMembers.init(alloc, loader, old, kind);
+        defer a.deinit(alloc);
+        if (a.count() == 0) continue;
+        var b = try ForwardedMembers.init(alloc, loader, new, kind);
+        defer b.deinit(alloc);
+        const found = if (a.count() <= b.count()) try a.firstConflict(prog, loader, &b) else try b.firstConflict(prog, loader, &a);
+        if (found) |name| return .{ .kind = kind, .name = name };
+    }
+    return null;
 }
 
 fn mergeForwardVarExport(
@@ -192,21 +345,17 @@ fn mergeForwardVarExport(
             if (from_import) {
                 noteMixedAliasKey(&out.vars_has_mixed_alias_keys, name);
                 try out.vars.put(alloc, name, target);
-                try putExportSourceModule(alloc, &out.var_source_modules, name, source_module_id);
             } else {
+                // The module's own variable stands for the one it forwards.
                 try out.shadowed_forward_vars.put(alloc, name, target);
             }
+            try putExportSourceModule(alloc, &out.var_source_modules, name, source_module_id);
             return;
         }
         const existing_source_module_id = lookupIdentifierIdInsensitive(&out.var_source_modules, name) orelse existing.module_id;
         if (sameVarTarget(existing, target) or sameExportSourceModule(loader, existing_source_module_id, source_module_id)) return;
-        if (from_import) {
-            noteMixedAliasKey(&out.vars_has_mixed_alias_keys, name);
-            try out.vars.put(alloc, name, target);
-            try putExportSourceModule(alloc, &out.var_source_modules, name, source_module_id);
-            return;
-        }
-        return reportForwardConflict("variable", "$", name);
+        // The conflict was reported at the `@forward`.
+        if (!from_import) return;
     }
     noteMixedAliasKey(&out.vars_has_mixed_alias_keys, name);
     try out.vars.put(alloc, name, target);
@@ -249,13 +398,7 @@ fn mergeForwardDefaultVarExport(
         }
         const existing_source_module_id = lookupIdentifierIdInsensitive(&out.default_var_source_modules, name) orelse existing.module_id;
         if (sameVarTarget(existing, target) or sameExportSourceModule(loader, existing_source_module_id, source_module_id)) return;
-        if (from_import) {
-            noteMixedAliasKey(&out.default_vars_has_mixed_alias_keys, name);
-            try out.default_vars.put(alloc, name, target);
-            try putExportSourceModule(alloc, &out.default_var_source_modules, name, source_module_id);
-            return;
-        }
-        return error.SassError;
+        if (!from_import) return;
     }
     noteMixedAliasKey(&out.default_vars_has_mixed_alias_keys, name);
     try out.default_vars.put(alloc, name, target);
@@ -288,7 +431,6 @@ fn mergeForwardCallableExport(
     target: CallableTarget,
     source_module_id: u32,
     from_import: bool,
-    comptime kind: []const u8,
 ) ResolveError!void {
     if (lookupVoidFlagInsensitive(ambiguous, name)) return;
     if (lookupCallableTargetGated(map, name, map_mixed_flag.*)) |existing| {
@@ -302,13 +444,7 @@ fn mergeForwardCallableExport(
         }
         const existing_source_module_id = lookupIdentifierIdInsensitive(source_map, name) orelse existing.module_id;
         if (sameCallableTarget(existing, target) or sameExportSourceModule(loader, existing_source_module_id, source_module_id)) return;
-        if (from_import) {
-            noteMixedAliasKey(map_mixed_flag, name);
-            try map.put(alloc, name, target);
-            try putExportSourceModule(alloc, source_map, name, source_module_id);
-            return;
-        }
-        return reportForwardConflict(kind, "", name);
+        if (!from_import) return;
     }
     noteMixedAliasKey(map_mixed_flag, name);
     try map.put(alloc, name, target);
@@ -428,12 +564,7 @@ pub fn buildModuleExports(
                     const out_name = try withForwardPrefix(prog, fr.prefix, name);
                     if (!forwardAllowsPlain(out_name, fr.show, fr.hide)) continue;
                     if (lookupIdentifierIdInsensitive(&out.builtin_functions, out_name)) |existing| {
-                        if (existing == e.value_ptr.*) continue;
-                        if (fr.from_import) {
-                            try out.builtin_functions.put(meta_alloc, out_name, e.value_ptr.*);
-                            continue;
-                        }
-                        return error.SassError;
+                        if (existing == e.value_ptr.* or !fr.from_import) continue;
                     }
                     try out.builtin_functions.put(meta_alloc, out_name, e.value_ptr.*);
                 }
@@ -443,12 +574,7 @@ pub fn buildModuleExports(
                     const out_name = try withForwardPrefix(prog, fr.prefix, name);
                     if (!forwardAllowsPlain(out_name, fr.show, fr.hide)) continue;
                     if (lookupIdentifierIdInsensitive(&out.builtin_mixins, out_name)) |existing| {
-                        if (existing == e.value_ptr.*) continue;
-                        if (fr.from_import) {
-                            try out.builtin_mixins.put(meta_alloc, out_name, e.value_ptr.*);
-                            continue;
-                        }
-                        return error.SassError;
+                        if (existing == e.value_ptr.* or !fr.from_import) continue;
                     }
                     try out.builtin_mixins.put(meta_alloc, out_name, e.value_ptr.*);
                 }
@@ -513,7 +639,7 @@ pub fn buildModuleExports(
                         out.mixins.putAssumeCapacity(out_name, e.value_ptr.*);
                         out.mixin_source_modules.putAssumeCapacity(out_name, source_module_id);
                     } else {
-                        try mergeForwardCallableExport(meta_alloc, &out.mixins, &out.mixins_has_mixed_alias_keys, &out.mixin_source_modules, &out.ambiguous_mixins, loader, module_id, out_name, e.value_ptr.*, source_module_id, fr.from_import, "mixin");
+                        try mergeForwardCallableExport(meta_alloc, &out.mixins, &out.mixins_has_mixed_alias_keys, &out.mixin_source_modules, &out.ambiguous_mixins, loader, module_id, out_name, e.value_ptr.*, source_module_id, fr.from_import);
                     }
                 }
                 var afmit = dep.ambiguous_mixins.iterator();
@@ -539,7 +665,7 @@ pub fn buildModuleExports(
                         out.functions.putAssumeCapacity(out_name, e.value_ptr.*);
                         out.function_source_modules.putAssumeCapacity(out_name, source_module_id);
                     } else {
-                        try mergeForwardCallableExport(meta_alloc, &out.functions, &out.functions_has_mixed_alias_keys, &out.function_source_modules, &out.ambiguous_functions, loader, module_id, out_name, e.value_ptr.*, source_module_id, fr.from_import, "function");
+                        try mergeForwardCallableExport(meta_alloc, &out.functions, &out.functions_has_mixed_alias_keys, &out.function_source_modules, &out.ambiguous_functions, loader, module_id, out_name, e.value_ptr.*, source_module_id, fr.from_import);
                     }
                 }
                 var affit = dep.ambiguous_functions.iterator();
@@ -555,12 +681,7 @@ pub fn buildModuleExports(
                     const out_name = try withForwardPrefix(prog, fr.prefix, name);
                     if (!forwardAllowsPlain(out_name, fr.show, fr.hide)) continue;
                     if (lookupIdentifierIdInsensitive(&out.builtin_functions, out_name)) |existing| {
-                        if (existing == e.value_ptr.*) continue;
-                        if (fr.from_import) {
-                            try out.builtin_functions.put(meta_alloc, out_name, e.value_ptr.*);
-                            continue;
-                        }
-                        return error.SassError;
+                        if (existing == e.value_ptr.* or !fr.from_import) continue;
                     }
                     try out.builtin_functions.put(meta_alloc, out_name, e.value_ptr.*);
                 }
@@ -576,12 +697,7 @@ pub fn buildModuleExports(
                     const out_name = try withForwardPrefix(prog, fr.prefix, name);
                     if (!forwardAllowsPlain(out_name, fr.show, fr.hide)) continue;
                     if (lookupIdentifierIdInsensitive(&out.builtin_mixins, out_name)) |existing| {
-                        if (existing == e.value_ptr.*) continue;
-                        if (fr.from_import) {
-                            try out.builtin_mixins.put(meta_alloc, out_name, e.value_ptr.*);
-                            continue;
-                        }
-                        return error.SassError;
+                        if (existing == e.value_ptr.* or !fr.from_import) continue;
                     }
                     try out.builtin_mixins.put(meta_alloc, out_name, e.value_ptr.*);
                 }

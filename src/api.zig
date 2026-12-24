@@ -6044,3 +6044,100 @@ test "api: the legacy if() as a function value" {
     );
     try expectCompileErrorMessage("@use \"sass:meta\"; a {b: meta.call(meta.get-function(if), true, 1)}\n", "/tmp/in.scss", "Missing argument $if-false.");
 }
+
+fn expectFilesCompileError(files: []const [2][]const u8, entry: []const u8, want: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    for (files) |f| try writeApiTmpFileAll(&tmp_dir, f[0], f[1]);
+    const tmp_path = try zsass_io.realPathAlloc(tmp_dir.dir, ".", alloc);
+    defer alloc.free(tmp_path);
+    const entry_path = try std.fs.path.join(alloc, &.{ tmp_path, "entry.scss" });
+    defer alloc.free(entry_path);
+    try expectCompileErrorMessage(entry, entry_path, want);
+}
+
+test "api: nested media queries merge as the official CLI does" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@media all {@media all {a {p: q}}}\n", "@media all {\n  a {\n    p: q;\n  }\n}\n");
+    try expectCompilesTo("@media all, print {@media all {a {p: q}}}\n", "@media all, print {\n  a {\n    p: q;\n  }\n}\n");
+    try expectCompilesTo("@media not (b) {@media all {a {p: q}}}\n", "@media not (b) {\n  a {\n    p: q;\n  }\n}\n");
+    try expectCompilesTo("@media print {@media not (b) {a {p: q}}}\n", "@media print and not (b) {\n  a {\n    p: q;\n  }\n}\n");
+    try expectCompilesTo("@media (a) {@media not (b) {a {p: q}}}\n", "@media (a) and (not (b)) {\n  a {\n    p: q;\n  }\n}\n");
+}
+
+test "api: extending into a selector pseudo leaves out what is covered" {
+    // Verified with the official CLI.
+    try expectCompilesTo(":is(.c) {p: q}\n* {@extend .c}\n", ":is(*) {\n  p: q;\n}\n");
+    try expectCompilesTo(":not(.c) {p: q}\n* {@extend .c}\n", ":not(*) {\n  p: q;\n}\n");
+    try expectCompilesTo(".b.b {p: q}\nd.b {@extend .b}\n", ".b.b {\n  p: q;\n}\n");
+    try expectCompilesTo("@use \"sass:selector\";\na {b: inspect(selector.unify(\"#i#j\", \"#j\")); c: selector.unify(\"#j#i e\", \"#j .c\")}\n", "a {\n  b: null;\n  c: #j#i e.c;\n}\n");
+}
+
+test "api: sign, round and calculations keep the official form" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {b: sign(2%); c: calc(1px + (-3vw + 2em)); d: round(-1px, 4in)}\n", "a {\n  b: sign(2%);\n  c: calc(1px + -3vw + 2em);\n  d: 0px;\n}\n");
+    try expectCompilesTo("a {b: sign(1% - 1px); c: sqrt(1% - 1px); d: pow(1% - 1px, 2); e: log(2, 1% - 1px); f: atan2(1px, 1% - 1px); g: calc(sign(1% - 1px) * (1px + 2%)); h: sqrt(#{\"5 % 2\"})}\n", "a {\n  b: sign(1% - 1px);\n  c: sqrt(1% - 1px);\n  d: pow(1% - 1px, 2);\n  e: log(2, 1% - 1px);\n  f: atan2(1px, 1% - 1px);\n  g: calc(sign(1% - 1px) * (1px + 2%));\n  h: sqrt(5 % 2);\n}\n");
+}
+
+test "api: a variable belongs to the scope that sets it when it runs" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@if true {@if false {a {p: $undefined}}}\nb {c: d}\n", "b {\n  c: d;\n}\n");
+    try expectCompilesTo("$b: 1;\nr {$b: 42 !default; p: $b}\n@mixin m {$b: 43 !default; q: $b}\ns {@include m}\n", "r {\n  p: 1;\n}\n\ns {\n  q: 1;\n}\n");
+    try expectCompilesTo("@if true {$b: 84; $b: 45 !global; a {p: $b}}\nb {p: $b}\n", "a {\n  p: 84;\n}\n\nb {\n  p: 45;\n}\n");
+    try expectCompilesTo("@use \"sass:meta\";\n@mixin m {$a: 1 !global}\na {p: meta.variable-exists(\"a\")}\n", "a {\n  p: false;\n}\n");
+    try expectCompilesTo("@each $b in 1 2 {@if $b == 2 {a {p: $a}} $a: 9}\n", "a {\n  p: 9;\n}\n");
+    try expectCompilesTo("@use \"sass:meta\";\n@each $i in 1 2 {a {p: meta.variable-exists(\"g\")} $g: 9 !global}\n", "a {\n  p: false;\n}\n\na {\n  p: true;\n}\n");
+    try expectCompileErrorMessage("@if true {$b0: 2}\n@mixin m {q: $a0}\no {p: $a0}\n", "/tmp/in.scss", "Undefined variable.");
+}
+
+test "api: a default assignment uses the value known when it runs" {
+    // Verified with the official CLI.
+    try expectCompilesTo("$x: true;\n$x: false !default;\n$x: false !default;\n@if $x == true {a {p: x}} @else {a {p: y}}\n", "a {\n  p: x;\n}\n");
+    try expectCompilesTo("$x: null;\n$x: 2 !default;\n$x: 3 !default;\n@if $x == 2 {a {p: x}} @else {a {p: $x}}\n", "a {\n  p: x;\n}\n");
+    try expectCompilesTo("@mixin m {$z: 5 !global}\n$z: 1;\n@include m;\n$z: 2 !default;\n@if $z == 5 {a {p: x}} @else {a {p: $z}}\n", "a {\n  p: x;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_c.scss", "$y: 65;\n$y: 80 !default;\na {p: $y}\n" }}, "@use \"c\" with ($y: 61);\n", "a {\n  p: 61;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_n.scss", "$k: 80 !default;\n@if $k == 80 {a {p: x}} @else {a {p: $k}}\n" }}, "@use \"n\" with ($k: null);\n", "a {\n  p: x;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_v.scss", "$r: false !default;\n" }, .{ "_o.scss", "@if $r == true {a {p: x}} @else {a {p: y}}\n" }, .{ "_a.scss", "@import \"v\";\n@import \"o\";\n" } }, "$r: true;\n@import \"a\";\n@import \"a\";\n", "a {\n  p: x;\n}\n\na {\n  p: x;\n}\n");
+    try expectFilesCompileError(&.{ .{ "_a.scss", "$x: 1;\n" }, .{ "_b.scss", "$x: 2;\n" }, .{ "_f.scss", "@forward \"a\";\n@forward \"b\";\n$x: 3;\n" } }, "@use \"f\";\n", "Two forwarded modules both define a variable named $x.");
+}
+
+test "api: colors keep channels that are out of range or missing" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@use \"sass:color\";\na {b: color.mix(hsl(241 0% 40%), hsl(60 40% 40%), 50%, hsl)}\n", "a {\n  b: hsl(330.5, 20%, 40%);\n}\n");
+    try expectCompilesTo("@use \"sass:color\";\na {b: color.mix(rgb(133 255 55 / 0), color(srgb 0 0.8 0), 100%, lab)}\n", "a {\n  b: rgba(133, 255, 55, 0);\n}\n");
+    try expectCompilesTo("@use \"sass:color\";\na {b: color.channel(color.to-space(color(xyz 0.076 0 1), rgb), \"red\"); c: color.channel(color.to-space(color(xyz 1 1 0.535), lab), \"lightness\")}\n", "a {\n  b: -137.5366675127;\n  c: 100.4210099234%;\n}\n");
+}
+
+test "api: compressed calculations shorten the numbers of the functions in them" {
+    // Verified with the official CLI.
+    const alloc = std.testing.allocator;
+    const css = try compileSourceToCss(alloc, "a {b: calc(min(1px, 0.5em) + 0.5%); c: calc(min(1px, #{\"0.5em\"}) + 0.5%)}\n", "/tmp/in.scss", &.{}, .{ .output_style = .compressed });
+    defer alloc.free(css);
+    try std.testing.expectEqualStrings("a{b:calc(min(1px,.5em) + .5%);c:calc(min(1px,0.5em) + .5%)}", std.mem.trimEnd(u8, css, "\n"));
+}
+
+test "api: a variable that is set while the module runs is not known in advance" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@mixin m {$z: 5 !global}\n$z: 1;\n@include m;\n@if $z == 5 {a {p: x}} @else {a {p: y}}\n", "a {\n  p: x;\n}\n");
+    try expectCompilesTo("@function f() {$z: 5 !global; @return 1}\n$z: 1;\n$q: f();\n$r: $z;\n@if $r == 5 {a {p: x}} @else {a {p: y}}\n", "a {\n  p: x;\n}\n");
+    try expectCompileErrorMessage("@mixin m {}\n$z: 1;\n@include m {$z: 5 !global}\n@if $z == 5 {a {p: x}} @else {a {p: y}}\n", "/tmp/in.scss", "Mixin doesn't accept a content block.");
+    try expectCompilesTo("@mixin m {@each $i in 1 2 {@content}}\n$z: 1;\n@include m {@if $z == 4 {a {p: x}} @else {a {p: y}} $z: 4 !global}\n", "a {\n  p: y;\n}\n\na {\n  p: x;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_a.scss", "$z: 1;\n" }}, "@use \"a\";\na.$z: 3;\n@if a.$z == 3 {a {p: x}} @else {a {p: y}}\n", "a {\n  p: x;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$z: 1;\n" }, .{ "_c.scss", "@use \"a\";\n@mixin n {a.$z: 5}\n" } }, "@use \"a\";\n@use \"c\";\n@include c.n;\n@if a.$z == 5 {a {p: x}} @else {a {p: y}}\n", "a {\n  p: x;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_a.scss", "$z: 1;\n" }}, "@use \"a\" as *;\n@mixin n {q: $z}\n$z: 3;\na {@include n}\n", "a {\n  q: 3;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_a.scss", "$z: 1;\n" }}, "@use \"a\" as *;\n@each $i in 1 2 {a {p: $z} $z: 4 !global}\n", "a {\n  p: 1;\n}\n\na {\n  p: 4;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "@use \"c\" with ($y: $z);\n" }, .{ "_c.scss", "$y: 0 !default;\na {p: $y}\n" } }, "@mixin m {$z: 5 !global}\n$z: 1;\n@import \"b\";\n", "a {\n  p: 1;\n}\n");
+}
+
+test "api: a flow block sets the global of a name and a rule in it does not" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@if true {$b: 67 !global; $b: 90; r {$b: 21; q: $b}}\no {p: $b}\n", "r {\n  q: 21;\n}\n\no {\n  p: 90;\n}\n");
+    try expectCompilesTo("@each $a in 1 2 {$b: 67 !global; $b: 90 !default; r {$b: 21}}\no {p: $b}\n", "o {\n  p: 67;\n}\n");
+    try expectCompilesTo("@each $a in 1 2 {@if $a == 2 {$b: 86} @if $a == 1 {$b: 13 !global}}\no {p: $b}\n", "o {\n  p: 86;\n}\n");
+}
+
+test "api: a nested import that forwards ends with the scope it is in" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_m.scss", "$v: 1;\n@mixin show {p: $v}\n" }, .{ "_x.scss", "@forward \"m\";\n" } }, "a {@import \"x\"; b {@import \"x\"; q: r} $v: 9; @include show}\n", "a b {\n  q: r;\n}\na {\n  p: 9;\n}\n");
+}

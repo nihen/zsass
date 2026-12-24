@@ -90,3 +90,12 @@ pub fn withForwardPrefix(prog: *ResolvedProgram, prefix: ?[]const u8, name: []co
     if (prefix) |p| return prog.arena.allocator().print("{s}{s}", .{ p, name });
     return name;
 }
+
+/// The name a forwarded member `forwarded` has inside the forwarded module,
+/// or null when it lacks the `@forward ... as` prefix.
+pub fn stripForwardPrefix(forwarded: []const u8, prefix: ?[]const u8) ?[]const u8 {
+    const p = prefix orelse return forwarded;
+    if (forwarded.len < p.len) return null;
+    if (!name_lookup.identifierEq(forwarded[0..p.len], p)) return null;
+    return forwarded[p.len..];
+}

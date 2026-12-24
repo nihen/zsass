@@ -266,10 +266,13 @@ pub fn resolveImportedFile(ctx: anytype, url_text: []const u8, span: Span, url_s
     try deps.predeclareTopLevelCallables(ctx, child_raw);
     const saved_root_scopes = ctx.file_root_scopes;
     const saved_root_nested = ctx.file_root_nested_depth;
+    const saved_forward_start = ctx.file_forward_start;
+    ctx.file_forward_start = ctx.forward_rules.items.len;
     ctx.file_root_scopes = ctx.scopes.items.len;
     ctx.file_root_nested_depth = ctx.nested_stmt_depth;
     defer {
         ctx.file_root_scopes = saved_root_scopes;
+        ctx.file_forward_start = saved_forward_start;
         ctx.file_root_nested_depth = saved_root_nested;
     }
     deps.resolveRootStmtSequence(ctx, child_raw, &expanded_top, true) catch |err| {

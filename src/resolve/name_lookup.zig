@@ -286,13 +286,6 @@ pub fn lookupIdentifierIdKeyInsensitive(
     return null;
 }
 
-pub fn lookupBoolFlagInsensitive(
-    map: *const std.StringHashMapUnmanaged(bool),
-    name: []const u8,
-) ?bool {
-    return lookupStringMapIdentifierInsensitive(bool, map, name);
-}
-
 pub fn lookupVoidFlagInsensitive(
     map: *const std.StringHashMapUnmanaged(void),
     name: []const u8,

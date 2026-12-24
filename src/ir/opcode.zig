@@ -251,6 +251,9 @@ pub const Opcode = enum(u8) {
     /// whose default the callee evaluates is left unassigned by the call.
     /// argB: slot index
     load_local_declared,
+    /// argB: global slot. Pushes the value `with` configures the module's
+    /// variable with, or null.
+    load_configured,
     /// Mark the frame as evaluating its parameter defaults (argA: 1) or as
     /// done with them (argA: 0).
     set_evaluating_defaults,

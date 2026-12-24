@@ -2,6 +2,7 @@
 const std = @import("std");
 const value_format = @import("value_format.zig");
 const stack_guard = @import("stack_guard.zig");
+const color_format = @import("../color/color_format.zig");
 const shared = @import("../builtin/shared.zig");
 const meta_helpers = @import("../builtin/meta_helpers.zig");
 const value_mod = @import("value.zig");
@@ -888,7 +889,7 @@ fn inspectColorValue(ctx: *BuiltinContext, value: Value) BuiltinError![]const u8
         }
     }
 
-    var css = try shared.valueToCssString(ctx, value);
+    var css: []const u8 = try color_format.formatColorInspect(ctx.allocator, entry);
     errdefer ctx.allocator.free(css);
     if (entry.inspect_repr == .auto) {
         if (try maybeExpandShortHexInspectAuto(ctx.allocator, css)) |expanded| {

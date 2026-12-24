@@ -390,6 +390,16 @@ pub fn recordErrorSpanIfUnset(start: u32, end: u32, file_id: u32) void {
     recordErrorSpan(start, end, file_id);
 }
 
+/// Forgets the current error, which its code raises when it runs, and returns
+/// where it was.
+pub fn takeErrorForRuntime() ?ErrorContext {
+    const at = error_state.last_error_ctx;
+    error_state.last_error_ctx = .{};
+    error_state.context_message_len = 0;
+    error_state.error_stack_snapshot_len = 0;
+    return if (at.has_value) at else null;
+}
+
 pub fn clearErrorContext() void {
     dropDeferredError();
     error_origin = null;

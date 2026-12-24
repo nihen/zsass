@@ -2394,11 +2394,13 @@ pub const VM = struct {
         return self.current_builtin_local_slot_hint;
     }
 
-    pub fn isCurrentFrameSlotDeclared(self: *const VM, slot: u32) bool {
+    /// Whether the local variable at `slot`, or one it stands for in the
+    /// frame, is set.
+    pub fn isCurrentFrameSlotDeclared(self: *VM, slot: u32) bool {
         if (self.frame_stack.items.len == 0) return false;
         const fr = self.frame_stack.items[self.frame_stack.items.len - 1];
-        if (slot >= fr.declared.len) return false;
-        return fr.declared[slot];
+        const read = self.variableReadFor(&fr, slot);
+        return read < fr.declared.len and fr.declared[read];
     }
 
     fn requireDeclaredFrameSlot(self: *const VM, fr: *const Frame, slot: usize) VMError!Value {
@@ -2413,29 +2415,48 @@ pub const VM = struct {
 
     /// `readFrameLocalWithFallback` for a read that uses the value, which
     /// fails on a variable nothing set (see `slotIsUnknownGlobal`).
-    fn readFrameLocalChecked(self: *const VM, fr: *const Frame, slot: usize) VMError!Value {
-        const v = try self.readFrameLocalWithFallback(fr, slot);
-        if (slot < fr.declared.len and !fr.declared[slot] and self.slotIsUnknownGlobal(slot)) {
+    fn readFrameLocalChecked(self: *VM, fr: *const Frame, slot: usize) VMError!Value {
+        return self.readFrameLocalWithFallback(fr, slot, false);
+    }
+
+    fn readFrameLocalWithFallback(self: *VM, fr: *const Frame, slot: usize, unset_ok: bool) VMError!Value {
+        if (slot >= fr.locals.len) return error.BadJump;
+        if (slot >= fr.declared.len or fr.declared[slot]) return fr.locals[slot];
+        const read = self.variableReadFor(fr, @intCast(slot));
+        if (resolver_mod.decodeCrossAssignSlot(read)) |target| return self.readModuleSlot(target.module_id, target.slot);
+        if (read >= fr.locals.len) return error.BadJump;
+        // A function or mixin names a variable nothing declared when it was
+        // read: undefined, as in Sass, unless an assignment has reached it.
+        if (!unset_ok and !(read < fr.declared.len and fr.declared[read]) and self.slotIsUnknownGlobal(read)) {
             error_format.setContextMessage("Undefined variable.");
             return error.SassError;
         }
-        return v;
+        return fr.locals[read];
     }
 
-    fn readFrameLocalWithFallback(self: *const VM, fr: *const Frame, slot: usize) VMError!Value {
-        if (slot >= fr.locals.len) return error.BadJump;
-        if (slot < fr.declared.len and !fr.declared[slot] and self.current_module < self.program.modules.len) {
-            const mod = &self.program.modules[self.current_module];
-            if (slot < mod.local_fallback_slots.len) {
-                const fallback_raw = mod.local_fallback_slots[slot];
-                if (fallback_raw != std.math.maxInt(u32)) {
-                    const fallback_slot: usize = @intCast(fallback_raw);
-                    if (fallback_slot >= fr.locals.len) return error.BadJump;
-                    return fr.locals[fallback_slot];
-                }
+    fn readModuleSlot(self: *const VM, module_id: u32, slot: usize) VMError!Value {
+        if (module_id >= self.mod_globals_bufs.len) return error.BadJump;
+        const row = self.mod_globals_bufs[module_id];
+        if (slot >= row.len) return error.BadJump;
+        return row[slot];
+    }
+
+    /// The variable a read of `slot` takes: the first set of those the chunk
+    /// has it stand for, or the last.
+    fn variableReadFor(self: *VM, fr: *const Frame, slot: u32) u32 {
+        if (self.current_module >= self.program.modules.len) return slot;
+        const fallbacks = self.getChunk(self.current_module, self.current_chunk).local_fallbacks;
+        var current = slot;
+        next: while (current >= fr.declared.len or !fr.declared[current]) {
+            for (fallbacks) |entry| {
+                if (entry.slot != current) continue;
+                current = entry.outer;
+                if (resolver_mod.decodeCrossAssignSlot(current) != null) break :next;
+                continue :next;
             }
+            break;
         }
-        return fr.locals[slot];
+        return current;
     }
 
     fn requireDeclaredModuleSlot(self: *const VM, module_id: u32, slot: u32) VMError!Value {
@@ -3114,6 +3135,7 @@ pub const VM = struct {
             .load_local => try self.opLoadLocal(inst),
             .load_local_strict => try self.opLoadLocalStrict(inst),
             .load_local_declared => try self.opLoadLocalDeclared(inst),
+            .load_configured => try self.push(self.configuredValue(self.current_module, inst.arg_b)),
             .set_evaluating_defaults => {
                 if (self.frame_stack.items.len == 0) return error.InternalError;
                 self.frame_stack.items[self.frame_stack.items.len - 1].evaluating_defaults = inst.arg_a != 0;
@@ -3394,24 +3416,11 @@ pub const VM = struct {
     inline fn opLoadLocal(self: *VM, inst: Instruction) VMError!void {
         const slot_raw: u32 = inst.arg_b;
         if (resolver_mod.decodeCrossAssignSlot(slot_raw)) |target| {
-            if (target.module_id >= self.mod_globals_bufs.len) return error.BadJump;
-            const row = self.mod_globals_bufs[target.module_id];
-            const target_slot: usize = @intCast(target.slot);
-            if (target_slot >= row.len) return error.BadJump;
-            try self.push(row[target_slot]);
-            return;
+            return self.push(try self.readModuleSlot(target.module_id, target.slot));
         }
-        const slot: usize = @intCast(slot_raw);
-        const fr = self.frame_stack.items[self.frame_stack.items.len - 1];
-        try self.push(try self.readFrameLocalWithFallback(&fr, slot));
-        // A function or mixin names a variable nothing declared when it was
-        // read: undefined, as in Sass, unless an assignment has reached it.
-        if (inst.arg_a & opcode_mod.load_local_flag_unset_ok == 0 and
-            slot < fr.declared.len and !fr.declared[slot] and self.slotIsUnknownGlobal(slot))
-        {
-            error_format.setContextMessage("Undefined variable.");
-            return error.SassError;
-        }
+        const fr = &self.frame_stack.items[self.frame_stack.items.len - 1];
+        const unset_ok = inst.arg_a & opcode_mod.load_local_flag_unset_ok != 0;
+        try self.push(try self.readFrameLocalWithFallback(fr, slot_raw, unset_ok));
     }
 
     /// The slot is one the resolver gave a name a callable used but nothing
@@ -3441,7 +3450,19 @@ pub const VM = struct {
         const slot: usize = @intCast(inst.arg_b);
         const fr = self.frame_stack.items[self.frame_stack.items.len - 1];
         if (slot >= fr.declared.len) return error.BadJump;
-        try self.push(if (fr.declared[slot]) Value.true_v else Value.false_v);
+        // A global may have been set outside this frame.
+        const set = fr.declared[slot] or (inst.arg_a != 0 and self.isModuleGlobalDeclared(self.current_module, inst.arg_b));
+        try self.push(if (set) Value.true_v else Value.false_v);
+    }
+
+    fn configuredValue(self: *const VM, module_id: u32, slot: u32) Value {
+        for (self.load_css_seed_bindings) |seed| {
+            if (seed.module_id == module_id and seed.slot == slot and seed.value.kind() != .nil) return seed.value;
+        }
+        for (self.program.module_config_seeds) |seed| {
+            if (seed.module_id == module_id and seed.slot == slot) return seed.value;
+        }
+        return Value.nil_v;
     }
 
     inline fn opStoreLocal(self: *VM, inst: Instruction) VMError!void {
@@ -3572,12 +3593,12 @@ pub const VM = struct {
                 if (self.frame_origins.get(self.frameSlotKey(locals, slot_raw))) |o| return o;
                 // An undeclared slot reads its fallback, as `readFrameLocalWithFallback` does.
                 const fr = &self.frame_stack.items[self.frame_stack.items.len - 1];
-                if (self.default_origin_frame == null and slot_raw < fr.declared.len and !fr.declared[slot_raw] and module < self.program.modules.len) {
-                    const fallbacks = self.program.modules[module].local_fallback_slots;
-                    if (slot_raw < fallbacks.len and fallbacks[slot_raw] != std.math.maxInt(u32)) {
-                        const fallback = fallbacks[slot_raw];
-                        if (self.frame_origins.get(self.frameSlotKey(locals, fallback))) |o| return o;
-                        return self.var_origins.get(originKey(module, fallback));
+                if (self.default_origin_frame == null and slot_raw < fr.declared.len and !fr.declared[slot_raw]) {
+                    const read = self.variableReadFor(fr, slot_raw);
+                    if (resolver_mod.decodeCrossAssignSlot(read)) |target| return self.var_origins.get(originKey(target.module_id, target.slot));
+                    if (read != slot_raw) {
+                        if (self.frame_origins.get(self.frameSlotKey(locals, read))) |o| return o;
+                        return self.var_origins.get(originKey(module, read));
                     }
                 }
             }
@@ -4173,12 +4194,7 @@ pub const VM = struct {
     }
 
     inline fn opLoadModGlobal(self: *VM, inst: Instruction) VMError!void {
-        const mid: u32 = inst.arg_a;
-        const slot: usize = @intCast(inst.arg_b);
-        if (mid >= self.mod_globals_bufs.len) return error.BadJump;
-        const row = self.mod_globals_bufs[mid];
-        if (slot >= row.len) return error.BadJump;
-        try self.push(row[slot]);
+        try self.push(try self.readModuleSlot(inst.arg_a, inst.arg_b));
     }
 
     inline fn opLoadModGlobalStrict(self: *VM, inst: Instruction) VMError!void {
@@ -5620,12 +5636,17 @@ pub const VM = struct {
                         const callable = std.enums.fromInt(opcode_mod.StaticArgumentCallable, inst.arg_b) orelse return error.BadJump;
                         self.callable_decl_error = .{ .module_id = 0, .start = 0, .end = 0, .name = "", .callee_frame = false, .builtin_url = "sass:meta", .builtin_text = callable.declaration() };
                     } else if (inst.arg_a == 3) {
-                        // A namespace taken again: the @use that took it.
+                        // A namespace or a forwarded member taken again:
+                        // the rule that took it.
                         const fid = self.diagnosticModuleIndex();
                         if (fid < self.program.modules.len and inst.arg_b < self.program.modules[fid].static_error_spans.len) {
-                            const taken = self.program.modules[fid].static_error_spans[inst.arg_b].span;
+                            const clash = self.program.modules[fid].static_error_spans[inst.arg_b];
+                            const taken = clash.span;
                             self.callable_decl_error = .{ .module_id = @intCast(fid), .start = taken.start, .end = taken.end, .name = "", .callee_frame = false, .path = vm_dispatch.importedFilePath(self) };
-                            error_format.setSpanLabelsSharedBox("new @use", "original @use");
+                            switch (clash.rule) {
+                                .use => error_format.setSpanLabelsSharedBox("new @use", "original @use"),
+                                .forward => error_format.setSpanLabelsSharedBox("new @forward", "original @forward"),
+                            }
                         }
                     }
                     return error.SassError;
@@ -7124,6 +7145,10 @@ pub const VM = struct {
                     // other way, and all of it is a string.
                     const short = self.calc_zero_forms.get(val.stringIntern());
                     if (short == .none) return;
+                    // A calculation no interpolation is part of has numbers
+                    // only.
+                    if (short == null and val.stringIsCalculation() and
+                        std.mem.indexOf(u8, stored, calc_interp_preserve_start) == null) return;
                     // The declaration has the calculation on one line.
                     const plain = try calc_utils.textWithoutCalculationMarks(self.allocator, text);
                     defer if (plain.ptr != text.ptr) self.allocator.free(plain);
@@ -7826,7 +7851,7 @@ pub const VM = struct {
         if (err != error.SassError or error_format.currentContextMessage() != null) return err;
         const text = self.inspectForMessage(operand) catch return err;
         const open_paren = std.mem.indexOfScalar(u8, text, '(');
-        const is_calculation = open_paren != null and open_paren.? > 0 and css_utils.containsCalcFunction(text[0 .. open_paren.? + 1]);
+        const is_calculation = open_paren != null and open_paren.? > 0 and css_utils.containsCalculationFunction(text[0 .. open_paren.? + 1]);
         const parens = std.mem.eql(u8, op, "-") and !is_calculation;
         var buf: [512]u8 = undefined;
         const msg = (if (parens)
@@ -11557,7 +11582,7 @@ fn isUnquotedCalcLikeString(pool: *InternPool, v: Value) bool {
     // A string that only reads like a calculation is text.
     if (!v.stringIsCalculation()) return false;
     const raw = calc_utils.stripCalcArgMarker(pool.get(v.stringIntern()));
-    return css_utils.containsCalcFunction(raw);
+    return css_utils.containsCalculationFunction(raw);
 }
 
 fn numberIsNegative(number_pool: *NumberPool, v: Value) bool {
