@@ -1107,6 +1107,21 @@ test "api: identifier hyphens in math functions and decimals in url()" {
     , css);
 }
 
+test "api: rules go on in an @media after meta.load-css() drops one" {
+    const alloc = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try writeApiTmpFileAll(&tmp_dir, "_m.scss", "@media print { @media screen { @for $i from 1 through 20 { .x#{$i} { a: b } } } }\n");
+    const tmp_path = try zsass_io.realPathAlloc(tmp_dir.dir, ".", alloc);
+    defer alloc.free(tmp_path);
+    const entry_path = try std.fs.path.join(alloc, &.{ tmp_path, "entry.scss" });
+    defer alloc.free(entry_path);
+    const css = try compileSourceToCss(alloc, "@use \"sass:meta\";\n@include meta.load-css(\"m\");\n@media screen { r { a: b; @media (c) { d: e } f: g } }\n", entry_path, &.{}, .{});
+    defer alloc.free(css);
+    // Verified with the official CLI.
+    try std.testing.expectEqualStrings("@media screen {\n  r {\n    a: b;\n    f: g;\n  }\n}\n@media screen and (c) {\n  r {\n    d: e;\n  }\n}\n", css);
+}
+
 test "api: meta.load-css() nested in a style rule or an at-rule" {
     const alloc = std.testing.allocator;
 
@@ -6223,6 +6238,87 @@ test "api: an undefined function of a module fails only when it is called" {
 test "api: mixing with none of a color gives the other as it is" {
     // Verified with the official CLI.
     try expectCompilesTo("@use \"sass:color\";\na {\n  a: color.mix(red, hsl(none 20% 30%), 0%, hsl);\n  b: color.mix(red, hsl(20 20% 30%), 0%, hsl);\n  c: color.mix(red, color(srgb 0 0 1), 0%, srgb);\n  d: color.mix(red, hsl(none 20% 30%), 0%, srgb);\n  e: color.mix(color(srgb 1 0 0), hsl(none 20% 30%), 0%, srgb);\n  f: color.mix(hsl(0 100% 50%), rgb(none 20 30), 0%, srgb);\n  g: color.mix(red, hsl(10.5 20% 30%), 0%, oklch);\n  h: color.mix(lab(50% 1 2), hsl(none 20% 30%), 0%, oklch);\n  i: color.mix(lab(50% 1 2), lch(50% 20 none), 0%, oklch);\n  j: color.mix(red, hwb(none 20% 30%), 0%, hsl);\n}\n", "a {\n  a: hsl(none 20% 30%);\n  b: hsl(20, 20%, 30%);\n  c: color(srgb 0 0 1);\n  d: hsl(none 20% 30%);\n  e: hsl(none 20% 30%);\n  f: rgb(none 20 30);\n  g: hsl(10.5, 20%, 30%);\n  h: hsl(none 20% 30%);\n  i: lch(50% 20 none);\n  j: hwb(none 20% 30%);\n}\n");
+}
+
+test "api: numbers convert and compare with the precision of the official CLI" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@use \"sass:math\";\na {\n  mod: (127cm % 50in) (72px % 0.5pc) (-1.5turn % -1.5grad) (1dpcm % 0.254dpi);\n  div: math.floor(math.div(127cm, 50in) * 1000000000000);\n  min: math.min(50in, 127cm) math.max(72px, 19.05mm) min(1in, 2.54cm);\n  eq: (1 == 1 + 4e-12) (1 == 1 + 6e-12) (1 + 4e-12 == 1 + 6e-12) (96px == 1in + 4e-12in) (1in + 4e-12in == 96px);\n}\n", "a {\n  mod: 0cm 0px 0turn 0dpcm;\n  div: 999999999999;\n  min: 50in 72px 1in;\n  eq: true false false true false;\n}\n");
+}
+
+test "api: a hue is missing only where the color is gray" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@use \"sass:color\";\nb {\n  mix: color.mix(lch(50% 0 20), white, 50%, srgb);\n  adjust: color.adjust(oklch(50% 0 30), $lightness: 10%, $space: oklab);\n  powerless: color.is-powerless(lch(50% 0.04 30), \"hue\") color.is-powerless(lch(50% 0 30), \"hue\");\n  invert: color.invert(lch(50% 0.04 30), $space: lab);\n  hsl: color.to-space(color(srgb 0.5 0.5 0.500005), hsl);\n  clip: color.to-gamut(lch(100% 10 30), $space: srgb, $method: clip);\n}\n", "b {\n  mix: lch(75.8647696516% 0 none);\n  adjust: oklch(60% 0 none);\n  powerless: false true;\n  invert: lch(50% 0.04 210deg);\n  hsl: hsl(240, 0.0005000025%, 50.00025%);\n  clip: lch(98.3472596908% 2.8637717473 56.0236893506deg);\n}\n");
+}
+
+test "api: nested media queries merge from the outermost in" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@media screen and (a) {@media not screen {@media not screen and (c) {x {y: 1}}}}\n@media not screen {@media (a) {@media screen {x {y: 2}}}}\n@media all and (b) {@media not print {@media screen {x {y: 3}}}}\n@media screen {@supports (q: r) {@media (a) {@media not screen and (a) {x {y: 4}} z {y: 5}}}}\n@media screen {r {@media (a) {y: 6}}}\nf {y: 7}\n", "@media not screen {\n  @media screen and (a) {\n    x {\n      y: 2;\n    }\n  }\n}\n@media all and (b) {\n  @media screen {\n    x {\n      y: 3;\n    }\n  }\n}\n@media screen {\n  @supports (q: r) {\n    @media screen and (a) {\n      z {\n        y: 5;\n      }\n    }\n  }\n}\n@media screen and (a) {\n  r {\n    y: 6;\n  }\n}\nf {\n  y: 7;\n}\n");
+}
+
+test "api: what nested media blocks leave behind stays in source order" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@media screen {\n  a {b: 1}\n  @media (c) {a {b: 2}}\n  a {b: 3}\n}\n@media screen {a {b: 1; @media (c) {b: 2} d: 3}}\n@media screen {@media (a) {x {p: 1} @media (b) {y {p: 2}} z {p: 3}}}\n", "@media screen {\n  a {\n    b: 1;\n  }\n}\n@media screen and (c) {\n  a {\n    b: 2;\n  }\n}\n@media screen {\n  a {\n    b: 3;\n  }\n}\n@media screen {\n  a {\n    b: 1;\n    d: 3;\n  }\n}\n@media screen and (c) {\n  a {\n    b: 2;\n  }\n}\n@media screen and (a) {\n  x {\n    p: 1;\n  }\n}\n@media screen and (a) and (b) {\n  y {\n    p: 2;\n  }\n}\n@media screen and (a) {\n  z {\n    p: 3;\n  }\n}\n");
+}
+
+test "api: a rule around a nested media block goes on before it" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@media screen {r {a: b; @media (c) {@font-face {x: y}} d: e}}\n@media screen {r {@media (c) {@font-face {x: y}} d: e}}\n@media screen {@at-root (without: supports) {r {a: b; @media (c) {d: e} f: g}}}\n@media screen {r {@media (c) {d: e} /* k */}}\n", "@media screen {\n  r {\n    a: b;\n    d: e;\n  }\n}\n@media screen and (c) {\n  @font-face {\n    x: y;\n  }\n}\n@media screen {\n  r {\n    d: e;\n  }\n}\n@media screen and (c) {\n  @font-face {\n    x: y;\n  }\n}\n@media screen {\n  r {\n    a: b;\n    f: g;\n  }\n}\n@media screen and (c) {\n  r {\n    d: e;\n  }\n}\n@media screen {\n  r { /* k */ }\n}\n@media screen and (c) {\n  r {\n    d: e;\n  }\n}\n");
+}
+
+test "api: @at-root in nested media blocks" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@media print {@media screen {@at-root (without: media) {z {a: b}}}}\n@media print {@media print {c {a: b} @at-root (without: media) {z {a: b}} d {a: b}}}\n", "@media print {\n  c {\n    a: b;\n  }\n}\nz {\n  a: b;\n}\n\n@media print {\n  d {\n    a: b;\n  }\n}\n");
+}
+
+test "api: an empty at-rule in nested media blocks is written" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@media screen { @media (min-width: 1px) { @foo {} } }\n@media screen { @media (min-width: 1px) { @layer x {} } }\n@media screen { @media (min-width: 1px) { @font-face {} } }\n@media screen { @media (min-width: 1px) { @supports (a: b) {} } }\n@media screen { @media (min-width: 1px) { a {} } }\n", "@media screen and (min-width: 1px) {\n  @foo {}\n}\n@media screen and (min-width: 1px) {\n  @layer x {}\n}\n@media screen and (min-width: 1px) {\n  @font-face {}\n}\n");
+}
+
+test "api: rules go on in an @media after a large one is written out" {
+    // Verified with the official CLI.
+    const tail = "@media screen { .a { b: c; @at-root (without: media) { .x { y: z } } d: e } }\n@media screen { @media (min-width: 1px) { .y { e: 1 } } .y { e: 2 } }\n";
+    const css_tail = "@media screen {\n  .a {\n    b: c;\n    d: e;\n  }\n}\n.a .x {\n  y: z;\n}\n@media screen and (min-width: 1px) {\n  .y {\n    e: 1;\n  }\n}\n@media screen {\n  .y {\n    e: 2;\n  }\n}\n";
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(std.testing.allocator);
+    try src.appendSlice(std.testing.allocator, "@media print { @for $i from 1 through 600 { .r#{$i} { a: b } } }\n");
+    for (0..40) |_| try src.appendSlice(std.testing.allocator, tail);
+    const css = try compileSourceToCss(std.testing.allocator, src.items, "/tmp/in.scss", &.{}, .{});
+    defer std.testing.allocator.free(css);
+    try std.testing.expectEqual(40, std.mem.count(u8, css, css_tail));
+}
+
+test "api: rules go on in an @media in a large output as in a small one" {
+    // Verified with the official CLI.
+    const part = "@media x {a {g: h; @at-root (without: media) {b {c: d}} i: j}}\nf {g: 1}\n";
+    const css_part = "@media x {\n  a {\n    g: h;\n    i: j;\n  }\n}\na b {\n  c: d;\n}\nf {\n  g: 1;\n}\n";
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(std.testing.allocator);
+    for (0..400) |_| try src.appendSlice(std.testing.allocator, part);
+    const css = try compileSourceToCss(std.testing.allocator, src.items, "/tmp/in.scss", &.{}, .{});
+    defer std.testing.allocator.free(css);
+    try std.testing.expectEqual(400, std.mem.count(u8, css, css_part));
+}
+
+test "api: an @media holds more than 64 others" {
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(std.testing.allocator);
+    try src.appendSlice(std.testing.allocator, "@media screen {\n");
+    for (0..150) |_| try src.appendSlice(std.testing.allocator, "@media (a) {b {c: d}}\n");
+    try src.appendSlice(std.testing.allocator, "}\n");
+    const css = try compileSourceToCss(std.testing.allocator, src.items, "/tmp/in.scss", &.{}, .{});
+    defer std.testing.allocator.free(css);
+    try std.testing.expectEqual(150, std.mem.count(u8, css, "c: d;"));
+}
+
+test "api: a large output merges nested media queries and runs @at-root as a small one" {
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(std.testing.allocator);
+    try src.appendSlice(std.testing.allocator, "$q: \"screen\";\n@mixin m {@media #{$q} {@content}}\n@include m {@include m {x {y: 1}}}\n@media screen {r {@at-root (without: media) {s {y: 1}}}}\n");
+    for (0..1500) |_| try src.appendSlice(std.testing.allocator, "f {g: 1}\n");
+    const css = try compileSourceToCss(std.testing.allocator, src.items, "/tmp/in.scss", &.{}, .{});
+    defer std.testing.allocator.free(css);
+    try std.testing.expectStringStartsWith(css, "@media screen {\n  x {\n    y: 1;\n  }\n}\nr s {\n  y: 1;\n}\nf {\n");
 }
 
 test "api: a module whose @forward rules conflict fails before what uses it" {

@@ -20,6 +20,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   forwarding module has its own.
 - Nested `@media` queries with `all`, `not (feature)` and lists merge into
   valid queries, and `@media all {@media all {...}}` keeps its rules.
+- `@media` nested three deep merges from the outermost in, as in the official
+  CLI: `not screen` in `screen` drops whatever it holds.
+- An `@media` that holds more than 64 others no longer loses the rest, and a
+  rule after a nested `@media` stays after it when both have the same selector
+  as the rule before.
+- An output of more than about a thousand rules no longer writes its first
+  rules before nested `@media` merge and `@at-root` leaves its at-rules.
+- Errors of files compiled in parallel are no longer mixed up.
+- Compiling many files at once no longer crashes in a build with safety checks:
+  a file could free the colors the next one uses.
 - `@extend` leaves out the selectors in `:is()`, `:not()`, `:where()` and
   `:nth-child()` that another one covers, `selector.unify()` keeps one ID, and
   `selector.is-superselector()` agrees with the official CLI on nested
@@ -30,6 +40,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Colors keep channels outside the gamut in `color.to-space()`, only a
   conversion makes the hue of a gray missing, and `color.mix()` with a weight
   of 0% or 100% keeps the channels of a transparent color.
+- A color that is gray after `color.mix()`, `color.adjust()`,
+  `color.change()` or `color.scale()` in another space has a missing hue, and
+  a color with a little chroma keeps its hue: `color.is-powerless()` took
+  `lch(50% 0.04 30)` for gray.
+- `color.to-gamut()` with `$method: clip` no longer turns a color of 100% or
+  0% lightness into white or black.
+- `127cm % 50in` is `0cm`, not `127cm`: units convert as in the official CLI.
+  Numbers are equal if they round to the same eleventh decimal place, and
+  `math.min()` and `math.max()` give the first of equal numbers.
 - Compressed output shortens `0.5em` in a calculation inside `calc()`.
 - `color.mix()` with a weight of 0% gives the second color in its own space.
 - An assignment to another module's variable is what a `with` clause or an

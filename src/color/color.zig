@@ -687,55 +687,34 @@ fn hueFromRgb(r: f64, g: f64, b: f64, max_val: f64, delta: f64) f64 {
     return h * 60.0;
 }
 
-fn srgbToHslWithChromaEpsilon(rgb: [3]f64, chroma_threshold: f64) [3]f64 {
+/// Whether `v` is 0 as far as Sass tells numbers apart.
+pub fn isFuzzyZero(v: f64) bool {
+    return @abs(v) < 0.5e-11;
+}
+
+/// With `keep_noise`, what a conversion adds to white counts as chroma.
+fn srgbToHslWithNoise(rgb: [3]f64, keep_noise: bool) [3]f64 {
     if (anyNan3(rgb)) return nan3;
-    const r = rgb[0];
-    const g = rgb[1];
-    const b = rgb[2];
-
-    const max_val = @max(r, @max(g, b));
-    const min_val = @min(r, @min(g, b));
+    const max_val = @max(rgb[0], @max(rgb[1], rgb[2]));
+    const min_val = @min(rgb[0], @min(rgb[1], rgb[2]));
     const delta = max_val - min_val;
-    const l: f64 = (max_val + min_val) / 2.0;
-    const epsilon = 1.0 / 100000.0;
-    const chroma_epsilon: f64 = if (delta > 0.0 and (l < 0.0 or l > 1.0)) 0.0 else chroma_threshold;
+    const l = (max_val + min_val) / 2.0;
+    if (delta == 0.0) return .{ 0.0, 0.0, l * 100.0 };
 
-    var h: f64 = 0.0;
-    var s: f64 = 0.0;
+    const s = if (l == 0.0 or l == 1.0) 0.0 else (max_val - l) / @min(l, 1.0 - l);
+    // Gray but for what a conversion adds has no hue. Near white that little
+    // makes any saturation, so the channels count too.
+    const noise = !keep_noise and l >= 0.0 and l <= 1.0 and isFuzzyZero(delta * 100.0);
+    if (noise or isFuzzyZero(s * 100.0)) return .{ 0.0, 0.0, l * 100.0 };
 
-    if (delta > chroma_epsilon) {
-        s = if (l == 0.0 or l == 1.0) blk: {
-            break :blk 0.0;
-        } else if (l > 0.0 and l < 1.0) blk: {
-            const standard = delta / (1.0 - @abs(2.0 * l - 1.0));
-            const half_range = (max_val - l) / @min(l, 1.0 - l);
-            break :blk if (standard > 1.0 + epsilon) standard else half_range;
-        } else blk: {
-            break :blk (max_val - l) / @min(l, 1.0 - l);
-        };
-
-        h = hueFromRgb(r, g, b, max_val, delta);
-    }
-
-    if (s < 0.0) {
-        h += 180.0;
-        s = @abs(s);
-    }
-
-    if (h >= 360.0) {
-        h -= 360.0;
-    }
-
-    if (delta <= chroma_epsilon or s <= epsilon) {
-        h = 0.0;
-        s = 0.0;
-    }
-
-    return .{ h, s * 100.0, l * 100.0 };
+    var h = hueFromRgb(rgb[0], rgb[1], rgb[2], max_val, delta);
+    if (s < 0.0) h += 180.0;
+    if (h >= 360.0) h -= 360.0;
+    return .{ h, @abs(s) * 100.0, l * 100.0 };
 }
 
 fn srgbToHsl(rgb: [3]f64) [3]f64 {
-    return srgbToHslWithChromaEpsilon(rgb, 1.0 / 100000.0);
+    return srgbToHslWithNoise(rgb, false);
 }
 
 // --- HWB <-> sRGB ---
@@ -768,18 +747,12 @@ fn srgbToHwb(rgb: [3]f64) [3]f64 {
     const blue = rgb[2];
     const w = @min(rgb[0], @min(rgb[1], rgb[2]));
     const max_channel = @max(rgb[0], @max(rgb[1], rgb[2]));
-    const bk = 1.0 - max_channel;
     const w_pct = w * 100.0;
     const bk_pct = 100.0 - max_channel * 100.0;
-    const epsilon = 1.0 / 100000.0;
-    if (w + bk >= 1.0 - epsilon) return .{ 0.0, w_pct, bk_pct };
+    const delta = max_channel - w;
+    if (delta <= 0.0 or isFuzzyZero(delta * 100.0)) return .{ 0.0, w_pct, bk_pct };
 
-    const max_val = max_channel;
-    const min_val = @min(r, @min(g, blue));
-    const delta = max_val - min_val;
-    if (delta <= epsilon) return .{ 0.0, w_pct, bk_pct };
-
-    var hue = hueFromRgb(r, g, blue, max_val, delta);
+    var hue = hueFromRgb(r, g, blue, max_channel, delta);
     if (hue >= 360.0) hue -= 360.0;
     if (hue < 0.0) hue += 360.0;
     return .{ hue, w_pct, bk_pct };
@@ -1679,7 +1652,7 @@ pub fn convert(color: Color, target: ColorSpace) Color {
             .hsl => {
                 const xyz = linearProphotoToXyzD65(prophotoToLinear(channels));
                 const srgb = canonicalizeRelativeZero(linearToSrgb(canonicalizeRelativeZero(xyzD65ToLinearSrgb(xyz))));
-                const hsl = srgbToHslWithChromaEpsilon(srgb, 0.0);
+                const hsl = srgbToHslWithNoise(srgb, true);
                 return Color.init(hsl[0], hsl[1], hsl[2], color.channels[3], .hsl);
             },
             .lch => {
@@ -1729,6 +1702,13 @@ pub fn convert(color: Color, target: ColorSpace) Color {
             .oklch => {
                 const oklch = oklabToOklch(channels);
                 return Color.init(oklch[0], oklch[1], oklch[2], color.channels[3], .oklch);
+            },
+            else => {},
+        },
+        .lab => switch (target) {
+            .lch => {
+                const lch = labToLchBinary64(channels);
+                return Color.init(lch[0], lch[1], lch[2], color.channels[3], .lch);
             },
             else => {},
         },
@@ -1782,7 +1762,6 @@ pub fn convert(color: Color, target: ColorSpace) Color {
             },
             else => {},
         },
-        else => {},
     }
 
     // Shortcut: if both source and target are D50-native, route through XYZ-D50

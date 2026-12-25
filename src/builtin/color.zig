@@ -1445,13 +1445,15 @@ fn interpolateHueWithMethod(h1: f64, h2: f64, t: f64, method: MixHueMethod) f64 
     return normalizeHue(hue1 * t + hue2 * (1.0 - t));
 }
 
+/// The hue of a gray, when it is one as far as Sass tells numbers apart.
 fn powerlessChannelMask(color: color_mod.Color) ColorMissingMask {
-    return switch (color.space) {
-        .hsl => if (@abs(color.channels[1]) <= 1e-10) 0x1 else 0,
-        .hwb => if (color.channels[1] + color.channels[2] >= 100.0 - 1e-10) 0x1 else 0,
-        .lch, .oklch => if (@abs(color.channels[1]) <= 1e-10) 0x4 else 0,
-        else => 0,
+    const c = color.channels;
+    const gray = switch (color.space) {
+        .hsl, .lch, .oklch => color_mod.isFuzzyZero(c[1]),
+        .hwb => c[1] + c[2] >= 100.0 or color_mod.isFuzzyZero(c[1] + c[2] - 100.0),
+        else => return 0,
     };
+    return if (gray) @as(ColorMissingMask, 1) << @intCast(hueChannelIndex(color.space).?) else 0;
 }
 
 /// The list `$method` was, as its errors show it.
@@ -1646,6 +1648,7 @@ fn mixModernColors(ctx: *BuiltinContext, c1: Value, c2: Value, weight_percent: f
         zeroMissingChannels(&mixed_output, output_missing);
         output_missing = 0;
     }
+    if (!legacy_input) output_missing |= hueLostInConversion(method.space, mixed_output);
 
     const output_legacy = isLegacyColorSpace(output_space) and
         (colorLegacyFlagFromValue(ctx, c1) or (legacy_input and output_missing == 0));
@@ -2703,6 +2706,8 @@ fn applyColorOperation(
         }
     }
 
+    if (!source_legacy) output_missing |= hueLostInConversion(working_space, output_color);
+
     var output_legacy = source_legacy and output_missing == 0;
     if (source_legacy and source_declared_space == .srgb and output_missing != 0) {
         output_legacy = true;
@@ -3231,9 +3236,7 @@ fn toSpaceMissingMask(
         }
     }
     // A hue made powerless by the conversion becomes missing.
-    if ((target_space == .lch or target_space == .oklch) and @abs(converted.channels[1]) <= 1e-10) {
-        mapped_missing |= 0x4;
-    }
+    if (target_space == .lch or target_space == .oklch) mapped_missing |= powerlessChannelMask(converted);
     return mapped_missing;
 }
 
@@ -4636,13 +4639,8 @@ fn channelIndexForSpaceStrict(space: color_mod.ColorSpace, ch_name: []const u8) 
 }
 
 fn isPowerlessInSpace(space: color_mod.ColorSpace, channels: [3]f64, channel_idx: usize) bool {
-    return switch (space) {
-        .hsl => channel_idx == 0 and @abs(channels[1]) < 1e-6,
-        .hwb => channel_idx == 0 and channels[1] + channels[2] >= 100.0 - 1e-6,
-        .lch => channel_idx == 2 and @abs(channels[1]) < 0.05,
-        .oklch => channel_idx == 2 and @abs(channels[1]) < 1e-4,
-        else => false,
-    };
+    const color = color_mod.Color.init(channels[0], channels[1], channels[2], 1.0, space);
+    return powerlessChannelMask(color) & (@as(ColorMissingMask, 1) << @intCast(channel_idx)) != 0;
 }
 
 pub fn color_is_legacy(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
@@ -4783,51 +4781,6 @@ pub fn color_to_gamut(ctx: *BuiltinContext, args: []const Value, arg_names: []co
     // no longer retained in the mapped result.
     if (std.mem.eql(u8, method, "local-minde") and source_space == target_space and source_missing != 0 and !target_was_in_gamut) {
         output_missing = 0;
-    }
-
-    // Lab-like lightness endpoints snap to their black/white extremes.
-    switch (source_space) {
-        .lab => {
-            if (@abs(source.channels[0]) <= 1e-12 and mapped.channels[0] <= 2.0) {
-                mapped.channels[0] = 0.0;
-                mapped.channels[1] = 0.0;
-                mapped.channels[2] = 0.0;
-            } else if (@abs(source.channels[0] - 100.0) <= 1e-12 and mapped.channels[0] >= 98.0) {
-                mapped.channels[0] = 100.0;
-                mapped.channels[1] = 0.0;
-                mapped.channels[2] = 0.0;
-            }
-        },
-        .lch => {
-            if (@abs(source.channels[0]) <= 1e-12 and mapped.channels[0] <= 2.0) {
-                mapped.channels[0] = 0.0;
-                mapped.channels[1] = 0.0;
-            } else if (@abs(source.channels[0] - 100.0) <= 1e-12 and mapped.channels[0] >= 98.0) {
-                mapped.channels[0] = 100.0;
-                mapped.channels[1] = 0.0;
-            }
-        },
-        .oklab => {
-            if (@abs(source.channels[0]) <= 1e-12 and mapped.channels[0] <= 0.02) {
-                mapped.channels[0] = 0.0;
-                mapped.channels[1] = 0.0;
-                mapped.channels[2] = 0.0;
-            } else if (@abs(source.channels[0] - 1.0) <= 1e-12 and mapped.channels[0] >= 0.98) {
-                mapped.channels[0] = 1.0;
-                mapped.channels[1] = 0.0;
-                mapped.channels[2] = 0.0;
-            }
-        },
-        .oklch => {
-            if (@abs(source.channels[0]) <= 1e-12 and mapped.channels[0] <= 0.02) {
-                mapped.channels[0] = 0.0;
-                mapped.channels[1] = 0.0;
-            } else if (@abs(source.channels[0] - 1.0) <= 1e-12 and mapped.channels[0] >= 0.98) {
-                mapped.channels[0] = 1.0;
-                mapped.channels[1] = 0.0;
-            }
-        },
-        else => {},
     }
 
     const lab_tol = 1e-10;

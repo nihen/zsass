@@ -1,5 +1,6 @@
 //! Shared types and helpers for vm builtin modules.
 const std = @import("std");
+const units = @import("../runtime/units.zig");
 const stack_guard = @import("../runtime/stack_guard.zig");
 const resource_budget = @import("../runtime/resource_budget.zig");
 const value_mod = @import("../runtime/value.zig");
@@ -186,11 +187,11 @@ pub fn reportArgumentTypeMismatch(ctx: *BuiltinContext, param_name: []const u8, 
     return error.BuiltinType;
 }
 
-/// `x` as an integer when it is one within Sass's precision (1e-11).
+/// `x` as an integer when it is one within Sass's precision.
 pub fn fuzzyInt(x: f64) ?f64 {
     if (!std.math.isFinite(x)) return null;
     const r = @round(x);
-    return if (@abs(x - r) < 1e-11) r else null;
+    return if (units.fuzzyEqual(x, r)) r else null;
 }
 
 /// `$name: <value> is not an int.`, or `<value> is not an int.` without a

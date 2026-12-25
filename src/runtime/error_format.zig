@@ -16,12 +16,17 @@ pub threadlocal var stderr_capture: ?*std.Io.Writer.Allocating = null;
 /// Set once a compile writes a diagnostic: its CSS alone does not replay it.
 pub threadlocal var diagnostics_written: bool = false;
 
+/// Held for each write, so that what threads write is not mixed up.
+pub var stderr_mutex: std.Io.Mutex = .init;
+
 pub fn stderrPrint(comptime fmt: []const u8, args: anytype) void {
     diagnostics_written = true;
     if (stderr_capture) |capture| {
         capture.writer.print(fmt, args) catch {};
         return;
     }
+    stderr_mutex.lockUncancelable(zsass_io.io);
+    defer stderr_mutex.unlock(zsass_io.io);
     var buf: [8192]u8 = undefined;
     var err_file = std.Io.File.stderr();
     // Streaming (write(2)) honors the kernel stdio file position so

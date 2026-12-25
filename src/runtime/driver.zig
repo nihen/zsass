@@ -152,6 +152,8 @@ fn cliErrPrint(comptime fmt: []const u8, args: anytype) void {
         capture.writer.print(fmt, args) catch {};
         return;
     }
+    error_format.stderr_mutex.lockUncancelable(zsass_io_mod.io);
+    defer error_format.stderr_mutex.unlock(zsass_io_mod.io);
     var buf: [65536]u8 = undefined;
     var err_file = std.Io.File.stderr();
     // See `writeStderrAll` for why streaming is required: positional
@@ -2001,9 +2003,6 @@ fn compileFiles(allocator: std.mem.Allocator, jobs: []const FileJob) !void {
         disable_persistent: bool,
         next_index: usize = 0,
         mutex: std.Io.Mutex = .init,
-        // Serializes per-worker user-facing error printing so stderr frames
-        // from different threads do not interleave.
-        print_mutex: std.Io.Mutex = .init,
         // Set by the first worker that fails; used only to surface the
         // original error tag to the top-level CLI (exitCodeForError /
         // EX_DATAERR vs EX_SOFTWARE mapping). Workers print their own
@@ -2109,14 +2108,17 @@ fn compileFiles(allocator: std.mem.Allocator, jobs: []const FileJob) !void {
                         if (job.opts.diagnostics_enabled) {
                             // Print this job's user-facing error in the worker
                             // thread (the diagnostic context lives in
-                            // thread-local error_state). Serialize stderr
-                            // writes across workers so source frames don't
-                            // interleave. Match official Sass CLI: keep compiling the
+                            // thread-local error_state), in one write so
+                            // source frames of workers don't interleave.
+                            // Match official Sass CLI: keep compiling the
                             // remaining files instead of bailing on first
                             // failure.
-                            state.print_mutex.lockUncancelable(zsass_io_mod.io);
+                            var report: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
+                            defer report.deinit();
+                            error_format.stderr_capture = &report;
                             printUserFacingError(err, job.input_path);
-                            state.print_mutex.unlock(zsass_io_mod.io);
+                            error_format.stderr_capture = null;
+                            if (report.written().len > 0) cliErrPrint("{s}", .{report.written()});
                         }
 
                         state.mutex.lockUncancelable(zsass_io_mod.io);
@@ -2876,7 +2878,7 @@ fn runEnd2EndWithBudget(
     }
     defer {
         if (borrowed_result) |*r| {
-            if (!r.borrowed_color_pool) r.color_pool.deinit(allocator);
+            r.color_pool.deinit(allocator);
             r.resolved.deinit();
             r.program.deinit();
         }

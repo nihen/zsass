@@ -205,6 +205,7 @@ pub fn runTopModuleWithSelectorPrefix(self: anytype, module_id: u32, selector_pr
         try self.selector_stack.appendSlice(self.allocator, selector_prefix);
         try self.selector_owner_stack.appendNTimes(self.allocator, self.currentEmitModuleTag(), selector_prefix.len);
         try self.scope_push_ir_lens.appendNTimes(self.allocator, self.rule_ir.nodes.items.len, selector_prefix.len);
+        try self.noteRuleEntered(false);
     }
     self.pending_content_module = content_none_sentinel;
     self.pending_content_chunk = content_none_sentinel;

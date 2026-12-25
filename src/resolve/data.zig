@@ -926,6 +926,8 @@ pub const ModuleResolver = struct {
     /// Points at `PersistentResolveContext.config_unsafe` while resolving
     /// with shared records; null otherwise.
     config_unsafe: ?*bool = null,
+    /// The same of `PersistentResolveContext.entry_unsafe`.
+    entry_unsafe: ?*bool = null,
     /// The module being loaded runs when a `meta.load-css()` in a callable or
     /// a flow block does, so the variables of others may have changed since.
     runs_later: bool = false,
@@ -1092,6 +1094,10 @@ pub const PersistentResolveContext = struct {
     /// records cannot replay that configuration, so the caller compiles the
     /// entry again without them.
     config_unsafe: *bool,
+    /// Set when this entry assigns to a variable of another module. The
+    /// caller compiles it again without the records, which stay as they
+    /// were for the other entries.
+    entry_unsafe: *bool,
     /// Set once a module loaded by `@use` or `@forward` with shared records
     /// has a `!default` variable, which an importer's variables can set.
     shared_configurable: *bool,

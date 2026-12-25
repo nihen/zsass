@@ -3117,11 +3117,9 @@ fn compileAtRuleBody(
     ctx: CompileCtx,
     name_intern: InternId,
     prelude_expr: ?ExprIndex,
-    prelude_override: ?InternId,
     media_flags: u8,
     body_direct: []const StmtIndex,
     had_block: bool,
-    skip_media_merge: bool,
 ) CompileError!void {
     const raw_name = atRuleNameRaw(ctx.pool.get(name_intern));
     var retained_body_direct = body_direct;
@@ -3155,8 +3153,7 @@ fn compileAtRuleBody(
     }
 
     if (std.mem.eql(u8, raw_name, "media") and retained_body_direct.len == 0 and !had_block) {
-        const raw_prelude = if (prelude_override) |override_id| ctx.pool.get(override_id) else staticPreludeText(ctx.resolved, ctx.pool, prelude_expr);
-        if (raw_prelude) |raw| {
+        if (staticPreludeText(ctx.resolved, ctx.pool, prelude_expr)) |raw| {
             if (mediaPreludeStartsOnNewLine(raw) or
                 media_prelude.mediaPreludeHasLineBreakBeforeLogicKeyword(raw) or
                 media_prelude.mediaPreludeHasLineBreakAfterLogicKeyword(raw))
@@ -3168,26 +3165,9 @@ fn compileAtRuleBody(
         return;
     }
 
-    if (!skip_media_merge) {
-        if (try tryCompileMergedMediaBody(
-            ctx,
-            name_intern,
-            prelude_expr,
-            prelude_override,
-            media_flags,
-            retained_body_direct,
-            had_block,
-        )) return;
-    }
-
-    if (prelude_override) |override_id| {
-        const ci = try ctx.cb.addConst(Value.string(override_id, false));
-        try ctx.cb.emit(.load_const, 0, ci);
-    } else {
-        var prelude_ctx = ctx;
-        prelude_ctx.keep_escapes = !std.mem.eql(u8, raw_name, "media");
-        try compileExprOrNil(prelude_ctx, prelude_expr);
-    }
+    var prelude_ctx = ctx;
+    prelude_ctx.keep_escapes = !std.mem.eql(u8, raw_name, "media");
+    try compileExprOrNil(prelude_ctx, prelude_expr);
 
     try ctx.cb.noteIntern(name_intern);
     var arg_flags = mediaArgFlags(media_flags);
@@ -3249,142 +3229,6 @@ fn compileAtRuleBody(
             }
         }
     }
-}
-
-fn tryCompileMergedMediaBody(
-    ctx: CompileCtx,
-    name_intern: InternId,
-    prelude_expr: ?ExprIndex,
-    prelude_override: ?InternId,
-    media_flags: u8,
-    body_direct: []const StmtIndex,
-    had_block: bool,
-) CompileError!bool {
-    const raw_name = atRuleNameRaw(ctx.pool.get(name_intern));
-    if (!std.mem.eql(u8, raw_name, "media")) return false;
-    if (moduleIsPlainCss(ctx)) return false;
-    if (body_direct.len == 0) return false;
-
-    const parent_prelude = if (prelude_override) |override_id|
-        ctx.pool.get(override_id)
-    else
-        staticPreludeText(ctx.resolved, ctx.pool, prelude_expr) orelse return false;
-
-    var retained: std.ArrayListUnmanaged(StmtIndex) = .empty;
-    defer retained.deinit(ctx.cb.alloc);
-    try retained.ensureTotalCapacity(ctx.cb.alloc, body_direct.len);
-    var changed = false;
-    var merge_arena = std.heap.ArenaAllocator.init(ctx.cb.alloc);
-    defer merge_arena.deinit();
-
-    for (body_direct) |child_si| {
-        _ = merge_arena.reset(.retain_capacity);
-        const merge_alloc = merge_arena.allocator();
-        if (child_si >= ctx.resolved.stmts.items.len) {
-            retained.appendAssumeCapacity(child_si);
-            continue;
-        }
-        const child_st = ctx.resolved.stmts.items[child_si];
-        if (child_st.kind != .at_rule or child_st.payload >= ctx.resolved.at_rule_stmts.items.len) {
-            retained.appendAssumeCapacity(child_si);
-            continue;
-        }
-
-        const child_ar = ctx.resolved.at_rule_stmts.items[child_st.payload];
-        if (!std.mem.eql(u8, atRuleNameRaw(ctx.pool.get(child_ar.name_intern)), "media")) {
-            retained.appendAssumeCapacity(child_si);
-            continue;
-        }
-
-        const child_prelude = staticPreludeText(ctx.resolved, ctx.pool, child_ar.prelude_expr) orelse {
-            retained.appendAssumeCapacity(child_si);
-            continue;
-        };
-
-        const merge_result = try media_prelude.mergeMediaQueryLists(merge_alloc, parent_prelude, child_prelude);
-
-        if (merge_result) |merged| {
-            if (merged.ptr == media_prelude.MEDIA_MERGE_UNRESOLVABLE.ptr) {
-                retained.appendAssumeCapacity(child_si);
-                continue;
-            }
-            changed = true;
-
-            if (retained.items.len > 0) {
-                try compileAtRuleBody(
-                    ctx,
-                    name_intern,
-                    prelude_expr,
-                    prelude_override,
-                    media_flags,
-                    retained.items,
-                    had_block,
-                    true,
-                );
-                retained.items.len = 0;
-            }
-
-            const merged_id = try ctx.pool.intern(merged);
-            try compileAtRuleBody(
-                ctx,
-                child_ar.name_intern,
-                child_ar.prelude_expr,
-                merged_id,
-                media_flags | child_ar.media_flags,
-                child_ar.body_direct,
-                child_ar.had_block,
-                false,
-            );
-        } else {
-            changed = true;
-            // Empty intersection: drop only the child branch. A
-            // declaration written directly in it outside every style rule
-            // is still an error of the source.
-            if (!ctx.has_selector_context) {
-                for (child_ar.body_direct) |grand_si| {
-                    if (grand_si >= ctx.resolved.stmts.items.len) continue;
-                    const grand = ctx.resolved.stmts.items[grand_si];
-                    if (grand.kind != .declaration) continue;
-                    const prev_span = ctx.cb.current_span;
-                    defer ctx.cb.current_span = prev_span;
-                    // The `{` it lacks is looked for where it ends.
-                    var at_end = grand.span;
-                    at_end.start = error_format.missingBraceOffset(ctx.resolved.source, grand.span.end);
-                    at_end.end = at_end.start + 1;
-                    ctx.cb.setSourceSpan(at_end);
-                    try emitSassErrorMessage(ctx, "expected \"{\".");
-                    break;
-                }
-            }
-        }
-    }
-
-    if (!changed) return false;
-    if (retained.items.len > 0) {
-        try compileAtRuleBody(
-            ctx,
-            name_intern,
-            prelude_expr,
-            prelude_override,
-            media_flags,
-            retained.items,
-            had_block,
-            true,
-        );
-    }
-    return true;
-}
-
-fn tryCompileMergedMediaAtRule(ctx: CompileCtx, ar: anytype) CompileError!bool {
-    return try tryCompileMergedMediaBody(
-        ctx,
-        ar.name_intern,
-        ar.prelude_expr,
-        null,
-        ar.media_flags,
-        ar.body_direct,
-        ar.had_block,
-    );
 }
 
 fn ruleCanCompileAsPropertyNamespace(resolved: *const ResolvedProgram, si: StmtIndex) bool {
@@ -3585,7 +3429,6 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
         },
         .at_rule => {
             const ar = resolved.at_rule_stmts.items[st.payload];
-            if (!ar.is_plain_css and try tryCompileMergedMediaAtRule(ctx, ar)) return;
             if (try tryCompileFilteredAtRoot(ctx, ar)) return;
             if (try tryCompileHoistedAtRoot(ctx, ar)) return;
             const saved_span = ctx.cb.current_span;
@@ -3593,7 +3436,7 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
             if (resolver.note_value_origins and ar.map_start > saved_span.start) {
                 ctx.cb.setSourceSpan(.{ .start = ar.map_start, .end = saved_span.end });
             }
-            try compileAtRuleBody(ctx, ar.name_intern, ar.prelude_expr, null, ar.media_flags, ar.body_direct, ar.had_block, false);
+            try compileAtRuleBody(ctx, ar.name_intern, ar.prelude_expr, ar.media_flags, ar.body_direct, ar.had_block);
         },
         .rule => {
             const r = effectiveRuleDataForCompile(ctx, resolved.rule_stmts.items[st.payload]);
@@ -6390,9 +6233,6 @@ pub const ParseResolveCompileBorrowedPoolResult = struct {
     color_pool: ColorPool,
     resolved: ResolvedBundle,
     program: Program,
-    /// If True, color_pool is owned by persistent_state (does not deinit).
-    /// If False, caller must deinit (default, single-entry/non-persistent).
-    borrowed_color_pool: bool = false,
 };
 
 pub const PersistentCompileContext = struct {
@@ -6476,9 +6316,9 @@ pub fn parseResolveCompileWithPathAndPhaseTimer(
 /// At the resolve stage, hit the module with the same canonical path and skip re-resolve.
 /// `preamble_store` (per-worker import-preamble checkpoints) applies only to
 /// the non-persistent route; the resolver ignores it when persistent_ctx is set.
-/// When a module the entry loads may configure another one, the shared
-/// records cannot represent that, and the entry is compiled again without
-/// them.
+/// When a module the entry loads may configure another one, or sets a
+/// variable of it, the shared records cannot represent that, and the entry
+/// is compiled again without them.
 pub fn parseResolveCompileWithPoolPhaseTimerCachesAndPersistent(
     allocator: std.mem.Allocator,
     source: []const u8,
@@ -6494,14 +6334,16 @@ pub fn parseResolveCompileWithPoolPhaseTimerCachesAndPersistent(
     budget: ?*resource_budget.ResourceBudget,
 ) !ParseResolveCompileBorrowedPoolResult {
     const ctx = persistent_ctx orelse return parseResolveCompileOnce(allocator, source, source_path, load_paths, phase_timer, pool, source_cache, ast_cache, null, deprecation_opts, preamble_store, budget);
-    const unsafe = ctx.resolve_ctx.config_unsafe;
+    const config_unsafe = ctx.resolve_ctx.config_unsafe;
+    const entry_unsafe = ctx.resolve_ctx.entry_unsafe;
+    entry_unsafe.* = false;
     if (parseResolveCompileOnce(allocator, source, source_path, load_paths, phase_timer, pool, source_cache, ast_cache, ctx, deprecation_opts, null, budget)) |result| {
-        if (!unsafe.*) return result;
+        if (!config_unsafe.* and !entry_unsafe.*) return result;
         var r = result;
         r.resolved.deinit();
         r.program.deinit();
     } else |err| {
-        if (!unsafe.*) return err;
+        if (!config_unsafe.* and !entry_unsafe.*) return err;
     }
     error_format.clearErrorContext();
     // What the abandoned attempt allocated in an arena still counts toward
@@ -6618,15 +6460,13 @@ fn parseResolveCompileOnce(
     program.load_paths = try cloneStringSliceArray(pa, load_paths);
     if (phase_timer) |pt| pt.record(.compile, compile_start);
 
-    // If persistent, owned_color_pool is not used and remains empty (.empty).
-    // Put SHALLOW COPY of persistent.color_pool into result.color_pool (copy only header).
-    // Skip deinit with borrowed_color_pool=true.
-    const out_color_pool: ColorPool = if (persistent_ctx) |ctx| ctx.color_pool.* else owned_color_pool;
+    // The entry adds colors to a copy of its own: growing the persistent
+    // pool with the entry's allocator would free the memory of the others.
+    const out_color_pool: ColorPool = if (persistent_ctx) |ctx| try ctx.color_pool.clone(allocator) else owned_color_pool;
     return .{
         .color_pool = out_color_pool,
         .resolved = resolved,
         .program = program,
-        .borrowed_color_pool = persistent_ctx != null,
     };
 }
 

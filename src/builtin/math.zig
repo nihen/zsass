@@ -297,74 +297,11 @@ fn knownCalculationUnitsIncompatible(unit_a: ?[]const u8, unit_b: ?[]const u8) b
     return calc_utils.calcUnitsKnownIncompatible(a, b);
 }
 
-fn toCanonical(value: f64, unit: []const u8) ?f64 {
-    if (std.mem.eql(u8, unit, "px")) return value;
-    if (std.mem.eql(u8, unit, "in")) return value * 96.0;
-    if (std.mem.eql(u8, unit, "cm")) return value * 96.0 / 2.54;
-    if (std.mem.eql(u8, unit, "mm")) return value * 96.0 / 25.4;
-    if (std.mem.eql(u8, unit, "pt")) return value * 96.0 / 72.0;
-    if (std.mem.eql(u8, unit, "pc")) return value * 96.0 / 6.0;
-    if (std.mem.eql(u8, unit, "q")) return value * 96.0 / 101.6;
-
-    if (std.mem.eql(u8, unit, "deg")) return value;
-    if (std.mem.eql(u8, unit, "rad")) return value * 180.0 / std.math.pi;
-    if (std.mem.eql(u8, unit, "grad")) return value * 0.9;
-    if (std.mem.eql(u8, unit, "turn")) return value * 360.0;
-
-    if (std.mem.eql(u8, unit, "s")) return value;
-    if (std.mem.eql(u8, unit, "ms")) return value / 1000.0;
-
-    if (std.mem.eql(u8, unit, "Hz")) return value;
-    if (std.mem.eql(u8, unit, "kHz")) return value * 1000.0;
-
-    if (std.mem.eql(u8, unit, "dppx")) return value;
-    if (std.mem.eql(u8, unit, "dpi")) return value / 96.0;
-    if (std.mem.eql(u8, unit, "dpcm")) return value * 2.54 / 96.0;
-
-    return null;
-}
-
-fn fromCanonical(value: f64, unit: []const u8) ?f64 {
-    if (std.mem.eql(u8, unit, "px")) return value;
-    if (std.mem.eql(u8, unit, "in")) return value / 96.0;
-    if (std.mem.eql(u8, unit, "cm")) return value * 2.54 / 96.0;
-    if (std.mem.eql(u8, unit, "mm")) return value * 25.4 / 96.0;
-    if (std.mem.eql(u8, unit, "pt")) return value * 72.0 / 96.0;
-    if (std.mem.eql(u8, unit, "pc")) return value * 6.0 / 96.0;
-    if (std.mem.eql(u8, unit, "q")) return value * 101.6 / 96.0;
-
-    if (std.mem.eql(u8, unit, "deg")) return value;
-    if (std.mem.eql(u8, unit, "rad")) return value * std.math.pi / 180.0;
-    if (std.mem.eql(u8, unit, "grad")) return value / 0.9;
-    if (std.mem.eql(u8, unit, "turn")) return value / 360.0;
-
-    if (std.mem.eql(u8, unit, "s")) return value;
-    if (std.mem.eql(u8, unit, "ms")) return value * 1000.0;
-
-    if (std.mem.eql(u8, unit, "Hz")) return value;
-    if (std.mem.eql(u8, unit, "kHz")) return value / 1000.0;
-
-    if (std.mem.eql(u8, unit, "dppx")) return value;
-    if (std.mem.eql(u8, unit, "dpi")) return value * 96.0;
-    if (std.mem.eql(u8, unit, "dpcm")) return value * 96.0 / 2.54;
-
-    return null;
-}
-
 fn convertUnit(value: f64, from: ?[]const u8, to: ?[]const u8) ?f64 {
     if (from == null and to == null) return value;
     if (from == null or to == null) return null;
 
-    const from_u = from.?;
-    const to_u = to.?;
-    if (std.mem.eql(u8, from_u, to_u)) return value;
-
-    const from_cat = unitCategory(from_u);
-    const to_cat = unitCategory(to_u);
-    if (from_cat == .unknown or to_cat == .unknown or from_cat != to_cat) return null;
-
-    const canonical = toCanonical(value, from_u) orelse return null;
-    return fromCanonical(canonical, to_u);
+    return units_mod.convertComparableUnitCi(value, from.?, to.?);
 }
 
 fn convertNumberToTargetUnit(ctx: *BuiltinContext, value: Value, target_unit: InternId) BuiltinError!f64 {
@@ -439,6 +376,11 @@ fn matchUnitFactors(ctx: *BuiltinContext, from: []const []const u8, to: []const 
         return null;
     }
     return factor;
+}
+
+/// Whether `a` is less than `b` by more than Sass's precision.
+fn isLess(a: f64, b: f64) bool {
+    return a < b and !units_mod.fuzzyEqual(a, b);
 }
 
 fn minMaxComparableValue(ctx: *BuiltinContext, source: Value, target_unit: InternId) BuiltinError!f64 {
@@ -2026,11 +1968,11 @@ fn minmaxVariadicMode(ctx: *BuiltinContext, args: []const Value, is_min: bool, c
                 const vu = unitSlice(ctx, v.unitId(ctx.number_pool));
                 if (bu != null and vu != null and !std.mem.eql(u8, bu.?, vu.?)) {
                     const converted = convertUnit(v.asF64(ctx.number_pool), vu.?, bu.?) orelse return reportIncompatibleUnits(ctx, best, v);
-                    const better = if (is_min) converted < best.asF64(ctx.number_pool) else converted > best.asF64(ctx.number_pool);
+                    const better = if (is_min) isLess(converted, best.asF64(ctx.number_pool)) else isLess(best.asF64(ctx.number_pool), converted);
                     if (better) best = v;
                     continue;
                 }
-                const better = if (is_min) v.asF64(ctx.number_pool) < best.asF64(ctx.number_pool) else v.asF64(ctx.number_pool) > best.asF64(ctx.number_pool);
+                const better = if (is_min) isLess(v.asF64(ctx.number_pool), best.asF64(ctx.number_pool)) else isLess(best.asF64(ctx.number_pool), v.asF64(ctx.number_pool));
                 if (better) best = v;
             }
         }
@@ -2081,7 +2023,7 @@ fn minmaxVariadicMode(ctx: *BuiltinContext, args: []const Value, is_min: bool, c
                 return reportNotCalcCompatible(ctx, if (best_compound) best else arg);
             };
             const converted = arg.asF64(ctx.number_pool) * factor;
-            if ((is_min and converted < best_converted) or (!is_min and converted > best_converted)) {
+            if (if (is_min) isLess(converted, best_converted) else isLess(best_converted, converted)) {
                 best = arg;
                 best_converted = best.asF64(ctx.number_pool);
             }
@@ -2102,7 +2044,7 @@ fn minmaxVariadicMode(ctx: *BuiltinContext, args: []const Value, is_min: bool, c
         };
         // A NaN after the first argument compares as neither less nor
         // greater, and is passed over.
-        if ((is_min and converted < best_converted) or (!is_min and converted > best_converted)) {
+        if (if (is_min) isLess(converted, best_converted) else isLess(best_converted, converted)) {
             best = arg;
             best_converted = best.asF64(ctx.number_pool);
         }
@@ -2538,7 +2480,7 @@ pub fn math_div(ctx: *BuiltinContext, args: []const Value, arg_names: []const In
         const ua = lhs.unitId(ctx.number_pool);
         const ub = rhs.unitId(ctx.number_pool);
 
-        var numerator = a;
+        var factor: f64 = 1.0;
         var out_unit: InternId = .none;
 
         if (ua != .none and ub != .none) {
@@ -2546,8 +2488,8 @@ pub fn math_div(ctx: *BuiltinContext, args: []const Value, arg_names: []const In
             const ub_slice = unitSlice(ctx, ub).?;
             if (std.mem.eql(u8, ua_slice, ub_slice)) {
                 out_unit = .none;
-            } else if (convertUnit(1.0, ub_slice, ua_slice) != null) {
-                if (convertUnit(a, ua_slice, ub_slice)) |converted| numerator = converted;
+            } else if (convertUnit(1.0, ua_slice, ub_slice)) |ratio| {
+                factor = ratio;
                 out_unit = .none;
             } else {
                 var numerators: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -2576,7 +2518,7 @@ pub fn math_div(ctx: *BuiltinContext, args: []const Value, arg_names: []const In
             out_unit = ua;
         }
 
-        const value = try numberLike(ctx, numerator / b, out_unit);
+        const value = try numberLike(ctx, a / b * factor, out_unit);
         return normalizeGeneratedNumberUnit(ctx, value);
     }
     // Otherwise it divides as `/` does: a color is divided by no number

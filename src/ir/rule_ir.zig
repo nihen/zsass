@@ -1142,6 +1142,23 @@ pub const SourceLocation = struct {
     source_len: u32,
 };
 
+/// Which of the entered style rules a block belongs to, and whether the
+/// block is in the at-rule around it (see `RuleEntry.stays`).
+pub const RuleEntryRef = packed struct(u32) { index: u31, stays: bool };
+
+/// A style rule was entered.
+pub const RuleEntry = struct {
+    /// How many nodes there were.
+    node_idx: u32,
+    /// Whether it is in the innermost at-rule around it: there is one, and
+    /// no `@at-root` written in it, around the rule, leaves some.
+    stays: bool,
+
+    pub fn order(node_idx: u32, entry: RuleEntry) std.math.Order {
+        return std.math.order(node_idx, entry.node_idx);
+    }
+};
+
 pub const RuleIR = struct {
     /// Where the value of a declaration comes from, by its payload, when
     /// it is not where the declaration is written.
@@ -1167,12 +1184,12 @@ pub const RuleIR = struct {
     /// The `@at-root` blocks that left at-rules; a group is one more than
     /// its index here.
     at_root_group_infos: std.ArrayListUnmanaged(AtRootGroup) = .empty,
-    /// How many nodes there were each time a style rule was entered inside
-    /// an at-rule, in order; and for the blocks of such rules, by payload,
-    /// that count for the rule they belong to. A rule is where it was
-    /// entered, whatever was written since.
-    rule_entries: std.ArrayListUnmanaged(u32) = .empty,
-    rule_entry_of: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// The style rules entered, in order; for the blocks of rules inside an
+    /// at-rule, by payload, the rule they belong to; and for at-rules, by payload, how many there were before. A rule is where
+    /// it was entered, whatever was written since.
+    rule_entries: std.ArrayListUnmanaged(RuleEntry) = .empty,
+    rule_entry_of: std.AutoHashMapUnmanaged(u32, RuleEntryRef) = .empty,
+    rule_entries_before: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     /// The at-rule a copy that goes on from it was made of, by the
     /// payloads of their begin nodes.
     bubble_segment_origin: std.AutoHashMapUnmanaged(u32, u32) = .empty,
@@ -1183,6 +1200,11 @@ pub const RuleIR = struct {
     /// an at sign: a keyframe block an @at-root query took out of
     /// @keyframes.
     bare_block_names: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// How many of the `@media` around it an `@media` still has to leave,
+    /// by payload: its query holds theirs.
+    media_exits: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// The `@media` that can never apply where they are, by payload.
+    dropped_media: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// Borrowed from VM during `runTop()` for cross-module @extend scope checks.
     module_visibility_matrix: []const bool = &.{},
     module_visibility_n: u32 = 0,
@@ -1266,8 +1288,11 @@ pub const RuleIR = struct {
         self.at_root_group_infos.deinit(allocator);
         self.at_root_loose_masks.deinit(allocator);
         self.bare_block_names.deinit(allocator);
+        self.media_exits.deinit(allocator);
+        self.dropped_media.deinit(allocator);
         self.rule_entries.deinit(allocator);
         self.rule_entry_of.deinit(allocator);
+        self.rule_entries_before.deinit(allocator);
         self.bubble_segment_origin.deinit(allocator);
         self.strings.deinit(allocator);
         self.extra.deinit(allocator);
@@ -1690,6 +1715,8 @@ pub const RuleIR = struct {
         });
         try self.node_source_files.append(allocator, span.file_id);
         self.last_visible_emit_node_count = self.nodes.items.len;
+        const entered: u32 = @intCast(self.rule_entries.items.len);
+        if (entered != 0) try self.rule_entries_before.put(allocator, extra_off, entered);
     }
 
     pub fn appendAtRuleEnd(self: *RuleIR, allocator: std.mem.Allocator, span: Span) !void {
@@ -2590,24 +2617,6 @@ pub const RuleIR = struct {
         };
     }
 
-    fn firstRuleSelectorInNodes(self: *const RuleIR, nodes: []const Node) ?u32 {
-        for (nodes) |node| {
-            if (node.kind == .rule_begin) {
-                if (node.payload >= self.extra.items.len) return null;
-                return self.extra.items[node.payload];
-            }
-        }
-        return null;
-    }
-
-    fn leadingRuleItemWithSelectorEndInNodes(self: *const RuleIR, nodes: []const Node, start_idx: usize, selector_id: u32) ?usize {
-        if (start_idx >= nodes.len) return null;
-        if (nodes[start_idx].kind != .rule_begin) return null;
-        if (nodes[start_idx].payload >= self.extra.items.len) return null;
-        if (self.extra.items[nodes[start_idx].payload] != selector_id) return null;
-        return topLevelItemEndInNodes(nodes, start_idx) catch null;
-    }
-
     fn bubbleMaskForAtRuleNode(self: *const RuleIR, pool: *const InternPool, node: Node) u32 {
         if (node.kind != .at_rule_begin) return 0;
         if (node.payload >= self.extra.items.len) return 0;
@@ -2692,6 +2701,8 @@ pub const RuleIR = struct {
         var copy = begin;
         copy.payload = extra_off;
         if (group != 0) try self.at_root_groups.put(allocator, extra_off, group);
+        if (self.media_exits.get(begin.payload)) |exits| try self.media_exits.put(allocator, extra_off, exits);
+        if (self.rule_entries_before.get(begin.payload)) |entered| try self.rule_entries_before.put(allocator, extra_off, entered);
         return copy;
     }
 
@@ -2739,7 +2750,7 @@ pub const RuleIR = struct {
         // What left last, from a rule that is around this at-rule: the
         // rule ends after what is written here next, if anything is.
         var last_outside: ?Node = null;
-        var next_entry: usize = std.sort.lowerBound(u32, self.rule_entries.items, @as(u32, @intCast(start_idx)), orderU32);
+        var next_entry: usize = std.sort.lowerBound(RuleEntry, self.rule_entries.items, @as(u32, @intCast(start_idx)), RuleEntry.order);
 
         var i = start_idx;
         while (i < end_idx) {
@@ -2807,10 +2818,11 @@ pub const RuleIR = struct {
                     // from its start.
                     const entered: ?usize = if (start_node.kind != .rule_begin)
                         null
-                    else if (self.rule_entry_of.get(start_node.payload)) |entry|
-                        (if (entry < start_idx) 0 else entry_segments.get(entry))
-                    else
-                        null;
+                    else if (self.rule_entry_of.get(start_node.payload)) |ref| blk: {
+                        if (!ref.stays) break :blk null;
+                        const node_idx = self.rule_entries.items[ref.index].node_idx;
+                        break :blk if (node_idx < start_idx) 0 else entry_segments.get(node_idx);
+                    } else null;
                     const continued: ?usize = if (start_node.kind != .at_rule_begin)
                         null
                     else if (self.bubble_segment_origin.get(start_node.payload)) |origin|
@@ -2846,10 +2858,6 @@ pub const RuleIR = struct {
         }
 
         return out;
-    }
-
-    fn orderU32(context: u32, item: u32) std.math.Order {
-        return std.math.order(context, item);
     }
 
     /// A copy of the at-rule after what was put after it, for what is
@@ -2895,15 +2903,15 @@ pub const RuleIR = struct {
         entry_segments: *std.AutoHashMapUnmanaged(u32, usize),
         last_outside: *?Node,
     ) error{OutOfMemory}!void {
-        while (next_entry.* < self.rule_entries.items.len and self.rule_entries.items[next_entry.*] <= idx) : (next_entry.* += 1) {
+        while (next_entry.* < self.rule_entries.items.len and self.rule_entries.items[next_entry.*].node_idx <= idx) : (next_entry.* += 1) {
             const entry = self.rule_entries.items[next_entry.*];
             // One inside an item was entered in an at-rule within.
-            if (entry != idx) continue;
+            if (!entry.stays or entry.node_idx != idx) continue;
             if (followed.*) {
                 try self.openBubbleSegment(allocator, p, out, segment_ends, current_segment, last_outside);
                 followed.* = false;
             }
-            try entry_segments.put(allocator, entry, current_segment.*);
+            try entry_segments.put(allocator, entry.node_idx, current_segment.*);
         }
     }
 
@@ -2935,6 +2943,7 @@ pub const RuleIR = struct {
             try out.appendSlice(allocator, self.nodes.items[start_idx..end_idx], self.node_source_files.items[start_idx..end_idx]);
             return out;
         }
+        if (start_node.kind == .at_rule_begin and self.dropped_media.contains(start_node.payload)) return out;
 
         const block_end = self.findMatchingBlockEnd(start_idx) orelse return error.SassError;
         if (block_end + 1 != end_idx) return error.SassError;
@@ -3015,6 +3024,10 @@ pub const RuleIR = struct {
         self.node_source_files.appendSliceAssumeCapacity(normalized.kept.files.items);
         self.nodes.appendSliceAssumeCapacity(normalized.after.nodes.items);
         self.node_source_files.appendSliceAssumeCapacity(normalized.after.files.items);
+        // Nodes may have been dropped: the numbers must stay in order.
+        const node_count: u32 = @intCast(self.nodes.items.len);
+        const above = std.sort.upperBound(RuleEntry, self.rule_entries.items, node_count, RuleEntry.order);
+        for (self.rule_entries.items[above..]) |*entry| entry.node_idx = node_count;
         // What still wants to bubble has reached the root of the loaded
         // module; it must not bubble out of the block around the load.
         for (self.nodes.items[start_idx..]) |node| self.clearBubbleMaskForNode(node, at_root_bubble_all_mask);
@@ -3078,22 +3091,6 @@ pub const RuleIR = struct {
         return false;
     }
 
-    fn segmentsShareFirstSelectorNodes(self: *const RuleIR, nodes_a: []const Node, nodes_b: []const Node) bool {
-        const sel_a = firstRuleBeginSelectorIntern(self, nodes_a) orelse return false;
-        const sel_b = firstRuleBeginSelectorIntern(self, nodes_b) orelse return false;
-        return sel_a == sel_b;
-    }
-
-    fn firstRuleBeginSelectorIntern(self: *const RuleIR, nodes: []const Node) ?u32 {
-        for (nodes) |node| {
-            if (node.kind == .rule_begin) {
-                if (node.payload < self.extra.items.len) return self.extra.items[node.payload];
-                return null;
-            }
-        }
-        return null;
-    }
-
     fn nodeIsMediaBlock(self: *const RuleIR, pool: *const InternPool, node: Node) bool {
         if (node.kind != .at_rule_begin) return false;
         if (node.payload >= self.extra.items.len) return false;
@@ -3113,27 +3110,19 @@ pub const RuleIR = struct {
         return isKeyframesAtRuleName(pool.get(name_id));
     }
 
-    const MediaMergeDecision = enum {
-        keep_nested,
-        moved,
-        dropped,
-    };
+    const MediaMerge = enum { merged, unmergeable, empty };
 
+    /// Gives `child_node` the query of both, if one can say it.
     fn mergeMediaPreludeIntoChild(
         self: *RuleIR,
         allocator: std.mem.Allocator,
         pool: *InternPool,
         parent_node: Node,
         child_node: Node,
-    ) error{ OutOfMemory, SassError }!MediaMergeDecision {
-        if (parent_node.kind != .at_rule_begin or child_node.kind != .at_rule_begin) return .keep_nested;
-        if (parent_node.payload + 1 >= self.extra.items.len or child_node.payload + 1 >= self.extra.items.len) {
-            return .keep_nested;
-        }
-
+    ) error{OutOfMemory}!MediaMerge {
         const parent_prelude_id = self.extra.items[parent_node.payload + 1];
         const child_prelude_id = self.extra.items[child_node.payload + 1];
-        if (parent_prelude_id == std.math.maxInt(u32) or child_prelude_id == std.math.maxInt(u32)) return .keep_nested;
+        if (parent_prelude_id == std.math.maxInt(u32) or child_prelude_id == std.math.maxInt(u32)) return .unmergeable;
 
         const parent_raw = pool.get(@fromBackingInt(@intCast(parent_prelude_id)));
         const child_raw = pool.get(@fromBackingInt(@intCast(child_prelude_id)));
@@ -3146,7 +3135,7 @@ pub const RuleIR = struct {
         );
 
         if (merge_result) |merged| {
-            if (merged.ptr == media_prelude.MEDIA_MERGE_UNRESOLVABLE.ptr) return .keep_nested;
+            if (merged.ptr == media_prelude.MEDIA_MERGE_UNRESOLVABLE.ptr) return .unmergeable;
             defer allocator.free(merged);
 
             var merged_text = merged;
@@ -3160,10 +3149,10 @@ pub const RuleIR = struct {
 
             const merged_id = try pool.intern(merged_text);
             self.extra.items[child_node.payload + 1] = @backingInt(merged_id);
-            return .moved;
+            return .merged;
         }
 
-        return .dropped;
+        return .empty;
     }
 
     fn rebuildMergedNestedMediaBlock(
@@ -3223,29 +3212,18 @@ pub const RuleIR = struct {
             const item_end = try topLevelItemEndInNodes(body.nodes.items, j);
             const item_node = body.nodes.items[j];
             if (self.nodeIsMediaBlock(pool, item_node) and !self.nodeIsPlainCssPreserveAtRule(item_node)) {
-                switch (try self.mergeMediaPreludeIntoChild(allocator, pool, start_node, item_node)) {
-                    .keep_nested => {
-                        const seg = &segments.items[segments.items.len - 1];
-                        try seg.appendSlice(allocator, body.nodes.items[j..item_end], body.files.items[j..item_end]);
-                    },
-                    .moved => {
-                        local_changed = true;
-                        self.setSuppressLeadingBlankForNode(item_node, true);
-                        //merge-hoist of parent @media  ->  inner @media does not set preserve
-                        // (There is no blank between top-level @media after merge on official Sass CLI actual machine).
-                        // preserve_at_rule_block_following_blank is canceled at a later stage (segment
-                        //done after visible determination) -- moved immediately followed by reopened outer
-                        // Released only when moved, respecting the preserve set by the VM at the last moved
-                        // Keep the sibling blank when a moved block is followed
-                        // by a reopened outer block.
-                        try moved_blocks.append(allocator, .{});
-                        const moved = &moved_blocks.items[moved_blocks.items.len - 1];
-                        try moved.appendSlice(allocator, body.nodes.items[j..item_end], body.files.items[j..item_end]);
-                        try segments.append(allocator, .{});
-                    },
-                    .dropped => {
-                        local_changed = true;
-                    },
+                const exits = self.media_exits.getPtr(item_node.payload);
+                if (exits != null and exits.?.* > 0) {
+                    exits.?.* -= 1;
+                    local_changed = true;
+                    self.setSuppressLeadingBlankForNode(item_node, true);
+                    try moved_blocks.append(allocator, .{});
+                    const moved = &moved_blocks.items[moved_blocks.items.len - 1];
+                    try moved.appendSlice(allocator, body.nodes.items[j..item_end], body.files.items[j..item_end]);
+                    try segments.append(allocator, .{});
+                } else {
+                    const seg = &segments.items[segments.items.len - 1];
+                    try seg.appendSlice(allocator, body.nodes.items[j..item_end], body.files.items[j..item_end]);
                 }
             } else {
                 const seg = &segments.items[segments.items.len - 1];
@@ -3263,116 +3241,110 @@ pub const RuleIR = struct {
 
         changed.* = true;
         std.debug.assert(segments.items.len == moved_blocks.items.len + 1);
-        // If moved[i] is immediately followed by reopened outer (= non-empty wrap of segment[i+1]), then
-        // Release preserve_at_rule_block_following_blank from parent style_rule.
-        // followed by outer scope sibling (moved at the end of parent @media body
-        // If segment[i+1] is empty), respect preserve and keep blank.
+        // A moved block is followed by a blank line where the block it leaves
+        // is, not where the outer block goes on after it.
+        const blank_after_outer = (self.getNodeFlagsForNode(start_node) & NodeFlags.preserve_at_rule_block_following_blank) != 0;
         for (moved_blocks.items, 0..) |moved, idx| {
             if (moved.nodes.items.len == 0) continue;
-            const next_seg_has_output = directRangeHasVisibleOutputInNodes(segments.items[idx + 1].nodes.items);
-            if (next_seg_has_output) {
-                self.setPreserveAtRuleBlockFollowingBlankForNode(moved.nodes.items[0], false);
-            }
+            const outer_goes_on = directRangeHasVisibleOutputInNodes(segments.items[idx + 1].nodes.items);
+            self.setPreserveAtRuleBlockFollowingBlankForNode(moved.nodes.items[0], blank_after_outer and !outer_goes_on);
         }
-        // Interleave segments with moved (hoisted) blocks. When two adjacent
-        // segments share the same leading selector (VM-split continuation of a
-        // single selector rule around a nested @media), keep them in one parent
-        //block and defer the moved block -- official Sass CLI combines the selector
-        // parts. When selectors differ, close the parent before the moved block
-        // (source-order interleaving). Moved blocks with no visible content
-        // (empty nested @media) are always skipped.
+        // Each moved block goes after what comes before it, and the parent is
+        // opened again for what follows. A rule entered before the moved
+        // block was written goes on in the parent as it was then:
+        // `r {a: b; @media (c) {d: e} f: g}` writes both declarations of
+        // `r` first. Moved blocks with no visible content are skipped.
         const segment_offsets = try allocator.alloc(usize, segments.items.len);
         defer allocator.free(segment_offsets);
         @memset(segment_offsets, 0);
 
-        var emitted_mask: u64 = 0;
-        var parent_open = false;
+        const Parent = struct {
+            begin: Node,
+            begin_file: u32,
+            end: Node,
+            end_file: u32,
+            opened: bool = false,
+            open: bool = false,
+
+            fn write(parent: *@This(), ir: *RuleIR, alloc: std.mem.Allocator, to: *RebuiltBuffers, nodes: []const Node, files: []const u32) error{OutOfMemory}!void {
+                if (!parent.open) {
+                    // A part of its own: it leaves the at-rules around it by itself.
+                    if (parent.opened) parent.begin = try ir.copyMediaBegin(alloc, parent.begin);
+                    try to.appendSlice(alloc, &.{parent.begin}, &.{parent.begin_file});
+                    parent.opened = true;
+                    parent.open = true;
+                }
+                try to.appendSlice(alloc, nodes, files);
+            }
+
+            fn close(parent: *@This(), alloc: std.mem.Allocator, to: *RebuiltBuffers) error{OutOfMemory}!void {
+                if (!parent.open) return;
+                try to.appendSlice(alloc, &.{parent.end}, &.{parent.end_file});
+                parent.open = false;
+            }
+        };
+        var parent: Parent = .{
+            .begin = start_node,
+            .begin_file = self.node_source_files.items[start_idx],
+            .end = self.nodes.items[block_end],
+            .end_file = self.node_source_files.items[block_end],
+        };
         for (segments.items, 0..) |seg, idx| {
-            const seg_nodes = seg.nodes.items[segment_offsets[idx]..];
-            const seg_files = seg.files.items[segment_offsets[idx]..];
-            if (directRangeHasVisibleOutputInNodes(seg_nodes)) {
-                if (!parent_open) {
-                    try out.appendSlice(allocator, self.nodes.items[start_idx .. start_idx + 1], self.node_source_files.items[start_idx .. start_idx + 1]);
-                    parent_open = true;
-                }
-                try out.appendSlice(allocator, seg_nodes, seg_files);
+            const from = segment_offsets[idx];
+            if (directRangeHasVisibleOutputInNodes(seg.nodes.items[from..])) {
+                try parent.write(self, allocator, &out, seg.nodes.items[from..], seg.files.items[from..]);
             }
-            if (idx < moved_blocks.items.len) {
-                const moved = moved_blocks.items[idx];
-                if (!hasAnyVisibleContentNode(moved.nodes.items)) {
-                    emitted_mask |= @as(u64, 1) << @intCast(idx);
-                    continue;
-                }
-                const moved_selector = self.firstRuleSelectorInNodes(moved.nodes.items);
-                if (moved_selector) |selector_id| {
-                    var pulled_for_moved = false;
-                    var scan_idx = idx + 1;
-                    while (scan_idx < segments.items.len) : (scan_idx += 1) {
-                        const candidate = &segments.items[scan_idx];
-                        const pull_start = segment_offsets[scan_idx];
-                        if (self.leadingRuleItemWithSelectorEndInNodes(
-                            candidate.nodes.items,
-                            pull_start,
-                            selector_id,
-                        )) |leading_end| {
-                            const leading_has_visible_body = ruleItemHasVisibleBodyContent(candidate.nodes.items, pull_start, leading_end);
-                            if (leading_has_visible_body and idx > 0 and
-                                !directRangeHasVisibleOutputInNodes(seg_nodes))
-                            {
-                                break;
-                            }
-                            if (!parent_open) {
-                                try out.appendSlice(allocator, self.nodes.items[start_idx .. start_idx + 1], self.node_source_files.items[start_idx .. start_idx + 1]);
-                                parent_open = true;
-                            }
-                            if (!pulled_for_moved and !leading_has_visible_body) {
-                                try appendSyntheticSeparator(allocator, &out.nodes, &out.files, .group_boundary);
-                                pulled_for_moved = true;
-                            }
-                            try out.appendSlice(
-                                allocator,
-                                candidate.nodes.items[pull_start..leading_end],
-                                candidate.files.items[pull_start..leading_end],
-                            );
-                            segment_offsets[scan_idx] = leading_end;
-                            continue;
+            if (idx == moved_blocks.items.len) break;
+            const moved = moved_blocks.items[idx];
+            if (!self.movedMediaWrites(pool, moved.nodes.items)) continue;
+            if (self.rule_entries_before.get(moved.nodes.items[0].payload)) |entered| {
+                for (segments.items[idx + 1 ..], segment_offsets[idx + 1 ..]) |later, *offset| {
+                    while (self.leadingRuleEnteredBefore(later.nodes.items, offset.*, entered)) |end| {
+                        if (hasAnyVisibleContentNode(later.nodes.items[offset.*..end])) {
+                            try parent.write(self, allocator, &out, later.nodes.items[offset.*..end], later.files.items[offset.*..end]);
                         }
-                        if (directRangeHasVisibleOutputInNodes(candidate.nodes.items[pull_start..])) break;
-                        if (scan_idx < moved_blocks.items.len and
-                            hasAnyVisibleContentNode(moved_blocks.items[scan_idx].nodes.items))
-                        {
-                            break;
-                        }
+                        offset.* = end;
                     }
-                }
-                const next_seg = segments.items[idx + 1];
-                if (self.segmentsShareFirstSelectorNodes(
-                    seg_nodes,
-                    next_seg.nodes.items[segment_offsets[idx + 1]..],
-                )) {
-                    continue;
-                }
-                if (parent_open) {
-                    try out.appendSlice(allocator, self.nodes.items[block_end .. block_end + 1], self.node_source_files.items[block_end .. block_end + 1]);
-                    parent_open = false;
-                }
-                for (0..idx + 1) |mi| {
-                    if ((emitted_mask & (@as(u64, 1) << @intCast(mi))) == 0) {
-                        try out.appendSlice(allocator, moved_blocks.items[mi].nodes.items, moved_blocks.items[mi].files.items);
-                        emitted_mask |= @as(u64, 1) << @intCast(mi);
-                    }
+                    if (directRangeHasVisibleOutputInNodes(later.nodes.items[offset.*..])) break;
                 }
             }
+            try parent.close(allocator, &out);
+            try out.appendSlice(allocator, moved.nodes.items, moved.files.items);
         }
-        if (parent_open) {
-            try out.appendSlice(allocator, self.nodes.items[block_end .. block_end + 1], self.node_source_files.items[block_end .. block_end + 1]);
-        }
-        for (0..moved_blocks.items.len) |mi| {
-            if ((emitted_mask & (@as(u64, 1) << @intCast(mi))) == 0) {
-                try out.appendSlice(allocator, moved_blocks.items[mi].nodes.items, moved_blocks.items[mi].files.items);
-            }
-        }
+        try parent.close(allocator, &out);
         return out;
+    }
+
+    /// Whether an `@media` writes anything: an empty at-rule in it is
+    /// written too, unless it is another `@media` or `@supports`.
+    fn movedMediaWrites(self: *const RuleIR, pool: *const InternPool, nodes: []const Node) bool {
+        if (hasAnyVisibleContentNode(nodes)) return true;
+        for (nodes) |node| {
+            if (node.kind != .at_rule_begin) continue;
+            if (self.bubbleMaskForAtRuleNode(pool, node) & (at_root_bubble_media_mask | at_root_bubble_supports_mask) == 0) return true;
+        }
+        return false;
+    }
+
+    /// The header of another part of the `@media` that `begin` opens.
+    fn copyMediaBegin(self: *RuleIR, allocator: std.mem.Allocator, begin: Node) error{OutOfMemory}!Node {
+        const extra_off: u32 = @intCast(self.extra.items.len);
+        try self.extra.ensureUnusedCapacity(allocator, 5);
+        self.extra.appendSliceAssumeCapacity(self.extra.items[begin.payload .. begin.payload + 5]);
+        if (self.media_exits.get(begin.payload)) |exits| try self.media_exits.put(allocator, extra_off, exits);
+        if (self.rule_entries_before.get(begin.payload)) |entered| try self.rule_entries_before.put(allocator, extra_off, entered);
+        var copy = begin;
+        copy.payload = extra_off;
+        return copy;
+    }
+
+    /// The end of the style rule at `start_idx`, if it is one of the first
+    /// `entered` rules.
+    fn leadingRuleEnteredBefore(self: *const RuleIR, nodes: []const Node, start_idx: usize, entered: u32) ?usize {
+        if (start_idx >= nodes.len or nodes[start_idx].kind != .rule_begin) return null;
+        const entry = self.rule_entry_of.get(nodes[start_idx].payload) orelse return null;
+        if (entry.index >= entered) return null;
+        return topLevelItemEndInNodes(nodes, start_idx) catch null;
     }
 
     fn rebuildMergedNestedMediaDirectRange(
@@ -3769,75 +3741,111 @@ pub const RuleIR = struct {
         while (pass_count < 64) : (pass_count += 1) {
             const merge_changed = try self.rewriteMergedNestedMediaRuleIR(allocator, pool);
             const direct_hoist_changed = try self.rewriteRuleDirectMediaHoistsRuleIR(allocator, pool);
-            if (!merge_changed and !direct_hoist_changed) return self.mergeMediaThroughOtherAtRules(allocator, pool);
+            if (!merge_changed and !direct_hoist_changed) return;
         }
         return error.SassError;
     }
 
-    /// An @media in another at-rule in an @media takes the query of the
-    /// outer one as well, and is dropped where the two cannot both hold:
-    /// `@media screen {@foo {@media (min-width: 1px) {...}}}` writes
-    /// `@media screen and (min-width: 1px)` in `@foo`.
-    fn mergeMediaThroughOtherAtRules(
+    /// Gives each @media the query it is written with, from the outermost
+    /// in: its own and that of the @media around it, whatever is between
+    /// them, or its own alone where one query cannot say both. It is dropped
+    /// where the two cannot both hold. Merging is not associative, so the
+    /// order matters: `not screen` in `screen` is dropped whatever it holds.
+    /// This runs before `@at-root` leaves at-rules: what it wrote in a
+    /// dropped @media is dropped too.
+    pub fn settleMediaQueries(
         self: *RuleIR,
         allocator: std.mem.Allocator,
         pool: *InternPool,
     ) error{ OutOfMemory, SassError }!void {
-        // Open blocks: the node index of each, or null for one that is no
-        // at-rule other than @media.
-        var open: std.ArrayListUnmanaged(?usize) = .empty;
+        return self.settleMediaQueriesFrom(allocator, pool, 0, true);
+    }
+
+    /// Only finds the @media to drop among the nodes from `start_idx` on:
+    /// for what a `meta.load-css()` child wrote, before its `@at-root` is
+    /// resolved. Its queries are merged with the others once all is written.
+    pub fn findDroppedMediaFrom(
+        self: *RuleIR,
+        allocator: std.mem.Allocator,
+        pool: *InternPool,
+        start_idx: usize,
+    ) error{ OutOfMemory, SassError }!void {
+        var preludes: std.ArrayListUnmanaged([2]u32) = .empty;
+        defer preludes.deinit(allocator);
+        for (self.nodes.items[@min(start_idx, self.nodes.items.len)..]) |node| {
+            if (!self.nodeIsMediaBlock(pool, node)) continue;
+            try preludes.append(allocator, .{ node.payload + 1, self.extra.items[node.payload + 1] });
+        }
+        try self.settleMediaQueriesFrom(allocator, pool, start_idx, false);
+        for (preludes.items) |prelude| self.extra.items[prelude[0]] = prelude[1];
+        self.media_exits.clearRetainingCapacity();
+    }
+
+    fn settleMediaQueriesFrom(
+        self: *RuleIR,
+        allocator: std.mem.Allocator,
+        pool: *InternPool,
+        start_idx: usize,
+        move_with_at_root: bool,
+    ) error{ OutOfMemory, SassError }!void {
+        self.media_exits.clearRetainingCapacity();
+        self.dropped_media.clearRetainingCapacity();
+        // For each open block, the innermost @media up to it, and whether
+        // an @media here goes where an `@at-root` does, to keep the order of
+        // what both of them move: the outermost @media holds an `@at-root`
+        // that leaves it, and this one leaves every @media around it, with
+        // only style rules on the way.
+        const Open = struct { media: ?Node = null, with_at_root: bool = false };
+        var open: std.ArrayListUnmanaged(Open) = .empty;
         defer open.deinit(allocator);
-        var dropped: std.ArrayListUnmanaged([2]usize) = .empty;
-        defer dropped.deinit(allocator);
-        var i: usize = 0;
+        var i: usize = start_idx;
         while (i < self.nodes.items.len) : (i += 1) {
             const node = self.nodes.items[i];
             switch (node.kind) {
-                .rule_begin => try open.append(allocator, null),
-                .at_rule_begin => {
-                    if (self.nodeIsMediaBlock(pool, node) and !self.nodeIsPlainCssPreserveAtRule(node)) {
-                        // The nearest @media around it, past at-rules only.
-                        var k = open.items.len;
-                        var through_other = false;
-                        var parent: ?usize = null;
-                        while (k > 0) {
-                            k -= 1;
-                            const idx = open.items[k] orelse break;
-                            const outer = self.nodes.items[idx];
-                            if (self.nodeIsMediaBlock(pool, outer)) {
-                                parent = idx;
-                                break;
-                            }
-                            through_other = true;
-                        }
-                        if (parent != null and through_other) {
-                            switch (try self.mergeMediaPreludeIntoChild(allocator, pool, self.nodes.items[parent.?], node)) {
-                                .dropped => {
-                                    const end = self.findMatchingBlockEnd(i) orelse return error.SassError;
-                                    try dropped.append(allocator, .{ i, end + 1 });
-                                    i = end;
-                                    continue;
-                                },
-                                .moved, .keep_nested => {},
-                            }
+                .rule_begin, .at_rule_begin => {
+                    const mask = self.bubbleMaskOfNode(node);
+                    const outer: Open = if (mask & at_root_bubble_media_mask != 0) .{} else open.getLastOrNull() orelse .{};
+                    if (!self.nodeIsMediaBlock(pool, node)) {
+                        try open.append(allocator, .{
+                            .media = outer.media,
+                            .with_at_root = outer.with_at_root and node.kind == .rule_begin and mask == 0,
+                        });
+                        continue;
+                    }
+                    var with_at_root = move_with_at_root and outer.media == null and self.at_root_group_infos.items.len != 0 and
+                        self.somethingLeavesMediaIn(i);
+                    if (outer.media != null and !self.nodeIsPlainCssPreserveAtRule(node)) {
+                        switch (try self.mergeMediaPreludeIntoChild(allocator, pool, outer.media.?, node)) {
+                            .merged => if (outer.with_at_root and mask == 0) {
+                                self.addBubbleMaskOfNode(node, at_root_bubble_media_mask);
+                                self.setSuppressLeadingBlankForNode(node, true);
+                                with_at_root = true;
+                            } else {
+                                const exits = 1 + (self.media_exits.get(outer.media.?.payload) orelse 0);
+                                try self.media_exits.put(allocator, node.payload, exits);
+                            },
+                            .unmergeable => {},
+                            .empty => {
+                                try self.dropped_media.put(allocator, node.payload, {});
+                                i = self.findMatchingBlockEnd(i) orelse return error.SassError;
+                                continue;
+                            },
                         }
                     }
-                    try open.append(allocator, i);
+                    try open.append(allocator, .{ .media = node, .with_at_root = with_at_root });
                 },
                 .rule_end, .at_rule_end => _ = open.pop(),
                 else => {},
             }
         }
-        if (dropped.items.len == 0) return;
-        var out: RebuiltBuffers = .{};
-        errdefer out.deinit(allocator);
-        var from: usize = 0;
-        for (dropped.items) |range| {
-            try out.appendSlice(allocator, self.nodes.items[from..range[0]], self.node_source_files.items[from..range[0]]);
-            from = range[1];
+    }
+
+    fn somethingLeavesMediaIn(self: *const RuleIR, begin_idx: usize) bool {
+        const end = self.findMatchingBlockEnd(begin_idx) orelse return false;
+        for (self.nodes.items[begin_idx + 1 .. end]) |node| {
+            if (self.bubbleMaskOfNode(node) & at_root_bubble_media_mask != 0) return true;
         }
-        try out.appendSlice(allocator, self.nodes.items[from..], self.node_source_files.items[from..]);
-        self.replaceNodeBuffers(allocator, out.nodes, out.files);
+        return false;
     }
 
     fn isTopLevelCssImportItem(self: *const RuleIR, pool: *const InternPool, item: TopLevelItem) bool {
@@ -4343,7 +4351,7 @@ pub const RuleIR = struct {
                     const block_end = self.findMatchingTopLevelBlockEnd(i) orelse break;
                     const range_end_before_comment = block_end + 1;
                     const range: FlushRange = .{ .start = i, .end = range_end_before_comment };
-                    if (!(try self.rangeCouldBeAffectedByPotentialExtends(
+                    if (!self.rangeMovesInNormalization(intern_pool, range) and !(try self.rangeCouldBeAffectedByPotentialExtends(
                         intern_pool,
                         range,
                         potential_extend_targets,
@@ -4391,6 +4399,17 @@ pub const RuleIR = struct {
             }
         }
         return null;
+    }
+
+    /// Whether the block at `range` is yet to be rearranged once everything
+    /// has run: an @media in it may leave it, and so does what an @at-root
+    /// in it wrote.
+    fn rangeMovesInNormalization(self: *const RuleIR, intern_pool: *const InternPool, range: FlushRange) bool {
+        for (self.nodes.items[range.start..range.end], 0..) |node, i| {
+            if (i > 0 and self.nodeIsMediaBlock(intern_pool, node)) return true;
+            if (self.bubbleMaskOfNode(node) != 0) return true;
+        }
+        return false;
     }
 
     fn rangeCouldBeAffectedByPotentialExtends(
@@ -4669,6 +4688,13 @@ pub const RuleIR = struct {
                 self.node_source_files.items[range.start .. range.start + tail_len],
                 self.node_source_files.items[range.end .. range.end + tail_len],
             );
+        }
+
+        // Those of rules written out stay, in order, as others count on
+        // their number.
+        const first_entry = std.sort.lowerBound(RuleEntry, self.rule_entries.items, @as(u32, @intCast(range.start)), RuleEntry.order);
+        for (self.rule_entries.items[first_entry..]) |*entry| {
+            entry.node_idx = if (entry.node_idx < range.end) @intCast(range.start) else entry.node_idx - @as(u32, @intCast(remove_len - insert_len));
         }
 
         self.nodes.items.len = self.nodes.items.len - remove_len + insert_len;
@@ -15139,6 +15165,7 @@ test "rule_ir normalizeNestedMediaRuleIR merges nested media preludes" {
     try ir.appendAtRuleEnd(allocator, .{ .start = 0, .end = 0 });
     try ir.appendAtRuleEnd(allocator, .{ .start = 0, .end = 0 });
 
+    try ir.settleMediaQueries(allocator, &pool);
     try ir.normalizeNestedMediaRuleIR(allocator, &pool);
 
     var buf: std.ArrayList(u8) = .empty;
@@ -15175,7 +15202,7 @@ test "rule_ir normalizeNestedMediaRuleIR emits outer declarations before nested 
     const min_width = try pool.intern("(min-width: 1px)");
     const min_height = try pool.intern("(min-height: 2px)");
     const sel_parent = try pool.intern(".a");
-    const sel_child = try pool.intern(".b");
+    const sel_child = try pool.intern(".a .b");
     const prop_x = try pool.intern("x");
     const val_y = try pool.intern("y");
     const prop_z = try pool.intern("z");
@@ -15186,18 +15213,26 @@ test "rule_ir normalizeNestedMediaRuleIR emits outer declarations before nested 
     var ir = RuleIR.init();
     defer ir.deinit(allocator);
 
-    try ir.appendRuleBegin(allocator, @backingInt(sel_parent), 0, .{ .start = 0, .end = 0 });
+    // As the VM writes it: both blocks of `.a` belong to the rule entered
+    // before the outer @media.
+    try ir.rule_entries.append(allocator, .{ .node_idx = 0, .stays = true });
     try ir.appendAtRuleBegin(allocator, media, min_width, 1, false, .{ .start = 0, .end = 0 });
     try ir.appendAtRuleBegin(allocator, media, min_height, 0, false, .{ .start = 0, .end = 0 });
+    try ir.appendRuleBegin(allocator, @backingInt(sel_parent), 1, .{ .start = 0, .end = 0 });
+    try ir.rule_entry_of.put(allocator, ir.nodes.getLast().payload, .{ .index = 0, .stays = true });
     try ir.appendDecl(allocator, @backingInt(prop_x), @backingInt(val_y), .{ .start = 0, .end = 0 });
+    try ir.appendRuleEnd(allocator, .{ .start = 0, .end = 0 });
     try ir.appendAtRuleEnd(allocator, .{ .start = 0, .end = 0 });
+    try ir.appendRuleBegin(allocator, @backingInt(sel_parent), 1, .{ .start = 0, .end = 0 });
+    try ir.rule_entry_of.put(allocator, ir.nodes.getLast().payload, .{ .index = 0, .stays = true });
     try ir.appendDecl(allocator, @backingInt(prop_z), @backingInt(val_w), .{ .start = 0, .end = 0 });
+    try ir.appendRuleEnd(allocator, .{ .start = 0, .end = 0 });
     try ir.appendRuleBegin(allocator, @backingInt(sel_child), 1, .{ .start = 0, .end = 0 });
     try ir.appendDecl(allocator, @backingInt(prop_q), @backingInt(val_r), .{ .start = 0, .end = 0 });
     try ir.appendRuleEnd(allocator, .{ .start = 0, .end = 0 });
     try ir.appendAtRuleEnd(allocator, .{ .start = 0, .end = 0 });
-    try ir.appendRuleEnd(allocator, .{ .start = 0, .end = 0 });
 
+    try ir.settleMediaQueries(allocator, &pool);
     try ir.normalizeNestedMediaRuleIR(allocator, &pool);
 
     var buf: std.ArrayList(u8) = .empty;

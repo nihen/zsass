@@ -26,6 +26,7 @@ const module_import_inline = @import("module_import_inline.zig");
 const stmt_at_rule = @import("stmt_at_rule.zig");
 const stmt_content = @import("stmt_content.zig");
 const calc_utils = @import("../runtime/calc_utils.zig");
+const units = @import("../runtime/units.zig");
 const css_utils = @import("../runtime/css_utils.zig");
 const value_format = @import("../runtime/value_format.zig");
 const error_format = @import("../runtime/error_format.zig");
@@ -1209,7 +1210,7 @@ fn noteAssignedValue(ctx: *Ctx, slot: SlotId, value_expr: ExprIndex, is_default:
     const loader = try requireModuleLoader(ctx);
     // What the other module's variable holds is part of its record, and the
     // modules that read it may be recorded with the value it had.
-    if (loader.config_unsafe) |flag| {
+    if (loader.entry_unsafe) |flag| {
         flag.* = true;
         return error.UsermoduleIoFailure;
     }
@@ -5357,10 +5358,7 @@ fn staticUnitsEqual(ctx: *Ctx, lhs: InternId, rhs: InternId) bool {
 fn convertComparableUnitValueStatic(ctx: *Ctx, value: f64, from: InternId, to: InternId) ?f64 {
     if (from == .none or to == .none) return null;
     if (staticUnitsEqual(ctx, from, to)) return value;
-    const from_info = comparableUnitInfo(ctx.pool.get(from)) orelse return null;
-    const to_info = comparableUnitInfo(ctx.pool.get(to)) orelse return null;
-    if (from_info.family != to_info.family) return null;
-    return value * from_info.factor / to_info.factor;
+    return units.convertComparableUnitCi(value, ctx.pool.get(from), ctx.pool.get(to));
 }
 
 fn combineStaticAddSub(ctx: *Ctx, lhs: StaticNumberInfo, rhs: StaticNumberInfo, is_sub: bool) ?StaticNumberInfo {
@@ -5985,8 +5983,8 @@ fn calcArgBinaryNeedsLiteralPreserve(
     if (l_is_percent != r_is_percent) return true;
 
     // Units known not to go together are for the arithmetic to refuse.
-    _ = comparableUnitInfo(lu) orelse return true;
-    _ = comparableUnitInfo(ru) orelse return true;
+    _ = units.canonicalComparableFactorCi(lu) orelse return true;
+    _ = units.canonicalComparableFactorCi(ru) orelse return true;
     return false;
 }
 
@@ -6068,37 +6066,6 @@ fn resolveCalcArgBinaryInterp(
     const op_e = try appendStringLiteralExpr(ctx.prog, ctx.a, op_id, span);
     const parts = [_]ExprIndex{ marker_e, li, op_e, ri };
     return try appendInterpExprResolved(ctx, &parts, span, false);
-}
-
-fn comparableUnitInfo(unit: []const u8) ?struct { family: enum { length, angle, time, frequency, resolution }, factor: f64 } {
-    // Length
-    if (std.mem.eql(u8, unit, "px")) return .{ .family = .length, .factor = 1.0 };
-    if (std.mem.eql(u8, unit, "in")) return .{ .family = .length, .factor = 96.0 };
-    if (std.mem.eql(u8, unit, "cm")) return .{ .family = .length, .factor = 96.0 / 2.54 };
-    if (std.mem.eql(u8, unit, "mm")) return .{ .family = .length, .factor = 96.0 / 25.4 };
-    if (std.mem.eql(u8, unit, "pt")) return .{ .family = .length, .factor = 96.0 / 72.0 };
-    if (std.mem.eql(u8, unit, "pc")) return .{ .family = .length, .factor = 16.0 };
-    if (std.mem.eql(u8, unit, "q")) return .{ .family = .length, .factor = 96.0 / 101.6 };
-
-    // Angle
-    if (std.mem.eql(u8, unit, "deg")) return .{ .family = .angle, .factor = 1.0 };
-    if (std.mem.eql(u8, unit, "rad")) return .{ .family = .angle, .factor = 180.0 / std.math.pi };
-    if (std.mem.eql(u8, unit, "grad")) return .{ .family = .angle, .factor = 0.9 };
-    if (std.mem.eql(u8, unit, "turn")) return .{ .family = .angle, .factor = 360.0 };
-
-    // Time
-    if (std.mem.eql(u8, unit, "s")) return .{ .family = .time, .factor = 1.0 };
-    if (std.mem.eql(u8, unit, "ms")) return .{ .family = .time, .factor = 0.001 };
-
-    // Frequency
-    if (std.mem.eql(u8, unit, "Hz")) return .{ .family = .frequency, .factor = 1.0 };
-    if (std.mem.eql(u8, unit, "kHz")) return .{ .family = .frequency, .factor = 1000.0 };
-
-    // Resolution
-    if (std.mem.eql(u8, unit, "dppx")) return .{ .family = .resolution, .factor = 1.0 };
-    if (std.mem.eql(u8, unit, "dpi")) return .{ .family = .resolution, .factor = 1.0 / 96.0 };
-    if (std.mem.eql(u8, unit, "dpcm")) return .{ .family = .resolution, .factor = 2.54 / 96.0 };
-    return null;
 }
 
 fn isSlashListExpr(prog: *const ResolvedProgram, expr: ExprIndex) bool {
@@ -15455,6 +15422,7 @@ fn resolveWithEntryPathImpl(
     if (persistent_ctx) |ps| {
         bindRecordsToPersistent(&mr, ps.records, ps.id_by_path, ps.import_origins);
         mr.config_unsafe = ps.config_unsafe;
+        mr.entry_unsafe = ps.entry_unsafe;
         mr.shared_configurable = ps.shared_configurable;
     } else {
         bindRecordsToSelf(&mr);

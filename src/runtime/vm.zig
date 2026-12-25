@@ -148,7 +148,7 @@ const calc_interp_preserve_end = "\x02";
 const media_prelude_preserve_case_marker = "\x01zsass-media-preserve:";
 
 fn fuzzyNumberOrder(a: f64, b: f64) std.math.Order {
-    if (std.math.approxEqAbs(f64, a, b, 1e-11)) return .eq;
+    if (units.fuzzyEqual(a, b)) return .eq;
     return std.math.order(a, b);
 }
 
@@ -2658,9 +2658,11 @@ pub const VM = struct {
         // may have open blocks. It resolves `@at-root` within what it
         // appended; the parent normalizes the finished IR.
         if (self.shares_parent_rule_ir) {
+            try self.rule_ir.findDroppedMediaFrom(self.allocator, self.intern_pool, self.shared_rule_ir_start);
             try self.rule_ir.normalizeAtRootBubblesFrom(self.allocator, self.intern_pool, self.shared_rule_ir_start);
             return;
         }
+        try self.rule_ir.settleMediaQueries(self.allocator, self.intern_pool);
         try self.rule_ir.normalizeAtRootBubblesRuleIR(self.allocator, self.intern_pool);
         try self.rule_ir.normalizeNestedMediaRuleIR(self.allocator, self.intern_pool);
     }
@@ -5573,6 +5575,7 @@ pub const VM = struct {
                                 self.currentEmitModuleTag();
                             try self.selector_owner_stack.append(self.allocator, outer_owner);
                             try self.scope_push_ir_lens.append(self.allocator, self.rule_ir.nodes.items.len);
+                            try self.noteRuleEntered(false);
                             kf_frame.pushed_outer = true;
                         }
                     }
@@ -6330,7 +6333,7 @@ pub const VM = struct {
             try self.noteScopeExtendCount(out_id);
             try self.selector_owner_stack.append(self.allocator, owner_module);
             try self.scope_push_ir_lens.append(self.allocator, self.rule_ir.nodes.items.len);
-            try self.noteRuleEntered();
+            try self.noteRuleEntered(true);
             var span = self.current_source_span;
             span.file_id = owner_module;
             if (self.selector_text_start) |start| span.start = start;
@@ -6365,7 +6368,7 @@ pub const VM = struct {
             try self.noteScopeExtendCount(out_id);
             try self.selector_owner_stack.append(self.allocator, self.currentSelectorPushOwnerModuleTag());
             try self.scope_push_ir_lens.append(self.allocator, self.rule_ir.nodes.items.len);
-            try self.noteRuleEntered();
+            try self.noteRuleEntered(true);
         }
         if (!dynamic and !in_keyframes_step) try self.warnAdjacentCompounds(self.intern_pool.get(@fromBackingInt(@intCast(inst.arg_b))));
         try self.noteBogusRule(out_id);
@@ -6573,18 +6576,28 @@ pub const VM = struct {
         return true;
     }
 
-    /// A style rule is entered inside an at-rule: it is in that at-rule
-    /// as it is now, whatever is put after the at-rule later.
-    fn noteRuleEntered(self: *VM) VMError!void {
-        if (!self.rulesStayInOpenAtRules()) return;
-        try self.rule_ir.rule_entries.append(self.allocator, @intCast(self.rule_ir.nodes.items.len));
+    /// A style rule is entered. Inside an at-rule, it is in that at-rule as
+    /// it is now, whatever is put after the at-rule later.
+    pub fn noteRuleEntered(self: *VM, in_at_rule: bool) VMError!void {
+        try self.rule_ir.rule_entries.append(self.allocator, .{
+            .node_idx = @intCast(self.rule_ir.nodes.items.len),
+            .stays = in_at_rule and self.rulesStayInOpenAtRules(),
+        });
     }
 
     pub fn noteRuleBeginEntry(self: *VM, node_idx: usize) VMError!void {
-        if (!self.rulesStayInOpenAtRules()) return;
+        if (self.open_at_rule_bubble_stack.items.len == 0) return;
         if (self.scope_push_ir_lens.items.len != self.selector_stack.items.len) return;
-        const entry = self.scope_push_ir_lens.getLastOrNull() orelse return;
-        try self.rule_ir.rule_entry_of.put(self.allocator, self.rule_ir.nodes.items[node_idx].payload, @intCast(entry));
+        const entered_at = self.scope_push_ir_lens.getLastOrNull() orelse return;
+        // The last with this number: others were entered with nothing
+        // written between, or are written out already.
+        const entries = self.rule_ir.rule_entries.items;
+        const after = std.sort.upperBound(rule_ir_mod.RuleEntry, entries, @as(u32, @intCast(entered_at)), rule_ir_mod.RuleEntry.order);
+        if (after == 0 or entries[after - 1].node_idx != entered_at) return;
+        try self.rule_ir.rule_entry_of.put(self.allocator, self.rule_ir.nodes.items[node_idx].payload, .{
+            .index = @intCast(after - 1),
+            .stays = self.rulesStayInOpenAtRules(),
+        });
     }
 
     fn pushAtRootScope(self: *VM, keep_prefix_arg: bool) VMError!void {
@@ -6765,6 +6778,7 @@ pub const VM = struct {
                 try self.selector_stack.append(self.allocator, sel);
                 try self.selector_owner_stack.append(self.allocator, if (i < outer.owner_modules.len) outer.owner_modules[i] else self.currentEmitModuleTag());
                 try self.scope_push_ir_lens.append(self.allocator, self.rule_ir.nodes.items.len);
+                try self.noteRuleEntered(false);
             }
             try self.rule_ir.appendAtRuleBegin(self.allocator, step_id, null, 0, false, self.currentSourceSpan());
             try self.rule_ir.markBareBlockNameAt(self.allocator, self.rule_ir.nodes.items.len - 1);
@@ -7345,6 +7359,7 @@ pub const VM = struct {
         errdefer _ = self.selector_owner_stack.pop();
         try self.scope_push_ir_lens.append(self.allocator, self.rule_ir.nodes.items.len);
         errdefer _ = self.scope_push_ir_lens.pop();
+        try self.noteRuleEntered(false);
         try self.appendCurrentRuleBegin(true);
         self.recent_popped_selector = null;
     }
@@ -13137,7 +13152,7 @@ fn divValues(
         const ub = rhs.unitId(number_pool);
 
         const numerator = lhs.asF64(number_pool);
-        var denominator = rhs.asF64(number_pool);
+        const denominator = rhs.asF64(number_pool);
         var factor: f64 = 1.0;
         var out_unit: InternId = .none;
 
@@ -13148,8 +13163,8 @@ fn divValues(
         } else if (ua != .none and std.mem.eql(u8, pool.get(ua), pool.get(ub))) {
             out_unit = .none;
         } else if (ua != .none) {
-            if (convertComparableUnitValueRuntime(denominator, pool.get(ub), pool.get(ua))) |converted| {
-                denominator = converted;
+            if (convertComparableUnitValueRuntime(1.0, pool.get(ua), pool.get(ub))) |ratio| {
+                factor = ratio;
                 out_unit = .none;
             } else if (try combineUnitIdsForOp(pool, alloc, ua, ub)) |combined| {
                 factor = combined.factor;
@@ -20802,7 +20817,7 @@ fn compileWithAstCacheToCss(
         null,
         null,
     );
-    defer if (!r.borrowed_color_pool) r.color_pool.deinit(allocator);
+    defer r.color_pool.deinit(allocator);
     defer r.resolved.deinit();
     defer r.program.deinit();
 
@@ -20845,7 +20860,7 @@ fn compileWithSharedPoolCrossEntryToCss(
         null,
         null,
     );
-    defer if (!r.borrowed_color_pool) r.color_pool.deinit(allocator);
+    defer r.color_pool.deinit(allocator);
     defer r.resolved.deinit();
     defer r.program.deinit();
 
@@ -20978,7 +20993,7 @@ test "vm: cross-entry seed preserves load-css configured-load guard" {
         null,
         null,
     );
-    defer if (!r.borrowed_color_pool) r.color_pool.deinit(allocator);
+    defer r.color_pool.deinit(allocator);
     defer r.resolved.deinit();
     defer r.program.deinit();
 
