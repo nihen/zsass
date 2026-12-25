@@ -152,6 +152,8 @@ fn cliErrPrint(comptime fmt: []const u8, args: anytype) void {
         capture.writer.print(fmt, args) catch {};
         return;
     }
+    error_format.stderr_mutex.lockUncancelable(zsass_io_mod.io);
+    defer error_format.stderr_mutex.unlock(zsass_io_mod.io);
     var buf: [65536]u8 = undefined;
     var err_file = std.Io.File.stderr();
     // See `writeStderrAll` for why streaming is required: positional
@@ -2001,9 +2003,6 @@ fn compileFiles(allocator: std.mem.Allocator, jobs: []const FileJob) !void {
         disable_persistent: bool,
         next_index: usize = 0,
         mutex: std.Io.Mutex = .init,
-        // Serializes per-worker user-facing error printing so stderr frames
-        // from different threads do not interleave.
-        print_mutex: std.Io.Mutex = .init,
         // Set by the first worker that fails; used only to surface the
         // original error tag to the top-level CLI (exitCodeForError /
         // EX_DATAERR vs EX_SOFTWARE mapping). Workers print their own
@@ -2109,14 +2108,17 @@ fn compileFiles(allocator: std.mem.Allocator, jobs: []const FileJob) !void {
                         if (job.opts.diagnostics_enabled) {
                             // Print this job's user-facing error in the worker
                             // thread (the diagnostic context lives in
-                            // thread-local error_state). Serialize stderr
-                            // writes across workers so source frames don't
-                            // interleave. Match official Sass CLI: keep compiling the
+                            // thread-local error_state), in one write so
+                            // source frames of workers don't interleave.
+                            // Match official Sass CLI: keep compiling the
                             // remaining files instead of bailing on first
                             // failure.
-                            state.print_mutex.lockUncancelable(zsass_io_mod.io);
+                            var report: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
+                            defer report.deinit();
+                            error_format.stderr_capture = &report;
                             printUserFacingError(err, job.input_path);
-                            state.print_mutex.unlock(zsass_io_mod.io);
+                            error_format.stderr_capture = null;
+                            if (report.written().len > 0) cliErrPrint("{s}", .{report.written()});
                         }
 
                         state.mutex.lockUncancelable(zsass_io_mod.io);
@@ -2876,7 +2878,7 @@ fn runEnd2EndWithBudget(
     }
     defer {
         if (borrowed_result) |*r| {
-            if (!r.borrowed_color_pool) r.color_pool.deinit(allocator);
+            r.color_pool.deinit(allocator);
             r.resolved.deinit();
             r.program.deinit();
         }
@@ -3353,7 +3355,7 @@ fn runEnd2EndWithBudget(
     }
 
     try failOnRecoveredLimit(budget);
-    try storeCssCache(allocator, input_path, output_path, opts, program_ptr);
+    try storeCssCache(allocator, input_path, output_path, opts, program_ptr, &vm.load_css_files);
 }
 
 fn cssCacheEligible(input_path: []const u8, output_path: []const u8, opts: RunOpts) bool {
@@ -3585,12 +3587,23 @@ fn tryServeCssCache(
     return true;
 }
 
+/// Adds a file the CSS depends on, or returns false when it cannot be read.
+fn appendManifestDep(allocator: std.mem.Allocator, manifest: *std.ArrayListUnmanaged(u8), path: []const u8) !bool {
+    const st = std.Io.Dir.cwd().statFile(zsass_io_mod.io, path, .{}) catch return false;
+    const canon = zsass_io_mod.realPathAlloc(std.Io.Dir.cwd(), path, allocator) catch return false;
+    defer allocator.free(canon);
+    const hash = (fileSha256Hex(allocator, path) catch return false) orelse return false;
+    try manifest.print(allocator, "{d}\t{d}\t{s}\t{s}\n", .{ st.size, st.mtime.nanoseconds, hash, canon });
+    return true;
+}
+
 fn storeCssCache(
     allocator: std.mem.Allocator,
     input_path: []const u8,
     output_path: []const u8,
     opts: RunOpts,
     program: *const compiler_mod.Program,
+    load_css_files: *const std.StringHashMapUnmanaged(void),
 ) !void {
     if (!cssCacheEligible(input_path, output_path, opts)) return;
     if (!cssCacheStorable(opts)) return;
@@ -3605,16 +3618,11 @@ fn storeCssCache(
     try manifest.appendSlice(allocator, "zsass-css-cache-v4\n");
     for (program.modules) |mod| {
         if (mod.module_path.len == 0) continue;
-        const st = std.Io.Dir.cwd().statFile(zsass_io_mod.io, mod.module_path, .{}) catch return;
-        const canon = zsass_io_mod.realPathAlloc(std.Io.Dir.cwd(), mod.module_path, allocator) catch return;
-        defer allocator.free(canon);
-        const hash = (fileSha256Hex(allocator, mod.module_path) catch return) orelse return;
-        try manifest.print(allocator, "{d}\t{d}\t{s}\t{s}\n", .{
-            st.size,
-            st.mtime.nanoseconds,
-            hash,
-            canon,
-        });
+        if (!try appendManifestDep(allocator, &manifest, mod.module_path)) return;
+    }
+    var loaded = load_css_files.keyIterator();
+    while (loaded.next()) |path| {
+        if (!try appendManifestDep(allocator, &manifest, path.*)) return;
     }
 
     try copyWholeFile(allocator, output_path, paths.css);
@@ -4347,4 +4355,33 @@ test "css cache key depends on the output style and on where paths lead" {
     defer alloc.free(absolute);
     const there = try cssCacheKeyHex(alloc, absolute, .{});
     try std.testing.expect(!std.mem.eql(u8, &expanded, &there));
+}
+
+test "css cache sees a change to a file that meta.load-css() read" {
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    const allocator = std.testing.allocator;
+    const saved = error_format.diagnostics_written;
+    defer error_format.diagnostics_written = saved;
+    error_format.diagnostics_written = false;
+
+    const input = try allocator.print(".zig-cache/tmp/{s}/in.scss", .{td.sub_path[0..]});
+    defer allocator.free(input);
+    const loaded = try allocator.print(".zig-cache/tmp/{s}/_b.scss", .{td.sub_path[0..]});
+    defer allocator.free(loaded);
+    const output = try allocator.print(".zig-cache/tmp/{s}/in.css", .{td.sub_path[0..]});
+    defer allocator.free(output);
+    try writeFileAll(input, "@use \"sass:meta\";\n@include meta.load-css(\"b\");\n");
+    const opts: RunOpts = .{ .source_map_mode = .off, .diagnostics_enabled = false };
+    for ([_][]const u8{ "one", "another" }) |value| {
+        const source = try allocator.print("a {{b: {s}}}\n", .{value});
+        defer allocator.free(source);
+        try writeFileAll(loaded, source);
+        try runEnd2End(allocator, input, output, opts);
+        const css = try readFileToStringAlloc(allocator, output);
+        defer allocator.free(css);
+        const want = try allocator.print("a {{\n  b: {s};\n}}\n", .{value});
+        defer allocator.free(want);
+        try std.testing.expectEqualStrings(want, css);
+    }
 }

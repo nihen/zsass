@@ -38,26 +38,21 @@ fn normalizedCalcStringEqual(alloc: std.mem.Allocator, raw_a: []const u8, raw_b:
     return std.mem.eql(u8, norm_a, norm_b);
 }
 
-const convertComparableUnitValueRuntime = units.convertComparableUnitCi;
-
 fn numberEq(pool: *InternPool, number_pool: *value_mod.NumberPool, a: Value, b: Value) bool {
     std.debug.assert(a.kind() == .number and b.kind() == .number);
     const ua = a.unitId(number_pool);
     const ub = b.unitId(number_pool);
     if (ua == ub) {
-        return std.math.approxEqAbs(f64, a.asF64(number_pool), b.asF64(number_pool), 1e-11);
+        return units.fuzzyEqual(a.asF64(number_pool), b.asF64(number_pool));
     }
     if (ua == .none or ub == .none) return false;
 
     const ua_text = pool.get(ua);
     const ub_text = pool.get(ub);
-    if (convertComparableUnitValueRuntime(b.asF64(number_pool), ub_text, ua_text)) |converted| {
-        return std.math.approxEqAbs(f64, a.asF64(number_pool), converted, 1e-9);
-    }
-    if (convertComparableUnitValueRuntime(a.asF64(number_pool), ua_text, ub_text)) |converted| {
-        return std.math.approxEqAbs(f64, converted, b.asF64(number_pool), 1e-9);
-    }
-    return false;
+    // The first number is converted, as in the official CLI: which one is
+    // decides how much of a difference counts.
+    const converted = units.convertComparableUnitCi(a.asF64(number_pool), ua_text, ub_text) orelse return false;
+    return units.fuzzyEqual(converted, b.asF64(number_pool));
 }
 
 fn colorEqApprox(color_pool: *const ColorPool, a: Value, b: Value) bool {

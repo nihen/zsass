@@ -192,7 +192,7 @@ fn colorCompatAlphaByte(ctx: *BuiltinContext, c: Value) u8 {
 }
 
 fn hslToSrgbFloat(h: f64, s: f64, l: f64) [3]f64 {
-    const sf = std.math.clamp(s, 0.0, 100.0) / 100.0;
+    const sf = s / 100.0;
     const lf = l / 100.0;
     const q = if (lf < 0.5) lf * (1.0 + sf) else lf + sf - lf * sf;
     const p = 2.0 * lf - q;
@@ -1445,13 +1445,15 @@ fn interpolateHueWithMethod(h1: f64, h2: f64, t: f64, method: MixHueMethod) f64 
     return normalizeHue(hue1 * t + hue2 * (1.0 - t));
 }
 
+/// The hue of a gray, when it is one as far as Sass tells numbers apart.
 fn powerlessChannelMask(color: color_mod.Color) ColorMissingMask {
-    return switch (color.space) {
-        .hsl => if (@abs(color.channels[1]) <= 1e-10) 0x1 else 0,
-        .hwb => if (color.channels[1] + color.channels[2] >= 100.0 - 1e-10) 0x1 else 0,
-        .lch, .oklch => if (@abs(color.channels[1]) <= 1e-10) 0x4 else 0,
-        else => 0,
+    const c = color.channels;
+    const gray = switch (color.space) {
+        .hsl, .lch, .oklch => color_mod.isFuzzyZero(c[1]),
+        .hwb => c[1] + c[2] >= 100.0 or color_mod.isFuzzyZero(c[1] + c[2] - 100.0),
+        else => return 0,
     };
+    return if (gray) @as(ColorMissingMask, 1) << @intCast(hueChannelIndex(color.space).?) else 0;
 }
 
 /// The list `$method` was, as its errors show it.
@@ -1566,13 +1568,22 @@ fn mixLegacyColors(ctx: *BuiltinContext, c1: Value, c2: Value, weight_percent: f
     return out;
 }
 
+/// A hue that is powerless becomes missing when a color is converted. One in
+/// its own space keeps the hue it was given.
+fn hueLostInConversion(source_space: color_mod.ColorSpace, converted: color_mod.Color) ColorMissingMask {
+    return if (source_space == converted.space) 0 else powerlessChannelMask(converted);
+}
+
 fn mixModernColors(ctx: *BuiltinContext, c1: Value, c2: Value, weight_percent: f64, method: ParsedMixMethod) BuiltinError!Value {
+    // All of one color is that color, transparent or not.
+    if (weight_percent >= 100.0) return c1;
+    if (weight_percent <= 0.0) return c2;
     const output_space = declaredColorSpaceFromValue(ctx, c1);
     const left = color_mod.convert(localChannelColor(ctx, c1), method.space);
     const right = color_mod.convert(localChannelColor(ctx, c2), method.space);
 
-    const left_missing = mapMissingChannels(colorMissingMaskFromValue(ctx, c1), declaredColorSpaceFromValue(ctx, c1), method.space) | powerlessChannelMask(left);
-    const right_missing = mapMissingChannels(colorMissingMaskFromValue(ctx, c2), declaredColorSpaceFromValue(ctx, c2), method.space) | powerlessChannelMask(right);
+    const left_missing = mapMissingChannels(colorMissingMaskFromValue(ctx, c1), declaredColorSpaceFromValue(ctx, c1), method.space) | hueLostInConversion(declaredColorSpaceFromValue(ctx, c1), left);
+    const right_missing = mapMissingChannels(colorMissingMaskFromValue(ctx, c2), declaredColorSpaceFromValue(ctx, c2), method.space) | hueLostInConversion(declaredColorSpaceFromValue(ctx, c2), right);
 
     const w1 = std.math.clamp(weight_percent / 100.0, 0.0, 1.0);
     const w2 = 1.0 - w1;
@@ -1609,7 +1620,7 @@ fn mixModernColors(ctx: *BuiltinContext, c1: Value, c2: Value, weight_percent: f
         if (hue_idx != null and i == hue_idx.?) {
             result_channels[i] = interpolateHueWithMethod(lv, rv, w1, method.hue);
         } else {
-            result_channels[i] = if (mixed_alpha_missing)
+            result_channels[i] = if (mixed_alpha_missing or w1 == 0.0)
                 lv * w1 + rv * w2
             else if (@abs(mixed_alpha) <= 1e-10)
                 0.0
@@ -1637,6 +1648,7 @@ fn mixModernColors(ctx: *BuiltinContext, c1: Value, c2: Value, weight_percent: f
         zeroMissingChannels(&mixed_output, output_missing);
         output_missing = 0;
     }
+    if (!legacy_input) output_missing |= hueLostInConversion(method.space, mixed_output);
 
     const output_legacy = isLegacyColorSpace(output_space) and
         (colorLegacyFlagFromValue(ctx, c1) or (legacy_input and output_missing == 0));
@@ -1689,13 +1701,17 @@ fn requireLegacyColor(ctx: *BuiltinContext, c: Value, default_name: []const u8) 
     return error.BuiltinType;
 }
 
-fn hslAdjustedColor(ctx: *BuiltinContext, c: Value, dh: f64, ds: f64, dl: f64) BuiltinError!Value {
+const HslAdjustment = enum { hue, saturate, lighten };
+
+fn hslAdjustedColor(ctx: *BuiltinContext, c: Value, kind: HslAdjustment, delta: f64) BuiltinError!Value {
     if (!colorLegacyCompatFlagFromValue(ctx, c)) return error.BuiltinType;
     var hsl = colorToHsl(ctx, c);
-    hsl[0] = @mod(hsl[0] + dh, 360.0);
-    if (hsl[0] < 0) hsl[0] += 360.0;
-    hsl[1] = std.math.clamp(hsl[1] + ds, 0.0, 100.0);
-    hsl[2] = std.math.clamp(hsl[2] + dl, 0.0, 100.0);
+    // Only the channel that the function changes is brought into its range.
+    switch (kind) {
+        .saturate => hsl[1] = std.math.clamp(hsl[1] + delta, 0.0, 100.0),
+        .lighten => hsl[2] = std.math.clamp(hsl[2] + delta, 0.0, 100.0),
+        .hue => hsl[0] = wrapHueDeg(hsl[0] + delta),
+    }
     const source_entry = colorEntryOf(ctx, c);
     const alpha = std.math.clamp(source_entry.channels[3], 0.0, 1.0);
     if (source_entry.space == .hsl or source_entry.space == .hwb) {
@@ -1858,7 +1874,7 @@ pub fn color_lighten(ctx: *BuiltinContext, args: []const Value) BuiltinError!Val
     try requireLegacyColor(ctx, c, "lighten");
     const amt = try parseLegacyPercentAmount(ctx, args[1]);
     try emitColorFunctionDeprecation(ctx, "lighten", .lighten, c, amt);
-    return hslAdjustedColor(ctx, c, 0.0, 0.0, amt);
+    return hslAdjustedColor(ctx, c, .lighten, amt);
 }
 
 pub fn color_darken(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
@@ -1868,7 +1884,7 @@ pub fn color_darken(ctx: *BuiltinContext, args: []const Value) BuiltinError!Valu
     try requireLegacyColor(ctx, c, "darken");
     const amt = try parseLegacyPercentAmount(ctx, args[1]);
     try emitColorFunctionDeprecation(ctx, "darken", .darken, c, amt);
-    return hslAdjustedColor(ctx, c, 0.0, 0.0, -amt);
+    return hslAdjustedColor(ctx, c, .lighten, -amt);
 }
 
 pub fn color_saturate(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
@@ -1906,7 +1922,7 @@ pub fn color_saturate(ctx: *BuiltinContext, args: []const Value) BuiltinError!Va
     try requireLegacyColor(ctx, c, "saturate");
     const amt = try parseLegacyPercentAmount(ctx, args[1]);
     try emitColorFunctionDeprecation(ctx, "saturate", .saturate, c, amt);
-    return hslAdjustedColor(ctx, c, 0.0, amt, 0.0);
+    return hslAdjustedColor(ctx, c, .saturate, amt);
 }
 
 pub fn color_desaturate(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
@@ -1916,7 +1932,7 @@ pub fn color_desaturate(ctx: *BuiltinContext, args: []const Value) BuiltinError!
     try requireLegacyColor(ctx, c, "desaturate");
     const amt = try parseLegacyPercentAmount(ctx, args[1]);
     try emitColorFunctionDeprecation(ctx, "desaturate", .desaturate, c, amt);
-    return hslAdjustedColor(ctx, c, 0.0, -amt, 0.0);
+    return hslAdjustedColor(ctx, c, .saturate, -amt);
 }
 
 pub fn color_adjust_hue(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
@@ -1928,7 +1944,7 @@ pub fn color_adjust_hue(ctx: *BuiltinContext, args: []const Value) BuiltinError!
     try requireLegacyColor(ctx, c, "adjust-hue");
     try warnHslChannelUnit(ctx, "degrees", args[1], true);
     try emitColorFunctionDeprecation(ctx, "adjust-hue", .adjust_hue, c, delta);
-    return hslAdjustedColor(ctx, c, delta, 0.0, 0.0);
+    return hslAdjustedColor(ctx, c, .hue, delta);
 }
 
 const ColorOpKind = enum {
@@ -2256,22 +2272,21 @@ fn normalizeColorOpChannel(space: color_mod.ColorSpace, idx: usize, value: f64) 
     };
 }
 
-fn boundColorOpChannel(space: color_mod.ColorSpace, idx: usize, value: f64) f64 {
-    return switch (space) {
-        .lab => if (idx == 0) std.math.clamp(value, 0.0, 100.0) else value,
-        .lch => switch (idx) {
-            0 => std.math.clamp(value, 0.0, 100.0),
-            1 => @max(0.0, value),
-            else => value,
-        },
-        .oklab => if (idx == 0) std.math.clamp(value, 0.0, 1.0) else value,
-        .oklch => switch (idx) {
-            0 => std.math.clamp(value, 0.0, 1.0),
-            1 => @max(0.0, value),
-            else => value,
-        },
-        else => value,
+/// What color.adjust() leaves of an adjusted channel. A channel stops at the
+/// end of its range, or where it was if it was already past it.
+fn boundColorOpChannel(space: color_mod.ColorSpace, idx: usize, legacy_rgb_channels: bool, before: f64, value: f64) f64 {
+    const is_bounded = switch (space) {
+        .srgb => legacy_rgb_channels,
+        .hsl => idx == 1,
+        .lab, .oklab => idx == 0,
+        .lch, .oklch => idx < 2,
+        else => false,
     };
+    if (!is_bounded) return value;
+    var range = colorScaleRange(space, idx, legacy_rgb_channels);
+    // Saturation and chroma have no upper end.
+    if (space != .srgb and idx == 1) range.max = std.math.inf(f64);
+    return std.math.clamp(value, @min(range.min, before), @max(range.max, before));
 }
 
 fn colorScaleRange(space: color_mod.ColorSpace, idx: usize, legacy_rgb_channels: bool) ColorScaleRange {
@@ -2492,6 +2507,8 @@ fn applyColorOpEntry(
                     projected_channels[idx] = boundColorOpChannel(
                         working_space,
                         idx,
+                        legacy_rgb_channels,
+                        projected_channels[idx],
                         normalizeColorOpChannel(working_space, idx, projected_channels[idx] + value),
                     );
                 } else {
@@ -2501,11 +2518,7 @@ fn applyColorOpEntry(
             .scale => {
                 if (idx < 3) {
                     const range = colorScaleRange(working_space, idx, legacy_rgb_channels);
-                    projected_channels[idx] = boundColorOpChannel(
-                        working_space,
-                        idx,
-                        color_mod.scaleValueInRange(projected_channels[idx], range.min, range.max, value),
-                    );
+                    projected_channels[idx] = color_mod.scaleValueInRange(projected_channels[idx], range.min, range.max, value);
                 } else {
                     projected_alpha.* = color_mod.scaleValueInRange(projected_alpha.*, 0.0, 1.0, value);
                 }
@@ -2551,28 +2564,12 @@ fn reportMissingChannelNamed(ctx: *BuiltinContext, name: []const u8, color: colo
         if (isPowerlessInSpace(space, channels3, hue_idx)) shown_missing |= @as(ColorMissingMask, 1) << @intCast(hue_idx);
     }
     // A color with a missing channel is written in the space's own syntax.
-    const shown = colorValueFromDeclaredColor(ctx, normalizeChannelColor(color), space, shown_missing, legacy and shown_missing == 0) catch return;
-    const text = shared.valueToInspectionString(ctx, shown) catch return;
+    const shown = colorValueFromDeclaredColor(ctx, normalizeChannelColor(color), space, shown_missing, legacy and (shown_missing == 0 or space == .srgb)) catch return;
+    const text = shared.valueToCssString(ctx, shown) catch return;
     defer ctx.allocator.free(text);
     var buf: [512]u8 = undefined;
     const msg = std.fmt.bufPrint(&buf, "${s}: Because the CSS working group is still deciding on the best behavior, Sass doesn't currently support modifying missing channels (color: {s}).", .{ name, text }) catch return;
     error_format.setContextMessage(msg);
-}
-
-fn postValidateColorOpChannel(
-    kind: ColorOpKind,
-    working_space: color_mod.ColorSpace,
-    key: ColorOpChannel,
-    projected_channels: [3]f64,
-    projected_missing: ColorMissingMask,
-) BuiltinError!void {
-    try ensureColorOpChannelPresent(kind, working_space, key, projected_missing);
-    if (kind == .change) return;
-
-    const idx = colorOpChannelIndex(working_space, key) orelse return colorOpSemanticError();
-    if (idx < 3 and isPowerlessInSpace(working_space, projected_channels, idx)) {
-        return colorOpSemanticError();
-    }
 }
 
 fn applyColorOperation(
@@ -2590,11 +2587,6 @@ fn applyColorOperation(
     const source_declared_space = declaredColorSpaceFromValue(ctx, c);
     const source_missing = colorMissingMaskFromValue(ctx, c);
     const source_legacy = colorLegacyCompatFlagFromValue(ctx, c);
-    const source_generated_hsl_from_legacy_srgb = c.kind() == .color and
-        c.colorEntry(ctx.color_pool).prefer_long_hex and
-        source_legacy and
-        source_declared_space == .hsl;
-
     const default_space = defaultWorkingSpace(ctx, c, parsed.first_channel);
     const implicit_space = if (parsed.has_hwb_channel and source_legacy) color_mod.ColorSpace.hwb else default_space;
     const working_space = if (parsed.has_space_arg) (parsed.space orelse implicit_space) else implicit_space;
@@ -2649,6 +2641,10 @@ fn applyColorOperation(
     var projected_alpha = working.channels[3];
     var projected_missing = mapMissingChannels(source_missing, source_declared_space, working_space);
     const working_missing = projected_missing;
+    // Only a conversion that the call asks for can lose the hue: a legacy
+    // color is read as HSL or HWB for its channels without one.
+    const lost_hue = if (parsed.has_space_arg) hueLostInConversion(source_declared_space, working) else 0;
+    if (lost_hue != 0) projected_channels[hueChannelIndex(working_space).?] = 0.0;
 
     for (parsed.entries) |entry| {
         try applyColorOpEntry(
@@ -2669,7 +2665,7 @@ fn applyColorOperation(
     }
 
     for (parsed.entries) |entry| {
-        postValidateColorOpChannel(kind, working_space, entry.key, projected_channels, projected_missing) catch |err| {
+        ensureColorOpChannelPresent(kind, working_space, entry.key, projected_missing | lost_hue) catch |err| {
             if (kind != .change and err == error.SassError and colorOpChannelIndex(working_space, entry.key) != null) {
                 const same_space = working_space == source_declared_space;
                 reportMissingChannelChange(ctx, entry.key, working, working_space, working_missing, source_legacy and same_space);
@@ -2679,70 +2675,6 @@ fn applyColorOperation(
     }
 
     const clamped_alpha = std.math.clamp(projected_alpha, 0.0, 1.0);
-    if (kind == .adjust and source_legacy and source_declared_space == .srgb and working_space == .srgb and legacy_rgb_channels) {
-        const out = try colorValueFromDeclaredColor(
-            ctx,
-            color_mod.Color.init(
-                std.math.clamp(projected_channels[0], 0.0, 255.0) / 255.0,
-                std.math.clamp(projected_channels[1], 0.0, 255.0) / 255.0,
-                std.math.clamp(projected_channels[2], 0.0, 255.0) / 255.0,
-                clamped_alpha,
-                .srgb,
-            ),
-            .srgb,
-            projected_missing,
-            true,
-        );
-        maybePreferLongHexResult(ctx, out, true);
-        return out;
-    }
-    if (kind == .adjust and source_legacy and source_declared_space == .srgb and working_space == .hsl and projected_missing == 0) {
-        if (projected_channels[1] < 0.0) {
-            var srgb = color_mod.convert(
-                color_mod.Color.init(projected_channels[0], 0.0, projected_channels[2], clamped_alpha, .hsl),
-                .srgb,
-            );
-            srgb.channels[0] = std.math.clamp(srgb.channels[0], 0.0, 1.0);
-            srgb.channels[1] = std.math.clamp(srgb.channels[1], 0.0, 1.0);
-            srgb.channels[2] = std.math.clamp(srgb.channels[2], 0.0, 1.0);
-            const out = try colorValueFromDeclaredColor(ctx, srgb, .srgb, 0, true);
-            maybePreferLongHexResult(ctx, out, true);
-            return out;
-        }
-        if (projected_channels[1] > 100.0 or projected_channels[2] < 0.0 or projected_channels[2] > 100.0) {
-            const out = try colorValueFromDeclaredColor(
-                ctx,
-                color_mod.Color.init(projected_channels[0], projected_channels[1], projected_channels[2], clamped_alpha, .hsl),
-                .hsl,
-                0,
-                true,
-            );
-            out.colorEntryMut(ctx.color_pool).prefer_long_hex = true;
-            return out;
-        }
-    }
-    if (kind == .adjust and source_generated_hsl_from_legacy_srgb and working_space == .hsl and projected_missing == 0 and
-        projected_channels[1] >= 0.0 and projected_channels[1] <= 100.0 and
-        projected_channels[2] >= 0.0 and projected_channels[2] <= 100.0)
-    {
-        const srgb = color_mod.convert(
-            color_mod.Color.init(projected_channels[0], projected_channels[1], projected_channels[2], clamped_alpha, .hsl),
-            .srgb,
-        );
-        return colorValueFromDeclaredColor(ctx, srgb, .srgb, 0, true);
-    }
-    if (kind == .change and source_legacy and source_declared_space == .srgb and working_space == .hsl and projected_missing == 0) {
-        if (projected_channels[1] > 100.0 or projected_channels[2] < 0.0 or projected_channels[2] > 100.0) {
-            return colorValueFromDeclaredColor(
-                ctx,
-                color_mod.Color.init(projected_channels[0], projected_channels[1], projected_channels[2], clamped_alpha, .hsl),
-                .hsl,
-                0,
-                true,
-            );
-        }
-    }
-
     var result_working = color_mod.Color.init(
         if (legacy_rgb_channels) projected_channels[0] / 255.0 else projected_channels[0],
         if (legacy_rgb_channels) projected_channels[1] / 255.0 else projected_channels[1],
@@ -2774,6 +2706,8 @@ fn applyColorOperation(
         }
     }
 
+    if (!source_legacy) output_missing |= hueLostInConversion(working_space, output_color);
+
     var output_legacy = source_legacy and output_missing == 0;
     if (source_legacy and source_declared_space == .srgb and output_missing != 0) {
         output_legacy = true;
@@ -2781,7 +2715,7 @@ fn applyColorOperation(
     const prefer_long_hex = output_legacy and source_declared_space == .srgb and
         (kind == .change or
             working_space == .hwb or
-            (kind == .adjust and working_space == .hsl));
+            (kind == .adjust and (working_space == .hsl or legacy_rgb_channels)));
     const out = try colorValueFromDeclaredColor(ctx, output_color, source_declared_space, output_missing, output_legacy);
     maybePreferLongHexResult(ctx, out, prefer_long_hex);
     return out;
@@ -3302,9 +3236,7 @@ fn toSpaceMissingMask(
         }
     }
     // A hue made powerless by the conversion becomes missing.
-    if ((target_space == .lch or target_space == .oklch) and @abs(converted.channels[1]) <= 1e-10) {
-        mapped_missing |= 0x4;
-    }
+    if (target_space == .lch or target_space == .oklch) mapped_missing |= powerlessChannelMask(converted);
     return mapped_missing;
 }
 
@@ -3312,13 +3244,6 @@ fn zeroMissingChannels(color: *color_mod.Color, missing: ColorMissingMask) void 
     for (0..4) |i| {
         if ((missing & (@as(ColorMissingMask, 1) << @intCast(i))) != 0) color.channels[i] = 0.0;
     }
-}
-
-fn isTargetLabLikeLightnessMissing(target_space: color_mod.ColorSpace, missing: ColorMissingMask) bool {
-    return switch (target_space) {
-        .lab, .lch, .oklab, .oklch => (missing & 0x1) != 0,
-        else => false,
-    };
 }
 
 const ProjectedChannelRead = struct {
@@ -3361,114 +3286,6 @@ fn maybePreferLongHexHwbResult(ctx: *BuiltinContext, value: Value) void {
     if (!entry.legacy or entry.space != .hwb or entry.missing != 0) return;
     if (@abs(entry.channels[3] - 1.0) > 1e-10) return;
     entry.prefer_long_hex = true;
-}
-
-fn appendFixedFloat(
-    allocator: std.mem.Allocator,
-    out: *std.ArrayListUnmanaged(u8),
-    value: f64,
-) BuiltinError!void {
-    if (@abs(value) <= 1e-12) {
-        try out.appendSlice(allocator, "0");
-        return;
-    }
-
-    if (@abs(value - @round(value)) <= 5e-10 and @abs(value) >= 1e4 and @abs(@round(value)) < 0x1p127) {
-        var tmp_int: [64]u8 = undefined;
-        const rounded: i128 = @intFromFloat(@round(value));
-        const formatted = std.fmt.bufPrint(&tmp_int, "{}", .{rounded}) catch unreachable;
-        try out.appendSlice(allocator, formatted);
-        return;
-    }
-
-    // Large values print hundreds of digits; they go to the heap.
-    var formatted_buf: [128]u8 = undefined;
-    var heap_formatted: ?[]u8 = null;
-    defer if (heap_formatted) |h| allocator.free(h);
-    const formatted = std.fmt.bufPrint(&formatted_buf, "{d:.10}", .{value}) catch blk: {
-        heap_formatted = try std.fmt.allocPrint(allocator, "{d:.10}", .{value});
-        break :blk heap_formatted.?;
-    };
-    if (std.mem.findScalar(u8, formatted, '.')) |dot_idx| {
-        var end = formatted.len;
-        while (end > dot_idx + 1 and formatted[end - 1] == '0') : (end -= 1) {}
-        if (end == dot_idx + 1) end = dot_idx;
-        if (std.mem.eql(u8, formatted[0..end], "-0")) {
-            try out.append(allocator, '0');
-            return;
-        }
-        try out.appendSlice(allocator, formatted[0..end]);
-        return;
-    }
-    try out.appendSlice(allocator, formatted);
-}
-
-fn serializeLabLikeOutOfRange(
-    ctx: *BuiltinContext,
-    updated: color_mod.Color,
-    working_space: color_mod.ColorSpace,
-) BuiltinError!Value {
-    return serializeLabLikeOutOfRangeXyz(ctx, color_mod.convert(updated, .xyz_d65), working_space);
-}
-
-fn serializeToSpaceLabLikeOutOfRange(
-    ctx: *BuiltinContext,
-    updated: color_mod.Color,
-    working_space: color_mod.ColorSpace,
-    source_space: color_mod.ColorSpace,
-) BuiltinError!Value {
-    var xyz = color_mod.convert(updated, .xyz_d65);
-    switch (source_space) {
-        .hsl => if (working_space == .lch) {
-            xyz.channels[1] = std.math.nextAfter(f64, xyz.channels[1], std.math.inf(f64));
-        },
-        else => {},
-    }
-    return serializeLabLikeOutOfRangeXyz(ctx, xyz, working_space);
-}
-
-fn serializeLabLikeOutOfRangeXyz(
-    ctx: *BuiltinContext,
-    xyz: color_mod.Color,
-    working_space: color_mod.ColorSpace,
-) BuiltinError!Value {
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer buf.deinit(ctx.allocator);
-
-    try buf.appendSlice(ctx.allocator, "color-mix(in ");
-    try buf.appendSlice(ctx.allocator, colorSpaceCssName(working_space));
-    try buf.appendSlice(ctx.allocator, ", color(xyz ");
-    try appendFixedFloat(ctx.allocator, &buf, xyz.channels[0]);
-    try buf.append(ctx.allocator, ' ');
-    try appendFixedFloat(ctx.allocator, &buf, xyz.channels[1]);
-    try buf.append(ctx.allocator, ' ');
-    try appendFixedFloat(ctx.allocator, &buf, xyz.channels[2]);
-    try buf.appendSlice(ctx.allocator, ") 100%, black)");
-
-    const id = try internString(ctx, buf.items);
-    return Value.string(id, false);
-}
-
-fn parseLabLikeFallbackXyz(css: []const u8) ?color_mod.Color {
-    const prefix = "color-mix(in ";
-    const xyz_prefix = ", color(xyz ";
-    const suffix = ") 100%, black)";
-    if (!std.mem.startsWith(u8, css, prefix)) return null;
-    const xyz_start = std.mem.find(u8, css, xyz_prefix) orelse return null;
-    const values_start = xyz_start + xyz_prefix.len;
-    const suffix_start = std.mem.findLast(u8, css, suffix) orelse return null;
-    if (suffix_start <= values_start) return null;
-
-    var it = std.mem.tokenizeScalar(u8, css[values_start..suffix_start], ' ');
-    const x_text = it.next() orelse return null;
-    const y_text = it.next() orelse return null;
-    const z_text = it.next() orelse return null;
-    if (it.next() != null) return null;
-
-    const x = std.fmt.parseFloat(f64, x_text) catch return null;
-    const y = std.fmt.parseFloat(f64, y_text) catch return null;
-    const z = std.fmt.parseFloat(f64, z_text) catch return null;
-    return color_mod.Color.init(x, y, z, 1.0, .xyz_d65);
 }
 
 fn colorValueFromDeclaredColor(
@@ -3991,7 +3808,7 @@ fn color_complementImpl(ctx: *BuiltinContext, args: []const Value, arg_names: []
     if (source_declared_space != .srgb or source_missing != 0) {
         return complementInSpace(ctx, c, .hsl);
     }
-    return hslAdjustedColor(ctx, c, 180.0, 0.0, 0.0);
+    return hslAdjustedColor(ctx, c, .hue, 180.0);
 }
 
 pub fn color_complement(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
@@ -4695,7 +4512,7 @@ fn extractModernConstructorChannel(
     }
 
     if (std.math.isFinite(value)) {
-        return boundColorOpChannel(space, ch_idx, normalizeColorOpChannel(space, ch_idx, value));
+        return boundColorOpChannel(space, ch_idx, false, 0.0, normalizeColorOpChannel(space, ch_idx, value));
     }
     return value;
 }
@@ -4822,13 +4639,8 @@ fn channelIndexForSpaceStrict(space: color_mod.ColorSpace, ch_name: []const u8) 
 }
 
 fn isPowerlessInSpace(space: color_mod.ColorSpace, channels: [3]f64, channel_idx: usize) bool {
-    return switch (space) {
-        .hsl => channel_idx == 0 and @abs(channels[1]) < 1e-6,
-        .hwb => channel_idx == 0 and channels[1] + channels[2] >= 100.0 - 1e-6,
-        .lch => channel_idx == 2 and @abs(channels[1]) < 0.05,
-        .oklch => channel_idx == 2 and @abs(channels[1]) < 1e-4,
-        else => false,
-    };
+    const color = color_mod.Color.init(channels[0], channels[1], channels[2], 1.0, space);
+    return powerlessChannelMask(color) & (@as(ColorMissingMask, 1) << @intCast(channel_idx)) != 0;
 }
 
 pub fn color_is_legacy(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
@@ -4945,25 +4757,7 @@ pub fn color_to_gamut(ctx: *BuiltinContext, args: []const Value, arg_names: []co
     const target_space = (try parseOptionalSpaceValueSassError(ctx, bound[1])) orelse source.space;
     const method = try parseMethodValueForToGamut(ctx, bound[2]);
 
-    if (target_space.gamutBounds() == null) {
-        // Lab-like spaces without gamut bounds still fall back to color-mix
-        // serialization when lightness is outside the representable range.
-        const lightness_missing = switch (source_space) {
-            .lab, .lch, .oklab, .oklch => (source_missing & 0x1) != 0,
-            else => false,
-        };
-        if (!lightness_missing) {
-            const lab_tol = 1e-10;
-            if ((source_space == .lab and (source.channels[0] < -lab_tol or source.channels[0] > 100.0 + lab_tol)) or
-                (source_space == .lch and (source.channels[0] < -lab_tol or source.channels[0] > 100.0 + lab_tol)) or
-                (source_space == .oklab and (source.channels[0] < -lab_tol or source.channels[0] > 1.0 + lab_tol)) or
-                (source_space == .oklch and (source.channels[0] < -lab_tol or source.channels[0] > 1.0 + lab_tol)))
-            {
-                return serializeLabLikeOutOfRange(ctx, source, source_space);
-            }
-        }
-        return c;
-    }
+    if (target_space.gamutBounds() == null) return c;
 
     const target_color = if (target_space == source.space) source else color_mod.convert(source, target_space);
     const target_was_in_gamut = color_mod.isInGamut(target_color);
@@ -4989,52 +4783,6 @@ pub fn color_to_gamut(ctx: *BuiltinContext, args: []const Value, arg_names: []co
         output_missing = 0;
     }
 
-    // Lab-like lightness endpoints snap to their black/white extremes, while
-    // values outside the endpoint range use color-mix fallback serialization.
-    switch (source_space) {
-        .lab => {
-            if (@abs(source.channels[0]) <= 1e-12 and mapped.channels[0] <= 2.0) {
-                mapped.channels[0] = 0.0;
-                mapped.channels[1] = 0.0;
-                mapped.channels[2] = 0.0;
-            } else if (@abs(source.channels[0] - 100.0) <= 1e-12 and mapped.channels[0] >= 98.0) {
-                mapped.channels[0] = 100.0;
-                mapped.channels[1] = 0.0;
-                mapped.channels[2] = 0.0;
-            }
-        },
-        .lch => {
-            if (@abs(source.channels[0]) <= 1e-12 and mapped.channels[0] <= 2.0) {
-                mapped.channels[0] = 0.0;
-                mapped.channels[1] = 0.0;
-            } else if (@abs(source.channels[0] - 100.0) <= 1e-12 and mapped.channels[0] >= 98.0) {
-                mapped.channels[0] = 100.0;
-                mapped.channels[1] = 0.0;
-            }
-        },
-        .oklab => {
-            if (@abs(source.channels[0]) <= 1e-12 and mapped.channels[0] <= 0.02) {
-                mapped.channels[0] = 0.0;
-                mapped.channels[1] = 0.0;
-                mapped.channels[2] = 0.0;
-            } else if (@abs(source.channels[0] - 1.0) <= 1e-12 and mapped.channels[0] >= 0.98) {
-                mapped.channels[0] = 1.0;
-                mapped.channels[1] = 0.0;
-                mapped.channels[2] = 0.0;
-            }
-        },
-        .oklch => {
-            if (@abs(source.channels[0]) <= 1e-12 and mapped.channels[0] <= 0.02) {
-                mapped.channels[0] = 0.0;
-                mapped.channels[1] = 0.0;
-            } else if (@abs(source.channels[0] - 1.0) <= 1e-12 and mapped.channels[0] >= 0.98) {
-                mapped.channels[0] = 1.0;
-                mapped.channels[1] = 0.0;
-            }
-        },
-        else => {},
-    }
-
     const lab_tol = 1e-10;
     switch (source_space) {
         .lab, .lch => {
@@ -5047,14 +4795,6 @@ pub fn color_to_gamut(ctx: *BuiltinContext, args: []const Value, arg_names: []co
         },
         else => {},
     }
-    if ((source_space == .lab and (mapped.channels[0] < -lab_tol or mapped.channels[0] > 100.0 + lab_tol)) or
-        (source_space == .lch and (mapped.channels[0] < -lab_tol or mapped.channels[0] > 100.0 + lab_tol)) or
-        (source_space == .oklab and (mapped.channels[0] < -lab_tol or mapped.channels[0] > 1.0 + lab_tol)) or
-        (source_space == .oklch and (mapped.channels[0] < -lab_tol or mapped.channels[0] > 1.0 + lab_tol)))
-    {
-        return serializeLabLikeOutOfRange(ctx, mapped, source_space);
-    }
-
     if (std.mem.eql(u8, method, "local-minde") and source_space == target_space) {
         if (hueChannelIndex(source_space)) |idx| {
             const channels3 = [3]f64{ mapped.channels[0], mapped.channels[1], mapped.channels[2] };
@@ -5087,159 +4827,78 @@ pub fn color_to_space(ctx: *BuiltinContext, args: []const Value, arg_names: []co
     const color_arg = bound[0].?;
     const space_arg = bound[1].?;
     // The color is checked before the space, as the official CLI does.
-    _ = try expectColorArg(ctx, color_arg, "color");
+    const c = try expectColorArg(ctx, color_arg, "color");
     const target_spec = try parseRequiredSpaceArgValue(ctx, space_arg);
     const target_space = target_spec.space;
 
-    if (tryCoerceColorArg(ctx, color_arg)) |c| {
-        const source_entry = colorEntryOf(ctx, c).*;
-        const source = localChannelColor(ctx, c);
-        const source_declared_space = declaredColorSpaceFromValue(ctx, c);
-        const source_missing = colorMissingMaskFromValue(ctx, c);
-        const source_legacy = colorLegacyFlagFromValue(ctx, c);
-        var converted = color_mod.convert(source, target_space);
-        var mapped_missing = toSpaceMissingMask(source_missing, source, source_declared_space, target_space, converted);
-        if (source_declared_space != target_space and (target_space == .hsl or target_space == .hwb)) {
-            // Legacy targets cannot represent missing channels produced by a
-            // conversion, so they behave as zero.
-            zeroMissingChannels(&converted, mapped_missing);
-            mapped_missing = 0;
-        }
-
-        const lab_tol = 1e-10;
-        if (!isTargetLabLikeLightnessMissing(target_space, mapped_missing) and
-            ((target_space == .lab and (converted.channels[0] < -lab_tol or converted.channels[0] > 100.0 + lab_tol)) or
-                (target_space == .lch and (converted.channels[0] < -lab_tol or converted.channels[0] > 100.0 + lab_tol)) or
-                (target_space == .oklab and (converted.channels[0] < -lab_tol or converted.channels[0] > 1.0 + lab_tol)) or
-                (target_space == .oklch and (converted.channels[0] < -lab_tol or converted.channels[0] > 1.0 + lab_tol))))
-        {
-            return serializeToSpaceLabLikeOutOfRange(ctx, normalizeChannelColor(converted), target_space, source_declared_space);
-        }
-
-        if (target_space == .srgb and target_spec.legacy_rgb_alias) {
-            var r255 = converted.channels[0] * 255.0;
-            var g255 = converted.channels[1] * 255.0;
-            var b255 = converted.channels[2] * 255.0;
-
-            const preserve_rgb_missing = blk: {
-                if ((mapped_missing & 0x7) == 0) break :blk false;
-                if (source_declared_space != .srgb) break :blk false;
-                break :blk source_entry.inspect_repr == .legacy_rgb_function;
-            };
-
-            var output_missing = mapped_missing;
-            if (!preserve_rgb_missing) {
-                if ((output_missing & 0x1) != 0) r255 = 0.0;
-                if ((output_missing & 0x2) != 0) g255 = 0.0;
-                if ((output_missing & 0x4) != 0) b255 = 0.0;
-                output_missing &= ~@as(ColorMissingMask, 0x7);
-            }
-            var alpha = converted.channels[3];
-            if (!(source_legacy and source_declared_space == .srgb) and (output_missing & 0x8) != 0) {
-                // A legacy rgb result converted from another space cannot
-                // carry a missing alpha; it behaves as zero.
-                alpha = 0.0;
-                output_missing &= ~@as(ColorMissingMask, 0x8);
-            }
-
-            const out_of_gamut = !std.math.isFinite(r255) or !std.math.isFinite(g255) or !std.math.isFinite(b255) or
-                r255 < -1e-10 or r255 > 255.0 + 1e-10 or
-                g255 < -1e-10 or g255 > 255.0 + 1e-10 or
-                b255 < -1e-10 or b255 > 255.0 + 1e-10;
-
-            if (out_of_gamut) {
-                const hsl = if ((mapped_missing & 0x7) != 0)
-                    color_mod.rgb255ToHsl(r255, g255, b255)
-                else blk: {
-                    const source_hsl = color_mod.convert(source, .hsl);
-                    break :blk [3]f64{ source_hsl.channels[0], source_hsl.channels[1], source_hsl.channels[2] };
-                };
-
-                return colorValueFromDeclaredColor(
-                    ctx,
-                    color_mod.Color.init(hsl[0], hsl[1], hsl[2], alpha, .hsl),
-                    .hsl,
-                    output_missing & 0x8,
-                    true,
-                );
-            }
-
-            const rgb = color_mod.Color.init(r255 / 255.0, g255 / 255.0, b255 / 255.0, alpha, .srgb);
-            const out = try colorValueFromDeclaredColor(ctx, rgb, .srgb, output_missing, true);
-            preserveLegacyRgbTargetSourceRepr(ctx, out, &source_entry, source_legacy);
-            if (out.kind() == .color and source_legacy and source_missing != 0 and source_declared_space == .srgb) {
-                out.colorEntryMut(ctx.color_pool).inspect_repr = .legacy_rgb_function;
-            }
-            maybePreferLongHexResult(ctx, out, shouldPreferLongHexForToSpaceLegacyRgbTarget(&source_entry, source_declared_space));
-            return out;
-        }
-
-        const target_legacy = switch (target_space) {
-            // Legacy aliases keep legacy serialization only for the matching
-            // target route: rgb aliases, and hsl/hwb without missing channels.
-            // srgb itself remains modern syntax even for legacy-source colors.
-            .srgb => target_spec.legacy_rgb_alias,
-            .hsl, .hwb => mapped_missing == 0,
-            else => false,
-        };
-        const out = try colorValueFromDeclaredColor(ctx, converted, target_space, mapped_missing, target_legacy);
-        if (out.kind() == .color) {
-            const entry = out.colorEntryMut(ctx.color_pool);
-            if (target_space == .hwb and source_legacy and source_declared_space == .srgb and entry.channels[1] < 0.0) {
-                entry.channels[1] = std.math.nextAfter(f64, entry.channels[1], -std.math.inf(f64));
-            }
-            if (target_space == .hwb and source_declared_space == .prophoto_rgb and entry.channels[2] < 0.0) {
-                entry.hwb_blackness_channel_next_up = true;
-            }
-        }
-        if (target_spec.legacy_rgb_alias) maybePreferLongHexResult(ctx, out, true);
-        if (target_space == .hwb) maybePreferLongHexHwbResult(ctx, out);
-        return out;
+    const source_entry = colorEntryOf(ctx, c).*;
+    const source = localChannelColor(ctx, c);
+    const source_declared_space = declaredColorSpaceFromValue(ctx, c);
+    const source_missing = colorMissingMaskFromValue(ctx, c);
+    const source_legacy = colorLegacyFlagFromValue(ctx, c);
+    var converted = color_mod.convert(source, target_space);
+    var mapped_missing = toSpaceMissingMask(source_missing, source, source_declared_space, target_space, converted);
+    if (source_declared_space != target_space and (target_space == .hsl or target_space == .hwb)) {
+        // Legacy targets cannot represent missing channels produced by a
+        // conversion, so they behave as zero.
+        zeroMissingChannels(&converted, mapped_missing);
+        mapped_missing = 0;
     }
-
-    if (color_arg.kind() != .string or color_arg.stringQuoted(ctx.string_flags_pool.items)) return error.BuiltinType;
-    const source = parseLabLikeFallbackXyz(ctx.intern_pool.get(color_arg.stringIntern())) orelse return error.BuiltinType;
-    const converted = color_mod.convert(source, target_space);
 
     if (target_space == .srgb and target_spec.legacy_rgb_alias) {
-        const r255 = converted.channels[0] * 255.0;
-        const g255 = converted.channels[1] * 255.0;
-        const b255 = converted.channels[2] * 255.0;
-        const out_of_gamut = !std.math.isFinite(r255) or !std.math.isFinite(g255) or !std.math.isFinite(b255) or
-            r255 < -1e-10 or r255 > 255.0 + 1e-10 or
-            g255 < -1e-10 or g255 > 255.0 + 1e-10 or
-            b255 < -1e-10 or b255 > 255.0 + 1e-10;
-        if (out_of_gamut) {
-            const hsl = color_mod.convert(source, .hsl);
-            return colorValueFromDeclaredColor(
-                ctx,
-                color_mod.Color.init(hsl.channels[0], hsl.channels[1], hsl.channels[2], converted.channels[3], .hsl),
-                .hsl,
-                0,
-                true,
-            );
-        }
-        const rgb = color_mod.Color.init(r255 / 255.0, g255 / 255.0, b255 / 255.0, converted.channels[3], .srgb);
-        const out = try colorValueFromDeclaredColor(ctx, rgb, .srgb, 0, true);
-        maybePreferLongHexResult(ctx, out, true);
-        return out;
-    }
+        var r255 = converted.channels[0] * 255.0;
+        var g255 = converted.channels[1] * 255.0;
+        var b255 = converted.channels[2] * 255.0;
 
-    const lab_tol = 1e-10;
-    if ((target_space == .lab and (converted.channels[0] < -lab_tol or converted.channels[0] > 100.0 + lab_tol)) or
-        (target_space == .lch and (converted.channels[0] < -lab_tol or converted.channels[0] > 100.0 + lab_tol)) or
-        (target_space == .oklab and (converted.channels[0] < -lab_tol or converted.channels[0] > 1.0 + lab_tol)) or
-        (target_space == .oklch and (converted.channels[0] < -lab_tol or converted.channels[0] > 1.0 + lab_tol)))
-    {
-        return serializeLabLikeOutOfRange(ctx, converted, target_space);
+        const preserve_rgb_missing = blk: {
+            if ((mapped_missing & 0x7) == 0) break :blk false;
+            if (source_declared_space != .srgb) break :blk false;
+            break :blk source_entry.inspect_repr == .legacy_rgb_function;
+        };
+
+        var output_missing = mapped_missing;
+        if (!preserve_rgb_missing) {
+            if ((output_missing & 0x1) != 0) r255 = 0.0;
+            if ((output_missing & 0x2) != 0) g255 = 0.0;
+            if ((output_missing & 0x4) != 0) b255 = 0.0;
+            output_missing &= ~@as(ColorMissingMask, 0x7);
+        }
+        var alpha = converted.channels[3];
+        if (!(source_legacy and source_declared_space == .srgb) and (output_missing & 0x8) != 0) {
+            // A legacy rgb result converted from another space cannot
+            // carry a missing alpha; it behaves as zero.
+            alpha = 0.0;
+            output_missing &= ~@as(ColorMissingMask, 0x8);
+        }
+
+        const rgb = color_mod.Color.init(r255 / 255.0, g255 / 255.0, b255 / 255.0, alpha, .srgb);
+        const out = try colorValueFromDeclaredColor(ctx, rgb, .srgb, output_missing, true);
+        preserveLegacyRgbTargetSourceRepr(ctx, out, &source_entry, source_legacy);
+        if (out.kind() == .color and source_legacy and source_missing != 0 and source_declared_space == .srgb) {
+            out.colorEntryMut(ctx.color_pool).inspect_repr = .legacy_rgb_function;
+        }
+        maybePreferLongHexResult(ctx, out, shouldPreferLongHexForToSpaceLegacyRgbTarget(&source_entry, source_declared_space));
+        return out;
     }
 
     const target_legacy = switch (target_space) {
+        // Legacy aliases keep legacy serialization only for the matching
+        // target route: rgb aliases, and hsl/hwb without missing channels.
+        // srgb itself remains modern syntax even for legacy-source colors.
         .srgb => target_spec.legacy_rgb_alias,
-        .hsl, .hwb => true,
+        .hsl, .hwb => mapped_missing == 0,
         else => false,
     };
-    const out = try colorValueFromDeclaredColor(ctx, converted, target_space, 0, target_legacy);
+    const out = try colorValueFromDeclaredColor(ctx, converted, target_space, mapped_missing, target_legacy);
+    if (out.kind() == .color) {
+        const entry = out.colorEntryMut(ctx.color_pool);
+        if (target_space == .hwb and source_legacy and source_declared_space == .srgb and entry.channels[1] < 0.0) {
+            entry.channels[1] = std.math.nextAfter(f64, entry.channels[1], -std.math.inf(f64));
+        }
+        if (target_space == .hwb and source_declared_space == .prophoto_rgb and entry.channels[2] < 0.0) {
+            entry.hwb_blackness_channel_next_up = true;
+        }
+    }
     if (target_spec.legacy_rgb_alias) maybePreferLongHexResult(ctx, out, true);
     if (target_space == .hwb) maybePreferLongHexHwbResult(ctx, out);
     return out;
@@ -5409,7 +5068,7 @@ test "color.adjust srgb result prefers long hex when channels are shortenable" {
     try std.testing.expect(entry.prefer_long_hex);
 }
 
-test "color.adjust generated hsl out-of-gamut result returns to srgb when in gamut" {
+test "color.adjust keeps a color past white in its own space" {
     var h = try ColorOpTestHarness.init(std.testing.allocator);
     defer h.deinit();
     var ctx = h.context();
@@ -5424,7 +5083,7 @@ test "color.adjust generated hsl out-of-gamut result returns to srgb when in gam
 
     const second_args = [_]Value{ first, try Value.number(10.0, percent, &h.number_pool, h.allocator) };
     const second = try color_adjust(&ctx, second_args[0..], arg_names[0..]);
-    try std.testing.expectEqual(color_mod.ColorSpace.hsl, second.colorEntry(&h.color_pool).space);
+    try std.testing.expectEqual(color_mod.ColorSpace.srgb, second.colorEntry(&h.color_pool).space);
 
     const third_args = [_]Value{ second, try Value.number(-30.0, percent, &h.number_pool, h.allocator) };
     const third = try color_adjust(&ctx, third_args[0..], arg_names[0..]);
@@ -6026,7 +5685,7 @@ test "color.to-space hwb target prefers long hex output" {
     try std.testing.expectEqualStrings("#3366cc", css);
 }
 
-test "color.to-space lab out-of-range emits color-mix fallback string" {
+test "color.to-space lab out-of-range stays a color and emits color-mix" {
     var h = try ColorOpTestHarness.init(std.testing.allocator);
     defer h.deinit();
     var ctx = h.context();
@@ -6043,13 +5702,14 @@ test "color.to-space lab out-of-range emits color-mix fallback string" {
     };
 
     const out = try color_to_space(&ctx, args[0..], &.{ .none, .none });
-    try std.testing.expectEqual(.string, out.kind());
-    try std.testing.expect(!out.stringQuoted(ctx.string_flags_pool.items));
-    const css = h.intern_pool.get(out.stringIntern());
+    try std.testing.expectEqual(.color, out.kind());
+    try std.testing.expectEqual(color_mod.ColorSpace.lab, out.colorEntry(&h.color_pool).space);
+    const css = try valueToCssString(&ctx, out);
+    defer ctx.allocator.free(css);
     try std.testing.expect(std.mem.startsWith(u8, css, "color-mix(in lab, color(xyz "));
 }
 
-test "color.to-space rgb alias emits hsl entry for out-of-gamut rgb" {
+test "color.to-space rgb alias keeps out-of-gamut rgb" {
     var h = try ColorOpTestHarness.init(std.testing.allocator);
     defer h.deinit();
     var ctx = h.context();
@@ -6068,7 +5728,7 @@ test "color.to-space rgb alias emits hsl entry for out-of-gamut rgb" {
     const out = try color_to_space(&ctx, args[0..], &.{ .none, .none });
     try std.testing.expectEqual(.color, out.kind());
     const entry = out.colorEntry(&h.color_pool);
-    try std.testing.expectEqual(color_mod.ColorSpace.hsl, entry.space);
+    try std.testing.expectEqual(color_mod.ColorSpace.srgb, entry.space);
     try std.testing.expect(entry.legacy);
 }
 

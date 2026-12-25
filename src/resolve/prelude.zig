@@ -49,9 +49,12 @@ fn findMatchingParen(text: []const u8, start: usize) ?usize {
 }
 
 const ParsedMediaQuery = struct {
-    modifier: ?[]const u8, // "not" or "only" or null
-    media_type: ?[]const u8, // "screen", "print", "all", etc. or null
-    features: []const []const u8, // "(color)", "(min-width: 300px)", etc.
+    /// "not" or "only", which only a query with a type has: `not (color)` is
+    /// a condition.
+    modifier: ?[]const u8,
+    media_type: ?[]const u8,
+    /// Joined by "and": "(color)", "not (color)".
+    conditions: []const []const u8,
 };
 
 /// Result of merging two media queries.
@@ -106,100 +109,70 @@ fn isMediaType(s: []const u8) bool {
 }
 
 /// Parse a single media query (no commas) into structured components.
-fn parseMediaQuery(query: []const u8) ParsedMediaQuery {
-    const trimmed = std.mem.trim(u8, query, " \t\n\r");
-    if (trimmed.len == 0) return .{ .modifier = null, .media_type = null, .features = &.{} };
-
-    // If it starts with '(' it's just features, no type
-    if (trimmed[0] == '(') {
-        return .{ .modifier = null, .media_type = null, .features = &.{} };
-    }
-
-    // Check for modifier (not/only)
-    var rest = trimmed;
+fn parseMediaQuery(allocator: std.mem.Allocator, query: []const u8) !ParsedMediaQuery {
+    var rest = std.mem.trim(u8, query, " \t\n\r");
     var modifier: ?[]const u8 = null;
-    if (startsWithMediaKeyword(rest, "not")) {
-        modifier = "not";
-        rest = std.mem.trimStart(u8, rest[3..], " \t");
-    } else if (startsWithMediaKeyword(rest, "only")) {
-        modifier = "only";
-        rest = std.mem.trimStart(u8, rest[4..], " \t");
+    var media_type: ?[]const u8 = null;
+    for ([_][]const u8{ "not", "only" }) |word| {
+        if (!startsWithMediaKeyword(rest, word)) continue;
+        const after = std.mem.trimStart(u8, rest[word.len..], " \t\n\r");
+        if (notNegatesCondition(after)) break;
+        modifier = word;
+        rest = after;
+        break;
+    }
+    if (rest.len > 0 and rest[0] != '(' and (modifier != null or !startsWithMediaKeyword(rest, "not"))) {
+        const end = std.mem.findAny(u8, rest, " \t\n\r(") orelse rest.len;
+        media_type = rest[0..end];
+        rest = std.mem.trimStart(u8, rest[end..], " \t\n\r");
+        if (startsWithMediaKeyword(rest, "and")) rest = rest["and".len..];
     }
 
-    // Extract media type (next word before "and" or "(")
-    var type_end: usize = 0;
-    while (type_end < rest.len and rest[type_end] != ' ' and rest[type_end] != '\t' and rest[type_end] != '(') : (type_end += 1) {}
-    const media_type = if (type_end > 0) rest[0..type_end] else null;
-
-    return .{
-        .modifier = modifier,
-        .media_type = media_type,
-        .features = &.{}, // features handled separately
-    };
-}
-
-/// Extract all parenthesized feature expressions from a query string.
-fn extractMediaFeatures(allocator: std.mem.Allocator, query: []const u8) !std.ArrayList([]const u8) {
-    var features: std.ArrayList([]const u8) = .empty;
+    var conditions: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer conditions.deinit(allocator);
+    var start: usize = 0;
     var i: usize = 0;
-    while (i < query.len) {
-        if (query[i] == '(') {
-            if (findMatchingParen(query, i)) |close| {
-                try features.append(allocator, query[i .. close + 1]);
-                i = close + 1;
-                continue;
-            }
-        }
-        i += 1;
+    while (i < rest.len) {
+        if (rest[i] == '(') {
+            i = (findMatchingParen(rest, i) orelse rest.len - 1) + 1;
+        } else if (mediaKeywordAt(rest, i, "and")) {
+            try conditions.append(allocator, std.mem.trim(u8, rest[start..i], " \t\n\r"));
+            i += "and".len;
+            start = i;
+        } else i += 1;
     }
-    return features;
+    const last = std.mem.trim(u8, rest[start..], " \t\n\r");
+    if (last.len > 0) try conditions.append(allocator, last);
+    return .{ .modifier = modifier, .media_type = media_type, .conditions = try conditions.toOwnedSlice(allocator) };
 }
 
-/// Check if query explicitly uses "all" keyword (not just implicit).
-fn hasExplicitAll(query: ParsedMediaQuery) bool {
-    return query.media_type != null and std.ascii.eqlIgnoreCase(query.media_type.?, "all") and query.modifier == null;
+/// No type at all, or `all`.
+fn matchesAllTypes(query: ParsedMediaQuery) bool {
+    return query.media_type == null or std.ascii.eqlIgnoreCase(query.media_type.?, "all");
 }
 
 /// Merge two individual media queries (no commas).
 /// Returns merged string (caller owns), .empty, or .unresolvable.
 fn mergeTwoMediaQueries(allocator: std.mem.Allocator, parent: []const u8, child: []const u8) !MediaMergeResult {
-    const pq = parseMediaQuery(parent);
-    const cq = parseMediaQuery(child);
-
-    // Extract features from both
-    var parent_features = try extractMediaFeatures(allocator, parent);
-    defer parent_features.deinit(allocator);
-    var child_features = try extractMediaFeatures(allocator, child);
-    defer child_features.deinit(allocator);
+    const pq = try parseMediaQuery(allocator, parent);
+    defer allocator.free(pq.conditions);
+    const cq = try parseMediaQuery(allocator, child);
+    defer allocator.free(cq.conditions);
 
     const p_type = pq.media_type orelse "all";
     const c_type = cq.media_type orelse "all";
-    const p_mod = pq.modifier;
-    const c_mod = cq.modifier;
-    const p_is_not = p_mod != null and std.mem.eql(u8, p_mod.?, "not");
-    const c_is_not = c_mod != null and std.mem.eql(u8, c_mod.?, "not");
+    const p_is_not = pq.modifier != null and std.mem.eql(u8, pq.modifier.?, "not");
+    const c_is_not = cq.modifier != null and std.mem.eql(u8, cq.modifier.?, "not");
 
     // Both have "not" modifier
     if (p_is_not and c_is_not) {
-        // "not X" + "not X and (features)" = "not X and (features)" (narrower wins)
-        // "not X" + "not Y" = unresolvable (can't combine)
-        // "not X and (f1)" + "not X and (f2)" = unresolvable
         if (std.ascii.eqlIgnoreCase(p_type, c_type)) {
-            // Same type with "not"
-            if (parent_features.items.len == 0 and child_features.items.len == 0) {
-                // "not screen" + "not screen" = "not screen"
-                return .{ .merged = try allocator.dupe(u8, parent) };
-            }
-            if (parent_features.items.len == 0) {
-                // "not screen" + "not screen and (color)" = "not screen and (color)"
+            // The one with all the conditions of the other: "not screen" +
+            // "not screen and (color)" = "not screen and (color)".
+            if (cq.conditions.len > 0 and allFeaturesPresent(pq.conditions, cq.conditions))
                 return .{ .merged = try allocator.dupe(u8, child) };
-            }
-            if (child_features.items.len == 0) {
-                // "not screen and (color)" + "not screen" = "not screen and (color)"
+            if (allFeaturesPresent(cq.conditions, pq.conditions))
                 return .{ .merged = try allocator.dupe(u8, parent) };
-            }
-            // Both have features: "not screen and (f1)" + "not screen and (f2)"
-            // This is unresolvable
             return .unresolvable;
         }
         // Different types with "not": e.g. "not screen" + "not print"
@@ -207,163 +180,74 @@ fn mergeTwoMediaQueries(allocator: std.mem.Allocator, parent: []const u8, child:
     }
 
     // One has "not" modifier
-    if (p_is_not) {
-        return mergeNotWithPositive(allocator, pq, parent_features.items, cq, child_features.items, child);
-    }
-    if (c_is_not) {
-        return mergeNotWithPositive(allocator, cq, child_features.items, pq, parent_features.items, parent);
-    }
+    if (p_is_not) return mergeNotWithPositive(allocator, pq, cq, child);
+    if (c_is_not) return mergeNotWithPositive(allocator, cq, pq, parent);
 
     // Neither has "not" -- both are positive queries
-    const p_is_all = std.ascii.eqlIgnoreCase(p_type, "all");
-    const c_is_all = std.ascii.eqlIgnoreCase(c_type, "all");
-
-    if (!p_is_all and !c_is_all and !std.ascii.eqlIgnoreCase(p_type, c_type)) {
+    if (!matchesAllTypes(pq) and !matchesAllTypes(cq) and !std.ascii.eqlIgnoreCase(p_type, c_type)) {
         // Different explicit types (e.g., screen + print) = empty
         return .empty;
     }
 
-    // Determine the resulting type and modifier
+    // The type and modifier of the side that restricts the type. `all` is
+    // written only if both sides have it.
+    var result_type: ?[]const u8 = null;
     var result_modifier: ?[]const u8 = null;
-    // SAFETY: initialized before first read in this scope.
-    var result_type: []const u8 = undefined;
-    const p_explicit_all = hasExplicitAll(pq) and parent_features.items.len > 0;
-    const c_explicit_all = hasExplicitAll(cq) and child_features.items.len > 0;
-
-    if (!p_is_all and !c_is_all) {
-        // Same type
-        result_type = p_type;
-        // Preserve "only" if either has it
-        if ((p_mod != null and std.mem.eql(u8, p_mod.?, "only")) or
-            (c_mod != null and std.mem.eql(u8, c_mod.?, "only")))
-        {
-            result_modifier = "only";
+    if (matchesAllTypes(pq) and matchesAllTypes(cq)) {
+        if (pq.media_type != null and cq.media_type != null) {
+            result_type = pq.media_type;
+            result_modifier = cq.modifier;
         }
-    } else if (p_is_all and c_is_all) {
-        // Both are "all"
-        result_type = "all";
-    } else if (p_is_all) {
-        // Parent is "all" (implicit or explicit), child has specific type
-        result_type = c_type;
-        if (c_mod != null and std.mem.eql(u8, c_mod.?, "only")) {
-            result_modifier = "only";
-        }
+    } else if (matchesAllTypes(pq)) {
+        result_type = cq.media_type;
+        result_modifier = cq.modifier;
     } else {
-        // Child is "all" (implicit or explicit), parent has specific type
-        result_type = p_type;
-        if (p_mod != null and std.mem.eql(u8, p_mod.?, "only")) {
-            result_modifier = "only";
-        }
+        result_type = pq.media_type;
+        result_modifier = pq.modifier orelse if (matchesAllTypes(cq)) null else cq.modifier;
     }
 
-    // Build result string
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
-
-    const type_is_all = std.ascii.eqlIgnoreCase(result_type, "all");
-
-    if (result_modifier) |mod| {
-        try buf.appendSlice(allocator, mod);
-        try buf.append(allocator, ' ');
-        try buf.appendSlice(allocator, result_type);
-    } else if (!type_is_all) {
-        try buf.appendSlice(allocator, result_type);
-    } else if (type_is_all and p_explicit_all and c_explicit_all) {
-        // Keep explicit "all" only if BOTH sides had explicit "all and"
-        try buf.appendSlice(allocator, "all");
-    }
-
-    // Append all features from parent, then child
-    for (parent_features.items) |feat| {
-        if (buf.items.len > 0) {
-            try buf.appendSlice(allocator, " and ");
+    if (result_type) |media_type| {
+        if (result_modifier) |mod| {
+            try buf.appendSlice(allocator, mod);
+            try buf.append(allocator, ' ');
         }
-        try buf.appendSlice(allocator, feat);
+        try buf.appendSlice(allocator, media_type);
     }
-    for (child_features.items) |feat| {
-        if (buf.items.len > 0) {
-            try buf.appendSlice(allocator, " and ");
+    // `not (a)` can stand alone or after a type, but not beside another
+    // condition.
+    const wrap_not = pq.conditions.len + cq.conditions.len > 1;
+    for ([_][]const []const u8{ pq.conditions, cq.conditions }) |conditions| {
+        for (conditions) |condition| {
+            if (buf.items.len > 0) try buf.appendSlice(allocator, " and ");
+            const wrap = wrap_not and startsWithMediaKeyword(condition, "not");
+            if (wrap) try buf.append(allocator, '(');
+            try buf.appendSlice(allocator, condition);
+            if (wrap) try buf.append(allocator, ')');
         }
-        try buf.appendSlice(allocator, feat);
     }
-
-    if (buf.items.len == 0) {
-        buf.deinit(allocator);
-        return .empty;
-    }
-
     return .{ .merged = try buf.toOwnedSlice(allocator) };
 }
 
-/// Handle merging a "not TYPE [and FEATURES]" query with a positive query.
+/// Handle merging a "not TYPE [and CONDITIONS]" query with a positive query.
 fn mergeNotWithPositive(
     allocator: std.mem.Allocator,
     not_query: ParsedMediaQuery,
-    not_features: []const []const u8,
     pos_query: ParsedMediaQuery,
-    pos_features: []const []const u8,
     pos_original: []const u8,
 ) !MediaMergeResult {
     const not_type = not_query.media_type orelse "all";
-    const not_is_all = std.ascii.eqlIgnoreCase(not_type, "all");
-    const pos_type_raw = pos_query.media_type orelse "all";
-    const pos_is_all = std.ascii.eqlIgnoreCase(pos_type_raw, "all");
-
-    if (not_query.media_type == null and not_features.len > 0) {
-        var buf: std.ArrayList(u8) = .empty;
-        errdefer buf.deinit(allocator);
-        try buf.appendSlice(allocator, "(not ");
-        try buf.appendSlice(allocator, not_features[0]);
-        try buf.append(allocator, ')');
-        for (not_features[1..]) |feature| {
-            try buf.appendSlice(allocator, " and ");
-            try buf.appendSlice(allocator, feature);
-        }
-        try buf.appendSlice(allocator, " and ");
-        try buf.appendSlice(allocator, pos_original);
-        return .{ .merged = try buf.toOwnedSlice(allocator) };
+    const pos_type = pos_query.media_type orelse return .unresolvable;
+    if (std.ascii.eqlIgnoreCase(not_type, pos_type)) {
+        // "not TYPE [and CONDITIONS]" + "TYPE [and more CONDITIONS]" = empty:
+        // whatever matches the second is what the first excludes. Otherwise
+        // the intersection cannot be written as one query.
+        return if (allFeaturesPresent(not_query.conditions, pos_query.conditions)) .empty else .unresolvable;
     }
-
-    // "not all and (features)" is special: it means "not (all and features)" = "no type with these features"
-    // This is unresolvable with any positive query that doesn't negate those features
-    if (not_is_all) {
-        // "not all and (color)" + anything = unresolvable (we can't express "screen and not (color)")
-        return .unresolvable;
-    }
-
-    // "not TYPE" (without features) means "everything except TYPE"
-    // "not TYPE and (features)" means "not (TYPE and features)" = everything except TYPE-with-features
-
-    if (!pos_is_all and !std.ascii.eqlIgnoreCase(not_type, pos_type_raw)) {
-        // Different types: "not screen" + "print [and features]" => "print [and features]"
-        // The positive query's type is completely unaffected by "not OTHER_TYPE"
-        return .{ .merged = try allocator.dupe(u8, pos_original) };
-    }
-
-    if (!pos_is_all and std.ascii.eqlIgnoreCase(not_type, pos_type_raw)) {
-        // Same type: "not TYPE [and features_n]" + "TYPE [and features_p]"
-        if (not_features.len == 0) {
-            // "not TYPE" + "TYPE [and features]" = empty
-            // "not screen" + "screen" = empty
-            // "not screen" + "screen and (color)" = empty (screen is entirely excluded)
-            return .empty;
-        }
-        // "not TYPE and (features_n)" + "TYPE [and features_p]"
-        // Check if positive features are a superset of not features
-        // e.g., "not screen and (color)" + "screen and (color)" = empty
-        //       "not screen and (color)" + "screen and (color) and (grid)" = empty
-        //       "not screen and (color)" + "screen" = unresolvable (overlap exists)
-        //       "not screen and (color)" + "screen and (grid)" = unresolvable
-        if (allFeaturesPresent(not_features, pos_features)) {
-            return .empty;
-        }
-        return .unresolvable;
-    }
-
-    // pos_is_all: "not TYPE [and features]" + "(features)" or "all and (features)"
-    // e.g., "not screen" + "(color)" = unresolvable
-    //       "not screen and (color)" + "(grid)" = unresolvable
-    return .unresolvable;
+    if (std.ascii.eqlIgnoreCase(not_type, "all") or matchesAllTypes(pos_query)) return .unresolvable;
+    // "not screen" + "print [and CONDITIONS]": the other type is unaffected.
+    return .{ .merged = try allocator.dupe(u8, pos_original) };
 }
 
 /// Check if all features in `required` are present in `available`.

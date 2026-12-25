@@ -6,7 +6,6 @@ const units = @import("../runtime/units.zig");
 const value_format = @import("../runtime/value_format.zig");
 
 const toCanonicalUnit = units.toCanonical;
-const fromCanonicalUnit = units.fromCanonical;
 const unitsMatch = units.unitsMatch;
 
 // ---------------------------------------------------------------------------
@@ -991,13 +990,7 @@ fn combineUnits(allocator: Allocator, left: ?[]const u8, right: ?[]const u8, op:
 
 fn convertCompatibleUnit(value: f64, from: ?[]const u8, to: ?[]const u8) ?f64 {
     if (from == null or to == null) return null;
-    if (std.mem.eql(u8, from.?, to.?)) return value;
-    // `px` and `s` are both canonical, so their family has to match too.
-    const from_family = unitFamily(from.?) orelse return null;
-    const to_family = unitFamily(to.?) orelse return null;
-    if (from_family != to_family) return null;
-    const canonical = toCanonicalUnit(value, from.?) orelse return null;
-    return fromCanonicalUnit(canonical, to.?);
+    return units.convertComparableUnitCi(value, from.?, to.?);
 }
 
 const UnitFamily = enum { length, angle, time, frequency, resolution };

@@ -10,6 +10,7 @@ const intern_pool_mod = @import("../runtime/intern_pool.zig");
 const import_condition = @import("import_condition.zig");
 const import_css = @import("import_css.zig");
 const name_lookup = @import("name_lookup.zig");
+const module_exports = @import("module_exports.zig");
 const names = @import("names.zig");
 const path_resolution = @import("path_resolution.zig");
 const ast_text = @import("ast_text.zig");
@@ -23,6 +24,8 @@ const Span = data.Span;
 const StmtIndex = data.StmtIndex;
 const ResolveError = data.ResolveError;
 const WithConfigEntry = data.WithConfigEntry;
+const ForwardRuleResolved = data.ForwardRuleResolved;
+const ModuleResolver = data.ModuleResolver;
 const InternId = intern_pool_mod.InternId;
 
 const astTextNodeHasInterpolation = ast_text.astTextNodeHasInterpolation;
@@ -123,6 +126,7 @@ pub fn resolveUseStmt(ctx: anytype, n: AstNode, span: Span, is_top_level_stmt: b
     defer loader.pending_next_config_entries = saved_pending_config;
     loader.load_label = "@use";
     const mid = deps.resolveUserModule(loader, module_path, url) catch |err| return noteModuleLoop(err);
+    if (moduleHalts(loader, mid)) return appendHaltingDep(ctx, mid, span, false);
     // A namespace taken is reported once the module is found, before its
     // configuration is checked unless that configures a module already
     // loaded. A stylesheet imported twice may @use a module again.
@@ -208,34 +212,104 @@ fn reportBuiltinConfigured() ResolveError {
     return error.SassError;
 }
 
-fn appendNamespaceTaken(ctx: anytype, namespace: []const u8, span: Span) ResolveError!StmtIndex {
-    const msg = try std.fmt.allocPrint(ctx.a, "There's already a module with namespace \"{s}\".", .{namespace});
-    defer ctx.a.free(msg);
-    const msg_id = try ctx.pool.intern(msg);
-    ctx.root_halted = true;
+/// An error raised when the statement runs, after which nothing does.
+fn appendHaltingError(ctx: anytype, message: []const u8, span: Span) ResolveError!StmtIndex {
+    ctx.prog.halts = true;
+    return appendStaticError(ctx, message, span);
+}
+
+/// Whether a root statement of the module fails whenever it runs. The
+/// module's members after that statement were not resolved.
+fn moduleHalts(loader: *const ModuleResolver, module_id: u32) bool {
+    return loader.records_ptr.items[module_id].prog.halts;
+}
+
+/// Loads a module that `moduleHalts`: nothing after it runs.
+fn appendHaltingDep(ctx: anytype, module_id: u32, span: Span, is_forward: bool) ResolveError!StmtIndex {
+    ctx.prog.halts = true;
+    return appendModuleDep(ctx, module_id, span, ctx.visiting_imports.items.len != 0, is_forward);
+}
+
+/// Whether a `with` clause for `name` configures a module this one forwards
+/// rather than its own `!default` variable, which comes after.
+pub fn forwardTakesConfig(ctx: anytype, name: []const u8) bool {
+    if (ctx.visiting_imports.items.len != 0) return false;
+    const loader = ctx.loader orelse return false;
+    for (ctx.forward_rules.items) |rule| {
+        const module_id = switch (rule.target) {
+            .user_module => |id| id,
+            .builtin_module => continue,
+        };
+        const own = names.stripForwardPrefix(name, rule.prefix) orelse continue;
+        if (!names.forwardAllowsVar(name, rule.show, rule.hide)) continue;
+        for (rule.fixed) |fixed| {
+            if (identifierEq(fixed, own)) break;
+        } else if (forwardedModuleTakesConfig(loader, module_id, own)) return true;
+    }
+    return false;
+}
+
+fn forwardedModuleTakesConfig(loader: *const ModuleResolver, module_id: u32, name: []const u8) bool {
+    const ex = &loader.records_ptr.items[module_id].exports;
+    if (name_lookup.lookupConfigVarTargetInsensitive(&ex.default_vars, name) != null) return true;
+    if (module_exports.fixedVar(ex, name) == false) return false;
+    // One already configured is no longer among them.
+    const target = module_exports.shadowedConfigTarget(ex, name) orelse
+        name_lookup.lookupConfigVarTargetInsensitive(&ex.vars, name) orelse return false;
+    return module_exports.loaderHasExplicitConfigForTarget(loader, target);
+}
+
+/// Whether the module's own `!default` variable came before the `@forward`
+/// being resolved and took the configured value of that name.
+pub fn ownDefaultTookConfig(ctx: anytype, name: []const u8) bool {
+    if (ctx.visiting_imports.items.len != 0) return false;
+    return name_lookup.lookupIdentifierIdInsensitive(&ctx.prog.default_vars, name) != null;
+}
+
+/// An error raised if the statement runs.
+pub fn appendStaticError(ctx: anytype, message: []const u8, span: Span) ResolveError!StmtIndex {
     const idx: StmtIndex = @intCast(ctx.prog.stmts.items.len);
     try ctx.prog.stmts.append(ctx.a, .{
         .kind = .static_error,
-        .payload = @backingInt(msg_id),
+        .payload = @backingInt(try ctx.pool.intern(message)),
         .span = span,
         .origin_id = ctx.currentOrigin(),
     });
-    // Beside it, the @use that took the namespace, when in the same file.
-    if (ctx.prog.use_spans.get(namespace)) |taken| {
-        if (taken.origin == ctx.currentOrigin()) {
-            try ctx.prog.static_error_spans.append(ctx.a, .{ .stmt = idx, .span = taken.span });
-        }
-    }
     return idx;
 }
 
-/// The name a forwarded member `forwarded` has inside the forwarded module,
-/// or null when it lacks the `@forward ... as` prefix.
-fn stripForwardPrefix(forwarded: []const u8, prefix: ?[]const u8) ?[]const u8 {
-    const p = prefix orelse return forwarded;
-    if (forwarded.len < p.len) return null;
-    if (!identifierEq(forwarded[0..p.len], p)) return null;
-    return forwarded[p.len..];
+/// Adds the `@forward` to those of the file, or gives the error for a member
+/// one before it forwards from elsewhere.
+fn appendForwardRule(ctx: anytype, loader: ?*const ModuleResolver, rule: ForwardRuleResolved) ResolveError!?StmtIndex {
+    const first = @min(ctx.file_forward_start, ctx.forward_rules.items.len);
+    if (loader) |ld| for (ctx.forward_rules.items[first..]) |old| {
+        const conflict = try module_exports.forwardConflict(ctx.a, ctx.prog, ld, old, rule) orelse continue;
+        const msg = try std.fmt.allocPrint(ctx.a, "Two forwarded modules both define a {s} named {s}{s}.", .{
+            @tagName(conflict.kind),
+            if (conflict.kind == .variable) "$" else "",
+            conflict.name,
+        });
+        defer ctx.a.free(msg);
+        const idx = try appendHaltingError(ctx, msg, rule.span);
+        try ctx.prog.static_error_spans.append(ctx.a, .{ .stmt = idx, .span = old.span, .rule = .forward });
+        return idx;
+    };
+    ctx.markScopeRestoreDirty();
+    try ctx.forward_rules.append(ctx.a, rule);
+    return null;
+}
+
+fn appendNamespaceTaken(ctx: anytype, namespace: []const u8, span: Span) ResolveError!StmtIndex {
+    const msg = try std.fmt.allocPrint(ctx.a, "There's already a module with namespace \"{s}\".", .{namespace});
+    defer ctx.a.free(msg);
+    const idx = try appendHaltingError(ctx, msg, span);
+    // Beside it, the @use that took the namespace, when in the same file.
+    if (ctx.prog.use_spans.get(namespace)) |taken| {
+        if (taken.origin == ctx.currentOrigin()) {
+            try ctx.prog.static_error_spans.append(ctx.a, .{ .stmt = idx, .span = taken.span, .rule = .use });
+        }
+    }
+    return idx;
 }
 
 /// The configuration a module loaded by `@forward` is statically evaluated
@@ -254,7 +328,7 @@ fn forwardedInitialConfig(
 ) ResolveError![]const WithConfigEntry {
     const upstream: []const WithConfigEntry = ctx.initial_config_entries;
     if (upstream.len == 0) return config_entries;
-    if (config_entries.len == 0 and prefix == null and show == null and hide == null) return upstream;
+    if (config_entries.len == 0 and prefix == null and show == null and hide == null and ctx.prog.default_vars.count() == 0) return upstream;
 
     var out: std.ArrayListUnmanaged(WithConfigEntry) = .empty;
     errdefer out.deinit(ctx.a);
@@ -264,8 +338,9 @@ fn forwardedInitialConfig(
         if (entry.is_default) {
             for (upstream) |up| {
                 if (!names.forwardAllowsVar(up.name, show, hide)) continue;
-                const target_name = stripForwardPrefix(up.name, prefix) orelse continue;
+                const target_name = names.stripForwardPrefix(up.name, prefix) orelse continue;
                 if (!identifierEq(target_name, entry.name)) continue;
+                if (ownDefaultTookConfig(ctx, up.name)) break;
                 // Configuring a variable with `null` leaves its default in place.
                 if (up.value.kind() != .nil) {
                     merged = .{ .name = entry.name, .value = up.value, .is_default = up.is_default, .origin = up.origin };
@@ -277,11 +352,11 @@ fn forwardedInitialConfig(
     }
     for (upstream) |up| {
         if (!names.forwardAllowsVar(up.name, show, hide)) continue;
-        const target_name = stripForwardPrefix(up.name, prefix) orelse continue;
+        const target_name = names.stripForwardPrefix(up.name, prefix) orelse continue;
         const covered = for (config_entries) |entry| {
             if (identifierEq(entry.name, target_name)) break true;
         } else false;
-        if (covered) continue;
+        if (covered or ownDefaultTookConfig(ctx, up.name)) continue;
         out.appendAssumeCapacity(.{ .name = target_name, .value = up.value, .is_default = up.is_default, .origin = up.origin });
     }
     return try out.toOwnedSlice(ctx.a);
@@ -313,15 +388,14 @@ pub fn resolveForwardStmt(ctx: anytype, n: AstNode, span: Span, is_top_level_stm
     const show = try parseForwardNameList(ctx.a, ctx.ast, ctx.pool, show_ex);
     const hide = try parseForwardNameList(ctx.a, ctx.ast, ctx.pool, hide_ex);
     if (builtin_short) |short_name| {
-        ctx.markScopeRestoreDirty();
-        try ctx.forward_rules.append(ctx.a, .{
+        return try appendForwardRule(ctx, ctx.loader, .{
             .target = .{ .builtin_module = short_name },
             .prefix = prefix,
             .show = show,
             .hide = hide,
+            .span = span,
             .from_import = ctx.visiting_imports.items.len != 0,
-        });
-        return try deps.appendNoop(ctx, span);
+        }) orelse deps.appendNoop(ctx, span);
     }
     const loader = try deps.requireModuleLoader(ctx);
     const module_path = try deps.requireModuleBasePath(ctx);
@@ -333,6 +407,7 @@ pub fn resolveForwardStmt(ctx: anytype, n: AstNode, span: Span, is_top_level_stm
     defer loader.pending_next_config_entries = saved_pending_config;
     loader.load_label = "@forward";
     const mid = deps.resolveUserModule(loader, module_path, url) catch |err| return noteModuleLoop(err);
+    if (moduleHalts(loader, mid)) return appendHaltingDep(ctx, mid, span, true);
     if (config_entries.len > 0) {
         try deps.applyUseOrForwardConfig(loader, mid, config_entries, known_before_count, false);
         if (ctx.visiting_imports.items.len != 0) {
@@ -367,14 +442,20 @@ pub fn resolveForwardStmt(ctx: anytype, n: AstNode, span: Span, is_top_level_stm
         try deps.collectImplicitForwardConfigEntries(ctx, loader, mid, prefix, show, hide, &implicit_entries);
         try deps.applyImplicitImportConfigEntries(loader, mid, known_before_count, implicit_entries.items);
     }
-    ctx.markScopeRestoreDirty();
-    try ctx.forward_rules.append(ctx.a, .{
+    var fixed: std.ArrayListUnmanaged([]const u8) = .empty;
+    for (config_entries) |entry| {
+        if (!entry.is_default) try fixed.append(ctx.a, try ctx.a.dupe(u8, entry.name));
+    }
+    const conflict = try appendForwardRule(ctx, loader, .{
         .target = .{ .user_module = mid },
         .prefix = prefix,
         .show = show,
         .hide = hide,
+        .span = span,
         .from_import = ctx.visiting_imports.items.len != 0,
+        .fixed = fixed.items,
     });
+    if (conflict) |idx| return idx;
     const rerun_each_call = ctx.visiting_imports.items.len != 0;
     return try appendModuleDep(ctx, mid, span, rerun_each_call, true);
 }

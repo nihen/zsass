@@ -246,9 +246,23 @@ pub const ResolvedContentBlock = struct {
     body_roots: []StmtIndex,
 };
 
-pub const FlowLocalFallback = struct {
-    slot: SlotId,
-    fallback: SlotId,
+/// A loop's own variables that are not set as it starts, in `each_slots`.
+pub const FreshSlots = struct { start: u32, count: u32 };
+
+/// What a local variable stands for while it is not set.
+pub const LocalFallback = struct {
+    /// The variable of that name outside its scope: a local, a global, or
+    /// an encoded one of another module.
+    outer: SlotId,
+    /// An assignment sets `outer` instead if that is set.
+    assigns_outer: bool,
+    /// So does one when a global is the one that is set. In a style rule it
+    /// makes a local instead.
+    assigns_global: bool = true,
+    /// `outer` is a local of the code around the callable this one is in.
+    outer_outside_callable: bool = false,
+    /// No assignment that always runs has been resolved yet.
+    may_be_unset: bool = true,
 };
 
 pub const CommentData = struct {
@@ -437,12 +451,22 @@ pub const ResolvedProgram = struct {
     color_literals: std.ArrayListUnmanaged(LiteralColor) = .empty,
     /// resolve-time static evaluator cache (slot -> value).
     static_slot_values: std.ArrayListUnmanaged(struct { slot: SlotId, value: value_mod.Value }) = .empty,
-    /// "Fallback when undeclared" (slot -> outer visible slot) when creating a new local with Flow-control.
-    /// VM `.load_local` uses fallback only on the first read with `declared=false`.
-    flow_local_fallbacks: std.ArrayListUnmanaged(FlowLocalFallback) = .empty,
-    /// Global slots made for a variable a function or mixin uses that
-    /// nothing declared when the callable was resolved.
+    /// The locals that may be read before anything sets them. No two locals
+    /// of the module share such a slot.
+    local_fallbacks: std.AutoHashMapUnmanaged(SlotId, LocalFallback) = .empty,
+    /// Global slots made for a variable a callable, a flow block or a loop
+    /// uses that nothing had declared when it was resolved.
     unknown_global_slots: std.ArrayListUnmanaged(u32) = .empty,
+    /// Global variables a function or mixin sets, and those given the value
+    /// of one. Any call may do it, so their values are known only when the
+    /// module runs: nothing is folded with them.
+    callable_set_slots: std.AutoHashMapUnmanaged(SlotId, void) = .empty,
+    /// A root statement fails whenever it runs; those after it are not
+    /// resolved.
+    halts: bool = false,
+    /// This module or one before it uses `meta.load-css()`, which can run
+    /// code that sets the variables of any module loaded.
+    loads_css: bool = false,
 
     stmts: std.ArrayListUnmanaged(ResolvedStmt) = .empty,
 
@@ -495,6 +519,7 @@ pub const ResolvedProgram = struct {
         through: bool,
         body_start: StmtIndex,
         body_len: u32,
+        fresh: FreshSlots,
     }) = .empty,
     each_stmts: std.ArrayListUnmanaged(struct {
         slot_start: u32,
@@ -504,11 +529,13 @@ pub const ResolvedProgram = struct {
         list_expr: ExprIndex,
         body_start: StmtIndex,
         body_len: u32,
+        fresh: FreshSlots,
     }) = .empty,
     while_stmts: std.ArrayListUnmanaged(struct {
         cond_expr: ExprIndex,
         body_start: StmtIndex,
         body_len: u32,
+        fresh: FreshSlots,
     }) = .empty,
     each_slots: std.ArrayListUnmanaged(SlotId) = .empty,
     include_stmts: std.ArrayListUnmanaged(struct {
@@ -532,7 +559,18 @@ pub const ResolvedProgram = struct {
     }) = .empty,
     content_blocks: std.ArrayListUnmanaged(ResolvedContentBlock) = .empty,
     return_stmts: std.ArrayListUnmanaged(struct { value_expr: ExprIndex }) = .empty,
-    assign_stmts: std.ArrayListUnmanaged(struct { slot: SlotId, value_expr: ExprIndex, default: bool, global: bool }) = .empty,
+    assign_stmts: std.ArrayListUnmanaged(struct {
+        slot: SlotId,
+        value_expr: ExprIndex,
+        default: bool,
+        global: bool,
+        /// The variable is new each time this runs: what it was before does
+        /// not count.
+        fresh: bool = false,
+        /// The first `!default` of a variable set before: what the module
+        /// is configured with replaces that.
+        configurable: bool = false,
+    }) = .empty,
 
     mixins: std.ArrayListUnmanaged(ResolvedMixin) = .empty,
     functions: std.ArrayListUnmanaged(ResolvedFunction) = .empty,
@@ -595,6 +633,9 @@ pub const ResolvedProgram = struct {
     next_global_slot: SlotId = 0,
     /// Highest used slot index + 1 (frame size for top-level chunk).
     max_slot: SlotId = 0,
+    /// Past every slot a local of top-level code has had. A global gets none
+    /// of them: it would read as set to what that local held.
+    top_level_locals_end: u32 = 0,
 
     /// Direct children of the stylesheet root (indices into `stmts`). Nested bodies live in
     /// `stmts` too but are reached via `rule_stmts` / `each_stmts` / `for_stmts`, not this list.
@@ -630,8 +671,9 @@ pub const ResolvedProgram = struct {
         // Since it is a pointer pointing to storage, it will not be freed on the ResolvedProgram side (P4 c3 retry A.2).
         self.color_literals.deinit(alloc);
         self.static_slot_values.deinit(alloc);
-        self.flow_local_fallbacks.deinit(alloc);
+        self.local_fallbacks.deinit(alloc);
         self.unknown_global_slots.deinit(alloc);
+        self.callable_set_slots.deinit(alloc);
         self.stmts.deinit(alloc);
         self.rule_stmts.deinit(alloc);
         self.selector_part_exprs.deinit(alloc);
@@ -687,7 +729,12 @@ pub const ResolvedProgram = struct {
 };
 
 pub const UseSpan = struct { span: Span, origin: OriginId };
-pub const StaticErrorSpan = struct { stmt: StmtIndex, span: Span };
+pub const StaticErrorSpan = struct {
+    stmt: StmtIndex,
+    /// The rule the one in error clashes with.
+    span: Span,
+    rule: enum { use, forward },
+};
 
 pub const UseBinding = union(enum) {
     /// `sass:math`  ->  slice `"math"` (from InternPool).
@@ -879,6 +926,13 @@ pub const ModuleResolver = struct {
     /// Points at `PersistentResolveContext.config_unsafe` while resolving
     /// with shared records; null otherwise.
     config_unsafe: ?*bool = null,
+    /// The same of `PersistentResolveContext.entry_unsafe`.
+    entry_unsafe: ?*bool = null,
+    /// The module being loaded runs when a `meta.load-css()` in a callable or
+    /// a flow block does, so the variables of others may have changed since.
+    runs_later: bool = false,
+    /// A module resolved so far has `loads_css`.
+    loads_css: bool = false,
     /// How many Sass `@import`s deep the file being resolved is.
     import_depth: u32 = 0,
     /// Points at `PersistentResolveContext.shared_configurable` while
@@ -940,7 +994,11 @@ pub const ForwardRuleResolved = struct {
     prefix: ?[]const u8,
     show: ?[]const []const u8,
     hide: ?[]const []const u8,
+    span: Span,
     from_import: bool = false,
+    /// The variables of the module that its `with` clause sets without
+    /// `!default`, which no other configuration changes.
+    fixed: []const []const u8 = &.{},
 };
 
 pub const ModuleExports = struct {
@@ -952,6 +1010,12 @@ pub const ModuleExports = struct {
     /// `@forward` variable shadowed by local export.
     /// namespaced assign (`ns.$a: ...`) gives priority to write-through.
     shadowed_forward_vars: std.StringHashMapUnmanaged(VarTarget) = .empty,
+    /// The same of the modules this one forwards, which took what a `with`
+    /// clause gives the name.
+    configured_shadowed_vars: std.StringHashMapUnmanaged(VarTarget) = .empty,
+    /// Variables that a `with` clause of a `@forward` sets for good. True if
+    /// the module declares its own `!default` one over it.
+    fixed_vars: std.StringHashMapUnmanaged(bool) = .empty,
     /// Configurable export for `@use ... with` / `meta.load-css(..., $with: ...)`.
     /// key is the public variable name (after applying prefix/show/hide), value is the entity variable slot.
     default_vars: std.StringHashMapUnmanaged(VarTarget) = .empty,
@@ -993,6 +1057,8 @@ pub const ModuleExports = struct {
         self.var_source_modules.deinit(alloc);
         self.ambiguous_vars.deinit(alloc);
         self.shadowed_forward_vars.deinit(alloc);
+        self.configured_shadowed_vars.deinit(alloc);
+        self.fixed_vars.deinit(alloc);
         self.default_vars.deinit(alloc);
         self.default_var_source_modules.deinit(alloc);
         self.private_default_vars.deinit(alloc);
@@ -1028,6 +1094,10 @@ pub const PersistentResolveContext = struct {
     /// records cannot replay that configuration, so the caller compiles the
     /// entry again without them.
     config_unsafe: *bool,
+    /// Set when this entry assigns to a variable of another module. The
+    /// caller compiles it again without the records, which stay as they
+    /// were for the other entries.
+    entry_unsafe: *bool,
     /// Set once a module loaded by `@use` or `@forward` with shared records
     /// has a `!default` variable, which an importer's variables can set.
     shared_configurable: *bool,

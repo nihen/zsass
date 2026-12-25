@@ -1,7 +1,8 @@
 const std = @import("std");
+const units = @import("../runtime/units.zig");
 
 fn fuzzyNumberOrder(a: f64, b: f64) std.math.Order {
-    if (std.math.approxEqAbs(f64, a, b, 1e-11)) return .eq;
+    if (units.fuzzyEqual(a, b)) return .eq;
     return std.math.order(a, b);
 }
 const builtin_mod = @import("../builtin/mod.zig");
@@ -514,6 +515,8 @@ fn evalBuiltinCall(env: anytype, prog: anytype, payload: u32) Error!Value {
         .list_meta_pool = env.listMetaPool(),
         .string_flags_pool = env.stringFlagsPool(),
         .random_state = &random_state,
+        .global_call = call.global_name != .none and !call.sass_function,
+        .sass_function = call.sass_function,
         .vm = @ptrFromInt(1), // dummy, never dereferenced
         .list_parent_sel_none_hook = null,
         .map_lookup_index_cache = null,
@@ -826,7 +829,7 @@ fn divValues(env: anytype, a: Value, b: Value, lhs_written_as_slash: bool) Error
         const ub = rhs.unitId(env.numberPool());
 
         const numerator = lhs.asF64(env.numberPool());
-        var denominator = rhs.asF64(env.numberPool());
+        const denominator = rhs.asF64(env.numberPool());
         var factor: f64 = 1.0;
         var out_unit: InternId = .none;
 
@@ -837,8 +840,8 @@ fn divValues(env: anytype, a: Value, b: Value, lhs_written_as_slash: bool) Error
         } else if (ua != .none and std.mem.eql(u8, env.pool().get(ua), env.pool().get(ub))) {
             out_unit = .none;
         } else if (ua != .none) {
-            if (convertComparableUnitValueRuntime(denominator, env.pool().get(ub), env.pool().get(ua))) |converted| {
-                denominator = converted;
+            if (units.convertComparableUnitCi(1.0, env.pool().get(ua), env.pool().get(ub))) |ratio| {
+                factor = ratio;
                 out_unit = .none;
             } else if (try combineUnitIdsForOp(env.pool(), env.allocator(), ua, ub)) |combined| {
                 factor = combined.factor;
@@ -1037,7 +1040,7 @@ fn combineAddUnits(pool: *InternPool, number_pool: *value_mod.NumberPool, lhs: V
     if (std.mem.eql(u8, pool.get(ua), pool.get(ub))) {
         return .{ .unit = ua, .rhs = rhs.asF64(number_pool) };
     }
-    if (convertComparableUnitValueRuntime(rhs.asF64(number_pool), pool.get(ub), pool.get(ua))) |converted_rhs| {
+    if (units.convertComparableUnitCi(rhs.asF64(number_pool), pool.get(ub), pool.get(ua))) |converted_rhs| {
         return .{ .unit = ua, .rhs = converted_rhs };
     }
     return error.NonStaticExpr;
@@ -1063,10 +1066,10 @@ fn comparableNumbers(pool: *InternPool, number_pool: *value_mod.NumberPool, allo
 
     const ua_text = pool.get(ua);
     const ub_text = pool.get(ub);
-    if (convertComparableUnitRuntime(b.asF64(number_pool), ub_text, ua_text)) |b_conv| {
+    if (units.convertComparableUnitCi(b.asF64(number_pool), ub_text, ua_text)) |b_conv| {
         return .{ .a = a.asF64(number_pool), .b = b_conv };
     }
-    if (convertComparableUnitRuntime(a.asF64(number_pool), ua_text, ub_text)) |a_conv| {
+    if (units.convertComparableUnitCi(a.asF64(number_pool), ua_text, ub_text)) |a_conv| {
         return .{ .a = a_conv, .b = b.asF64(number_pool) };
     }
 
@@ -1082,76 +1085,6 @@ fn comparableNumbers(pool: *InternPool, number_pool: *value_mod.NumberPool, allo
         return .{ .a = ca.value, .b = cb.value };
     }
     return error.SassError;
-}
-
-const ComparableUnitInfo = struct {
-    family: enum { length, angle, time, frequency, resolution },
-    factor: f64,
-};
-
-fn convertComparableUnitRuntime(value: f64, from: []const u8, to: []const u8) ?f64 {
-    if (std.mem.eql(u8, from, to)) return value;
-    const from_u = comparableUnitInfo(from) orelse return null;
-    const to_u = comparableUnitInfo(to) orelse return null;
-    if (from_u.family != to_u.family) return null;
-    return value * from_u.factor / to_u.factor;
-}
-
-fn comparableUnitInfo(unit: []const u8) ?ComparableUnitInfo {
-    if (std.mem.eql(u8, unit, "px")) return .{ .family = .length, .factor = 1.0 };
-    if (std.mem.eql(u8, unit, "in")) return .{ .family = .length, .factor = 96.0 };
-    if (std.mem.eql(u8, unit, "cm")) return .{ .family = .length, .factor = 96.0 / 2.54 };
-    if (std.mem.eql(u8, unit, "mm")) return .{ .family = .length, .factor = 96.0 / 25.4 };
-    if (std.mem.eql(u8, unit, "pt")) return .{ .family = .length, .factor = 96.0 / 72.0 };
-    if (std.mem.eql(u8, unit, "pc")) return .{ .family = .length, .factor = 16.0 };
-    if (std.mem.eql(u8, unit, "q")) return .{ .family = .length, .factor = 96.0 / 101.6 };
-
-    if (std.mem.eql(u8, unit, "deg")) return .{ .family = .angle, .factor = 1.0 };
-    if (std.mem.eql(u8, unit, "rad")) return .{ .family = .angle, .factor = 180.0 / std.math.pi };
-    if (std.mem.eql(u8, unit, "grad")) return .{ .family = .angle, .factor = 0.9 };
-    if (std.mem.eql(u8, unit, "turn")) return .{ .family = .angle, .factor = 360.0 };
-
-    if (std.mem.eql(u8, unit, "s")) return .{ .family = .time, .factor = 1.0 };
-    if (std.mem.eql(u8, unit, "ms")) return .{ .family = .time, .factor = 0.001 };
-
-    if (std.mem.eql(u8, unit, "Hz")) return .{ .family = .frequency, .factor = 1.0 };
-    if (std.mem.eql(u8, unit, "kHz")) return .{ .family = .frequency, .factor = 1000.0 };
-
-    if (std.mem.eql(u8, unit, "dppx")) return .{ .family = .resolution, .factor = 1.0 };
-    if (std.mem.eql(u8, unit, "dpi")) return .{ .family = .resolution, .factor = 1.0 / 96.0 };
-    if (std.mem.eql(u8, unit, "dpcm")) return .{ .family = .resolution, .factor = 2.54 / 96.0 };
-    return null;
-}
-
-const CanonicalComparableFactorRuntime = struct {
-    name: []const u8,
-    factor: f64,
-};
-
-fn canonicalComparableFactorRuntime(unit: []const u8) ?CanonicalComparableFactorRuntime {
-    if (std.mem.eql(u8, unit, "px")) return .{ .name = "px", .factor = 1.0 };
-    if (std.mem.eql(u8, unit, "in")) return .{ .name = "px", .factor = 96.0 };
-    if (std.mem.eql(u8, unit, "cm")) return .{ .name = "px", .factor = 96.0 / 2.54 };
-    if (std.mem.eql(u8, unit, "mm")) return .{ .name = "px", .factor = 96.0 / 25.4 };
-    if (std.mem.eql(u8, unit, "pt")) return .{ .name = "px", .factor = 96.0 / 72.0 };
-    if (std.mem.eql(u8, unit, "pc")) return .{ .name = "px", .factor = 16.0 };
-    if (std.mem.eql(u8, unit, "q")) return .{ .name = "px", .factor = 96.0 / 101.6 };
-
-    if (std.mem.eql(u8, unit, "deg")) return .{ .name = "deg", .factor = 1.0 };
-    if (std.mem.eql(u8, unit, "rad")) return .{ .name = "deg", .factor = 180.0 / std.math.pi };
-    if (std.mem.eql(u8, unit, "grad")) return .{ .name = "deg", .factor = 0.9 };
-    if (std.mem.eql(u8, unit, "turn")) return .{ .name = "deg", .factor = 360.0 };
-
-    if (std.mem.eql(u8, unit, "s")) return .{ .name = "s", .factor = 1.0 };
-    if (std.mem.eql(u8, unit, "ms")) return .{ .name = "s", .factor = 0.001 };
-
-    if (std.mem.eql(u8, unit, "Hz")) return .{ .name = "Hz", .factor = 1.0 };
-    if (std.mem.eql(u8, unit, "kHz")) return .{ .name = "Hz", .factor = 1000.0 };
-
-    if (std.mem.eql(u8, unit, "dppx")) return .{ .name = "dppx", .factor = 1.0 };
-    if (std.mem.eql(u8, unit, "dpi")) return .{ .name = "dppx", .factor = 1.0 / 96.0 };
-    if (std.mem.eql(u8, unit, "dpcm")) return .{ .name = "dppx", .factor = 2.54 / 96.0 };
-    return null;
 }
 
 fn unitFactorLessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
@@ -1177,13 +1110,13 @@ fn canonicalizeComparableNumberRuntime(
 
     var scaled = value;
     for (numerators.items) |*unit| {
-        if (canonicalComparableFactorRuntime(unit.*)) |canon| {
+        if (units.canonicalComparableFactorCi(unit.*)) |canon| {
             scaled *= canon.factor;
             unit.* = canon.name;
         }
     }
     for (denominators.items) |*unit| {
-        if (canonicalComparableFactorRuntime(unit.*)) |canon| {
+        if (units.canonicalComparableFactorCi(unit.*)) |canon| {
             scaled /= canon.factor;
             unit.* = canon.name;
         }
@@ -1197,18 +1130,6 @@ fn canonicalizeComparableNumberRuntime(
         .value = scaled,
         .desc = try buildUnitDescriptionFromFactors(alloc, numerators.items, denominators.items),
     };
-}
-
-fn comparableUnitInfoRuntime(unit: []const u8) ?ComparableUnitInfo {
-    return comparableUnitInfo(unit);
-}
-
-fn convertComparableUnitValueRuntime(value: f64, from: []const u8, to: []const u8) ?f64 {
-    if (std.mem.eql(u8, from, to)) return value;
-    const from_u = comparableUnitInfoRuntime(from) orelse return null;
-    const to_u = comparableUnitInfoRuntime(to) orelse return null;
-    if (from_u.family != to_u.family) return null;
-    return value * from_u.factor / to_u.factor;
 }
 
 fn parseSimpleNumberish(pool: *InternPool, number_pool: *value_mod.NumberPool, alloc: std.mem.Allocator, text: []const u8) Error!?Value {
@@ -1529,7 +1450,7 @@ fn simplifyUnitFactorsCaseInsensitive(
         if (!matched) {
             j = 0;
             while (j < denominators.items.len) : (j += 1) {
-                if (convertComparableUnitValueRuntime(1.0, n, denominators.items[j])) |factor| {
+                if (units.convertComparableUnitCi(1.0, n, denominators.items[j])) |factor| {
                     _ = numerators.swapRemove(i);
                     _ = denominators.swapRemove(j);
                     scale *= factor;

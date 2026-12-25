@@ -84,14 +84,37 @@ pub fn canonicalComparableFactorCi(unit: []const u8) ?CanonicalComparableFactor 
     return .{ .name = name, .factor = info.factor };
 }
 
+/// Whether Sass takes two numbers for the same: they round to the same
+/// eleventh decimal place.
+pub fn fuzzyEqual(a: f64, b: f64) bool {
+    if (a == b) return true;
+    // Also false when either is infinite or NaN.
+    if (!(@abs(a - b) <= 1e-11)) return false;
+    return @round(a * 1e11) == @round(b * 1e11);
+}
+
+/// How many of `unit` make up the inch, turn, second, kHz or dpi of its family.
+fn unitsPerWhole(unit: []const u8) ?f64 {
+    const counts = std.StaticStringMap(f64).initComptime(.{
+        .{ "in", 1.0 },          .{ "px", 96.0 },                             .{ "pt", 72.0 },               .{ "pc", 6.0 },
+        .{ "cm", 2.54 },         .{ "mm", 25.4 },                             .{ "q", 101.6 },               .{ "turn", 1.0 },
+        .{ "deg", 360.0 },       .{ "grad", 400.0 },                          .{ "rad", 2.0 * std.math.pi }, .{ "s", 1.0 },
+        .{ "ms", 1000.0 },       .{ "kHz", 1.0 },                             .{ "Hz", 1000.0 },             .{ "dpi", 1.0 },
+        .{ "dppx", 1.0 / 96.0 }, .{ "dpcm", @as(f64, 1.0) / @as(f64, 2.54) },
+    });
+    return counts.get(unit);
+}
+
 /// Cross-unit conversion. Returns `null` if either unit is
 /// unknown or the two units belong to different families.
+/// The factor is worked out before it is applied, as the official CLI does:
+/// `127cm % 50in` is 0 only when `50in` is exactly `127cm`.
 pub fn convertComparableUnitCi(value: f64, from: []const u8, to: []const u8) ?f64 {
     if (std.mem.eql(u8, from, to)) return value;
     const from_info = comparableUnitInfoCi(from) orelse return null;
     const to_info = comparableUnitInfoCi(to) orelse return null;
     if (from_info.family != to_info.family) return null;
-    return value * from_info.factor / to_info.factor;
+    return value * (unitsPerWhole(to).? / unitsPerWhole(from).?);
 }
 pub fn toCanonical(value: f64, unit: []const u8) ?f64 {
     // Length  ->  px
@@ -117,32 +140,5 @@ pub fn toCanonical(value: f64, unit: []const u8) ?f64 {
     if (std.mem.eql(u8, unit, "dppx")) return value;
     if (std.mem.eql(u8, unit, "dpi")) return value / 96.0;
     if (std.mem.eql(u8, unit, "dpcm")) return value * 2.54 / 96.0;
-    return null;
-}
-
-pub fn fromCanonical(value: f64, unit: []const u8) ?f64 {
-    // Length: canonical = px
-    if (std.mem.eql(u8, unit, "px")) return value;
-    if (std.mem.eql(u8, unit, "in")) return value / 96.0;
-    if (std.mem.eql(u8, unit, "cm")) return value * 2.54 / 96.0;
-    if (std.mem.eql(u8, unit, "mm")) return value * 25.4 / 96.0;
-    if (std.mem.eql(u8, unit, "pt")) return value * 72.0 / 96.0;
-    if (std.mem.eql(u8, unit, "pc")) return value * 6.0 / 96.0;
-    if (std.mem.eql(u8, unit, "q")) return value * 101.6 / 96.0;
-    // Angle: canonical = deg
-    if (std.mem.eql(u8, unit, "deg")) return value;
-    if (std.mem.eql(u8, unit, "rad")) return value * std.math.pi / 180.0;
-    if (std.mem.eql(u8, unit, "grad")) return value / 0.9;
-    if (std.mem.eql(u8, unit, "turn")) return value / 360.0;
-    // Time: canonical = s
-    if (std.mem.eql(u8, unit, "s")) return value;
-    if (std.mem.eql(u8, unit, "ms")) return value * 1000.0;
-    // Frequency: canonical = Hz
-    if (std.mem.eql(u8, unit, "Hz")) return value;
-    if (std.mem.eql(u8, unit, "kHz")) return value / 1000.0;
-    // Resolution: canonical = dppx
-    if (std.mem.eql(u8, unit, "dppx")) return value;
-    if (std.mem.eql(u8, unit, "dpi")) return value * 96.0;
-    if (std.mem.eql(u8, unit, "dpcm")) return value * 96.0 / 2.54;
     return null;
 }

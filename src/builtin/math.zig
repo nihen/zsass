@@ -195,15 +195,18 @@ fn roundWithStrategy(number: f64, step: f64, strategy: RoundStrategy) f64 {
             },
         }
     }
+    // How many steps there are is an integer, which has no negative zero:
+    // `round(-1px, 4px)` is `0px`. A negative step gives a zero its sign.
     const abs_step = @abs(step);
     const ratio = number / abs_step;
-    return switch (strategy) {
-        .nearest => roundNearestAwayFromZero(ratio) * abs_step,
-        .up => @ceil(ratio) * abs_step,
-        .down => @floor(ratio) * abs_step,
-        .to_zero => if (std.math.signbit(step)) @floor(ratio) * abs_step else @trunc(ratio) * abs_step,
-        .from_zero => if (ratio >= 0) @ceil(ratio) * abs_step else @floor(ratio) * abs_step,
+    const steps = switch (strategy) {
+        .nearest => roundNearestAwayFromZero(ratio),
+        .up => @ceil(ratio),
+        .down => @floor(ratio),
+        .to_zero => return if (std.math.signbit(step)) @floor(ratio) * abs_step else canonicalizeSignedZero(@trunc(ratio) * abs_step),
+        .from_zero => return if (ratio >= 0) @ceil(ratio) * abs_step else @floor(ratio) * abs_step,
     };
+    return if (steps == 0) std.math.copysign(@as(f64, 0), step) else steps * abs_step;
 }
 
 fn roundToSignificantDigits(value: f64, digits: u8) f64 {
@@ -294,74 +297,11 @@ fn knownCalculationUnitsIncompatible(unit_a: ?[]const u8, unit_b: ?[]const u8) b
     return calc_utils.calcUnitsKnownIncompatible(a, b);
 }
 
-fn toCanonical(value: f64, unit: []const u8) ?f64 {
-    if (std.mem.eql(u8, unit, "px")) return value;
-    if (std.mem.eql(u8, unit, "in")) return value * 96.0;
-    if (std.mem.eql(u8, unit, "cm")) return value * 96.0 / 2.54;
-    if (std.mem.eql(u8, unit, "mm")) return value * 96.0 / 25.4;
-    if (std.mem.eql(u8, unit, "pt")) return value * 96.0 / 72.0;
-    if (std.mem.eql(u8, unit, "pc")) return value * 96.0 / 6.0;
-    if (std.mem.eql(u8, unit, "q")) return value * 96.0 / 101.6;
-
-    if (std.mem.eql(u8, unit, "deg")) return value;
-    if (std.mem.eql(u8, unit, "rad")) return value * 180.0 / std.math.pi;
-    if (std.mem.eql(u8, unit, "grad")) return value * 0.9;
-    if (std.mem.eql(u8, unit, "turn")) return value * 360.0;
-
-    if (std.mem.eql(u8, unit, "s")) return value;
-    if (std.mem.eql(u8, unit, "ms")) return value / 1000.0;
-
-    if (std.mem.eql(u8, unit, "Hz")) return value;
-    if (std.mem.eql(u8, unit, "kHz")) return value * 1000.0;
-
-    if (std.mem.eql(u8, unit, "dppx")) return value;
-    if (std.mem.eql(u8, unit, "dpi")) return value / 96.0;
-    if (std.mem.eql(u8, unit, "dpcm")) return value * 2.54 / 96.0;
-
-    return null;
-}
-
-fn fromCanonical(value: f64, unit: []const u8) ?f64 {
-    if (std.mem.eql(u8, unit, "px")) return value;
-    if (std.mem.eql(u8, unit, "in")) return value / 96.0;
-    if (std.mem.eql(u8, unit, "cm")) return value * 2.54 / 96.0;
-    if (std.mem.eql(u8, unit, "mm")) return value * 25.4 / 96.0;
-    if (std.mem.eql(u8, unit, "pt")) return value * 72.0 / 96.0;
-    if (std.mem.eql(u8, unit, "pc")) return value * 6.0 / 96.0;
-    if (std.mem.eql(u8, unit, "q")) return value * 101.6 / 96.0;
-
-    if (std.mem.eql(u8, unit, "deg")) return value;
-    if (std.mem.eql(u8, unit, "rad")) return value * std.math.pi / 180.0;
-    if (std.mem.eql(u8, unit, "grad")) return value / 0.9;
-    if (std.mem.eql(u8, unit, "turn")) return value / 360.0;
-
-    if (std.mem.eql(u8, unit, "s")) return value;
-    if (std.mem.eql(u8, unit, "ms")) return value * 1000.0;
-
-    if (std.mem.eql(u8, unit, "Hz")) return value;
-    if (std.mem.eql(u8, unit, "kHz")) return value / 1000.0;
-
-    if (std.mem.eql(u8, unit, "dppx")) return value;
-    if (std.mem.eql(u8, unit, "dpi")) return value * 96.0;
-    if (std.mem.eql(u8, unit, "dpcm")) return value * 96.0 / 2.54;
-
-    return null;
-}
-
 fn convertUnit(value: f64, from: ?[]const u8, to: ?[]const u8) ?f64 {
     if (from == null and to == null) return value;
     if (from == null or to == null) return null;
 
-    const from_u = from.?;
-    const to_u = to.?;
-    if (std.mem.eql(u8, from_u, to_u)) return value;
-
-    const from_cat = unitCategory(from_u);
-    const to_cat = unitCategory(to_u);
-    if (from_cat == .unknown or to_cat == .unknown or from_cat != to_cat) return null;
-
-    const canonical = toCanonical(value, from_u) orelse return null;
-    return fromCanonical(canonical, to_u);
+    return units_mod.convertComparableUnitCi(value, from.?, to.?);
 }
 
 fn convertNumberToTargetUnit(ctx: *BuiltinContext, value: Value, target_unit: InternId) BuiltinError!f64 {
@@ -436,6 +376,11 @@ fn matchUnitFactors(ctx: *BuiltinContext, from: []const []const u8, to: []const 
         return null;
     }
     return factor;
+}
+
+/// Whether `a` is less than `b` by more than Sass's precision.
+fn isLess(a: f64, b: f64) bool {
+    return a < b and !units_mod.fuzzyEqual(a, b);
 }
 
 fn minMaxComparableValue(ctx: *BuiltinContext, source: Value, target_unit: InternId) BuiltinError!f64 {
@@ -962,6 +907,11 @@ fn renderCssMathArg(ctx: *BuiltinContext, arg: Value) BuiltinError![]u8 {
     return normalizeCssMathArgText(ctx, unwrapped);
 }
 
+/// The text of a number without the `calc()` around it.
+fn withoutCalc(text: []const u8) []const u8 {
+    return if (std.mem.startsWith(u8, text, "calc(") and text[text.len - 1] == ')') text[5 .. text.len - 1] else text;
+}
+
 /// When a math-builtin (min/max/clamp/abs/etc.) arg is a single `calc(X)` call
 /// string, official Sass CLI unwraps the outer `calc(`...`)` at serialization.
 ///   calc(1 + 2px)      -> 1 + 2px
@@ -1051,11 +1001,7 @@ fn buildCssMathCall(ctx: *BuiltinContext, name: []const u8, args: []const Value)
                 error_format.setContextMessage(msg);
                 return error.SassError;
             }
-            const inner = if (std.mem.startsWith(u8, number_text, "calc(") and number_text[number_text.len - 1] == ')')
-                number_text[5 .. number_text.len - 1]
-            else
-                number_text;
-            try text.appendSlice(ctx.allocator, inner);
+            try text.appendSlice(ctx.allocator, withoutCalc(number_text));
             continue;
         }
         const rendered_raw = try renderCssMathArg(ctx, arg);
@@ -1078,7 +1024,9 @@ fn buildCssMathCall(ctx: *BuiltinContext, name: []const u8, args: []const Value)
             text_args[text_arg_count] = .{ text.items.len, text.items.len + rendered.len };
             text_arg_count += 1;
         }
-        try text.appendSlice(ctx.allocator, rendered);
+        // Within a calculation infinity and NaN stand without the `calc()`
+        // such a number has on its own.
+        try text.appendSlice(ctx.allocator, if (arg.kind() == .number) withoutCalc(rendered) else rendered);
     }
     try text.append(ctx.allocator, ')');
 
@@ -1164,64 +1112,6 @@ fn hasTopLevelMulOrDiv(text: []const u8) bool {
     return false;
 }
 
-fn previousNonWhitespace(text: []const u8, index: usize) ?u8 {
-    var i = index;
-    while (i > 0) {
-        i -= 1;
-        if (!std.ascii.isWhitespace(text[i])) return text[i];
-    }
-    return null;
-}
-
-fn isIdentChar(c: u8) bool {
-    return std.ascii.isAlphabetic(c) or std.ascii.isDigit(c) or c == '_' or c == '-';
-}
-
-fn hasTopLevelModulo(text: []const u8) bool {
-    var depth: usize = 0;
-    var in_string: u8 = 0;
-    var i: usize = 0;
-    while (i < text.len) : (i += 1) {
-        const c = text[i];
-        if (in_string != 0) {
-            if (c == '\\' and i + 1 < text.len) {
-                i += 1;
-                continue;
-            }
-            if (c == in_string) in_string = 0;
-            continue;
-        }
-        if (c == '"' or c == '\'') {
-            in_string = c;
-            continue;
-        }
-        if (c == '(' or c == '[' or c == '{') {
-            depth += 1;
-            continue;
-        }
-        if ((c == ')' or c == ']' or c == '}') and depth > 0) {
-            depth -= 1;
-            continue;
-        }
-        if (depth != 0 or c != '%') continue;
-
-        const prev = previousNonWhitespace(text, i) orelse continue;
-        var j = i + 1;
-        while (j < text.len and std.ascii.isWhitespace(text[j])) : (j += 1) {}
-        if (j >= text.len) continue;
-        const next = text[j];
-
-        const prev_is_operand = std.ascii.isDigit(prev) or
-            prev == ')' or prev == ']' or prev == '}' or
-            prev == '.' or isIdentChar(prev);
-        const next_is_operand = std.ascii.isDigit(next) or
-            next == '$' or next == '(' or next == '[' or next == '{' or
-            next == '.' or next == '-' or isIdentChar(next);
-        if (prev_is_operand and next_is_operand) return true;
-    }
-    return false;
-}
-
 fn valueHasComplexCalculationText(ctx: *BuiltinContext, value: Value) BuiltinError!bool {
     if (value.kind() == .calc_fragment or value.kind() == .interp_fragment) {
         const rendered = try valueToCssString(ctx, value);
@@ -1233,21 +1123,6 @@ fn valueHasComplexCalculationText(ctx: *BuiltinContext, value: Value) BuiltinErr
         if (value.stringQuoted(ctx.string_flags_pool.items)) return false;
         const raw = std.mem.trim(u8, ctx.intern_pool.get(value.stringIntern()), " \t\n\r");
         return hasTopLevelMulOrDiv(raw);
-    }
-    return false;
-}
-
-fn valueHasTopLevelModulo(ctx: *BuiltinContext, value: Value) BuiltinError!bool {
-    if (value.kind() == .calc_fragment or value.kind() == .interp_fragment) {
-        const rendered = try valueToCssString(ctx, value);
-        defer ctx.allocator.free(rendered);
-        const trimmed = std.mem.trim(u8, rendered, " \t\n\r");
-        return hasTopLevelModulo(trimmed);
-    }
-    if (value.isString()) {
-        if (value.stringQuoted(ctx.string_flags_pool.items)) return false;
-        const raw = std.mem.trim(u8, ctx.intern_pool.get(value.stringIntern()), " \t\n\r");
-        return hasTopLevelModulo(raw);
     }
     return false;
 }
@@ -2093,11 +1968,11 @@ fn minmaxVariadicMode(ctx: *BuiltinContext, args: []const Value, is_min: bool, c
                 const vu = unitSlice(ctx, v.unitId(ctx.number_pool));
                 if (bu != null and vu != null and !std.mem.eql(u8, bu.?, vu.?)) {
                     const converted = convertUnit(v.asF64(ctx.number_pool), vu.?, bu.?) orelse return reportIncompatibleUnits(ctx, best, v);
-                    const better = if (is_min) converted < best.asF64(ctx.number_pool) else converted > best.asF64(ctx.number_pool);
+                    const better = if (is_min) isLess(converted, best.asF64(ctx.number_pool)) else isLess(best.asF64(ctx.number_pool), converted);
                     if (better) best = v;
                     continue;
                 }
-                const better = if (is_min) v.asF64(ctx.number_pool) < best.asF64(ctx.number_pool) else v.asF64(ctx.number_pool) > best.asF64(ctx.number_pool);
+                const better = if (is_min) isLess(v.asF64(ctx.number_pool), best.asF64(ctx.number_pool)) else isLess(best.asF64(ctx.number_pool), v.asF64(ctx.number_pool));
                 if (better) best = v;
             }
         }
@@ -2148,7 +2023,7 @@ fn minmaxVariadicMode(ctx: *BuiltinContext, args: []const Value, is_min: bool, c
                 return reportNotCalcCompatible(ctx, if (best_compound) best else arg);
             };
             const converted = arg.asF64(ctx.number_pool) * factor;
-            if ((is_min and converted < best_converted) or (!is_min and converted > best_converted)) {
+            if (if (is_min) isLess(converted, best_converted) else isLess(best_converted, converted)) {
                 best = arg;
                 best_converted = best.asF64(ctx.number_pool);
             }
@@ -2169,7 +2044,7 @@ fn minmaxVariadicMode(ctx: *BuiltinContext, args: []const Value, is_min: bool, c
         };
         // A NaN after the first argument compares as neither less nor
         // greater, and is passed over.
-        if ((is_min and converted < best_converted) or (!is_min and converted > best_converted)) {
+        if (if (is_min) isLess(converted, best_converted) else isLess(best_converted, converted)) {
             best = arg;
             best_converted = best.asF64(ctx.number_pool);
         }
@@ -2605,7 +2480,7 @@ pub fn math_div(ctx: *BuiltinContext, args: []const Value, arg_names: []const In
         const ua = lhs.unitId(ctx.number_pool);
         const ub = rhs.unitId(ctx.number_pool);
 
-        var numerator = a;
+        var factor: f64 = 1.0;
         var out_unit: InternId = .none;
 
         if (ua != .none and ub != .none) {
@@ -2613,8 +2488,8 @@ pub fn math_div(ctx: *BuiltinContext, args: []const Value, arg_names: []const In
             const ub_slice = unitSlice(ctx, ub).?;
             if (std.mem.eql(u8, ua_slice, ub_slice)) {
                 out_unit = .none;
-            } else if (convertUnit(1.0, ub_slice, ua_slice) != null) {
-                if (convertUnit(a, ua_slice, ub_slice)) |converted| numerator = converted;
+            } else if (convertUnit(1.0, ua_slice, ub_slice)) |ratio| {
+                factor = ratio;
                 out_unit = .none;
             } else {
                 var numerators: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -2643,7 +2518,7 @@ pub fn math_div(ctx: *BuiltinContext, args: []const Value, arg_names: []const In
             out_unit = ua;
         }
 
-        const value = try numberLike(ctx, numerator / b, out_unit);
+        const value = try numberLike(ctx, a / b * factor, out_unit);
         return normalizeGeneratedNumberUnit(ctx, value);
     }
     // Otherwise it divides as `/` does: a color is divided by no number
@@ -2734,7 +2609,6 @@ pub fn math_compatible(ctx: *BuiltinContext, args: []const Value) BuiltinError!V
 pub fn math_exp(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
     try expectArity(args, 1);
     const arg = args[0];
-    if (try valueHasTopLevelModulo(ctx, arg)) return error.SassError;
 
     const number = coerceMathNumberValue(ctx, arg) catch |err| switch (err) {
         error.BuiltinType => {
@@ -2751,7 +2625,6 @@ pub fn math_exp(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
 pub fn math_sign(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
     try expectArity(args, 1);
     const arg = args[0];
-    if (try valueHasTopLevelModulo(ctx, arg)) return error.SassError;
     const complex = try valueHasComplexCalculationText(ctx, arg);
 
     const number = coerceMathNumberValue(ctx, arg) catch |err| switch (err) {
@@ -2764,6 +2637,11 @@ pub fn math_sign(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
     };
 
     const raw = number.asF64(ctx.number_pool);
+    // What a percentage stands for can be negative, so its sign is not known.
+    const unit = number.unitId(ctx.number_pool);
+    if (ctx.global_call and !std.math.isNan(raw) and raw != 0 and unit != .none and std.mem.eql(u8, ctx.intern_pool.get(unit), "%")) {
+        return buildCssMathCall(ctx, "sign", args);
+    }
     const result: f64 = if (std.math.isNan(raw))
         std.math.nan(f64)
     else if (raw > 0)
@@ -2775,7 +2653,7 @@ pub fn math_sign(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
     else
         0.0;
 
-    return numberLike(ctx, result, number.unitId(ctx.number_pool));
+    return numberLike(ctx, result, unit);
 }
 
 pub fn math_mod(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
@@ -3121,7 +2999,6 @@ pub fn math_clamp(ctx: *BuiltinContext, args: []const Value, arg_names: []const 
 pub fn math_sqrt(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
     try expectArity(args, 1);
     const arg = args[0];
-    if (try valueHasTopLevelModulo(ctx, arg)) return error.SassError;
     const complex = try valueHasComplexCalculationText(ctx, arg);
 
     const number = coerceMathNumberValue(ctx, arg) catch |err| switch (err) {
@@ -3142,9 +3019,6 @@ pub fn math_pow(ctx: *BuiltinContext, args: []const Value, arg_names: []const In
     const bound = try bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &.{ "base", "exponent" }, 2);
     const base_arg = bound[0].?;
     const exponent_arg = bound[1].?;
-    if (try valueHasTopLevelModulo(ctx, base_arg) or try valueHasTopLevelModulo(ctx, exponent_arg)) {
-        return error.SassError;
-    }
 
     const base = coerceMathNumberValue(ctx, base_arg) catch |err| switch (err) {
         error.BuiltinType => {
@@ -3183,10 +3057,6 @@ pub fn math_log(ctx: *BuiltinContext, args: []const Value, arg_names: []const In
     const bound = try bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &.{ "number", "base" }, 1);
     const number_arg = bound[0].?;
     const base_arg = bound[1];
-    if (try valueHasTopLevelModulo(ctx, number_arg)) return error.SassError;
-    if (base_arg) |base| {
-        if (base.kind() != .nil and try valueHasTopLevelModulo(ctx, base)) return error.SassError;
-    }
 
     const number_complex = try valueHasComplexCalculationText(ctx, number_arg);
     const number_value = coerceMathNumberValue(ctx, number_arg) catch |err| switch (err) {
@@ -3383,7 +3253,6 @@ fn forwardTrig(
 ) BuiltinError!Value {
     try expectArity(args, 1);
     const arg = args[0];
-    if (try valueHasTopLevelModulo(ctx, arg)) return error.SassError;
     const complex = try valueHasComplexCalculationText(ctx, arg);
 
     const number = coerceMathNumberValue(ctx, arg) catch |err| switch (err) {
@@ -3412,7 +3281,6 @@ fn inverseTrig(
 ) BuiltinError!Value {
     try expectArity(args, 1);
     const arg = args[0];
-    if (try valueHasTopLevelModulo(ctx, arg)) return error.SassError;
     const complex = try valueHasComplexCalculationText(ctx, arg);
 
     const number = coerceMathNumberValue(ctx, arg) catch |err| switch (err) {
@@ -3477,7 +3345,6 @@ pub fn math_atan2(ctx: *BuiltinContext, args: []const Value, arg_names: []const 
     const bound = bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &.{ "y", "x" }, 2) catch return error.SassError;
     const y_arg = bound[0] orelse return error.SassError;
     const x_arg = bound[1] orelse return error.SassError;
-    if (try valueHasTopLevelModulo(ctx, y_arg) or try valueHasTopLevelModulo(ctx, x_arg)) return error.SassError;
 
     const y_complex = try valueHasComplexCalculationText(ctx, y_arg);
     const x_complex = try valueHasComplexCalculationText(ctx, x_arg);

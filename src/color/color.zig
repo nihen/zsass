@@ -386,7 +386,7 @@ const rec2020_to_a98_rgb_linear: Matrix3 = .{
 
 const d50_to_d65: Matrix3 = .{
     .{ 0.95547342148807520, -0.02309845494876452, 0.06325924320057065 },
-    .{ -0.02836970933386358, 1.00999539808130410, 0.021041441191917303 },
+    .{ -0.02836970933386358, 1.00999539808130410, 0.0210414411919173 },
     .{ 0.01231401486448199, -0.02050764929889898, 1.33036592624212400 },
 };
 
@@ -651,39 +651,28 @@ fn hslToSrgb(hsl_val: [3]f64) [3]f64 {
     };
 }
 
+/// HSL to sRGB as CSS Color 3 writes it. The order of the operations, the
+/// way the hue is wrapped included, gives the official CLI's last digits.
 fn hslToSrgbStandard(hsl_val: [3]f64) [3]f64 {
-    const h = @mod(hsl_val[0], 360.0);
+    const h = @mod(@mod(hsl_val[0], 360.0) + 360.0, 360.0) / 360.0;
     const s = hsl_val[1] / 100.0;
     const l = hsl_val[2] / 100.0;
 
-    if (s == 0.0) return .{ l, l, l };
+    const m2 = if (l <= 0.5) l * (s + 1.0) else l + s - l * s;
+    const m1 = l * 2.0 - m2;
+    return .{
+        hueToSrgbChannel(m1, m2, h + 1.0 / 3.0),
+        hueToSrgbChannel(m1, m2, h),
+        hueToSrgbChannel(m1, m2, h - 1.0 / 3.0),
+    };
+}
 
-    const c = (1.0 - @abs(2.0 * l - 1.0)) * s;
-    const hp = h / 60.0;
-    const m = l - c / 2.0;
-
-    if (hp < 1.0) {
-        const x = c * hp;
-        return .{ c + m, x + m, m };
-    }
-    if (hp < 2.0) {
-        const x = c * (2.0 - hp);
-        return .{ x + m, c + m, m };
-    }
-    if (hp < 3.0) {
-        const x = c * (hp - 2.0);
-        return .{ m, c + m, x + m };
-    }
-    if (hp < 4.0) {
-        const x = c * (4.0 - hp);
-        return .{ m, x + m, c + m };
-    }
-    if (hp < 5.0) {
-        const x = c * (hp - 4.0);
-        return .{ x + m, m, c + m };
-    }
-    const x = c * (6.0 - hp);
-    return .{ c + m, m, x + m };
+fn hueToSrgbChannel(m1: f64, m2: f64, hue: f64) f64 {
+    const h = if (hue < 0.0) hue + 1.0 else if (hue > 1.0) hue - 1.0 else hue;
+    if (h < 1.0 / 6.0) return m1 + (m2 - m1) * h * 6.0;
+    if (h < 1.0 / 2.0) return m2;
+    if (h < 2.0 / 3.0) return m1 + (m2 - m1) * (2.0 / 3.0 - h) * 6.0;
+    return m1;
 }
 
 /// 6-case hue formula (degrees) shared by srgbToHsl/srgbToHwb. Caller must
@@ -698,55 +687,34 @@ fn hueFromRgb(r: f64, g: f64, b: f64, max_val: f64, delta: f64) f64 {
     return h * 60.0;
 }
 
-fn srgbToHslWithChromaEpsilon(rgb: [3]f64, chroma_threshold: f64) [3]f64 {
+/// Whether `v` is 0 as far as Sass tells numbers apart.
+pub fn isFuzzyZero(v: f64) bool {
+    return @abs(v) < 0.5e-11;
+}
+
+/// With `keep_noise`, what a conversion adds to white counts as chroma.
+fn srgbToHslWithNoise(rgb: [3]f64, keep_noise: bool) [3]f64 {
     if (anyNan3(rgb)) return nan3;
-    const r = rgb[0];
-    const g = rgb[1];
-    const b = rgb[2];
-
-    const max_val = @max(r, @max(g, b));
-    const min_val = @min(r, @min(g, b));
+    const max_val = @max(rgb[0], @max(rgb[1], rgb[2]));
+    const min_val = @min(rgb[0], @min(rgb[1], rgb[2]));
     const delta = max_val - min_val;
-    const l: f64 = (max_val + min_val) / 2.0;
-    const epsilon = 1.0 / 100000.0;
-    const chroma_epsilon: f64 = if (delta > 0.0 and (l < 0.0 or l > 1.0)) 0.0 else chroma_threshold;
+    const l = (max_val + min_val) / 2.0;
+    if (delta == 0.0) return .{ 0.0, 0.0, l * 100.0 };
 
-    var h: f64 = 0.0;
-    var s: f64 = 0.0;
+    const s = if (l == 0.0 or l == 1.0) 0.0 else (max_val - l) / @min(l, 1.0 - l);
+    // Gray but for what a conversion adds has no hue. Near white that little
+    // makes any saturation, so the channels count too.
+    const noise = !keep_noise and l >= 0.0 and l <= 1.0 and isFuzzyZero(delta * 100.0);
+    if (noise or isFuzzyZero(s * 100.0)) return .{ 0.0, 0.0, l * 100.0 };
 
-    if (delta > chroma_epsilon) {
-        s = if (l == 0.0 or l == 1.0) blk: {
-            break :blk 0.0;
-        } else if (l > 0.0 and l < 1.0) blk: {
-            const standard = delta / (1.0 - @abs(2.0 * l - 1.0));
-            const half_range = (max_val - l) / @min(l, 1.0 - l);
-            break :blk if (standard > 1.0 + epsilon) standard else half_range;
-        } else blk: {
-            break :blk (max_val - l) / @min(l, 1.0 - l);
-        };
-
-        h = hueFromRgb(r, g, b, max_val, delta);
-    }
-
-    if (s < 0.0) {
-        h += 180.0;
-        s = @abs(s);
-    }
-
-    if (h >= 360.0) {
-        h -= 360.0;
-    }
-
-    if (delta <= chroma_epsilon or s <= epsilon) {
-        h = 0.0;
-        s = 0.0;
-    }
-
-    return .{ h, s * 100.0, l * 100.0 };
+    var h = hueFromRgb(rgb[0], rgb[1], rgb[2], max_val, delta);
+    if (s < 0.0) h += 180.0;
+    if (h >= 360.0) h -= 360.0;
+    return .{ h, @abs(s) * 100.0, l * 100.0 };
 }
 
 fn srgbToHsl(rgb: [3]f64) [3]f64 {
-    return srgbToHslWithChromaEpsilon(rgb, 1.0 / 100000.0);
+    return srgbToHslWithNoise(rgb, false);
 }
 
 // --- HWB <-> sRGB ---
@@ -779,18 +747,12 @@ fn srgbToHwb(rgb: [3]f64) [3]f64 {
     const blue = rgb[2];
     const w = @min(rgb[0], @min(rgb[1], rgb[2]));
     const max_channel = @max(rgb[0], @max(rgb[1], rgb[2]));
-    const bk = 1.0 - max_channel;
     const w_pct = w * 100.0;
     const bk_pct = 100.0 - max_channel * 100.0;
-    const epsilon = 1.0 / 100000.0;
-    if (w + bk >= 1.0 - epsilon) return .{ 0.0, w_pct, bk_pct };
+    const delta = max_channel - w;
+    if (delta <= 0.0 or isFuzzyZero(delta * 100.0)) return .{ 0.0, w_pct, bk_pct };
 
-    const max_val = max_channel;
-    const min_val = @min(r, @min(g, blue));
-    const delta = max_val - min_val;
-    if (delta <= epsilon) return .{ 0.0, w_pct, bk_pct };
-
-    var hue = hueFromRgb(r, g, blue, max_val, delta);
+    var hue = hueFromRgb(r, g, blue, max_channel, delta);
     if (hue >= 360.0) hue -= 360.0;
     if (hue < 0.0) hue += 360.0;
     return .{ hue, w_pct, bk_pct };
@@ -866,15 +828,43 @@ fn xyzD50ToLab(xyz: [3]f64) [3]f64 {
 
 // --- LCH <-> Lab ---
 
+/// The cosine and sine of `angle`, a hue in radians, rounded from f128.
+/// `@cos` and `@sin` link to compiler-rt, which is off by one ULP for about
+/// one hue in twenty; the official CLI's digits are the correctly rounded ones.
+fn cosSin(angle: f64) struct { cos: f64, sin: f64 } {
+    if (!math.isFinite(angle)) return .{ .cos = math.nan(f64), .sin = math.nan(f64) };
+    const half_pi: f128 = math.pi / 2.0;
+    const quarter = @round(@as(f128, angle) / half_pi);
+    const r = @as(f128, angle) - quarter * half_pi;
+    // |r| <= pi / 4, so the series are exact to far more digits than f64 has
+    // after 12 terms each.
+    var term: f128 = 1.0;
+    var c: f128 = 0.0;
+    var s: f128 = 0.0;
+    for (0..24) |n| {
+        const sign: f128 = if (n % 4 < 2) 1.0 else -1.0;
+        if (n % 2 == 0) c += sign * term else s += sign * term;
+        term *= r / @as(f128, @floatFromInt(n + 1));
+    }
+    const cosine: f64 = @floatCast(c);
+    const sine: f64 = @floatCast(s);
+    return switch (@as(u2, @intFromFloat(@mod(quarter, 4.0)))) {
+        0 => .{ .cos = cosine, .sin = sine },
+        1 => .{ .cos = -sine, .sin = cosine },
+        2 => .{ .cos = -cosine, .sin = -sine },
+        3 => .{ .cos = sine, .sin = -cosine },
+    };
+}
+
 fn lchToLab(lch_val: [3]f64) [3]f64 {
     const l = lch_val[0];
     const c = lch_val[1];
-    const h = lch_val[2] * math.pi / 180.0;
+    const angle = cosSin(lch_val[2] * math.pi / 180.0);
 
     return .{
         l,
-        c * @cos(h),
-        c * @sin(h),
+        c * angle.cos,
+        c * angle.sin,
     };
 }
 
@@ -1040,12 +1030,12 @@ fn oklabToLinearSrgb(oklab_val: [3]f64) [3]f64 {
 fn oklchToOklab(oklch_val: [3]f64) [3]f64 {
     const l = oklch_val[0];
     const c = oklch_val[1];
-    const h = oklch_val[2] * math.pi / 180.0;
+    const angle = cosSin(oklch_val[2] * math.pi / 180.0);
 
     return .{
         l,
-        c * @cos(h),
-        c * @sin(h),
+        c * angle.cos,
+        c * angle.sin,
     };
 }
 
@@ -1089,7 +1079,7 @@ fn xyzD50ToD65(xyz_d50: [3]f64) [3]f64 {
 fn xyzD50ToD65OklabRoute(xyz_d50: [3]f64) [3]f64 {
     const m: Matrix3 = .{
         .{ std.math.nextAfter(f64, std.math.nextAfter(f64, 0.95547342148807520, -std.math.inf(f64)), -std.math.inf(f64)), -0.02309845494876452, 0.06325924320057065 },
-        .{ -0.02836970933386358, 1.00999539808130410, 0.021041441191917303 },
+        .{ -0.02836970933386358, 1.00999539808130410, 0.0210414411919173 },
         .{ 0.01231401486448199, -0.02050764929889898, 1.33036592624212400 },
     };
     return mulMV64(m, xyz_d50);
@@ -1489,7 +1479,7 @@ pub fn convert(color: Color, target: ColorSpace) Color {
                 return Color.init(xyz[0], xyz[1], xyz[2], color.channels[3], .xyz_d65);
             },
             .lch => {
-                const lch = labToLchOffset(-1, 0, xyzD50ToLab(linearSrgbToXyzD50(srgbToLinear(hslToSrgbStandard(channels)))));
+                const lch = labToLchBinary64(xyzD50ToLab(linearSrgbToXyzD50(srgbToLinear(hslToSrgbStandard(channels)))));
                 return Color.init(lch[0], lch[1], lch[2], color.channels[3], .lch);
             },
             else => {},
@@ -1662,7 +1652,7 @@ pub fn convert(color: Color, target: ColorSpace) Color {
             .hsl => {
                 const xyz = linearProphotoToXyzD65(prophotoToLinear(channels));
                 const srgb = canonicalizeRelativeZero(linearToSrgb(canonicalizeRelativeZero(xyzD65ToLinearSrgb(xyz))));
-                const hsl = srgbToHslWithChromaEpsilon(srgb, 0.0);
+                const hsl = srgbToHslWithNoise(srgb, true);
                 return Color.init(hsl[0], hsl[1], hsl[2], color.channels[3], .hsl);
             },
             .lch => {
@@ -1712,6 +1702,13 @@ pub fn convert(color: Color, target: ColorSpace) Color {
             .oklch => {
                 const oklch = oklabToOklch(channels);
                 return Color.init(oklch[0], oklch[1], oklch[2], color.channels[3], .oklch);
+            },
+            else => {},
+        },
+        .lab => switch (target) {
+            .lch => {
+                const lch = labToLchBinary64(channels);
+                return Color.init(lch[0], lch[1], lch[2], color.channels[3], .lch);
             },
             else => {},
         },
@@ -1765,7 +1762,6 @@ pub fn convert(color: Color, target: ColorSpace) Color {
             },
             else => {},
         },
-        else => {},
     }
 
     // Shortcut: if both source and target are D50-native, route through XYZ-D50

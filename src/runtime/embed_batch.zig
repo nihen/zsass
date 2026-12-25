@@ -481,7 +481,7 @@ fn compileOnePathFallible(
         budget,
     );
     defer {
-        if (!borrowed.borrowed_color_pool) borrowed.color_pool.deinit(work_alloc);
+        borrowed.color_pool.deinit(work_alloc);
         borrowed.resolved.deinit();
         borrowed.program.deinit();
     }

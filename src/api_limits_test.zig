@@ -1325,16 +1325,13 @@ test "limits: calculation validation checks its own recursion stack" {
     try std.testing.expectError(error.NestingLimit, compile(a, src, "", &.{}, withLimits(.{ .stack_bytes = 16 * 1024 })));
 }
 
-test "limits: superselector branching consumes execution fuel" {
+test "limits: superselector comparisons consume execution fuel" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var super: []const u8 = ".a";
-    var sub: []const u8 = ".b";
-    for (0..12) |_| {
-        super = try std.fmt.allocPrint(a, ":is({s})", .{super});
-        sub = try std.fmt.allocPrint(a, ":nth-child(2n of {s})", .{sub});
-    }
+    // Each of the covered selectors is compared with every one before `.b`.
+    const super = try repeat(a, &.{ ".a, ", ".b" }, &.{ 400, 1 });
+    const sub = try repeat(a, &.{ ".b, ", ".b" }, &.{ 400, 1 });
     const src = try std.fmt.allocPrint(a, "@use \"sass:selector\"; a {{ x: selector.is-superselector(\"{s}\", \"{s}\"); }}", .{ super, sub });
     try std.testing.expectError(error.ExecutionLimit, compile(a, src, "", &.{}, withLimits(.{ .max_vm_steps = 100_000 })));
 }

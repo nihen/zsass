@@ -146,6 +146,43 @@ pub fn runTopDependencyAtCurrentPosition(self: anytype, module_id: u32, rerun_ea
     }
 }
 
+/// The global variables of the modules that were loaded when it was made.
+const KeptGlobals = struct {
+    modules: std.ArrayListUnmanaged(struct { id: usize, values: []Value, declared: []bool }) = .empty,
+
+    fn save(kept: *KeptGlobals, vm: anytype) std.mem.Allocator.Error!void {
+        for (vm.program.modules, 0..) |mod, id| {
+            if (id >= vm.mod_globals_bufs.len or vm.mod_globals_bufs[id].len == 0) continue;
+            if (!vm.isLoadCssModulePathLoaded(mod.module_path)) continue;
+            try kept.modules.ensureUnusedCapacity(vm.allocator, 1);
+            const values = try vm.allocator.dupe(Value, vm.mod_globals_bufs[id]);
+            errdefer vm.allocator.free(values);
+            const declared = try vm.allocator.dupe(bool, vm.mod_global_declared_bufs[id]);
+            kept.modules.appendAssumeCapacity(.{ .id = id, .values = values, .declared = declared });
+        }
+    }
+
+    /// A variable without a value is one that could not be brought here, such
+    /// as a function: it has the value the run gave it.
+    fn restore(kept: *const KeptGlobals, vm: anytype) void {
+        for (kept.modules.items) |m| {
+            for (m.values, m.declared, 0..) |value, declared, slot| {
+                if (!declared) continue;
+                vm.mod_globals_bufs[m.id][slot] = value;
+                vm.mod_global_declared_bufs[m.id][slot] = true;
+            }
+        }
+    }
+
+    fn deinit(kept: *KeptGlobals, alloc: std.mem.Allocator) void {
+        for (kept.modules.items) |m| {
+            alloc.free(m.values);
+            alloc.free(m.declared);
+        }
+        kept.modules.deinit(alloc);
+    }
+};
+
 pub fn runTopModuleWithSelectorPrefix(self: anytype, module_id: u32, selector_prefix: []const InternId, rerun_each_call: bool) !void {
     if (module_id >= self.program.modules.len) return error.InternalError;
     if (!rerun_each_call and module_id < self.executed_modules.len and self.executed_modules[module_id]) return;
@@ -168,6 +205,7 @@ pub fn runTopModuleWithSelectorPrefix(self: anytype, module_id: u32, selector_pr
         try self.selector_stack.appendSlice(self.allocator, selector_prefix);
         try self.selector_owner_stack.appendNTimes(self.allocator, self.currentEmitModuleTag(), selector_prefix.len);
         try self.scope_push_ir_lens.appendNTimes(self.allocator, self.rule_ir.nodes.items.len, selector_prefix.len);
+        try self.noteRuleEntered(false);
     }
     self.pending_content_module = content_none_sentinel;
     self.pending_content_chunk = content_none_sentinel;
@@ -180,13 +218,13 @@ pub fn runTopModuleWithSelectorPrefix(self: anytype, module_id: u32, selector_pr
     else
         "";
     const already_loaded = current_path.len != 0 and self.isLoadCssModulePathLoaded(current_path);
+    const is_dynamic_root = self.load_css_module_tag_override != null and module_id == self.program.root_index;
     if (already_loaded and !rerun_each_call) {
         if (self.moduleHasStaticConfigSeed(module_id)) {
             // `meta.load-css()` loaded it first.
             error_format.setContextMessage("This module was already loaded, so it can't be configured using \"with\".");
             return error.SassError;
         }
-        const is_dynamic_root = self.load_css_module_tag_override != null and module_id == self.program.root_index;
         if (!is_dynamic_root and !self.moduleTopEmitsCss(module_id)) {
             try self.saveCurrentModuleLoadCssState(module_id);
             return;
@@ -208,7 +246,30 @@ pub fn runTopModuleWithSelectorPrefix(self: anytype, module_id: u32, selector_pr
         self.open_rule_depth = outer_open_rule_depth;
         self.open_block_depth = outer_open_block_depth;
     }
+    // Running a loaded module again only writes its CSS again: it starts
+    // afresh, and in the end the variables of the modules loaded before have
+    // the values they had. Those it loads leave theirs to it, except for one
+    // that has run again already.
+    const reruns = already_loaded and module_id < self.mod_globals_bufs.len;
+    var kept: KeptGlobals = .{};
+    defer kept.deinit(self.allocator);
+    var own_paths: std.AutoHashMapUnmanaged(InternId, void) = .empty;
+    defer own_paths.deinit(self.allocator);
+    const outer_paths = self.rerun_paths;
+    defer self.rerun_paths = outer_paths;
+    var restores = false;
+    if (reruns) {
+        const paths = outer_paths orelse &own_paths;
+        self.rerun_paths = paths;
+        const seen = try paths.getOrPut(self.allocator, try self.intern_pool.intern(current_path));
+        restores = outer_paths == null or seen.found_existing;
+        if (restores) try kept.save(self);
+        @memset(self.mod_globals_bufs[module_id], Value.nil_v);
+        @memset(self.mod_global_declared_bufs[module_id], false);
+        try self.reconfigureGlobals(module_id);
+    }
     try self.runLoopTop();
+    if (restores) kept.restore(self);
     if (!rerun_each_call and module_id < self.executed_modules.len) {
         self.executed_modules[module_id] = true;
         // Snapshot pure-top dependency state right after its top ran, before
@@ -1021,7 +1082,7 @@ pub fn runLoadCssModule(self: anytype, resolved_path: []const u8, config: LoadCs
             deprecation_mod.outer_trace_provider = saved_outer;
             deprecation_mod.outer_root_label = saved_label;
         }
-        break :blk resolver_mod.resolveWithEntryPathColorPoolCachesAndPersistent(self.allocator, &ast, self.intern_pool, resolved_path, self.program.load_paths, self.color_pool, null, null, null, &self.deprecation_opts, null, self.budget) catch |err| return loadCssFailure(err);
+        break :blk resolver_mod.resolveForLoadCss(self.allocator, &ast, self.intern_pool, resolved_path, self.program.load_paths, self.color_pool, &self.deprecation_opts, self.budget) catch |err| return loadCssFailure(err);
     };
     defer resolved.deinit();
 
@@ -1042,6 +1103,7 @@ pub fn runLoadCssModule(self: anytype, resolved_path: []const u8, config: LoadCs
     try self.flushLoadCssStates();
     var child_vm = try self.initLoadCssChildVM(&child_program, is_plain_css_source, parent_selector != null);
     defer child_vm.deinit();
+    for (child_program.modules) |mod| try self.noteLoadCssFile(mod.module_path);
     // A long @error message the module raised is the parent's to print.
     defer if (child_vm.error_message_full) |m| {
         if (self.allocator.dupe(u8, m)) |copy| {
@@ -1066,6 +1128,10 @@ pub fn runLoadCssModule(self: anytype, resolved_path: []const u8, config: LoadCs
     defer freeLoadCssSeedBindingLists(self, &child_vm, seed_bindings);
     child_vm.load_css_seed_bindings = seed_bindings;
     defer child_vm.load_css_seed_bindings = &.{};
+    for (seed_bindings) |seed| {
+        if (seed.value.kind() != .nil) try child_vm.noteConfiguredGlobal(seed.module_id, seed.slot, seed.value);
+    }
+    try child_vm.noteConfigSeeds();
     const start_node_idx = self.rule_ir.nodes.items.len;
     if (parent_selector) |parent| {
         if (is_plain_css_source) {
@@ -1085,6 +1151,8 @@ pub fn runLoadCssModule(self: anytype, resolved_path: []const u8, config: LoadCs
     } else {
         markRuleIrRangeAsTopLevel(self, start_node_idx);
     }
+    var nested_files = child_vm.load_css_files.keyIterator();
+    while (nested_files.next()) |path| try self.noteLoadCssFile(path.*);
     try child_vm.flushLoadCssStates();
     if (opts.sync_state) try self.syncLoadCssChildStates(&child_vm);
 }

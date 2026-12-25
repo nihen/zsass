@@ -148,7 +148,7 @@ const calc_interp_preserve_end = "\x02";
 const media_prelude_preserve_case_marker = "\x01zsass-media-preserve:";
 
 fn fuzzyNumberOrder(a: f64, b: f64) std.math.Order {
-    if (std.math.approxEqAbs(f64, a, b, 1e-11)) return .eq;
+    if (units.fuzzyEqual(a, b)) return .eq;
     return std.math.order(a, b);
 }
 
@@ -844,9 +844,21 @@ pub const VM = struct {
     /// as they are when a `meta.load-css()` starts or this VM's own
     /// `meta.load-css()` run ends.
     load_css_saved_modules: std.ArrayListUnmanaged(u32) = .empty,
+    /// The files `meta.load-css()` read, which `program.modules` lacks.
+    load_css_files: std.StringHashMapUnmanaged(void) = .empty,
     /// root VM owns list backing storage for values stored in `load_css_state_owner`.
     load_css_state_list_pool_owner: std.ArrayListUnmanaged([]Value) = .empty,
     load_css_state_list_pool_ptr: ?*std.ArrayListUnmanaged([]Value) = null,
+    load_css_state_number_pool_owner: value_mod.NumberPool = .empty,
+    load_css_state_number_pool_ptr: ?*value_mod.NumberPool = null,
+    /// The values modules were configured with, for when one runs again.
+    /// They refer to the pools of the saved states.
+    load_css_configs_owner: std.ArrayListUnmanaged(SavedConfig) = .empty,
+    load_css_configs_ptr: ?*std.ArrayListUnmanaged(SavedConfig) = null,
+    load_css_seeds_noted: bool = false,
+    /// While a module already loaded runs again for its CSS, the paths of
+    /// those that have in that run.
+    rerun_paths: ?*std.AutoHashMapUnmanaged(InternId, void) = null,
     /// From which module/tag can the CSS copy loaded with `meta.load-css()` be extended?
     load_css_visible_modules_owner: std.ArrayListUnmanaged(VisibleLoadCssModule) = .empty,
     load_css_visible_modules_ptr: ?*std.ArrayListUnmanaged(VisibleLoadCssModule) = null,
@@ -1084,10 +1096,15 @@ pub const VM = struct {
             self.load_css_state_owner.deinit(self.allocator);
         }
         self.load_css_saved_modules.deinit(self.allocator);
+        var files = self.load_css_files.keyIterator();
+        while (files.next()) |path| self.allocator.free(path.*);
+        self.load_css_files.deinit(self.allocator);
         if (self.load_css_state_list_pool_ptr == &self.load_css_state_list_pool_owner) {
             self.clearOwnedLoadCssSavedLists();
             self.load_css_state_list_pool_owner.deinit(self.allocator);
         }
+        self.load_css_state_number_pool_owner.deinit(self.allocator);
+        self.load_css_configs_owner.deinit(self.allocator);
         if (self.load_css_visible_modules_ptr == &self.load_css_visible_modules_owner) {
             self.load_css_visible_modules_owner.deinit(self.allocator);
         }
@@ -1499,6 +1516,9 @@ pub const VM = struct {
             self.allocator.free(items);
         }
         self.load_css_state_list_pool_owner.clearRetainingCapacity();
+        self.load_css_state_number_pool_owner.clearRetainingCapacity();
+        self.load_css_configs_owner.clearRetainingCapacity();
+        self.load_css_seeds_noted = false;
     }
 
     fn ensureLoadCssLoadedPathsMap(self: *VM) *std.StringHashMapUnmanaged(void) {
@@ -1520,6 +1540,18 @@ pub const VM = struct {
             self.load_css_state_list_pool_ptr = &self.load_css_state_list_pool_owner;
         }
         return self.load_css_state_list_pool_ptr.?;
+    }
+
+    /// The pools the values saved for `meta.load-css()` refer to.
+    fn loadCssStatePools(self: *VM) ValuePools {
+        if (self.load_css_state_number_pool_ptr == null) {
+            self.load_css_state_number_pool_ptr = &self.load_css_state_number_pool_owner;
+        }
+        return .{ .lists = self.ensureLoadCssStateListPool(), .numbers = self.load_css_state_number_pool_ptr.? };
+    }
+
+    fn valuePools(self: *VM) ValuePools {
+        return .{ .lists = &self.list_pool, .numbers = &self.number_pool };
     }
 
     fn ensureLoadCssVisibleModules(self: *VM) *std.ArrayListUnmanaged(VisibleLoadCssModule) {
@@ -1670,27 +1702,29 @@ pub const VM = struct {
         return true;
     }
 
-    fn clonePersistableLoadCssValue(
-        self: *VM,
-        dst_list_pool: *std.ArrayListUnmanaged([]Value),
-        src_list_pool: []const []Value,
-        value: Value,
-    ) VMError!?Value {
+    const SavedConfig = struct { path: InternId, slot: u32, value: Value };
+
+    const ValuePools = struct {
+        lists: *std.ArrayListUnmanaged([]Value),
+        numbers: *value_mod.NumberPool,
+    };
+
+    fn clonePersistableLoadCssValue(self: *VM, dst: ValuePools, src: ValuePools, value: Value) std.mem.Allocator.Error!?Value {
         try stack_guard.check();
         if (value.kind() == .list) {
             const handle: usize = @intCast(value.listHandle());
-            if (handle >= src_list_pool.len) return null;
-            const src_items = src_list_pool[handle];
+            if (handle >= src.lists.items.len) return null;
+            const src_items = src.lists.items[handle];
             const dst_items = try self.allocator.alloc(Value, src_items.len);
             errdefer self.allocator.free(dst_items);
             for (src_items, 0..) |item, i| {
-                dst_items[i] = (try self.clonePersistableLoadCssValue(dst_list_pool, src_list_pool, item)) orelse {
+                dst_items[i] = (try self.clonePersistableLoadCssValue(dst, src, item)) orelse {
                     self.allocator.free(dst_items);
                     return null;
                 };
             }
-            const dst_handle: u32 = @intCast(dst_list_pool.items.len);
-            try dst_list_pool.append(self.allocator, dst_items);
+            const dst_handle: u32 = @intCast(dst.lists.items.len);
+            try dst.lists.append(self.allocator, dst_items);
             return Value.listWithMetaEx(
                 dst_handle,
                 value.listSeparator(self.list_meta_pool.items),
@@ -1700,6 +1734,9 @@ pub const VM = struct {
             );
         }
         if (value.kind() == .callable or value.kind() == .calc_fragment or value.kind() == .interp_fragment) return null;
+        if (value.kind() == .number) {
+            return try Value.number(value.asF64(src.numbers), value.unitId(src.numbers), dst.numbers, self.allocator);
+        }
         return value;
     }
 
@@ -1707,18 +1744,25 @@ pub const VM = struct {
         self: *VM,
         dst_values: []Value,
         dst_declared: []bool,
-        dst_list_pool: *std.ArrayListUnmanaged([]Value),
+        dst: ValuePools,
         src_values: []const Value,
         src_declared: []const bool,
-        src_list_pool: []const []Value,
+        src: ValuePools,
     ) VMError!void {
         const n = @min(@min(dst_values.len, dst_declared.len), @min(src_values.len, src_declared.len));
         var i: usize = 0;
         while (i < n) : (i += 1) {
-            if (!persistableLoadCssValue(src_list_pool, src_values[i])) continue;
-            dst_values[i] = (try self.clonePersistableLoadCssValue(dst_list_pool, src_list_pool, src_values[i])) orelse continue;
+            if (!persistableLoadCssValue(src.lists.items, src_values[i])) continue;
+            dst_values[i] = (try self.clonePersistableLoadCssValue(dst, src, src_values[i])) orelse continue;
             dst_declared[i] = src_declared[i];
         }
+    }
+
+    pub fn noteLoadCssFile(self: *VM, path: []const u8) VMError!void {
+        if (path.len == 0 or self.load_css_files.contains(path)) return;
+        const owned = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(owned);
+        try self.load_css_files.put(self.allocator, owned, {});
     }
 
     /// Notes that the globals of `module_id` are to be saved for
@@ -1753,10 +1797,10 @@ pub const VM = struct {
             self,
             values,
             declared,
-            self.ensureLoadCssStateListPool(),
+            self.loadCssStatePools(),
             values_src,
             declared_src,
-            self.list_pool.items,
+            self.valuePools(),
         );
 
         const map = self.ensureLoadCssStateMap();
@@ -1782,10 +1826,10 @@ pub const VM = struct {
                 self,
                 self.mod_globals_bufs[mid],
                 self.mod_global_declared_bufs[mid],
-                &self.list_pool,
+                self.valuePools(),
                 saved.values,
                 saved.declared,
-                self.ensureLoadCssStateListPool().items,
+                self.loadCssStatePools(),
             );
         }
     }
@@ -1808,10 +1852,10 @@ pub const VM = struct {
                 self,
                 self.mod_globals_bufs[parent_mid],
                 self.mod_global_declared_bufs[parent_mid],
-                &self.list_pool,
+                self.valuePools(),
                 child_vm.mod_globals_bufs[child_mid],
                 child_vm.mod_global_declared_bufs[child_mid],
-                child_vm.list_pool.items,
+                child_vm.valuePools(),
             );
         }
     }
@@ -2082,6 +2126,7 @@ pub const VM = struct {
             @memcpy(dst_declared, saved.declared);
             self.executed_modules[mid] = true;
             try self.markLoadCssModulePathLoaded(mod.module_path);
+            try self.saveCurrentModuleLoadCssState(@intCast(mid));
             perf.note(.cross_entry_seed);
         }
     }
@@ -2202,7 +2247,46 @@ pub const VM = struct {
 
         try self.ensureStaticEvalListsLoaded();
 
+        try self.setConfiguredGlobals(null);
+    }
+
+    /// Notes, for when the module runs again, a value it was configured with.
+    /// Only the first load of a module configures it.
+    pub fn noteConfiguredGlobal(self: *VM, module_id: u32, slot: u32, value: Value) std.mem.Allocator.Error!void {
+        const path = try self.intern_pool.intern(self.program.modules[module_id].module_path);
+        for (self.loadCssConfigs().items) |saved| if (saved.path == path and saved.slot == slot) return;
+        const saved = (try self.clonePersistableLoadCssValue(self.loadCssStatePools(), self.valuePools(), value)) orelse return;
+        try self.loadCssConfigs().append(self.allocator, .{ .path = path, .slot = slot, .value = saved });
+    }
+
+    /// Notes what the `with` clauses of this program configure.
+    pub fn noteConfigSeeds(self: *VM) std.mem.Allocator.Error!void {
+        if (self.load_css_seeds_noted) return;
+        self.load_css_seeds_noted = true;
+        for (self.program.module_config_seeds) |seed| try self.noteConfiguredGlobal(seed.module_id, seed.slot, seed.value);
+    }
+
+    fn loadCssConfigs(self: *VM) *std.ArrayListUnmanaged(SavedConfig) {
+        return self.load_css_configs_ptr orelse &self.load_css_configs_owner;
+    }
+
+    /// Gives the variables of `module_id`, which runs again, the values they
+    /// were configured with, by this program or one that loaded it.
+    pub fn reconfigureGlobals(self: *VM, module_id: u32) VMError!void {
+        try self.setConfiguredGlobals(module_id);
+        const row = self.mod_globals_bufs[module_id];
+        const path = try self.intern_pool.intern(self.program.modules[module_id].module_path);
+        for (self.loadCssConfigs().items) |saved| {
+            if (saved.path != path or saved.slot >= row.len) continue;
+            row[saved.slot] = (try self.clonePersistableLoadCssValue(self.valuePools(), self.loadCssStatePools(), saved.value)) orelse continue;
+        }
+    }
+
+    /// Gives the variables of `only`, or of every module, the values that
+    /// `with` clauses configure.
+    pub fn setConfiguredGlobals(self: *VM, only: ?u32) error{InternalError}!void {
         for (self.program.module_config_seeds) |seed| {
+            if (only) |id| if (seed.module_id != id) continue;
             if (seed.module_id >= self.mod_globals_bufs.len) return error.InternalError;
             const row = self.mod_globals_bufs[seed.module_id];
             if (seed.slot >= row.len) return error.InternalError;
@@ -2215,6 +2299,7 @@ pub const VM = struct {
         }
 
         for (self.load_css_seed_bindings) |seed| {
+            if (only) |id| if (seed.module_id != id) continue;
             if (seed.module_id >= self.mod_globals_bufs.len) return error.InternalError;
             const row = self.mod_globals_bufs[seed.module_id];
             if (seed.slot >= row.len) return error.InternalError;
@@ -2394,11 +2479,13 @@ pub const VM = struct {
         return self.current_builtin_local_slot_hint;
     }
 
-    pub fn isCurrentFrameSlotDeclared(self: *const VM, slot: u32) bool {
+    /// Whether the local variable at `slot`, or one it stands for in the
+    /// frame, is set.
+    pub fn isCurrentFrameSlotDeclared(self: *VM, slot: u32) bool {
         if (self.frame_stack.items.len == 0) return false;
         const fr = self.frame_stack.items[self.frame_stack.items.len - 1];
-        if (slot >= fr.declared.len) return false;
-        return fr.declared[slot];
+        const read = self.variableReadFor(&fr, slot);
+        return read < fr.declared.len and fr.declared[read];
     }
 
     fn requireDeclaredFrameSlot(self: *const VM, fr: *const Frame, slot: usize) VMError!Value {
@@ -2413,29 +2500,51 @@ pub const VM = struct {
 
     /// `readFrameLocalWithFallback` for a read that uses the value, which
     /// fails on a variable nothing set (see `slotIsUnknownGlobal`).
-    fn readFrameLocalChecked(self: *const VM, fr: *const Frame, slot: usize) VMError!Value {
-        const v = try self.readFrameLocalWithFallback(fr, slot);
-        if (slot < fr.declared.len and !fr.declared[slot] and self.slotIsUnknownGlobal(slot)) {
+    fn readFrameLocalChecked(self: *VM, fr: *const Frame, slot: usize) VMError!Value {
+        return self.readFrameLocalWithFallback(fr, slot, false);
+    }
+
+    fn readFrameLocalWithFallback(self: *VM, fr: *const Frame, slot: usize, unset_ok: bool) VMError!Value {
+        if (slot >= fr.locals.len) return error.BadJump;
+        if (slot >= fr.declared.len or fr.declared[slot]) return fr.locals[slot];
+        const read = self.variableReadFor(fr, @intCast(slot));
+        if (resolver_mod.decodeCrossAssignSlot(read)) |target| return self.readModuleSlot(target.module_id, target.slot);
+        if (read >= fr.locals.len) return error.BadJump;
+        // A function or mixin names a variable nothing declared when it was
+        // read: undefined, as in Sass, unless an assignment has reached it.
+        if (!unset_ok and !(read < fr.declared.len and fr.declared[read]) and self.slotIsUnknownGlobal(read)) {
             error_format.setContextMessage("Undefined variable.");
             return error.SassError;
         }
-        return v;
+        return fr.locals[read];
     }
 
-    fn readFrameLocalWithFallback(self: *const VM, fr: *const Frame, slot: usize) VMError!Value {
-        if (slot >= fr.locals.len) return error.BadJump;
-        if (slot < fr.declared.len and !fr.declared[slot] and self.current_module < self.program.modules.len) {
-            const mod = &self.program.modules[self.current_module];
-            if (slot < mod.local_fallback_slots.len) {
-                const fallback_raw = mod.local_fallback_slots[slot];
-                if (fallback_raw != std.math.maxInt(u32)) {
-                    const fallback_slot: usize = @intCast(fallback_raw);
-                    if (fallback_slot >= fr.locals.len) return error.BadJump;
-                    return fr.locals[fallback_slot];
-                }
-            }
+    fn readModuleSlot(self: *VM, module_id: u32, slot: usize) VMError!Value {
+        if (module_id >= self.mod_globals_bufs.len) {
+            const number = resolver_mod.mathVariableAt(module_id, @intCast(slot)) orelse return error.BadJump;
+            return Value.number(number, .none, &self.number_pool, self.allocator);
         }
-        return fr.locals[slot];
+        const row = self.mod_globals_bufs[module_id];
+        if (slot >= row.len) return error.BadJump;
+        return row[slot];
+    }
+
+    /// The variable a read of `slot` takes: the first set of those the chunk
+    /// has it stand for, or the last.
+    fn variableReadFor(self: *VM, fr: *const Frame, slot: u32) u32 {
+        if (self.current_module >= self.program.modules.len) return slot;
+        const fallbacks = self.getChunk(self.current_module, self.current_chunk).local_fallbacks;
+        var current = slot;
+        next: while (current >= fr.declared.len or !fr.declared[current]) {
+            for (fallbacks) |entry| {
+                if (entry.slot != current) continue;
+                current = entry.outer;
+                if (resolver_mod.decodeCrossAssignSlot(current) != null) break :next;
+                continue :next;
+            }
+            break;
+        }
+        return current;
     }
 
     fn requireDeclaredModuleSlot(self: *const VM, module_id: u32, slot: u32) VMError!Value {
@@ -2549,9 +2658,11 @@ pub const VM = struct {
         // may have open blocks. It resolves `@at-root` within what it
         // appended; the parent normalizes the finished IR.
         if (self.shares_parent_rule_ir) {
+            try self.rule_ir.findDroppedMediaFrom(self.allocator, self.intern_pool, self.shared_rule_ir_start);
             try self.rule_ir.normalizeAtRootBubblesFrom(self.allocator, self.intern_pool, self.shared_rule_ir_start);
             return;
         }
+        try self.rule_ir.settleMediaQueries(self.allocator, self.intern_pool);
         try self.rule_ir.normalizeAtRootBubblesRuleIR(self.allocator, self.intern_pool);
         try self.rule_ir.normalizeNestedMediaRuleIR(self.allocator, self.intern_pool);
     }
@@ -3114,6 +3225,7 @@ pub const VM = struct {
             .load_local => try self.opLoadLocal(inst),
             .load_local_strict => try self.opLoadLocalStrict(inst),
             .load_local_declared => try self.opLoadLocalDeclared(inst),
+            .load_configured => try self.push(try self.configuredValue(self.current_module, inst.arg_b)),
             .set_evaluating_defaults => {
                 if (self.frame_stack.items.len == 0) return error.InternalError;
                 self.frame_stack.items[self.frame_stack.items.len - 1].evaluating_defaults = inst.arg_a != 0;
@@ -3394,24 +3506,11 @@ pub const VM = struct {
     inline fn opLoadLocal(self: *VM, inst: Instruction) VMError!void {
         const slot_raw: u32 = inst.arg_b;
         if (resolver_mod.decodeCrossAssignSlot(slot_raw)) |target| {
-            if (target.module_id >= self.mod_globals_bufs.len) return error.BadJump;
-            const row = self.mod_globals_bufs[target.module_id];
-            const target_slot: usize = @intCast(target.slot);
-            if (target_slot >= row.len) return error.BadJump;
-            try self.push(row[target_slot]);
-            return;
+            return self.push(try self.readModuleSlot(target.module_id, target.slot));
         }
-        const slot: usize = @intCast(slot_raw);
-        const fr = self.frame_stack.items[self.frame_stack.items.len - 1];
-        try self.push(try self.readFrameLocalWithFallback(&fr, slot));
-        // A function or mixin names a variable nothing declared when it was
-        // read: undefined, as in Sass, unless an assignment has reached it.
-        if (inst.arg_a & opcode_mod.load_local_flag_unset_ok == 0 and
-            slot < fr.declared.len and !fr.declared[slot] and self.slotIsUnknownGlobal(slot))
-        {
-            error_format.setContextMessage("Undefined variable.");
-            return error.SassError;
-        }
+        const fr = &self.frame_stack.items[self.frame_stack.items.len - 1];
+        const unset_ok = inst.arg_a & opcode_mod.load_local_flag_unset_ok != 0;
+        try self.push(try self.readFrameLocalWithFallback(fr, slot_raw, unset_ok));
     }
 
     /// The slot is one the resolver gave a name a callable used but nothing
@@ -3440,8 +3539,29 @@ pub const VM = struct {
     inline fn opLoadLocalDeclared(self: *VM, inst: Instruction) VMError!void {
         const slot: usize = @intCast(inst.arg_b);
         const fr = self.frame_stack.items[self.frame_stack.items.len - 1];
+        if (resolver_mod.decodeCrossAssignSlot(inst.arg_b)) |cross| {
+            const set = cross.module_id >= self.program.modules.len or self.isModuleGlobalDeclared(cross.module_id, cross.slot);
+            return self.push(if (set) Value.true_v else Value.false_v);
+        }
         if (slot >= fr.declared.len) return error.BadJump;
-        try self.push(if (fr.declared[slot]) Value.true_v else Value.false_v);
+        // A global may have been set outside this frame.
+        const set = fr.declared[slot] or (inst.arg_a != 0 and self.isModuleGlobalDeclared(self.current_module, inst.arg_b));
+        try self.push(if (set) Value.true_v else Value.false_v);
+    }
+
+    fn configuredValue(self: *VM, module_id: u32, slot: u32) std.mem.Allocator.Error!Value {
+        const path = try self.intern_pool.intern(self.program.modules[module_id].module_path);
+        for (self.loadCssConfigs().items) |saved| {
+            if (saved.path != path or saved.slot != slot) continue;
+            return (try self.clonePersistableLoadCssValue(self.valuePools(), self.loadCssStatePools(), saved.value)) orelse Value.nil_v;
+        }
+        for (self.load_css_seed_bindings) |seed| {
+            if (seed.module_id == module_id and seed.slot == slot and seed.value.kind() != .nil) return seed.value;
+        }
+        for (self.program.module_config_seeds) |seed| {
+            if (seed.module_id == module_id and seed.slot == slot) return seed.value;
+        }
+        return Value.nil_v;
     }
 
     inline fn opStoreLocal(self: *VM, inst: Instruction) VMError!void {
@@ -3572,12 +3692,12 @@ pub const VM = struct {
                 if (self.frame_origins.get(self.frameSlotKey(locals, slot_raw))) |o| return o;
                 // An undeclared slot reads its fallback, as `readFrameLocalWithFallback` does.
                 const fr = &self.frame_stack.items[self.frame_stack.items.len - 1];
-                if (self.default_origin_frame == null and slot_raw < fr.declared.len and !fr.declared[slot_raw] and module < self.program.modules.len) {
-                    const fallbacks = self.program.modules[module].local_fallback_slots;
-                    if (slot_raw < fallbacks.len and fallbacks[slot_raw] != std.math.maxInt(u32)) {
-                        const fallback = fallbacks[slot_raw];
-                        if (self.frame_origins.get(self.frameSlotKey(locals, fallback))) |o| return o;
-                        return self.var_origins.get(originKey(module, fallback));
+                if (self.default_origin_frame == null and slot_raw < fr.declared.len and !fr.declared[slot_raw]) {
+                    const read = self.variableReadFor(fr, slot_raw);
+                    if (resolver_mod.decodeCrossAssignSlot(read)) |target| return self.var_origins.get(originKey(target.module_id, target.slot));
+                    if (read != slot_raw) {
+                        if (self.frame_origins.get(self.frameSlotKey(locals, read))) |o| return o;
+                        return self.var_origins.get(originKey(module, read));
                     }
                 }
             }
@@ -4173,12 +4293,7 @@ pub const VM = struct {
     }
 
     inline fn opLoadModGlobal(self: *VM, inst: Instruction) VMError!void {
-        const mid: u32 = inst.arg_a;
-        const slot: usize = @intCast(inst.arg_b);
-        if (mid >= self.mod_globals_bufs.len) return error.BadJump;
-        const row = self.mod_globals_bufs[mid];
-        if (slot >= row.len) return error.BadJump;
-        try self.push(row[slot]);
+        try self.push(try self.readModuleSlot(inst.arg_a, inst.arg_b));
     }
 
     inline fn opLoadModGlobalStrict(self: *VM, inst: Instruction) VMError!void {
@@ -5460,6 +5575,7 @@ pub const VM = struct {
                                 self.currentEmitModuleTag();
                             try self.selector_owner_stack.append(self.allocator, outer_owner);
                             try self.scope_push_ir_lens.append(self.allocator, self.rule_ir.nodes.items.len);
+                            try self.noteRuleEntered(false);
                             kf_frame.pushed_outer = true;
                         }
                     }
@@ -5620,12 +5736,17 @@ pub const VM = struct {
                         const callable = std.enums.fromInt(opcode_mod.StaticArgumentCallable, inst.arg_b) orelse return error.BadJump;
                         self.callable_decl_error = .{ .module_id = 0, .start = 0, .end = 0, .name = "", .callee_frame = false, .builtin_url = "sass:meta", .builtin_text = callable.declaration() };
                     } else if (inst.arg_a == 3) {
-                        // A namespace taken again: the @use that took it.
+                        // A namespace or a forwarded member taken again:
+                        // the rule that took it.
                         const fid = self.diagnosticModuleIndex();
                         if (fid < self.program.modules.len and inst.arg_b < self.program.modules[fid].static_error_spans.len) {
-                            const taken = self.program.modules[fid].static_error_spans[inst.arg_b].span;
+                            const clash = self.program.modules[fid].static_error_spans[inst.arg_b];
+                            const taken = clash.span;
                             self.callable_decl_error = .{ .module_id = @intCast(fid), .start = taken.start, .end = taken.end, .name = "", .callee_frame = false, .path = vm_dispatch.importedFilePath(self) };
-                            error_format.setSpanLabelsSharedBox("new @use", "original @use");
+                            switch (clash.rule) {
+                                .use => error_format.setSpanLabelsSharedBox("new @use", "original @use"),
+                                .forward => error_format.setSpanLabelsSharedBox("new @forward", "original @forward"),
+                            }
                         }
                     }
                     return error.SassError;
@@ -6212,7 +6333,7 @@ pub const VM = struct {
             try self.noteScopeExtendCount(out_id);
             try self.selector_owner_stack.append(self.allocator, owner_module);
             try self.scope_push_ir_lens.append(self.allocator, self.rule_ir.nodes.items.len);
-            try self.noteRuleEntered();
+            try self.noteRuleEntered(true);
             var span = self.current_source_span;
             span.file_id = owner_module;
             if (self.selector_text_start) |start| span.start = start;
@@ -6247,7 +6368,7 @@ pub const VM = struct {
             try self.noteScopeExtendCount(out_id);
             try self.selector_owner_stack.append(self.allocator, self.currentSelectorPushOwnerModuleTag());
             try self.scope_push_ir_lens.append(self.allocator, self.rule_ir.nodes.items.len);
-            try self.noteRuleEntered();
+            try self.noteRuleEntered(true);
         }
         if (!dynamic and !in_keyframes_step) try self.warnAdjacentCompounds(self.intern_pool.get(@fromBackingInt(@intCast(inst.arg_b))));
         try self.noteBogusRule(out_id);
@@ -6455,18 +6576,28 @@ pub const VM = struct {
         return true;
     }
 
-    /// A style rule is entered inside an at-rule: it is in that at-rule
-    /// as it is now, whatever is put after the at-rule later.
-    fn noteRuleEntered(self: *VM) VMError!void {
-        if (!self.rulesStayInOpenAtRules()) return;
-        try self.rule_ir.rule_entries.append(self.allocator, @intCast(self.rule_ir.nodes.items.len));
+    /// A style rule is entered. Inside an at-rule, it is in that at-rule as
+    /// it is now, whatever is put after the at-rule later.
+    pub fn noteRuleEntered(self: *VM, in_at_rule: bool) VMError!void {
+        try self.rule_ir.rule_entries.append(self.allocator, .{
+            .node_idx = @intCast(self.rule_ir.nodes.items.len),
+            .stays = in_at_rule and self.rulesStayInOpenAtRules(),
+        });
     }
 
     pub fn noteRuleBeginEntry(self: *VM, node_idx: usize) VMError!void {
-        if (!self.rulesStayInOpenAtRules()) return;
+        if (self.open_at_rule_bubble_stack.items.len == 0) return;
         if (self.scope_push_ir_lens.items.len != self.selector_stack.items.len) return;
-        const entry = self.scope_push_ir_lens.getLastOrNull() orelse return;
-        try self.rule_ir.rule_entry_of.put(self.allocator, self.rule_ir.nodes.items[node_idx].payload, @intCast(entry));
+        const entered_at = self.scope_push_ir_lens.getLastOrNull() orelse return;
+        // The last with this number: others were entered with nothing
+        // written between, or are written out already.
+        const entries = self.rule_ir.rule_entries.items;
+        const after = std.sort.upperBound(rule_ir_mod.RuleEntry, entries, @as(u32, @intCast(entered_at)), rule_ir_mod.RuleEntry.order);
+        if (after == 0 or entries[after - 1].node_idx != entered_at) return;
+        try self.rule_ir.rule_entry_of.put(self.allocator, self.rule_ir.nodes.items[node_idx].payload, .{
+            .index = @intCast(after - 1),
+            .stays = self.rulesStayInOpenAtRules(),
+        });
     }
 
     fn pushAtRootScope(self: *VM, keep_prefix_arg: bool) VMError!void {
@@ -6647,6 +6778,7 @@ pub const VM = struct {
                 try self.selector_stack.append(self.allocator, sel);
                 try self.selector_owner_stack.append(self.allocator, if (i < outer.owner_modules.len) outer.owner_modules[i] else self.currentEmitModuleTag());
                 try self.scope_push_ir_lens.append(self.allocator, self.rule_ir.nodes.items.len);
+                try self.noteRuleEntered(false);
             }
             try self.rule_ir.appendAtRuleBegin(self.allocator, step_id, null, 0, false, self.currentSourceSpan());
             try self.rule_ir.markBareBlockNameAt(self.allocator, self.rule_ir.nodes.items.len - 1);
@@ -7124,6 +7256,10 @@ pub const VM = struct {
                     // other way, and all of it is a string.
                     const short = self.calc_zero_forms.get(val.stringIntern());
                     if (short == .none) return;
+                    // A calculation no interpolation is part of has numbers
+                    // only.
+                    if (short == null and val.stringIsCalculation() and
+                        std.mem.indexOf(u8, stored, calc_interp_preserve_start) == null) return;
                     // The declaration has the calculation on one line.
                     const plain = try calc_utils.textWithoutCalculationMarks(self.allocator, text);
                     defer if (plain.ptr != text.ptr) self.allocator.free(plain);
@@ -7223,6 +7359,7 @@ pub const VM = struct {
         errdefer _ = self.selector_owner_stack.pop();
         try self.scope_push_ir_lens.append(self.allocator, self.rule_ir.nodes.items.len);
         errdefer _ = self.scope_push_ir_lens.pop();
+        try self.noteRuleEntered(false);
         try self.appendCurrentRuleBegin(true);
         self.recent_popped_selector = null;
     }
@@ -7826,7 +7963,7 @@ pub const VM = struct {
         if (err != error.SassError or error_format.currentContextMessage() != null) return err;
         const text = self.inspectForMessage(operand) catch return err;
         const open_paren = std.mem.indexOfScalar(u8, text, '(');
-        const is_calculation = open_paren != null and open_paren.? > 0 and css_utils.containsCalcFunction(text[0 .. open_paren.? + 1]);
+        const is_calculation = open_paren != null and open_paren.? > 0 and css_utils.containsCalculationFunction(text[0 .. open_paren.? + 1]);
         const parens = std.mem.eql(u8, op, "-") and !is_calculation;
         var buf: [512]u8 = undefined;
         const msg = (if (parens)
@@ -10726,7 +10863,8 @@ pub const VM = struct {
         return vm_cross_module.runLoadCssModule(self, resolved_path, config, .{});
     }
 
-    pub fn initLoadCssChildVM(self: *VM, child_program: *Program, is_plain_css_source: bool, has_parent_selector: bool) std.mem.Allocator.Error!VM {
+    pub fn initLoadCssChildVM(self: *VM, child_program: *Program, is_plain_css_source: bool, has_parent_selector: bool) VMError!VM {
+        try self.noteConfigSeeds();
         var child_vm = try VM.init(self.allocator, self.intern_pool, self.color_pool, self.rule_ir, child_program);
         child_vm.error_sink_fd = self.error_sink_fd;
         child_vm.budget = self.budget;
@@ -10737,7 +10875,11 @@ pub const VM = struct {
         child_vm.load_css_stack_ptr = self.load_css_stack_ptr;
         child_vm.load_css_loaded_paths_ptr = self.load_css_loaded_paths_ptr;
         child_vm.load_css_state_ptr = self.load_css_state_ptr;
-        child_vm.load_css_state_list_pool_ptr = self.ensureLoadCssStateListPool();
+        const state_pools = self.loadCssStatePools();
+        child_vm.load_css_configs_ptr = self.loadCssConfigs();
+        child_vm.rerun_paths = self.rerun_paths;
+        child_vm.load_css_state_list_pool_ptr = state_pools.lists;
+        child_vm.load_css_state_number_pool_ptr = state_pools.numbers;
         child_vm.load_css_visible_modules_ptr = self.load_css_visible_modules_ptr;
         child_vm.load_css_next_tag_ptr = self.load_css_next_tag_ptr;
         child_vm.load_css_module_tag_override = self.load_css_next_tag_ptr.?.* - 1;
@@ -11557,7 +11699,7 @@ fn isUnquotedCalcLikeString(pool: *InternPool, v: Value) bool {
     // A string that only reads like a calculation is text.
     if (!v.stringIsCalculation()) return false;
     const raw = calc_utils.stripCalcArgMarker(pool.get(v.stringIntern()));
-    return css_utils.containsCalcFunction(raw);
+    return css_utils.containsCalculationFunction(raw);
 }
 
 fn numberIsNegative(number_pool: *NumberPool, v: Value) bool {
@@ -13010,7 +13152,7 @@ fn divValues(
         const ub = rhs.unitId(number_pool);
 
         const numerator = lhs.asF64(number_pool);
-        var denominator = rhs.asF64(number_pool);
+        const denominator = rhs.asF64(number_pool);
         var factor: f64 = 1.0;
         var out_unit: InternId = .none;
 
@@ -13021,8 +13163,8 @@ fn divValues(
         } else if (ua != .none and std.mem.eql(u8, pool.get(ua), pool.get(ub))) {
             out_unit = .none;
         } else if (ua != .none) {
-            if (convertComparableUnitValueRuntime(denominator, pool.get(ub), pool.get(ua))) |converted| {
-                denominator = converted;
+            if (convertComparableUnitValueRuntime(1.0, pool.get(ua), pool.get(ub))) |ratio| {
+                factor = ratio;
                 out_unit = .none;
             } else if (try combineUnitIdsForOp(pool, alloc, ua, ub)) |combined| {
                 factor = combined.factor;
@@ -20675,7 +20817,7 @@ fn compileWithAstCacheToCss(
         null,
         null,
     );
-    defer if (!r.borrowed_color_pool) r.color_pool.deinit(allocator);
+    defer r.color_pool.deinit(allocator);
     defer r.resolved.deinit();
     defer r.program.deinit();
 
@@ -20718,7 +20860,7 @@ fn compileWithSharedPoolCrossEntryToCss(
         null,
         null,
     );
-    defer if (!r.borrowed_color_pool) r.color_pool.deinit(allocator);
+    defer r.color_pool.deinit(allocator);
     defer r.resolved.deinit();
     defer r.program.deinit();
 
@@ -20851,7 +20993,7 @@ test "vm: cross-entry seed preserves load-css configured-load guard" {
         null,
         null,
     );
-    defer if (!r.borrowed_color_pool) r.color_pool.deinit(allocator);
+    defer r.color_pool.deinit(allocator);
     defer r.resolved.deinit();
     defer r.program.deinit();
 

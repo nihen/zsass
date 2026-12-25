@@ -75,6 +75,8 @@ pub const PersistentResolverState = struct {
     /// Set once an entry reached a module that configures another; from
     /// then on this worker compiles entries without shared records.
     config_unsafe: bool = false,
+    /// See `PersistentResolveContext.entry_unsafe`.
+    entry_unsafe: bool = false,
     /// See `PersistentResolveContext.shared_configurable`.
     shared_configurable: bool = false,
 
@@ -105,6 +107,7 @@ pub const PersistentResolverState = struct {
             .import_origins = &self.import_origins,
             .shared_value_pools = &self.shared_value_pools,
             .config_unsafe = &self.config_unsafe,
+            .entry_unsafe = &self.entry_unsafe,
             .shared_configurable = &self.shared_configurable,
         };
     }
@@ -142,8 +145,31 @@ pub const PersistentResolverState = struct {
         self.compile_arena.deinit();
         //ColorPool is ArrayListUnmanaged and uses external alloc, so deinit it individually.
         self.color_pool.deinit(self.alloc);
+        self.compiled_chunks.deinit(self.alloc);
         //shared_value_pools is a group of ArrayListUnmanaged with self.alloc as backend.
         self.shared_value_pools.deinit(self.alloc);
         self.preamble_checkpoints.deinit();
     }
 };
+
+test "persistent resolver: an entry adds colors to a pool of its own" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pool = try intern_pool_mod.InternPool.init(a);
+    var source_cache = source_cache_mod.SharedSourceCache.init(alloc);
+    defer source_cache.deinit();
+    var ast_cache = ast_cache_mod.ParsedAstCache.init(alloc, &pool);
+    defer ast_cache.deinit();
+    var state = PersistentResolverState.init(alloc, &pool, &source_cache, &ast_cache);
+    defer state.deinit();
+    var result = try compiler_mod.parseResolveCompileWithPoolPhaseTimerCachesAndPersistent(a, "a {b: #abcdef; c: #123456}", "/tmp/in.scss", &.{}, null, &pool, &source_cache, &ast_cache, state.compileContext(), null, null, null);
+    defer {
+        result.color_pool.deinit(a);
+        result.resolved.deinit();
+        result.program.deinit();
+    }
+    try std.testing.expect(state.color_pool.items.len > 0);
+    try std.testing.expect(result.color_pool.items.ptr != state.color_pool.items.ptr);
+}

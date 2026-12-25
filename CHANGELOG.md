@@ -4,6 +4,73 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+- A variable that a mixin, a function, a content block, a loop or another
+  module sets is no longer taken for its first value: `@if` chose the wrong
+  branch after `$z: 1; @include m;` when `m`, declared before, sets
+  `$z: 5 !global`, and after `a.$z: 3`.
+- Variables follow the scope rules in flow blocks: an `@if` that is not taken
+  is not resolved, the passes of a loop share a scope, a `!default` in a rule,
+  mixin or function sees the global, and a rule in an `@if` does not set it.
+- `!default` after a plain assignment takes the value a `with` clause gives,
+  and `with ($x: null)` leaves the default.
+- Two forwarded modules that define the same variable are an error even if the
+  forwarding module has its own.
+- Nested `@media` queries with `all`, `not (feature)` and lists merge into
+  valid queries, and `@media all {@media all {...}}` keeps its rules.
+- `@media` nested three deep merges from the outermost in, as in the official
+  CLI: `not screen` in `screen` drops whatever it holds.
+- An `@media` that holds more than 64 others no longer loses the rest, and a
+  rule after a nested `@media` stays after it when both have the same selector
+  as the rule before.
+- An output of more than about a thousand rules no longer writes its first
+  rules before nested `@media` merge and `@at-root` leaves its at-rules.
+- Errors of files compiled in parallel are no longer mixed up.
+- Compiling many files at once no longer crashes in a build with safety checks:
+  a file could free the colors the next one uses.
+- `@extend` leaves out the selectors in `:is()`, `:not()`, `:where()` and
+  `:nth-child()` that another one covers, `selector.unify()` keeps one ID, and
+  `selector.is-superselector()` agrees with the official CLI on nested
+  selector pseudo-classes.
+- `sign()` of a percentage is left to the browser, and `sign()`, `sqrt()`,
+  `pow()`, `log()`, `exp()` and the trigonometric functions take a calculation
+  such as `1% - 1px`, which failed.
+- Colors keep channels outside the gamut in `color.to-space()`, only a
+  conversion makes the hue of a gray missing, and `color.mix()` with a weight
+  of 0% or 100% keeps the channels of a transparent color.
+- A color that is gray after `color.mix()`, `color.adjust()`,
+  `color.change()` or `color.scale()` in another space has a missing hue, and
+  a color with a little chroma keeps its hue: `color.is-powerless()` took
+  `lch(50% 0.04 30)` for gray.
+- `color.to-gamut()` with `$method: clip` no longer turns a color of 100% or
+  0% lightness into white or black.
+- `127cm % 50in` is `0cm`, not `127cm`: units convert as in the official CLI.
+  Numbers are equal if they round to the same eleventh decimal place, and
+  `math.min()` and `math.max()` give the first of equal numbers.
+- Compressed output shortens `0.5em` in a calculation inside `calc()`.
+- `color.mix()` with a weight of 0% gives the second color in its own space.
+- An assignment to another module's variable is what a `with` clause or an
+  `@if` after it takes, also when it is made in the module, by a function
+  call or by a file that `meta.load-css()` runs. `@use` may follow it, and in
+  a `@content` mixin it no longer sets another variable.
+- A module that `@import`, `meta.load-css()` or `meta.css()` runs again
+  writes the CSS it wrote first, with its configuration, and changes no
+  variable. Numbers with units and lists in those variables keep their
+  values.
+- A `with` clause configures the first `!default` of a name only: a module
+  that forwards a variable and then declares it leaves the value to the
+  forwarded one. The later of two `@forward` rules gives such a variable.
+- A local `!default` sees a variable of `sass:math` used without a namespace.
+- A mixin or function that calls a function its module lacks, also as a
+  default argument, fails only when it runs.
+- Compiling many files in one run no longer crashes or reads freed memory
+  after a file that builds lists at its top level.
+- Files compiled in a batch no longer see what another one assigned to a
+  shared module, and the CSS cache notices a change to a file that
+  `meta.load-css()` reads.
+
 ## 0.5.8 (2026-12-11)
 
 ### Changed

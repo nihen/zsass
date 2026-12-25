@@ -190,6 +190,7 @@ const View = union(enum) {
     step: u32,
     /// The entries one `@extend` made itself.
     step_direct: u32,
+    all,
 };
 
 fn materialize(a: Allocator, pieces: []const Piece) Error!ComplexSelector {
@@ -695,6 +696,15 @@ pub const Engine = struct {
         for (list.selectors.items) |*written| {
             const pieces = try piecesOf(a, written, zero_spec);
             try items.append(a, try makeItem(a, pieces, true, written.leading_separator_has_newline));
+            // A written selector within an argument can give way to what
+            // extends it; a later `@extend` of it has still found it.
+            for (written.components.items) |*component| {
+                if (component.* != .compound) continue;
+                for (component.compound.simple_selectors.items) |simple| {
+                    const inner = pseudoSelectorOf(simple) orelse continue;
+                    for (inner.selectors.items) |*inner_complex| try self.noteHeld(a, inner_complex, .all);
+                }
+            }
         }
         var current = try self.extendItems(a, items.items, .{ .before = snapshot });
 
@@ -771,6 +781,7 @@ pub const Engine = struct {
                 .before => |order| self.steps.items[entry.step].order < order,
                 .step => |step| entry.step == step and spec_mod.simpleSelectorEql(entry.target, self.steps.items[step].target),
                 .step_direct => |step| entry.step == step and entry.direct,
+                .all => spec_mod.simpleSelectorEql(entry.target, simple),
             };
             if (visible) {
                 try out.append(a, entry);
@@ -842,7 +853,7 @@ pub const Engine = struct {
             // combinator covers nothing: only a compound followed by a
             // descendant combinator, or by nothing, has its results trimmed.
             const tied = index + 1 < pieces.len and pieces[index + 1] == .combinator and pieces[index + 1].combinator != .descendant;
-            const extended = try self.extendCompound(a, piece.compound, view, !tied);
+            const extended = try self.extendCompound(a, piece.compound, view, item.original, !tied);
             if (extended != null) any = true;
             try options.append(a, extended);
         }
@@ -895,7 +906,7 @@ pub const Engine = struct {
     /// The results of extending one compound selector: the compound itself
     /// first, then one result per combination of extenders. Null when
     /// nothing in it is extended.
-    fn extendCompound(self: *Engine, a: Allocator, written: Marked, view: View, trim_results: bool) Error!?[]const Made {
+    fn extendCompound(self: *Engine, a: Allocator, written: Marked, view: View, original: bool, trim_results: bool) Error!?[]const Made {
         // A pseudo-class whose argument is extended is replaced first; what
         // replaces it can be a target itself.
         var any = false;
@@ -970,10 +981,12 @@ pub const Engine = struct {
                     continue;
                 }
                 const entry = entries[choice[index] - 1];
+                // An extender of several targets stands for all of them. One
+                // chosen for a target written twice is unified with itself.
                 var seen = false;
-                for (chosen.items) |other| {
+                if (entry.targets.len > 1) for (chosen.items) |other| {
                     if (other == entry) seen = true;
-                }
+                };
                 if (!seen) try chosen.append(a, entry);
             }
             if (!valid) {
@@ -996,13 +1009,13 @@ pub const Engine = struct {
         }
 
         // What a compound turns into is trimmed by itself, the compound
-        // counting as written.
+        // counting as written when its selector does.
         if (results.items.len == 0) return null;
         var items: std.ArrayList(Item) = .empty;
         for (results.items, 0..) |made, index| {
             // In a replacement nothing stands for the compound itself:
             // any result can give way to another.
-            try items.append(a, try makeItem(a, made.pieces, (index == 0 and !self.replace) or made.written_extender, made.newline));
+            try items.append(a, try makeItem(a, made.pieces, (index == 0 and original and !self.replace) or made.written_extender, made.newline));
         }
         const kept = if (!trim_results) items.items else try trim(a, items.items);
         const out = try a.alloc(Made, kept.len);
@@ -1027,9 +1040,11 @@ pub const Engine = struct {
         const argument = pseudo.selector orelse return null;
 
         var items: std.ArrayList(Item) = .empty;
+        // Within an argument a written selector is trimmed as any other:
+        // `:is(.c.a)` extended by `.a` for `.c` is `:is(.a)`.
         for (argument.selectors.items) |*written| {
             const pieces = try piecesOf(a, written, zero_spec);
-            try items.append(a, try makeItem(a, pieces, true, written.leading_separator_has_newline));
+            try items.append(a, try makeItem(a, pieces, false, written.leading_separator_has_newline));
         }
         const extended = try self.extendItems(a, items.items, view);
         if (extended.ptr == items.items.ptr) return null;
@@ -1087,6 +1102,8 @@ pub const Engine = struct {
             }
             try complexes.append(a, item.complex);
         }
+        // Nothing left to write: the official CLI crashes here.
+        if (complexes.items.len == 0) return null;
         const one = try a.alloc(SimpleSelector, 1);
         one[0] = try pseudoWithSelector(a, simple, complexes.items);
         return one;
@@ -1287,19 +1304,21 @@ fn unifySimple(
         return true;
     }
 
+    // Two IDs clash even when the compound already holds this one: `#i#j`
+    // and `#j` have nothing in common for the official CLI.
+    if (simple == .id) {
+        for (simples.items) |other| {
+            if (other == .id and !std.mem.eql(u8, other.id, simple.id)) return false;
+        }
+    }
     for (simples.items) |other| {
         if (spec_mod.simpleSelectorEql(other, simple) or samePseudoElement(other, simple)) return true;
     }
-    // `*` alone gives way to what is added to it.
-    if (simples.items.len == 1 and simples.items[0] == .universal) {
+    // `*` or `*|*` alone gives way to what is added to it.
+    if (simples.items.len == 1 and selector_mod.isUniversalInAnyNamespace(simples.items[0])) {
         simples.items[0] = simple;
         marks.items[0] = mark;
         return true;
-    }
-    if (simple == .id) {
-        for (simples.items) |other| {
-            if (other == .id) return false;
-        }
     }
     if (isPseudoElement(simple)) {
         for (simples.items) |other| {
@@ -1534,9 +1553,9 @@ fn isRootish(compound: *const CompoundSelector) bool {
 /// the two put together when they name the same ID or pseudo-element.
 fn commonGroup(a: Allocator, budget: ?*Budget, first: []const Link, second: []const Link) Error!?[]const Link {
     if (sameGroup(first, second)) return try markedAlso(a, first, second);
-    if (shareUnique(first, second)) return unifyGroups(a, budget, second, first);
     if (try parentsCover(a, second, first)) return try markedAlso(a, first, second);
     if (try parentsCover(a, first, second)) return try markedAlso(a, second, first);
+    if (shareUnique(first, second)) return unifyGroups(a, budget, second, first);
     return null;
 }
 

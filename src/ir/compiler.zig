@@ -100,6 +100,8 @@ pub const Chunk = struct {
         };
     };
 
+    pub const LocalFallback = struct { slot: u32, outer: u32 };
+
     pub const SourceLoc = struct {
         module_id: u32,
         start: u32,
@@ -305,6 +307,8 @@ pub const Chunk = struct {
     value_origins: []const ValueOrigin = &.{},
     /// Where each parameter's default comes from, when noted.
     param_default_origins: []const ValueOrigin = &.{},
+    /// The variables read in place of one of the chunk's that is not set.
+    local_fallbacks: []const LocalFallback = &.{},
     param_names: []InternId,
     /// formal parameter defaults (len = argc).
     /// - `.none`: default None / currently unsupported expression kind
@@ -353,8 +357,6 @@ pub const ModuleChunks = struct {
     source_len: u32 = 0,
     /// The source text, for an error that points past its span.
     source: []const u8 = "",
-    /// local slot undeclared Fallback slot when reading (no fallback if index=slot, value=maxInt(u32)).
-    local_fallback_slots: []u32 = &.{},
     /// Slots the resolver made for a variable a callable used that nothing
     /// declared; reading one that is still undeclared is an error.
     unknown_global_slots: []bool = &.{},
@@ -488,10 +490,14 @@ const ChunkBuilder = struct {
     source_locs: std.ArrayListUnmanaged(Chunk.SourceLoc) = .empty,
     value_origins: std.ArrayListUnmanaged(Chunk.ValueOrigin) = .empty,
     param_default_origins: std.ArrayListUnmanaged(Chunk.ValueOrigin) = .empty,
+    local_fallbacks: std.ArrayListUnmanaged(Chunk.LocalFallback) = .empty,
+    /// The module's global slots, which take turns with those of callables.
+    global_slot_bits: *const std.bit_set.Dynamic,
 
     fn deinit(self: *ChunkBuilder, alloc: std.mem.Allocator) void {
         self.value_origins.deinit(alloc);
         self.param_default_origins.deinit(alloc);
+        self.local_fallbacks.deinit(alloc);
         self.code.deinit(alloc);
         self.code_origin.deinit(alloc);
         self.const_pool.deinit(alloc);
@@ -521,6 +527,7 @@ const ChunkBuilder = struct {
         self.source_locs.clearRetainingCapacity();
         self.value_origins.clearRetainingCapacity();
         self.param_default_origins.clearRetainingCapacity();
+        self.local_fallbacks.clearRetainingCapacity();
     }
 
     fn setSourceSpan(cb: *ChunkBuilder, span: resolver.Span) void {
@@ -591,6 +598,7 @@ const ChunkBuilder = struct {
             .source_locs = source_locs,
             .value_origins = value_origins,
             .param_default_origins = param_default_origins,
+            .local_fallbacks = try arena.dupe(Chunk.LocalFallback, cb.local_fallbacks.items),
             .param_names = chunk_param_names,
             .param_defaults = defaults,
             .local_count = local_count,
@@ -628,15 +636,15 @@ const LocalSlotUse = struct {
     }
 };
 
-fn noteFallbackLocalSlotUse(resolved: *const ResolvedProgram, used: *LocalSlotUse, slot: u32) void {
+fn noteFallbackLocalSlotUse(fallbacks: []const Chunk.LocalFallback, used: *LocalSlotUse, slot: u32) void {
     var current = slot;
     var guard: usize = 0;
     while (guard < 1024) : (guard += 1) {
         var found = false;
-        for (resolved.flow_local_fallbacks.items) |entry| {
-            if (entry.slot != current) continue;
-            used.note(entry.fallback);
-            current = entry.fallback;
+        for (fallbacks) |entry| {
+            if (entry.slot != current or resolver.decodeCrossAssignSlot(entry.outer) != null) continue;
+            used.note(entry.outer);
+            current = entry.outer;
             found = true;
             break;
         }
@@ -644,77 +652,77 @@ fn noteFallbackLocalSlotUse(resolved: *const ResolvedProgram, used: *LocalSlotUs
     }
 }
 
-fn noteFrameLocalSlotUse(resolved: *const ResolvedProgram, used: *LocalSlotUse, slot: u32) void {
+fn noteFrameLocalSlotUse(fallbacks: []const Chunk.LocalFallback, used: *LocalSlotUse, slot: u32) void {
     used.note(slot);
-    noteFallbackLocalSlotUse(resolved, used, slot);
+    noteFallbackLocalSlotUse(fallbacks, used, slot);
 }
 
 fn noteParamDefaultBinaryOperandLocalUse(
-    resolved: *const ResolvedProgram,
+    fallbacks: []const Chunk.LocalFallback,
     used: *LocalSlotUse,
     operand: Chunk.ParamDefaultBinaryOperand,
 ) void {
     switch (operand) {
-        .local_slot => |slot| noteFrameLocalSlotUse(resolved, used, slot),
+        .local_slot => |slot| noteFrameLocalSlotUse(fallbacks, used, slot),
         else => {},
     }
 }
 
 fn noteParamDefaultBinaryLocalUse(
-    resolved: *const ResolvedProgram,
+    fallbacks: []const Chunk.LocalFallback,
     used: *LocalSlotUse,
     binary: Chunk.ParamDefaultBinary,
 ) void {
-    noteParamDefaultBinaryOperandLocalUse(resolved, used, binary.lhs);
-    noteParamDefaultBinaryOperandLocalUse(resolved, used, binary.rhs);
+    noteParamDefaultBinaryOperandLocalUse(fallbacks, used, binary.lhs);
+    noteParamDefaultBinaryOperandLocalUse(fallbacks, used, binary.rhs);
 }
 
 fn noteParamDefaultUnaryLocalUse(
-    resolved: *const ResolvedProgram,
+    fallbacks: []const Chunk.LocalFallback,
     used: *LocalSlotUse,
     unary: Chunk.ParamDefaultUnary,
 ) void {
-    noteParamDefaultBinaryOperandLocalUse(resolved, used, unary.operand);
+    noteParamDefaultBinaryOperandLocalUse(fallbacks, used, unary.operand);
 }
 
 fn noteParamDefaultAtomLocalUse(
-    resolved: *const ResolvedProgram,
+    fallbacks: []const Chunk.LocalFallback,
     used: *LocalSlotUse,
     atom: Chunk.ParamDefaultAtomExpr,
 ) void {
     switch (atom) {
-        .local_slot => |slot| noteFrameLocalSlotUse(resolved, used, slot),
-        .binary => |binary| noteParamDefaultBinaryLocalUse(resolved, used, binary),
-        .unary => |unary| noteParamDefaultUnaryLocalUse(resolved, used, unary),
+        .local_slot => |slot| noteFrameLocalSlotUse(fallbacks, used, slot),
+        .binary => |binary| noteParamDefaultBinaryLocalUse(fallbacks, used, binary),
+        .unary => |unary| noteParamDefaultUnaryLocalUse(fallbacks, used, unary),
         else => {},
     }
 }
 
 fn noteParamDefaultExprLocalUse(
-    resolved: *const ResolvedProgram,
+    fallbacks: []const Chunk.LocalFallback,
     used: *LocalSlotUse,
     expr: Chunk.ParamDefaultExpr,
 ) void {
     switch (expr) {
-        .local_slot => |slot| noteFrameLocalSlotUse(resolved, used, slot),
-        .binary => |binary| noteParamDefaultBinaryLocalUse(resolved, used, binary),
-        .unary => |unary| noteParamDefaultUnaryLocalUse(resolved, used, unary),
+        .local_slot => |slot| noteFrameLocalSlotUse(fallbacks, used, slot),
+        .binary => |binary| noteParamDefaultBinaryLocalUse(fallbacks, used, binary),
+        .unary => |unary| noteParamDefaultUnaryLocalUse(fallbacks, used, unary),
         .builtin_call => |call| {
             var i: usize = 0;
             while (i < call.argc) : (i += 1) {
-                noteParamDefaultAtomLocalUse(resolved, used, call.args[i]);
+                noteParamDefaultAtomLocalUse(fallbacks, used, call.args[i]);
             }
         },
         .call => |call| {
             var i: usize = 0;
             while (i < call.argc) : (i += 1) {
-                noteParamDefaultAtomLocalUse(resolved, used, call.args[i]);
+                noteParamDefaultAtomLocalUse(fallbacks, used, call.args[i]);
             }
         },
         .interp => |interp| {
             var i: usize = 0;
             while (i < interp.part_count) : (i += 1) {
-                noteParamDefaultAtomLocalUse(resolved, used, interp.parts[i]);
+                noteParamDefaultAtomLocalUse(fallbacks, used, interp.parts[i]);
             }
         },
         else => {},
@@ -722,50 +730,50 @@ fn noteParamDefaultExprLocalUse(
 }
 
 fn noteParamDefaultIfLocalUse(
-    resolved: *const ResolvedProgram,
+    fallbacks: []const Chunk.LocalFallback,
     used: *LocalSlotUse,
     if_builtin: Chunk.ParamDefaultIfBuiltin,
 ) void {
-    noteParamDefaultExprLocalUse(resolved, used, if_builtin.condition);
-    noteParamDefaultExprLocalUse(resolved, used, if_builtin.if_true);
-    noteParamDefaultExprLocalUse(resolved, used, if_builtin.if_false);
+    noteParamDefaultExprLocalUse(fallbacks, used, if_builtin.condition);
+    noteParamDefaultExprLocalUse(fallbacks, used, if_builtin.if_true);
+    noteParamDefaultExprLocalUse(fallbacks, used, if_builtin.if_false);
 }
 
 fn noteParamDefaultLocalUse(
-    resolved: *const ResolvedProgram,
+    fallbacks: []const Chunk.LocalFallback,
     used: *LocalSlotUse,
     default: Chunk.ParamDefault,
 ) void {
     switch (default) {
-        .local_slot => |slot| noteFrameLocalSlotUse(resolved, used, slot),
-        .binary => |binary| noteParamDefaultBinaryLocalUse(resolved, used, binary),
-        .unary => |unary| noteParamDefaultUnaryLocalUse(resolved, used, unary),
-        .if_builtin => |if_builtin| noteParamDefaultIfLocalUse(resolved, used, if_builtin),
+        .local_slot => |slot| noteFrameLocalSlotUse(fallbacks, used, slot),
+        .binary => |binary| noteParamDefaultBinaryLocalUse(fallbacks, used, binary),
+        .unary => |unary| noteParamDefaultUnaryLocalUse(fallbacks, used, unary),
+        .if_builtin => |if_builtin| noteParamDefaultIfLocalUse(fallbacks, used, if_builtin),
         .builtin_call => |call| {
             var i: usize = 0;
             while (i < call.argc) : (i += 1) {
-                noteParamDefaultExprLocalUse(resolved, used, call.args[i]);
+                noteParamDefaultExprLocalUse(fallbacks, used, call.args[i]);
             }
         },
         .call => |call| {
             var i: usize = 0;
             while (i < call.argc) : (i += 1) {
-                noteParamDefaultExprLocalUse(resolved, used, call.args[i]);
+                noteParamDefaultExprLocalUse(fallbacks, used, call.args[i]);
             }
         },
         .list => |list| {
             var i: usize = 0;
             while (i < list.elem_count) : (i += 1) {
                 switch (list.elems[i]) {
-                    .expr => |expr| noteParamDefaultExprLocalUse(resolved, used, expr),
-                    .if_builtin => |if_builtin| noteParamDefaultIfLocalUse(resolved, used, if_builtin),
+                    .expr => |expr| noteParamDefaultExprLocalUse(fallbacks, used, expr),
+                    .if_builtin => |if_builtin| noteParamDefaultIfLocalUse(fallbacks, used, if_builtin),
                 }
             }
         },
         .interp => |interp| {
             var i: usize = 0;
             while (i < interp.part_count) : (i += 1) {
-                noteParamDefaultAtomLocalUse(resolved, used, interp.parts[i]);
+                noteParamDefaultAtomLocalUse(fallbacks, used, interp.parts[i]);
             }
         },
         else => {},
@@ -865,7 +873,7 @@ fn analyzeChunkGlobalBandUse(
             .clear_local,
             => {
                 if (resolver.decodeCrossAssignSlot(inst.arg_b) == null) {
-                    noteFrameLocalSlotUse(resolved, &used, inst.arg_b);
+                    noteFrameLocalSlotUse(chunk.local_fallbacks, &used, inst.arg_b);
                 }
             },
             .load_local_add_const,
@@ -874,25 +882,25 @@ fn analyzeChunkGlobalBandUse(
             .load_const_add_local,
             .load_emit_decl,
             .branch_if_false_local,
-            => noteFrameLocalSlotUse(resolved, &used, inst.arg_a),
-            .load_arg => noteFrameLocalSlotUse(resolved, &used, @as(u32, chunk.arg_base) + inst.arg_a),
+            => noteFrameLocalSlotUse(chunk.local_fallbacks, &used, inst.arg_a),
+            .load_arg => noteFrameLocalSlotUse(chunk.local_fallbacks, &used, @as(u32, chunk.arg_base) + inst.arg_a),
             .for_test, .for_step => {
                 const mi: usize = @intCast(inst.arg_a);
                 if (mi < chunk.for_loop_meta.len) {
                     const m = chunk.for_loop_meta[mi];
-                    noteFrameLocalSlotUse(resolved, &used, m.cursor_slot);
-                    noteFrameLocalSlotUse(resolved, &used, m.to_slot);
-                    noteFrameLocalSlotUse(resolved, &used, m.step_slot);
-                    noteFrameLocalSlotUse(resolved, &used, m.var_slot);
+                    noteFrameLocalSlotUse(chunk.local_fallbacks, &used, m.cursor_slot);
+                    noteFrameLocalSlotUse(chunk.local_fallbacks, &used, m.to_slot);
+                    noteFrameLocalSlotUse(chunk.local_fallbacks, &used, m.step_slot);
+                    noteFrameLocalSlotUse(chunk.local_fallbacks, &used, m.var_slot);
                 }
             },
             .each_test, .each_bind, .each_step => {
                 const mi: usize = @intCast(inst.arg_a);
                 if (mi < chunk.each_loop_meta.len) {
                     const m = chunk.each_loop_meta[mi];
-                    noteFrameLocalSlotUse(resolved, &used, m.list_slot);
-                    noteFrameLocalSlotUse(resolved, &used, m.index_slot);
-                    noteFrameLocalSlotUse(resolved, &used, m.var_slot);
+                    noteFrameLocalSlotUse(chunk.local_fallbacks, &used, m.list_slot);
+                    noteFrameLocalSlotUse(chunk.local_fallbacks, &used, m.index_slot);
+                    noteFrameLocalSlotUse(chunk.local_fallbacks, &used, m.var_slot);
                 }
             },
             else => {},
@@ -901,16 +909,16 @@ fn analyzeChunkGlobalBandUse(
     }
     if (!used.global_hit) {
         for (chunk.param_defaults) |default| {
-            noteParamDefaultLocalUse(resolved, &used, default);
+            noteParamDefaultLocalUse(chunk.local_fallbacks, &used, default);
         }
         for (chunk.builtin_call_meta) |meta| {
-            noteFrameLocalSlotUse(resolved, &used, meta.local_slot_hint);
+            noteFrameLocalSlotUse(chunk.local_fallbacks, &used, meta.local_slot_hint);
         }
     }
     chunk.uses_global_band = used.global_hit;
 }
 
-fn trimCallableLocalCount(resolved: *const ResolvedProgram, chunk: *Chunk, allow_zero: bool) void {
+fn trimCallableLocalCount(chunk: *Chunk, allow_zero: bool) void {
     for (chunk.code) |inst| {
         switch (inst.opcode()) {
             // These opcodes can pass the current frame as a capture to a callee
@@ -922,7 +930,7 @@ fn trimCallableLocalCount(resolved: *const ResolvedProgram, chunk: *Chunk, allow
         }
     }
 
-    const used = callableLocalSlotUse(resolved, chunk);
+    const used = callableLocalSlotUse(chunk);
     if (used.max_exclusive == 0 and !allow_zero) return;
     if (used.max_exclusive >= chunk.local_count) return;
     const trimmed: u16 = @intCast(used.max_exclusive);
@@ -933,15 +941,15 @@ fn trimCallableLocalCount(resolved: *const ResolvedProgram, chunk: *Chunk, allow
 }
 
 /// The frame slots the chunk's code, defaults and metadata name.
-fn callableLocalSlotUse(resolved: *const ResolvedProgram, chunk: *const Chunk) LocalSlotUse {
+fn callableLocalSlotUse(chunk: *const Chunk) LocalSlotUse {
     var used: LocalSlotUse = .{};
     if (chunk.argc != 0) used.note(@as(u32, chunk.arg_base) + @as(u32, chunk.argc) - 1);
 
     for (chunk.param_defaults) |default| {
-        noteParamDefaultLocalUse(resolved, &used, default);
+        noteParamDefaultLocalUse(chunk.local_fallbacks, &used, default);
     }
     for (chunk.builtin_call_meta) |meta| {
-        noteFrameLocalSlotUse(resolved, &used, meta.local_slot_hint);
+        noteFrameLocalSlotUse(chunk.local_fallbacks, &used, meta.local_slot_hint);
     }
 
     for (chunk.code) |inst| {
@@ -954,7 +962,7 @@ fn callableLocalSlotUse(resolved: *const ResolvedProgram, chunk: *const Chunk) L
             .clear_local,
             => {
                 if (resolver.decodeCrossAssignSlot(inst.arg_b) == null) {
-                    noteFrameLocalSlotUse(resolved, &used, inst.arg_b);
+                    noteFrameLocalSlotUse(chunk.local_fallbacks, &used, inst.arg_b);
                 }
             },
             .load_local_add_const,
@@ -963,25 +971,25 @@ fn callableLocalSlotUse(resolved: *const ResolvedProgram, chunk: *const Chunk) L
             .load_const_add_local,
             .load_emit_decl,
             .branch_if_false_local,
-            => noteFrameLocalSlotUse(resolved, &used, inst.arg_a),
-            .load_arg => noteFrameLocalSlotUse(resolved, &used, @as(u32, chunk.arg_base) + inst.arg_a),
+            => noteFrameLocalSlotUse(chunk.local_fallbacks, &used, inst.arg_a),
+            .load_arg => noteFrameLocalSlotUse(chunk.local_fallbacks, &used, @as(u32, chunk.arg_base) + inst.arg_a),
             .for_test, .for_step => {
                 const mi: usize = @intCast(inst.arg_a);
                 if (mi < chunk.for_loop_meta.len) {
                     const m = chunk.for_loop_meta[mi];
-                    noteFrameLocalSlotUse(resolved, &used, m.cursor_slot);
-                    noteFrameLocalSlotUse(resolved, &used, m.to_slot);
-                    noteFrameLocalSlotUse(resolved, &used, m.step_slot);
-                    noteFrameLocalSlotUse(resolved, &used, m.var_slot);
+                    noteFrameLocalSlotUse(chunk.local_fallbacks, &used, m.cursor_slot);
+                    noteFrameLocalSlotUse(chunk.local_fallbacks, &used, m.to_slot);
+                    noteFrameLocalSlotUse(chunk.local_fallbacks, &used, m.step_slot);
+                    noteFrameLocalSlotUse(chunk.local_fallbacks, &used, m.var_slot);
                 }
             },
             .each_test, .each_bind, .each_step => {
                 const mi: usize = @intCast(inst.arg_a);
                 if (mi < chunk.each_loop_meta.len) {
                     const m = chunk.each_loop_meta[mi];
-                    noteFrameLocalSlotUse(resolved, &used, m.list_slot);
-                    noteFrameLocalSlotUse(resolved, &used, m.index_slot);
-                    noteFrameLocalSlotUse(resolved, &used, m.var_slot);
+                    noteFrameLocalSlotUse(chunk.local_fallbacks, &used, m.list_slot);
+                    noteFrameLocalSlotUse(chunk.local_fallbacks, &used, m.index_slot);
+                    noteFrameLocalSlotUse(chunk.local_fallbacks, &used, m.var_slot);
                 }
             },
             else => {},
@@ -1415,19 +1423,79 @@ fn selectorContextChildCtx(ctx: CompileCtx) CompileCtx {
     return child;
 }
 
-fn resolvedHasGlobalSlot(resolved: *const ResolvedProgram, slot: u32) bool {
-    var it = resolved.global_slots.iterator();
-    while (it.next()) |entry| {
-        if (entry.value_ptr.* == slot) return true;
-    }
-    return false;
+fn slotIsGlobal(ctx: CompileCtx, slot: u32) bool {
+    return slot < ctx.cb.global_slot_bits.capacity() and ctx.cb.global_slot_bits.isSet(slot);
 }
 
 fn remapLocalSlot(ctx: CompileCtx, slot: u32) u32 {
-    if (ctx.callable_local_slot_bias == 0) return slot;
+    if (ctx.callable_local_slot_bias == 0 or resolver.decodeCrossAssignSlot(slot) != null) return slot;
     if (slot < ctx.callable_local_slot_base) return slot;
-    if (resolvedHasGlobalSlot(ctx.resolved, slot)) return slot;
+    if (slotIsGlobal(ctx, slot)) return slot;
     return slot + ctx.callable_local_slot_bias;
+}
+
+/// Has the chunk read `slot` through to the variables it stands for while it
+/// is not set.
+fn noteLocalFallbacks(ctx: CompileCtx, slot: u32) CompileError!void {
+    var current = slot;
+    chain: while (ctx.resolved.local_fallbacks.get(current)) |fallback| {
+        const from = remapLocalSlot(ctx, current);
+        for (ctx.cb.local_fallbacks.items) |entry| {
+            if (entry.slot == from) break :chain;
+        }
+        try ctx.cb.local_fallbacks.append(ctx.cb.alloc, .{ .slot = from, .outer = remapLocalSlot(ctx, fallback.outer) });
+        current = fallback.outer;
+    }
+}
+
+/// The variable a read of `slot` ends at if none before it is set.
+fn lastFallback(resolved: *const ResolvedProgram, slot: u32) u32 {
+    var current = slot;
+    while (resolved.local_fallbacks.get(current)) |fallback| current = fallback.outer;
+    return current;
+}
+
+/// Stores the value on the stack in the variable an assignment to `slot`
+/// sets: the first that is set of those it may stand for, or `slot`.
+fn emitStoreVariable(ctx: CompileCtx, op: Opcode, slot: u32, origin: Chunk.ValueOrigin) CompileError!void {
+    var outer = slot;
+    var outer_op = op;
+    var done: std.ArrayListUnmanaged(usize) = .empty;
+    defer done.deinit(ctx.cb.alloc);
+    while (ctx.resolved.local_fallbacks.get(outer)) |fallback| {
+        if (!fallback.assigns_outer) break;
+        try emitStoreIfSet(ctx, outer_op, outer, false, origin, &done);
+        outer = fallback.outer;
+        if (fallback.outer_outside_callable) outer_op = .store_local_writeback;
+    }
+    const own_global = slotIsGlobal(ctx, outer);
+    const outer_is_global = own_global or resolver.decodeCrossAssignSlot(outer) != null;
+    const assigns_global = if (ctx.resolved.local_fallbacks.get(slot)) |fallback| fallback.assigns_global else true;
+    if (outer != slot and (assigns_global or !outer_is_global)) {
+        try emitStoreIfSet(ctx, outer_op, outer, own_global, origin, &done);
+    }
+    try noteValueOrigin(ctx, origin, 0);
+    try ctx.cb.emit(op, 0, remapLocalSlot(ctx, slot));
+    for (done.items) |at| ctx.cb.patchJmp(at, ctx.cb.code.items.len);
+}
+
+/// Stores the value on the stack at `slot` if the variable there is set, and
+/// then jumps to where the caller patches `done` to.
+fn emitStoreIfSet(ctx: CompileCtx, op: Opcode, slot: u32, is_global: bool, origin: Chunk.ValueOrigin, done: *std.ArrayListUnmanaged(usize)) CompileError!void {
+    try ctx.cb.emit(.load_local_declared, @intFromBool(is_global), remapLocalSlot(ctx, slot));
+    const next = ctx.cb.code.items.len;
+    try ctx.cb.emit(.jmp_if_false, 0, 0);
+    try noteValueOrigin(ctx, origin, 0);
+    try ctx.cb.emit(op, 0, remapLocalSlot(ctx, slot));
+    try done.append(ctx.cb.alloc, ctx.cb.code.items.len);
+    try ctx.cb.emit(.jmp, 0, 0);
+    ctx.cb.patchJmp(next, ctx.cb.code.items.len);
+}
+
+fn clearLocals(ctx: CompileCtx, slots: resolver.FreshSlots) CompileError!void {
+    for (ctx.resolved.each_slots.items[slots.start..][0..slots.count]) |slot| {
+        try ctx.cb.emit(.clear_local, 0, remapLocalSlot(ctx, slot));
+    }
 }
 
 fn remapLocalSlotHint(ctx: CompileCtx, slot: u32) u32 {
@@ -2038,7 +2106,7 @@ fn compileParamDefaultOperand(ctx: CompileCtx, expr_idx: ExprIndex) CompileError
         return .{ .value = const_v };
     }
     return switch (ex.kind) {
-        .var_ref => .{ .local_slot = try checkedU16(remapLocalSlot(ctx, ex.payload), "param default local slot") },
+        .var_ref => if (ctx.resolved.local_fallbacks.contains(ex.payload)) null else .{ .local_slot = try checkedU16(remapLocalSlot(ctx, ex.payload), "param default local slot") },
         .cross_var_ref => blk: {
             const cross = ctx.resolved.cross_var_refs.items[ex.payload];
             break :blk .{
@@ -2058,7 +2126,7 @@ fn compileParamDefaultAtomExpr(ctx: CompileCtx, expr_idx: ExprIndex) CompileErro
         return .{ .value = const_v };
     }
     return switch (ex.kind) {
-        .var_ref => .{ .local_slot = try checkedU16(remapLocalSlot(ctx, ex.payload), "param default atom local slot") },
+        .var_ref => if (ctx.resolved.local_fallbacks.contains(ex.payload)) null else .{ .local_slot = try checkedU16(remapLocalSlot(ctx, ex.payload), "param default atom local slot") },
         .cross_var_ref => blk: {
             const cross = ctx.resolved.cross_var_refs.items[ex.payload];
             break :blk .{
@@ -2722,8 +2790,10 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
             // A variable that may never be set fails where it is written.
             const saved_span = ctx.cb.current_span;
             var flags: u16 = 0;
+            try noteLocalFallbacks(ctx, ex.payload);
+            const last = lastFallback(resolved, ex.payload);
             for (resolved.unknown_global_slots.items) |unknown| {
-                if (unknown == ex.payload and ex.span.end > ex.span.start) {
+                if (unknown == last and ex.span.end > ex.span.start) {
                     ctx.cb.setSourceSpan(ex.span);
                     flags = opcode_mod.load_local_flag_own_span;
                 }
@@ -2881,6 +2951,7 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
                 const ai = resolved.call_args.items[c.arg_start + i];
                 try compileExpr(ctx, ai);
             }
+            if (c.local_slot_hint != std.math.maxInt(u32)) try noteLocalFallbacks(ctx, c.local_slot_hint);
             const meta_idx = try addBuiltinCallMeta(ctx, c.arg_start, c.arg_count, remapLocalSlotHint(ctx, c.local_slot_hint));
             if (c.global_name != .none) {
                 if (!c.calculation) ctx.cb.builtin_call_meta.items[meta_idx].global_replacement = builtin_mod.globalBuiltinRow(ctx.pool.get(c.global_name));
@@ -3002,6 +3073,7 @@ fn compileStrictInterpPart(ctx: CompileCtx, e: ExprIndex) CompileError!void {
     const ex = ctx.resolved.exprs.items[e];
     switch (ex.kind) {
         .var_ref => {
+            if (ctx.resolved.local_fallbacks.contains(ex.payload)) return compileExpr(ctx, e);
             try ctx.cb.emit(.load_local_strict, 0, remapLocalSlot(ctx, ex.payload));
         },
         .cross_var_ref => {
@@ -3045,11 +3117,9 @@ fn compileAtRuleBody(
     ctx: CompileCtx,
     name_intern: InternId,
     prelude_expr: ?ExprIndex,
-    prelude_override: ?InternId,
     media_flags: u8,
     body_direct: []const StmtIndex,
     had_block: bool,
-    skip_media_merge: bool,
 ) CompileError!void {
     const raw_name = atRuleNameRaw(ctx.pool.get(name_intern));
     var retained_body_direct = body_direct;
@@ -3083,8 +3153,7 @@ fn compileAtRuleBody(
     }
 
     if (std.mem.eql(u8, raw_name, "media") and retained_body_direct.len == 0 and !had_block) {
-        const raw_prelude = if (prelude_override) |override_id| ctx.pool.get(override_id) else staticPreludeText(ctx.resolved, ctx.pool, prelude_expr);
-        if (raw_prelude) |raw| {
+        if (staticPreludeText(ctx.resolved, ctx.pool, prelude_expr)) |raw| {
             if (mediaPreludeStartsOnNewLine(raw) or
                 media_prelude.mediaPreludeHasLineBreakBeforeLogicKeyword(raw) or
                 media_prelude.mediaPreludeHasLineBreakAfterLogicKeyword(raw))
@@ -3096,26 +3165,9 @@ fn compileAtRuleBody(
         return;
     }
 
-    if (!skip_media_merge) {
-        if (try tryCompileMergedMediaBody(
-            ctx,
-            name_intern,
-            prelude_expr,
-            prelude_override,
-            media_flags,
-            retained_body_direct,
-            had_block,
-        )) return;
-    }
-
-    if (prelude_override) |override_id| {
-        const ci = try ctx.cb.addConst(Value.string(override_id, false));
-        try ctx.cb.emit(.load_const, 0, ci);
-    } else {
-        var prelude_ctx = ctx;
-        prelude_ctx.keep_escapes = !std.mem.eql(u8, raw_name, "media");
-        try compileExprOrNil(prelude_ctx, prelude_expr);
-    }
+    var prelude_ctx = ctx;
+    prelude_ctx.keep_escapes = !std.mem.eql(u8, raw_name, "media");
+    try compileExprOrNil(prelude_ctx, prelude_expr);
 
     try ctx.cb.noteIntern(name_intern);
     var arg_flags = mediaArgFlags(media_flags);
@@ -3177,142 +3229,6 @@ fn compileAtRuleBody(
             }
         }
     }
-}
-
-fn tryCompileMergedMediaBody(
-    ctx: CompileCtx,
-    name_intern: InternId,
-    prelude_expr: ?ExprIndex,
-    prelude_override: ?InternId,
-    media_flags: u8,
-    body_direct: []const StmtIndex,
-    had_block: bool,
-) CompileError!bool {
-    const raw_name = atRuleNameRaw(ctx.pool.get(name_intern));
-    if (!std.mem.eql(u8, raw_name, "media")) return false;
-    if (moduleIsPlainCss(ctx)) return false;
-    if (body_direct.len == 0) return false;
-
-    const parent_prelude = if (prelude_override) |override_id|
-        ctx.pool.get(override_id)
-    else
-        staticPreludeText(ctx.resolved, ctx.pool, prelude_expr) orelse return false;
-
-    var retained: std.ArrayListUnmanaged(StmtIndex) = .empty;
-    defer retained.deinit(ctx.cb.alloc);
-    try retained.ensureTotalCapacity(ctx.cb.alloc, body_direct.len);
-    var changed = false;
-    var merge_arena = std.heap.ArenaAllocator.init(ctx.cb.alloc);
-    defer merge_arena.deinit();
-
-    for (body_direct) |child_si| {
-        _ = merge_arena.reset(.retain_capacity);
-        const merge_alloc = merge_arena.allocator();
-        if (child_si >= ctx.resolved.stmts.items.len) {
-            retained.appendAssumeCapacity(child_si);
-            continue;
-        }
-        const child_st = ctx.resolved.stmts.items[child_si];
-        if (child_st.kind != .at_rule or child_st.payload >= ctx.resolved.at_rule_stmts.items.len) {
-            retained.appendAssumeCapacity(child_si);
-            continue;
-        }
-
-        const child_ar = ctx.resolved.at_rule_stmts.items[child_st.payload];
-        if (!std.mem.eql(u8, atRuleNameRaw(ctx.pool.get(child_ar.name_intern)), "media")) {
-            retained.appendAssumeCapacity(child_si);
-            continue;
-        }
-
-        const child_prelude = staticPreludeText(ctx.resolved, ctx.pool, child_ar.prelude_expr) orelse {
-            retained.appendAssumeCapacity(child_si);
-            continue;
-        };
-
-        const merge_result = try media_prelude.mergeMediaQueryLists(merge_alloc, parent_prelude, child_prelude);
-
-        if (merge_result) |merged| {
-            if (merged.ptr == media_prelude.MEDIA_MERGE_UNRESOLVABLE.ptr) {
-                retained.appendAssumeCapacity(child_si);
-                continue;
-            }
-            changed = true;
-
-            if (retained.items.len > 0) {
-                try compileAtRuleBody(
-                    ctx,
-                    name_intern,
-                    prelude_expr,
-                    prelude_override,
-                    media_flags,
-                    retained.items,
-                    had_block,
-                    true,
-                );
-                retained.items.len = 0;
-            }
-
-            const merged_id = try ctx.pool.intern(merged);
-            try compileAtRuleBody(
-                ctx,
-                child_ar.name_intern,
-                child_ar.prelude_expr,
-                merged_id,
-                media_flags | child_ar.media_flags,
-                child_ar.body_direct,
-                child_ar.had_block,
-                false,
-            );
-        } else {
-            changed = true;
-            // Empty intersection: drop only the child branch. A
-            // declaration written directly in it outside every style rule
-            // is still an error of the source.
-            if (!ctx.has_selector_context) {
-                for (child_ar.body_direct) |grand_si| {
-                    if (grand_si >= ctx.resolved.stmts.items.len) continue;
-                    const grand = ctx.resolved.stmts.items[grand_si];
-                    if (grand.kind != .declaration) continue;
-                    const prev_span = ctx.cb.current_span;
-                    defer ctx.cb.current_span = prev_span;
-                    // The `{` it lacks is looked for where it ends.
-                    var at_end = grand.span;
-                    at_end.start = error_format.missingBraceOffset(ctx.resolved.source, grand.span.end);
-                    at_end.end = at_end.start + 1;
-                    ctx.cb.setSourceSpan(at_end);
-                    try emitSassErrorMessage(ctx, "expected \"{\".");
-                    break;
-                }
-            }
-        }
-    }
-
-    if (!changed) return false;
-    if (retained.items.len > 0) {
-        try compileAtRuleBody(
-            ctx,
-            name_intern,
-            prelude_expr,
-            prelude_override,
-            media_flags,
-            retained.items,
-            had_block,
-            true,
-        );
-    }
-    return true;
-}
-
-fn tryCompileMergedMediaAtRule(ctx: CompileCtx, ar: anytype) CompileError!bool {
-    return try tryCompileMergedMediaBody(
-        ctx,
-        ar.name_intern,
-        ar.prelude_expr,
-        null,
-        ar.media_flags,
-        ar.body_direct,
-        ar.had_block,
-    );
 }
 
 fn ruleCanCompileAsPropertyNamespace(resolved: *const ResolvedProgram, si: StmtIndex) bool {
@@ -3513,7 +3429,6 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
         },
         .at_rule => {
             const ar = resolved.at_rule_stmts.items[st.payload];
-            if (!ar.is_plain_css and try tryCompileMergedMediaAtRule(ctx, ar)) return;
             if (try tryCompileFilteredAtRoot(ctx, ar)) return;
             if (try tryCompileHoistedAtRoot(ctx, ar)) return;
             const saved_span = ctx.cb.current_span;
@@ -3521,7 +3436,7 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
             if (resolver.note_value_origins and ar.map_start > saved_span.start) {
                 ctx.cb.setSourceSpan(.{ .start = ar.map_start, .end = saved_span.end });
             }
-            try compileAtRuleBody(ctx, ar.name_intern, ar.prelude_expr, null, ar.media_flags, ar.body_direct, ar.had_block, false);
+            try compileAtRuleBody(ctx, ar.name_intern, ar.prelude_expr, ar.media_flags, ar.body_direct, ar.had_block);
         },
         .rule => {
             const r = effectiveRuleDataForCompile(ctx, resolved.rule_stmts.items[st.payload]);
@@ -3894,6 +3809,7 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
             // orphan scopes onto flow_scope_stack that corrupted later
             // top-chunk pop_flow_scope ops (docs.scss FAIL).
             try ctx.cb.emit(.push_flow_scope, 0, 0);
+            try clearLocals(ctx, f.fresh);
 
             const cursor_slot = remapLocalSlot(ctx, f.cursor_slot);
             const to_slot = remapLocalSlot(ctx, f.to_slot);
@@ -4006,6 +3922,7 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
             // Push once before the head so iterations share a single scope
             // matched by a single pop at exit (see @for comment above).
             try ctx.cb.emit(.push_flow_scope, 0, 0);
+            try clearLocals(ctx, e.fresh);
 
             const list_slot = remapLocalSlot(ctx, e.list_temp_slot);
             const index_slot = remapLocalSlot(ctx, e.index_slot);
@@ -4107,12 +4024,7 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
             // list/index values from the previous iteration.
             try ctx.cb.emit(.clear_local, 0, remapLocalSlot(ctx, e.list_temp_slot));
             try ctx.cb.emit(.clear_local, 0, remapLocalSlot(ctx, e.index_slot));
-            {
-                var ci: u32 = 0;
-                while (ci < e.slot_count) : (ci += 1) {
-                    try ctx.cb.emit(.clear_local, 0, remapLocalSlot(ctx, resolved.each_slots.items[e.slot_start + ci]));
-                }
-            }
+            try clearLocals(ctx, .{ .start = e.slot_start, .count = e.slot_count });
             ctx.cb.patchJmp(j_end, pop_pc);
             ctx.cb.patchJmp(j_back, head_pc);
         },
@@ -4123,6 +4035,7 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
             // layout stays.
             const w = resolved.while_stmts.items[st.payload];
             try ctx.cb.emit(.push_flow_scope, 0, 0);
+            try clearLocals(ctx, w.fresh);
             const head_pc = ctx.cb.code.items.len;
             try compileExpr(ctx, w.cond_expr);
             const j_end = ctx.cb.code.items.len;
@@ -4275,36 +4188,46 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
         .assign_var => {
             const a = resolved.assign_stmts.items[st.payload];
             const store_op: Opcode = if (a.global) .store_local_writeback else .store_local;
+            if (a.fresh) try ctx.cb.emit(.clear_local, 0, remapLocalSlot(ctx, a.slot));
+            if (a.configurable) {
+                try ctx.cb.emit(.load_configured, 0, a.slot);
+                try ctx.cb.emit(.load_const, 0, try ctx.cb.addConst(Value.nil_v));
+                try ctx.cb.emit(.eq, 0, 0);
+                const skip = ctx.cb.code.items.len;
+                try ctx.cb.emit(.jmp_if_true, 0, 0);
+                try ctx.cb.emit(.load_configured, 0, a.slot);
+                try ctx.cb.emit(.store_local, 0, a.slot);
+                ctx.cb.patchJmp(skip, ctx.cb.code.items.len);
+            }
+            try noteLocalFallbacks(ctx, a.slot);
+            var skip: ?usize = null;
             if (a.default) {
                 // `!default` reads the variable to see whether it is set:
                 // reading an unset one here is not an error.
                 try ctx.cb.emit(.load_local, opcode_mod.load_local_flag_unset_ok, remapLocalSlot(ctx, a.slot));
-                const nil_idx = try ctx.cb.addConst(Value.nil_v);
-                try ctx.cb.emit(.load_const, 0, nil_idx);
+                try ctx.cb.emit(.load_const, 0, try ctx.cb.addConst(Value.nil_v));
                 try ctx.cb.emit(.eq, 0, 0);
-                const j_else = ctx.cb.code.items.len;
+                skip = ctx.cb.code.items.len;
                 try ctx.cb.emit(.jmp_if_false, 0, 0);
-                try compileExpr(assignValueCtx(ctx, a.value_expr), a.value_expr);
-                try noteValueOrigin(ctx, valueOriginOf(ctx, a.value_expr), 0);
-                try ctx.cb.emit(store_op, 0, remapLocalSlot(ctx, a.slot));
-                const j_after = ctx.cb.code.items.len;
-                try ctx.cb.emit(.jmp, 0, 0);
-
-                const else_pc = ctx.cb.code.items.len;
-                // Must be "declared" even if !default is skipped, so
-                // Self-assign the existing value and pass it through store_local.
-                try ctx.cb.emit(.load_local, opcode_mod.load_local_flag_unset_ok, remapLocalSlot(ctx, a.slot));
-                try noteValueOrigin(ctx, .{ .kind = .keep }, 0);
-                try ctx.cb.emit(store_op, 0, remapLocalSlot(ctx, a.slot));
-
-                const after_pc = ctx.cb.code.items.len;
-                ctx.cb.patchJmp(j_else, else_pc);
-                ctx.cb.patchJmp(j_after, after_pc);
-            } else {
-                try compileExpr(assignValueCtx(ctx, a.value_expr), a.value_expr);
-                try noteValueOrigin(ctx, valueOriginOf(ctx, a.value_expr), 0);
-                try ctx.cb.emit(store_op, 0, remapLocalSlot(ctx, a.slot));
             }
+            try compileExpr(assignValueCtx(ctx, a.value_expr), a.value_expr);
+            try emitStoreVariable(ctx, store_op, a.slot, valueOriginOf(ctx, a.value_expr));
+            const j_else = skip orelse return;
+            // A `!default` that sets nothing makes no variable where the slot
+            // stands for others: the one that has the value stays in use.
+            if (ctx.resolved.local_fallbacks.contains(a.slot)) {
+                ctx.cb.patchJmp(j_else, ctx.cb.code.items.len);
+                return;
+            }
+            // Elsewhere the variable must be declared, so its own value is
+            // stored in it.
+            const j_after = ctx.cb.code.items.len;
+            try ctx.cb.emit(.jmp, 0, 0);
+            ctx.cb.patchJmp(j_else, ctx.cb.code.items.len);
+            try ctx.cb.emit(.load_local, opcode_mod.load_local_flag_unset_ok, remapLocalSlot(ctx, a.slot));
+            try noteValueOrigin(ctx, .{ .kind = .keep }, 0);
+            try ctx.cb.emit(store_op, 0, remapLocalSlot(ctx, a.slot));
+            ctx.cb.patchJmp(j_after, ctx.cb.code.items.len);
         },
         .debug_stmt => {
             const value_expr: ExprIndex = st.payload;
@@ -5707,7 +5630,7 @@ fn compileChunkIntoArena(
     var chunk = try cb.toChunk(arena, name, adjusted_local_count, argc, adjusted_arg_base, param_names, default_vals, has_rest);
     if (any_deferred_default) {
         // A default names slots the resolver did not count for the body.
-        const used = callableLocalSlotUse(resolved, &chunk);
+        const used = callableLocalSlotUse(&chunk);
         if (used.max_exclusive > chunk.local_count) {
             const widened = try checkedU16(used.max_exclusive, "widened local count");
             chunk.local_count = widened;
@@ -5764,6 +5687,17 @@ fn compileOneModule(
     pool: *InternPool,
     shared_pool_alloc: std.mem.Allocator,
 ) CompileError!ModuleChunks {
+    // Precise module-global slot set (globals interleave with callable
+    // locals in one numbering); used by the chunks and analyzeChunkGlobalBandUse.
+    var global_slot_bits = try std.bit_set.Dynamic.initEmpty(parent_alloc, resolved.max_slot);
+    defer global_slot_bits.deinit(parent_alloc);
+    {
+        var git = resolved.global_slots.valueIterator();
+        while (git.next()) |slot| {
+            if (slot.* < resolved.max_slot) global_slot_bits.set(slot.*);
+        }
+    }
+
     // Do not alloc/deinit ChunkBuilder per-chunk, reuse one per module.
     //Empty the internal ArrayList with clearRetainingCapacity at the start of each chunk and set the capacity to
     // Reduce zero-init / alloc cost per chunk by maintaining (with ReleaseSafe profile)
@@ -5773,19 +5707,9 @@ fn compileOneModule(
         .alloc = parent_alloc,
         .color_alloc = color_pool_alloc,
         .shared_pool_alloc = shared_pool_alloc,
+        .global_slot_bits = &global_slot_bits,
     };
     defer cb_scratch.deinit(parent_alloc);
-
-    // Precise module-global slot set (globals interleave with callable
-    // locals in one numbering); used by analyzeChunkGlobalBandUse.
-    var global_slot_bits = try std.bit_set.Dynamic.initEmpty(parent_alloc, resolved.max_slot);
-    defer global_slot_bits.deinit(parent_alloc);
-    {
-        var git = resolved.global_slots.valueIterator();
-        while (git.next()) |slot| {
-            if (slot.* < resolved.max_slot) global_slot_bits.set(slot.*);
-        }
-    }
 
     var mixin_chunks: std.ArrayListUnmanaged(Chunk) = .empty;
     defer mixin_chunks.deinit(arena);
@@ -5821,7 +5745,7 @@ fn compileOneModule(
         ch.captures_callers_locals = m.captures_callers_locals;
         ch.global_slot_base = m.global_slot_base;
         if (!ch.has_content and !ch.captures_callers_locals) {
-            trimCallableLocalCount(resolved, &ch, false);
+            trimCallableLocalCount(&ch, false);
         }
         analyzeChunkGlobalBandUse(resolved, &ch, &global_slot_bits);
         try mixin_chunks.append(arena, ch);
@@ -5859,7 +5783,7 @@ fn compileOneModule(
         ch.captures_callers_locals = f.captures_callers_locals;
         ch.global_slot_base = f.global_slot_base;
         if (!ch.captures_callers_locals) {
-            trimCallableLocalCount(resolved, &ch, false);
+            trimCallableLocalCount(&ch, false);
         }
         analyzeChunkGlobalBandUse(resolved, &ch, &global_slot_bits);
         try fn_chunks.append(arena, ch);
@@ -5893,7 +5817,7 @@ fn compileOneModule(
             &cb_scratch,
         );
         ch.global_slot_base = c.global_slot_base;
-        trimCallableLocalCount(resolved, &ch, true);
+        trimCallableLocalCount(&ch, true);
         try content_chunks.append(arena, ch);
     }
 
@@ -5953,26 +5877,6 @@ fn compileOneModule(
     top.global_slot_base = resolved.next_global_slot;
     try applySuperinstructionPeephole(parent_alloc, arena, &top);
 
-    const local_fallback_slots: []u32 = blk: {
-        if (resolved.flow_local_fallbacks.items.len == 0) break :blk &.{};
-        // Array length is actually max slot+1 with fallback. If you reserve the max_slot total length
-        //Number of modules x max_slot * 4B memset rides linearly (~8% memset origin observed in profiles).
-        var max_used: u32 = 0;
-        for (resolved.flow_local_fallbacks.items) |entry| {
-            if (entry.slot >= resolved.max_slot) continue;
-            if (entry.slot > max_used) max_used = entry.slot;
-        }
-        const fallback_len: usize = @as(usize, max_used) + 1;
-        const slots = try arena.alloc(u32, fallback_len);
-        @memset(slots, std.math.maxInt(u32));
-        for (resolved.flow_local_fallbacks.items) |entry| {
-            const slot: usize = @intCast(entry.slot);
-            if (slot >= slots.len) continue;
-            slots[slot] = entry.fallback;
-        }
-        break :blk slots;
-    };
-
     const unknown_global_slots: []bool = blk: {
         if (resolved.unknown_global_slots.items.len == 0) break :blk &.{};
         var max_used: u32 = 0;
@@ -5996,7 +5900,6 @@ fn compileOneModule(
         .line_starts = try arena.dupe(u32, resolved.line_starts),
         .source = try arena.dupe(u8, resolved.source),
         .source_len = resolved.source_len,
-        .local_fallback_slots = local_fallback_slots,
         .unknown_global_slots = unknown_global_slots,
         .cross_entry_pure_top = topChunkIsCrossEntryPure(&top),
         .meta_load_deps = try arena.dupe(u32, resolved.meta_load_deps.items),
@@ -6330,9 +6233,6 @@ pub const ParseResolveCompileBorrowedPoolResult = struct {
     color_pool: ColorPool,
     resolved: ResolvedBundle,
     program: Program,
-    /// If True, color_pool is owned by persistent_state (does not deinit).
-    /// If False, caller must deinit (default, single-entry/non-persistent).
-    borrowed_color_pool: bool = false,
 };
 
 pub const PersistentCompileContext = struct {
@@ -6416,9 +6316,9 @@ pub fn parseResolveCompileWithPathAndPhaseTimer(
 /// At the resolve stage, hit the module with the same canonical path and skip re-resolve.
 /// `preamble_store` (per-worker import-preamble checkpoints) applies only to
 /// the non-persistent route; the resolver ignores it when persistent_ctx is set.
-/// When a module the entry loads may configure another one, the shared
-/// records cannot represent that, and the entry is compiled again without
-/// them.
+/// When a module the entry loads may configure another one, or sets a
+/// variable of it, the shared records cannot represent that, and the entry
+/// is compiled again without them.
 pub fn parseResolveCompileWithPoolPhaseTimerCachesAndPersistent(
     allocator: std.mem.Allocator,
     source: []const u8,
@@ -6434,14 +6334,16 @@ pub fn parseResolveCompileWithPoolPhaseTimerCachesAndPersistent(
     budget: ?*resource_budget.ResourceBudget,
 ) !ParseResolveCompileBorrowedPoolResult {
     const ctx = persistent_ctx orelse return parseResolveCompileOnce(allocator, source, source_path, load_paths, phase_timer, pool, source_cache, ast_cache, null, deprecation_opts, preamble_store, budget);
-    const unsafe = ctx.resolve_ctx.config_unsafe;
+    const config_unsafe = ctx.resolve_ctx.config_unsafe;
+    const entry_unsafe = ctx.resolve_ctx.entry_unsafe;
+    entry_unsafe.* = false;
     if (parseResolveCompileOnce(allocator, source, source_path, load_paths, phase_timer, pool, source_cache, ast_cache, ctx, deprecation_opts, null, budget)) |result| {
-        if (!unsafe.*) return result;
+        if (!config_unsafe.* and !entry_unsafe.*) return result;
         var r = result;
         r.resolved.deinit();
         r.program.deinit();
     } else |err| {
-        if (!unsafe.*) return err;
+        if (!config_unsafe.* and !entry_unsafe.*) return err;
     }
     error_format.clearErrorContext();
     // What the abandoned attempt allocated in an arena still counts toward
@@ -6558,15 +6460,13 @@ fn parseResolveCompileOnce(
     program.load_paths = try cloneStringSliceArray(pa, load_paths);
     if (phase_timer) |pt| pt.record(.compile, compile_start);
 
-    // If persistent, owned_color_pool is not used and remains empty (.empty).
-    // Put SHALLOW COPY of persistent.color_pool into result.color_pool (copy only header).
-    // Skip deinit with borrowed_color_pool=true.
-    const out_color_pool: ColorPool = if (persistent_ctx) |ctx| ctx.color_pool.* else owned_color_pool;
+    // The entry adds colors to a copy of its own: growing the persistent
+    // pool with the entry's allocator would free the memory of the others.
+    const out_color_pool: ColorPool = if (persistent_ctx) |ctx| try ctx.color_pool.clone(allocator) else owned_color_pool;
     return .{
         .color_pool = out_color_pool,
         .resolved = resolved,
         .program = program,
-        .borrowed_color_pool = persistent_ctx != null,
     };
 }
 
