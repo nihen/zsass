@@ -856,8 +856,9 @@ pub const VM = struct {
     load_css_configs_owner: std.ArrayListUnmanaged(SavedConfig) = .empty,
     load_css_configs_ptr: ?*std.ArrayListUnmanaged(SavedConfig) = null,
     load_css_seeds_noted: bool = false,
-    /// A module already loaded runs again, for its CSS.
-    rerunning_loaded_module: bool = false,
+    /// While a module already loaded runs again for its CSS, the paths of
+    /// those that have in that run.
+    rerun_paths: ?*std.AutoHashMapUnmanaged(InternId, void) = null,
     /// From which module/tag can the CSS copy loaded with `meta.load-css()` be extended?
     load_css_visible_modules_owner: std.ArrayListUnmanaged(VisibleLoadCssModule) = .empty,
     load_css_visible_modules_ptr: ?*std.ArrayListUnmanaged(VisibleLoadCssModule) = null,
@@ -2249,12 +2250,20 @@ pub const VM = struct {
         try self.setConfiguredGlobals(null);
     }
 
-    /// Notes, for when the module runs again, a value that `meta.load()` or
-    /// `meta.load-css()` configured.
+    /// Notes, for when the module runs again, a value it was configured with.
+    /// Only the first load of a module configures it.
     pub fn noteConfiguredGlobal(self: *VM, module_id: u32, slot: u32, value: Value) std.mem.Allocator.Error!void {
-        const saved = (try self.clonePersistableLoadCssValue(self.loadCssStatePools(), self.valuePools(), value)) orelse return;
         const path = try self.intern_pool.intern(self.program.modules[module_id].module_path);
+        for (self.loadCssConfigs().items) |saved| if (saved.path == path and saved.slot == slot) return;
+        const saved = (try self.clonePersistableLoadCssValue(self.loadCssStatePools(), self.valuePools(), value)) orelse return;
         try self.loadCssConfigs().append(self.allocator, .{ .path = path, .slot = slot, .value = saved });
+    }
+
+    /// Notes what the `with` clauses of this program configure.
+    pub fn noteConfigSeeds(self: *VM) std.mem.Allocator.Error!void {
+        if (self.load_css_seeds_noted) return;
+        self.load_css_seeds_noted = true;
+        for (self.program.module_config_seeds) |seed| try self.noteConfiguredGlobal(seed.module_id, seed.slot, seed.value);
     }
 
     fn loadCssConfigs(self: *VM) *std.ArrayListUnmanaged(SavedConfig) {
@@ -2264,13 +2273,13 @@ pub const VM = struct {
     /// Gives the variables of `module_id`, which runs again, the values they
     /// were configured with, by this program or one that loaded it.
     pub fn reconfigureGlobals(self: *VM, module_id: u32) VMError!void {
+        try self.setConfiguredGlobals(module_id);
         const row = self.mod_globals_bufs[module_id];
         const path = try self.intern_pool.intern(self.program.modules[module_id].module_path);
         for (self.loadCssConfigs().items) |saved| {
             if (saved.path != path or saved.slot >= row.len) continue;
             row[saved.slot] = (try self.clonePersistableLoadCssValue(self.valuePools(), self.loadCssStatePools(), saved.value)) orelse continue;
         }
-        try self.setConfiguredGlobals(module_id);
     }
 
     /// Gives the variables of `only`, or of every module, the values that
@@ -3214,7 +3223,7 @@ pub const VM = struct {
             .load_local => try self.opLoadLocal(inst),
             .load_local_strict => try self.opLoadLocalStrict(inst),
             .load_local_declared => try self.opLoadLocalDeclared(inst),
-            .load_configured => try self.push(self.configuredValue(self.current_module, inst.arg_b)),
+            .load_configured => try self.push(try self.configuredValue(self.current_module, inst.arg_b)),
             .set_evaluating_defaults => {
                 if (self.frame_stack.items.len == 0) return error.InternalError;
                 self.frame_stack.items[self.frame_stack.items.len - 1].evaluating_defaults = inst.arg_a != 0;
@@ -3538,7 +3547,12 @@ pub const VM = struct {
         try self.push(if (set) Value.true_v else Value.false_v);
     }
 
-    fn configuredValue(self: *const VM, module_id: u32, slot: u32) Value {
+    fn configuredValue(self: *VM, module_id: u32, slot: u32) std.mem.Allocator.Error!Value {
+        const path = try self.intern_pool.intern(self.program.modules[module_id].module_path);
+        for (self.loadCssConfigs().items) |saved| {
+            if (saved.path != path or saved.slot != slot) continue;
+            return (try self.clonePersistableLoadCssValue(self.valuePools(), self.loadCssStatePools(), saved.value)) orelse Value.nil_v;
+        }
         for (self.load_css_seed_bindings) |seed| {
             if (seed.module_id == module_id and seed.slot == slot and seed.value.kind() != .nil) return seed.value;
         }
@@ -10835,10 +10849,7 @@ pub const VM = struct {
     }
 
     pub fn initLoadCssChildVM(self: *VM, child_program: *Program, is_plain_css_source: bool, has_parent_selector: bool) VMError!VM {
-        if (!self.load_css_seeds_noted) {
-            self.load_css_seeds_noted = true;
-            for (self.program.module_config_seeds) |seed| try self.noteConfiguredGlobal(seed.module_id, seed.slot, seed.value);
-        }
+        try self.noteConfigSeeds();
         var child_vm = try VM.init(self.allocator, self.intern_pool, self.color_pool, self.rule_ir, child_program);
         child_vm.error_sink_fd = self.error_sink_fd;
         child_vm.budget = self.budget;
@@ -10851,6 +10862,7 @@ pub const VM = struct {
         child_vm.load_css_state_ptr = self.load_css_state_ptr;
         const state_pools = self.loadCssStatePools();
         child_vm.load_css_configs_ptr = self.loadCssConfigs();
+        child_vm.rerun_paths = self.rerun_paths;
         child_vm.load_css_state_list_pool_ptr = state_pools.lists;
         child_vm.load_css_state_number_pool_ptr = state_pools.numbers;
         child_vm.load_css_visible_modules_ptr = self.load_css_visible_modules_ptr;

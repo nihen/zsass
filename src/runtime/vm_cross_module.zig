@@ -247,23 +247,28 @@ pub fn runTopModuleWithSelectorPrefix(self: anytype, module_id: u32, selector_pr
     }
     // Running a loaded module again only writes its CSS again: it starts
     // afresh, and in the end the variables of the modules loaded before have
-    // the values they had.
-    const reruns = already_loaded and (rerun_each_call or is_dynamic_root) and module_id < self.mod_globals_bufs.len;
+    // the values they had. Those it loads leave theirs to it, except for one
+    // that has run again already.
+    const reruns = already_loaded and module_id < self.mod_globals_bufs.len;
     var kept: KeptGlobals = .{};
     defer kept.deinit(self.allocator);
-    const outermost = reruns and !self.rerunning_loaded_module;
-    if (outermost) try kept.save(self);
+    var own_paths: std.AutoHashMapUnmanaged(InternId, void) = .empty;
+    defer own_paths.deinit(self.allocator);
+    const outer_paths = self.rerun_paths;
+    defer self.rerun_paths = outer_paths;
+    var restores = false;
     if (reruns) {
+        const paths = outer_paths orelse &own_paths;
+        self.rerun_paths = paths;
+        const seen = try paths.getOrPut(self.allocator, try self.intern_pool.intern(current_path));
+        restores = outer_paths == null or seen.found_existing;
+        if (restores) try kept.save(self);
         @memset(self.mod_globals_bufs[module_id], Value.nil_v);
         @memset(self.mod_global_declared_bufs[module_id], false);
         try self.reconfigureGlobals(module_id);
-        self.rerunning_loaded_module = true;
     }
     try self.runLoopTop();
-    if (outermost) {
-        self.rerunning_loaded_module = false;
-        kept.restore(self);
-    }
+    if (restores) kept.restore(self);
     if (!rerun_each_call and module_id < self.executed_modules.len) {
         self.executed_modules[module_id] = true;
         // Snapshot pure-top dependency state right after its top ran, before
@@ -1122,7 +1127,10 @@ pub fn runLoadCssModule(self: anytype, resolved_path: []const u8, config: LoadCs
     defer freeLoadCssSeedBindingLists(self, &child_vm, seed_bindings);
     child_vm.load_css_seed_bindings = seed_bindings;
     defer child_vm.load_css_seed_bindings = &.{};
-    for (seed_bindings) |seed| try child_vm.noteConfiguredGlobal(seed.module_id, seed.slot, seed.value);
+    for (seed_bindings) |seed| {
+        if (seed.value.kind() != .nil) try child_vm.noteConfiguredGlobal(seed.module_id, seed.slot, seed.value);
+    }
+    try child_vm.noteConfigSeeds();
     const start_node_idx = self.rule_ir.nodes.items.len;
     if (parent_selector) |parent| {
         if (is_plain_css_source) {

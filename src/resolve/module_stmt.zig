@@ -252,7 +252,7 @@ pub fn forwardTakesConfig(ctx: anytype, name: []const u8) bool {
 fn forwardedModuleTakesConfig(loader: *const ModuleResolver, module_id: u32, name: []const u8) bool {
     const ex = &loader.records_ptr.items[module_id].exports;
     if (name_lookup.lookupConfigVarTargetInsensitive(&ex.default_vars, name) != null) return true;
-    if (name_lookup.lookupVoidFlagInsensitive(&ex.fixed_vars, name)) return false;
+    if (module_exports.fixedVar(ex, name) == false) return false;
     // One already configured is no longer among them.
     const target = module_exports.shadowedConfigTarget(ex, name) orelse
         name_lookup.lookupConfigVarTargetInsensitive(&ex.vars, name) orelse return false;

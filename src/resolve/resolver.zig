@@ -159,12 +159,13 @@ pub const ResolvedBundle = data_mod.ResolvedBundle;
 const ModuleResolver = data_mod.ModuleResolver;
 
 fn builtinMixinIdToSentinel(ctx: *Ctx, bid: builtin_mod.Id) ?MixinId {
-    if (bid == builtin_mod.meta_apply_mixin_id) return apply_mixin_sentinel;
-    if (bid == builtin_mod.meta_load_css_mixin_id) {
+    // `meta.apply()` may be given `meta.load-css()`.
+    if (bid == builtin_mod.meta_apply_mixin_id or bid == builtin_mod.meta_load_css_mixin_id) {
         ctx.prog.loads_css = true;
         if (ctx.loader) |loader| loader.loads_css = true;
-        return load_css_mixin_sentinel;
     }
+    if (bid == builtin_mod.meta_apply_mixin_id) return apply_mixin_sentinel;
+    if (bid == builtin_mod.meta_load_css_mixin_id) return load_css_mixin_sentinel;
     if (bid == builtin_mod.meta_css_mixin_id) return css_mixin_sentinel;
     return null;
 }
@@ -4732,7 +4733,7 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         switch (binding) {
             .builtin_module => |mod| {
                 const bid = builtin_mod.resolveMember(mod, name_slice) orelse {
-                    if (mayNotRun(ctx)) return try appendRuntimeErrorExpr(ctx, "Undefined function.", span);
+                    if (mayNotRun(ctx) or ctx.resolving_callable_default) return try appendRuntimeErrorExpr(ctx, "Undefined function.", span);
                     return error.UnknownFunctionInBuiltinNs;
                 };
                 try ensureMetaModuleLoadedForIntrospection(ctx, bid, arg_buf.items, arg_name_buf.items);
@@ -15392,7 +15393,7 @@ fn resolveWithEntryPathImpl(
     budget: ?*resource_budget.ResourceBudget,
     /// The modules it uses may have been loaded, and their variables set,
     /// before this runs.
-    runs_later: bool,
+    loads_css: bool,
 ) ResolveError!ResolvedBundle {
     const t = perf.timeBegin();
     defer perf.timeEnd(.phase_resolve_ns, t);
@@ -15446,7 +15447,7 @@ fn resolveWithEntryPathImpl(
         .id_by_path_ptr = undefined,
         // SAFETY: Set by `bindRecordsToSelf` or `bindRecordsToPersistent` before any read.
         .import_origins_ptr = undefined,
-        .runs_later = runs_later,
+        .loads_css = loads_css,
         .shared_value_pools = shared_pools_ptr,
         .shared_value_pools_alloc = shared_pools_alloc,
         .owns_shared_value_pools = shared_pools_owned,

@@ -1011,8 +1011,9 @@ pub const ModuleExports = struct {
     /// The same of the modules this one forwards, which took what a `with`
     /// clause gives the name.
     configured_shadowed_vars: std.StringHashMapUnmanaged(VarTarget) = .empty,
-    /// Variables that a `with` clause of a `@forward` sets for good.
-    fixed_vars: std.StringHashMapUnmanaged(void) = .empty,
+    /// Variables that a `with` clause of a `@forward` sets for good. True if
+    /// the module declares its own `!default` one over it.
+    fixed_vars: std.StringHashMapUnmanaged(bool) = .empty,
     /// Configurable export for `@use ... with` / `meta.load-css(..., $with: ...)`.
     /// key is the public variable name (after applying prefix/show/hide), value is the entity variable slot.
     default_vars: std.StringHashMapUnmanaged(VarTarget) = .empty,

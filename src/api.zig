@@ -6346,3 +6346,43 @@ test "api: a module that runs again takes the values it was configured with" {
     try expectFilesCompileTo(&.{ .{ "_o.scss", "$a: 1px !default;\nd {e: $a}\n" }, .{ "_p.scss", "@use \"o\";\nf {g: o.$a}\n" }, .{ "_q.scss", "@use \"sass:meta\";\n$r: 5vw;\n@include meta.load-css(\"p\");\n" } }, "@use \"o\" with ($a: (1px 2em));\n@use \"sass:meta\";\n$k: 7vw;\n@include meta.load-css(\"q\");\n", "d {\n  e: 1px 2em;\n}\n\nd {\n  e: 1px 2em;\n}\n\nf {\n  g: 1px 2em;\n}\n");
     try expectFilesCompileTo(&.{ .{ "_o.scss", "$a: 1px !default;\nd {e: $a}\n" }, .{ "_p.scss", "@use \"o\";\nf {g: o.$a}\n" } }, "@use \"sass:meta\";\n@include meta.load-css(\"o\", $with: (a: null));\n@include meta.load-css(\"p\");\n", "d {\n  e: 1px;\n}\n\nd {\n  e: 1px;\n}\n\nf {\n  g: 1px;\n}\n");
 }
+
+test "api: a module that runs again more than once, or in a nested meta.load-css(), keeps what others assigned" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1;\n" }, .{ "_b.scss", "@use \"a\";\na.$x: 5;\n" }, .{ "_c.scss", "@use \"b\";\n@use \"a\";\n@forward \"a\";\nq {p: a.$x}\n" } }, "@use \"sass:meta\";\n@use \"c\";\n@include meta.load-css(\"c\");\n", "q {\n  p: 5;\n}\n\nq {\n  p: 5;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1;\n" }, .{ "_i.scss", "@use \"a\";\n" }, .{ "_c.scss", "@use \"a\";\na.$x: 5;\n@import \"i\";\nq {p: a.$x}\n" } }, "@use \"sass:meta\";\n@use \"c\";\n@include meta.load-css(\"c\");\n", "q {\n  p: 5;\n}\n\nq {\n  p: 5;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1;\n" }, .{ "_d.scss", "@use \"a\";\na.$x: 9;\n" }, .{ "_c.scss", "@use \"sass:meta\";\n@use \"a\";\n@include meta.load-css(\"d\");\nq {p: a.$x}\n" } }, "@use \"sass:meta\";\n@use \"c\";\n@include meta.load-css(\"c\");\n", "q {\n  p: 9;\n}\n\nq {\n  p: 9;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1; @function g() {@return $x}\n" }, .{ "_s.scss", "@use \"a\"; a.$x: 5;\n" }, .{ "_f.scss", "@forward \"a\";\n" }, .{ "_c.scss", "@use \"s\"; @use \"f\"; q {p: f.g()}\n" }, .{ "_i.scss", "@use \"c\";\n" } }, "@use \"c\";\n@import \"i\";\n", "q {\n  p: 5;\n}\n\nq {\n  p: 5;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1; @function g() {@return $x} q {s: t}\n" }, .{ "_b.scss", "@use \"a\"; a.$x: 5;\n" }, .{ "_m.scss", "@use \"sass:meta\"; @include meta.load-css(\"b\");\n" } }, "@use \"m\"; @use \"a\"; r {p: a.g()}\n", "q {\n  s: t;\n}\n\nq {\n  s: t;\n}\n\nr {\n  p: 5;\n}\n");
+}
+
+test "api: a file that meta.load-css() reads configures a module for good" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_o.scss", "$a: 1px !default; d {e: $a}\n" }, .{ "_m.scss", "@use \"o\" with ($a: 3px);\n" }, .{ "_p.scss", "@use \"o\"; f {g: o.$a}\n" } }, "@use \"sass:meta\";\n@include meta.load-css(\"m\");\n@include meta.load-css(\"p\");\n@include meta.load-css(\"o\");\n", "d {\n  e: 3px;\n}\n\nd {\n  e: 3px;\n}\n\nf {\n  g: 3px;\n}\n\nd {\n  e: 3px;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_o.scss", "$a: 1px !default; d {e: $a}\n" }, .{ "_m.scss", "@use \"o\" with ($a: 3px);\n" }, .{ "_p.scss", "@use \"o\"; f {g: o.$a}\n" } }, "@use \"sass:meta\";\n@include meta.load-css(\"m\");\n@import \"p\";\n", "d {\n  e: 3px;\n}\n\nd {\n  e: 3px;\n}\n\nf {\n  g: 3px;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_o.scss", "$y: 65; $y: 80px !default; d {e: $y}\n" }, .{ "_p.scss", "@use \"o\";\n" } }, "@use \"o\" with ($y: 61px);\n@use \"sass:meta\";\n@include meta.load-css(\"p\");\n@include meta.load-css(\"o\");\n", "d {\n  e: 61px;\n}\n\nd {\n  e: 61px;\n}\n\nd {\n  e: 61px;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_o.scss", "$y: 65; $y: 80px !default; d {e: $y}\n" }}, "@use \"sass:meta\";\n$m: meta.load(\"o\", $with: (y: 61px));\n@include meta.css($m);\n", "d {\n  e: 61px;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1px !default;\na { p: $x }\n" }, .{ "_b.scss", "@forward \"a\" with ($x: 2px !default);\n" } }, "@use \"sass:meta\";\n@use \"b\" with ($x: 7px);\n@include meta.load-css(\"b\");\n", "a {\n  p: 7px;\n}\n\na {\n  p: 7px;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1px !default;\na { p: $x }\n" }, .{ "_b.scss", "@forward \"a\" with ($x: 2px !default);\n" } }, "@use \"sass:meta\";\n@include meta.load-css(\"b\", $with: (x: null));\n@include meta.load-css(\"b\");\n", "a {\n  p: 2px;\n}\n\na {\n  p: 2px;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_u.scss", "$a: 0 !default; u {a: $a}\n" }, .{ "_o.scss", "@forward \"u\" with ($a: 1px !default);\n" } }, "@use \"sass:meta\";\n$m: meta.load(\"o\", $with: (a: 3px));\n@include meta.css($m);\n", "u {\n  a: 3px;\n}\n");
+}
+
+test "api: a `with` clause passes the modules that forward a redeclared variable" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1 !default;\n" }, .{ "_c.scss", "@forward \"a\" with ($x: 2); $x: 3 !default; c {x: $x}\n" }, .{ "_d.scss", "@forward \"c\";\n" }, .{ "_e.scss", "@forward \"d\"; $x: 5 !default; e {x: $x}\n" } }, "@use \"e\" with ($x: 7);\n", "c {\n  x: 7;\n}\n\ne {\n  x: 5;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1 !default;\n" }, .{ "_c.scss", "@forward \"a\" with ($x: 2); $x: 3; c {x: $x}\n" }, .{ "_e.scss", "@forward \"c\"; $x: 5 !default; e {x: $x}\n" } }, "@use \"e\" with ($x: 7);\n", "c {\n  x: 3;\n}\n\ne {\n  x: 7;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1 !default;\na { p: $x }\n" }, .{ "_b.scss", "@forward \"a\";\n$x: 3 !default;\n" }, .{ "_c.scss", "@forward \"b\";\n$x: 4 !default;\n" } }, "@use \"c\" with ($x: 7);\nr { p: c.$x }\n", "a {\n  p: 7;\n}\n\nr {\n  p: 4;\n}\n");
+}
+
+test "api: variables that meta.load-css() changes, or that change before it, are not folded" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$z: 1;\n" }, .{ "_b.scss", "@use \"a\";\na.$z: 5;\n" } }, "@use \"sass:meta\";\n@use \"a\";\n@include meta.apply(meta.get-mixin(\"load-css\", $module: \"meta\"), \"b\");\n@if a.$z == 1 {r {p: one}} @else {r {p: five}}\n", "r {\n  p: five;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1;\n" }, .{ "_b.scss", "$q: 0 !default; s {q: $q}\n" }, .{ "_c.scss", "@use \"a\"; a.$x: 5; @use \"b\" with ($q: a.$x);\n" } }, "@use \"sass:meta\";\n@include meta.load-css(\"c\");\n", "s {\n  q: 5;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1;\n" }, .{ "_c.scss", "@use \"a\"; @if a.$x == 1 {s {p: one}} @else {s {p: other}}\n$y: a.$x; @if $y == 1 {s {p: one}} @else {s {p: other}}\n" } }, "@use \"sass:meta\"; @use \"a\";\na.$x: 7;\n@include meta.load-css(\"c\");\n", "s {\n  p: other;\n}\n\ns {\n  p: other;\n}\n");
+}
+
+test "api: a default that calls an undefined built-in function fails only when used" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@use \"sass:math\";\n@mixin m($p: math.foo()) { b { p: $p; } }\nc { d: e; }\n", "c {\n  d: e;\n}\n");
+    try expectCompileErrorMessage("@use \"sass:math\";\n@mixin m($p: math.foo()) { b { p: $p; } }\nc { d: e; }\n@include m;\n", "/tmp/in.scss", "Undefined function.");
+}
