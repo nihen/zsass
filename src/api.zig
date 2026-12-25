@@ -6255,3 +6255,94 @@ test "api: a file of a batch does not see what another set in a module" {
     const results = try compileFiles(alloc, &paths, .{ .quiet = true, .jobs = 1 });
     for (files, results) |f, r| try std.testing.expectEqualStrings(f[2], r.css orelse return error.TestUnexpectedResult);
 }
+
+test "api: a module that runs again writes the same CSS and changes no variable" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1;\n@function g() {@return $x}\n" }, .{ "_b.scss", "@use \"a\";\nq {d: a.g()}\n" }, .{ "_c.scss", "@use \"b\";\n" } }, "@use \"a\";\n@use \"b\";\na.$x: 2;\n@import \"c\";\n", "q {\n  d: 1;\n}\n\nq {\n  d: 1;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1;\n@function g() {@return $x}\n" }, .{ "_b.scss", "@use \"a\";\na.$x: 5;\nq {r: s}\n" }, .{ "_c.scss", "@use \"b\";\n" } }, "@use \"a\";\n@use \"b\";\na.$x: 7;\n@import \"c\";\ne {f: a.g()}\n", "q {\n  r: s;\n}\n\nq {\n  r: s;\n}\n\ne {\n  f: 7;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1;\n@function g() {@return $x}\n" }, .{ "_c.scss", "@use \"a\";\na.$x: 5;\n" }, .{ "_b.scss", "@use \"c\";\n" } }, "@use \"a\";\n@use \"c\";\na.$x: 9;\n@import \"b\";\ne {f: a.g()}\n", "e {\n  f: 9;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1;\n@function g() {@return $x}\n@mixin set($v) {$x: $v !global}\n" }, .{ "_c.scss", "@use \"a\";\n@include a.set(5);\n" }, .{ "_b.scss", "@use \"c\";\n" } }, "@use \"a\";\n@use \"c\";\n@include a.set(9);\n@import \"b\";\ne {f: a.g()}\n", "e {\n  f: 9;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1 !default;\nq {p: $x}\n" }, .{ "_c.scss", "@use \"a\";\n" } }, "@use \"a\";\na.$x: 3;\n@import \"c\";\ne {f: a.$x}\n", "q {\n  p: 1;\n}\n\nq {\n  p: 1;\n}\n\ne {\n  f: 3;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$m: ();\n@mixin add($k) {$m: map-merge($m, ($k: 1)) !global}\n@function n() {@return length($m)}\n" }, .{ "_c.scss", "@use \"a\";\n@include a.add(c);\nq {n: a.n()}\n" }, .{ "_d.scss", "@use \"c\";\n" } }, "@use \"a\";\n@use \"c\";\n@include a.add(d);\n@import \"d\";\n@import \"d\";\ne {f: a.n()}\n", "q {\n  n: 1;\n}\n\nq {\n  n: 1;\n}\n\nq {\n  n: 1;\n}\n\ne {\n  f: 2;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1;\n" }, .{ "_a.scss", "@use \"b\";\nb.$y: 5;\n" }, .{ "_i.scss", "@use \"a\";\n" } }, "@use \"a\";\n@use \"b\";\nb.$y: 7;\n@import \"i\";\nr {p: b.$y}\n", "r {\n  p: 7;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1;\n" }, .{ "_a.scss", "@use \"b\";\nb.$y: 5;\n" }, .{ "_i.scss", "@use \"a\";\n" } }, "@use \"sass:meta\";\n@use \"a\";\n@use \"b\";\nb.$y: 7;\n@include meta.load-css(\"i\");\nr {p: b.$y}\n", "r {\n  p: 7;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1;\n" }, .{ "_c.scss", "@use \"a\";\na.$x: 5;\n" } }, "@use \"a\";\na.$x: 3;\n@import \"c\";\ne {f: a.$x}\n", "e {\n  f: 5;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_a.scss", "$x: 1;\n" }}, "@use \"a\";\n@use \"sass:meta\";\na.$x: 2;\n@include meta.load-css(\"a\");\nr { p: a.$x }\n", "r {\n  p: 2;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_a.scss", "$x: 1;\nq {p: $x}\n@mixin s($v) {$x: $v !global}\n@function g() {@return $x}\n" }}, "@use \"a\";\n@use \"sass:meta\";\n@include a.s(5px);\n@include meta.load-css(\"a\");\nr { p: a.g() }\n", "q {\n  p: 1;\n}\n\nq {\n  p: 1;\n}\n\nr {\n  p: 5px;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1 !default;\n$y: $x + 1 !default;\nq {p: $x $y}\n" }, .{ "_c.scss", "@use \"a\";\nz {p: a.$x}\n" } }, "@use \"a\" with ($x: 5px);\na.$x: 3;\n@import \"c\";\ne {f: a.$x a.$y}\n", "q {\n  p: 5px 6px;\n}\n\nq {\n  p: 5px 6px;\n}\n\nz {\n  p: 3;\n}\n\ne {\n  f: 3 6px;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1 !default;\n$y: $x + 1 !default;\nq {p: $x $y}\n" }, .{ "_c.scss", "@use \"a\";\nz {p: a.$x}\n" } }, "@use \"a\" with ($x: 5px);\n@use \"sass:meta\";\na.$x: 3;\n@include meta.load-css(\"c\");\ne {f: a.$x a.$y}\n", "q {\n  p: 5px 6px;\n}\n\nq {\n  p: 5px 6px;\n}\n\nz {\n  p: 3;\n}\n\ne {\n  f: 3 6px;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1;\n@function g() {@return $x}\n" }, .{ "_c.scss", "@use \"a\";\nz {p: a.g()}\n" } }, "@use \"a\";\n@use \"sass:meta\";\n@include meta.load-css(\"c\");\na.$x: 3;\n@include meta.load-css(\"c\");\ne {f: a.g()}\n", "z {\n  p: 1;\n}\n\nz {\n  p: 1;\n}\n\ne {\n  f: 3;\n}\n");
+    try expectFilesCompileError(&.{ .{ "_a.scss", "@use \"sass:meta\";\n$f: meta.get-function(\"g\");\n$n: 1;\n@function g() {@return 4}\n@function h() {@return meta.call($f) + $n}\n" }, .{ "_c.scss", "@use \"a\";\nz {p: a.h()}\n" } }, "@use \"a\";\n@use \"sass:meta\";\na.$n: 3;\n@import \"c\";\n@include meta.load-css(\"c\");\ne {f: a.h()}\n", "Function not found: \"g\"");
+}
+
+test "api: numbers with units keep their value across meta.load-css()" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1;\n" }, .{ "_b.scss", "@use \"a\";\nb { p: a.$x + 1 }\n" } }, "@use \"a\";\n@use \"sass:meta\";\n$n: 1em; $m: 2em;\na.$x: 9px;\n@include meta.load-css(\"b\");\nc {d: a.$x}\n", "b {\n  p: 10px;\n}\n\nc {\n  d: 9px;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1;\n@mixin s($v) {$x: $v !global}\n" }, .{ "_b.scss", "@use \"a\";\n$t: 1em; $u: 2vw;\n@include a.s(7.5px);\nb { p: a.$x + 1 }\n" } }, "@use \"a\";\n@use \"sass:meta\";\n$n: 1em; $m: 2em;\n@include meta.load-css(\"b\");\nc {d: a.$x + 1}\n", "b {\n  p: 8.5px;\n}\n\nc {\n  d: 8.5px;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1;\n@mixin s($v) {$x: $v !global}\n" }, .{ "_b.scss", "@use \"a\";\n@use \"sass:list\";\n$t: 1em; $u: 2vw;\nb { p: list.nth(a.$x, 2) + 1 }\n@include a.s((k: 3px, l: 4vh));\n" } }, "@use \"a\";\n@use \"sass:meta\";\n@use \"sass:map\";\n$n: 1em; $m: 2em;\na.$x: 1px 2pt;\n@include meta.load-css(\"b\");\nc {d: map.get(a.$x, l) + 1}\n", "b {\n  p: 3pt;\n}\n\nc {\n  d: 5vh;\n}\n");
+}
+
+test "api: a module's variable that meta.load-css() or a call set is not folded" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$z: 1;\n" }, .{ "_b.scss", "@use \"a\";\na.$z: 5;\n" } }, "@use \"sass:meta\";\n@use \"a\";\n@include meta.load-css(\"b\");\n@if a.$z == 1 {r {p: one}} @else {r {p: five}}\n", "r {\n  p: five;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$z: 1;\n" }, .{ "_b.scss", "@use \"a\";\na.$z: 5;\n" } }, "@use \"sass:meta\";\n@use \"a\";\n@include meta.load-css(\"b\");\n$y: a.$z;\n@if $y == 1 {r {p: one}} @else {r {p: five}}\n", "r {\n  p: five;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$z: 1;\n" }, .{ "_b.scss", "@use \"a\";\na.$z: 5;\n" }, .{ "_m.scss", "@use \"sass:meta\";\n@mixin go($u) {@include meta.load-css($u)}\n" } }, "@use \"a\";\n@use \"m\";\n@include m.go(\"b\");\n@if a.$z == 1 {r {p: one}} @else {r {p: five}}\n", "r {\n  p: five;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_a.scss", "$z: 1 !default;\n" }}, "@use \"a\" with ($z: 2);\n@function f() {@return 9}\na.$z: f();\n@if a.$z == 2 {q {p: old}} @else {q {p: new}}\n$y: a.$z;\n@if $y == 2 {q {p: old}} @else {q {p: new}}\n", "q {\n  p: new;\n}\n\nq {\n  p: new;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$z: 1;\n" }, .{ "_b.scss", "@use \"a\";\na.$z: 5;\n" } }, "@use \"sass:meta\";\n@use \"a\";\n@mixin load {@include meta.load-css(\"b\")}\n@if a.$z == 1 {r {p: one}} @else {r {p: five}}\n@include load;\n@if a.$z == 1 {r {p: one}} @else {r {p: five}}\n", "r {\n  p: one;\n}\n\nr {\n  p: five;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$z: 1;\n" }, .{ "_b.scss", "@use \"a\";\na.$z: 5;\n" } }, "@use \"sass:meta\";\n@use \"a\";\n@if false {@include meta.load-css(\"b\")}\n@if a.$z == 1 {r {p: one}} @else {r {p: five}}\n", "r {\n  p: one;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_a.scss", "$z: 1 !default;\n@if $z < 5 {$z: 5}\n" }}, "@use \"a\" with ($z: 2);\n@if a.$z == 5 {r {p: right}} @else {r {p: wrong}}\n", "r {\n  p: right;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_a.scss", "$z: 1 !default;\n@function f($x) {@return $x + 1}\n$z: f($z);\n" }}, "@use \"a\" with ($z: 2);\n@if a.$z == 3 {r {p: right}} @else {r {p: wrong}}\n", "r {\n  p: right;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$z: 1 !default;\n@function f($x) {@return $x + 1}\n$z: f($z);\n$z: 8;\n" }, .{ "_b.scss", "$q: 0 !default;\ns {q: $q}\n" } }, "@use \"a\" with ($z: 2);\n@use \"b\" with ($q: a.$z);\n@if a.$z == 8 {r {p: right}} @else {r {p: wrong}}\n", "s {\n  q: 8;\n}\n\nr {\n  p: right;\n}\n");
+}
+
+test "api: a `with` clause passes a variable that a `@forward` sets for good" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1 !default;\nq {x: $x}\n" }, .{ "_c.scss", "@forward \"a\" with ($x: 2);\n$x: 3 !default;\nw {x: $x}\n" } }, "@use \"c\" with ($x: 7);\nr {p: c.$x}\n", "q {\n  x: 2;\n}\n\nw {\n  x: 7;\n}\n\nr {\n  p: 7;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1 !default;\nq {x: $x}\n" }, .{ "_c.scss", "@forward \"a\" as p-* with ($x: 2);\n$p-x: 3 !default;\nw {x: $p-x}\n" } }, "@use \"c\" with ($p-x: 7);\nr {p: c.$p-x}\n", "q {\n  x: 2;\n}\n\nw {\n  x: 7;\n}\n\nr {\n  p: 7;\n}\n");
+    try expectFilesCompileError(&.{ .{ "_a.scss", "$x: 1 !default;\n" }, .{ "_c.scss", "@forward \"a\" with ($x: 2);\n" } }, "@use \"c\" with ($x: 7);\n", "This variable was not declared with !default in the @used module.");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1 !default;\nq {x: $x}\n" }, .{ "_c.scss", "@forward \"a\" with ($x: 2);\n" }, .{ "_d.scss", "@forward \"c\";\n$x: 3 !default;\nw {x: $x}\n" } }, "@use \"d\" with ($x: 7);\nr {p: d.$x}\n", "q {\n  x: 2;\n}\n\nw {\n  x: 7;\n}\n\nr {\n  p: 7;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1 !default;\na { p: $x }\n" }, .{ "_c.scss", "@forward \"a\";\n$x: 3 !default;\n" }, .{ "_d.scss", "@forward \"c\";\n" } }, "@use \"d\" with ($x: 7);\nr { p: d.$x }\n", "a {\n  p: 7;\n}\n\nr {\n  p: 3;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1 !default;\na { p: $x }\n" }, .{ "_c.scss", "@forward \"a\";\n$x: 3 !default;\n" }, .{ "_d.scss", "@forward \"c\" as q-*;\n" } }, "@use \"d\" with ($q-x: 7);\nr { p: d.$q-x }\n", "a {\n  p: 7;\n}\n\nr {\n  p: 3;\n}\n");
+}
+
+test "api: a loop's variable that an import then forwards" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_m.scss", "$v: 1;\n" }, .{ "_x.scss", "@forward \"m\";\n" } }, "@each $i in 1 2 {$v: $i !default; b {p: $v}}\n@import \"x\";\n", "b {\n  p: 1;\n}\n\nb {\n  p: 1;\n}\n");
+}
+
+test "api: a default that calls an undefined function of a module fails only when used" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{.{ "_a.scss", "$x: 1;\n" }}, "@use \"a\";\n@mixin m($p: a.foo()) {b {p: $p}}\nc {d: e}\n", "c {\n  d: e;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_a.scss", "$x: 1;\n" }}, "@use \"a\";\n@function m($p: a.foo()) {@return 1}\nc {d: m(2)}\n", "c {\n  d: 1;\n}\n");
+    try expectFilesCompileError(&.{.{ "_a.scss", "$x: 1;\n" }}, "@use \"a\";\n@mixin m($p: a.foo()) {b {p: $p}}\nc {d: e}\n@include m;\n", "Undefined function.");
+}
+
+test "api: a list folded for one file of a batch outlives it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var paths: [12][]const u8 = undefined;
+    for (&paths, 0..) |*path, i| {
+        const name = try alloc.print("f{d}.scss", .{i});
+        try writeApiTmpFileAll(&tmp_dir, name, "@use \"sass:list\";\n$l: list.append((a b), c);\n$m: (list.append($l, d), (e f));\na {b: list.length($m) $l}\n");
+        path.* = try zsass_io.realPathAlloc(tmp_dir.dir, name, alloc);
+    }
+    const results = try compileFiles(std.testing.allocator, &paths, .{ .quiet = true, .jobs = 1 });
+    defer {
+        for (results) |*r| r.deinit(std.testing.allocator);
+        std.testing.allocator.free(results);
+    }
+    for (results) |r| try std.testing.expectEqualStrings("a {\n  b: 2 a b c;\n}\n", r.css orelse return error.TestUnexpectedResult);
+}
+
+test "api: a module that runs again takes the values it was configured with" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{.{ "_o.scss", "$a: 1px !default;\n$b: $a + 1 !default;\nd {e: $a $b}\n" }}, "@use \"sass:meta\";\n$m: meta.load(\"o\", $with: (a: 3px));\n@include meta.css($m);\n", "d {\n  e: 3px 4px;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_u.scss", "$a: 1px !default;\nu {a: $a}\n" }, .{ "_o.scss", "@forward \"u\";\n$b: 2pt !default;\nd {e: $b}\n" } }, "@use \"sass:meta\";\n$n: 1em; $k: 7vw;\n$m: meta.load(\"o\", $with: (a: 3px, b: 1px 2em));\n@include meta.css($m);\nx {y: $k}\n@include meta.css($m);\n", "u {\n  a: 3px;\n}\n\nd {\n  e: 1px 2em;\n}\n\nx {\n  y: 7vw;\n}\n\nu {\n  a: 3px;\n}\n\nd {\n  e: 1px 2em;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_o.scss", "$a: 1px;\n@mixin s {$a: 9em !global}\n@function g() {@return $a}\nd {e: $a}\n" }}, "@use \"sass:meta\";\n@use \"o\";\n@include o.s;\n$m: meta.load(\"o\");\n@include meta.css($m);\nx {y: o.g()}\n", "d {\n  e: 1px;\n}\n\nd {\n  e: 1px;\n}\n\nx {\n  y: 9em;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_o.scss", "$a: 1px !default;\nd {e: $a}\n" }, .{ "_p.scss", "@use \"o\";\nf {g: o.$a}\n" } }, "@use \"sass:meta\";\n$k: 7vw;\n@include meta.load-css(\"o\", $with: (a: 3em));\n@include meta.load-css(\"p\");\n", "d {\n  e: 3em;\n}\n\nd {\n  e: 3em;\n}\n\nf {\n  g: 3em;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_o.scss", "$a: 1px !default;\nd {e: $a}\n" }, .{ "_p.scss", "@use \"o\";\nf {g: o.$a}\n" }, .{ "_q.scss", "@use \"sass:meta\";\n$r: 5vw;\n@include meta.load-css(\"p\");\n" } }, "@use \"o\" with ($a: (1px 2em));\n@use \"sass:meta\";\n$k: 7vw;\n@include meta.load-css(\"q\");\n", "d {\n  e: 1px 2em;\n}\n\nd {\n  e: 1px 2em;\n}\n\nf {\n  g: 1px 2em;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_o.scss", "$a: 1px !default;\nd {e: $a}\n" }, .{ "_p.scss", "@use \"o\";\nf {g: o.$a}\n" } }, "@use \"sass:meta\";\n@include meta.load-css(\"o\", $with: (a: null));\n@include meta.load-css(\"p\");\n", "d {\n  e: 1px;\n}\n\nd {\n  e: 1px;\n}\n\nf {\n  g: 1px;\n}\n");
+}

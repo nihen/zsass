@@ -32,17 +32,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of 0% or 100% keeps the channels of a transparent color.
 - Compressed output shortens `0.5em` in a calculation inside `calc()`.
 - `color.mix()` with a weight of 0% gives the second color in its own space.
-- An assignment to another module's variable is what a `with` clause after it
-  takes, `@use` may follow it, and in a `@content` mixin it no longer sets
-  another variable.
-- A module that `@import` or `meta.load-css()` runs again keeps the values
-  assigned to its variables since it was loaded.
+- An assignment to another module's variable is what a `with` clause or an
+  `@if` after it takes, also when it is made in the module, by a function
+  call or by a file that `meta.load-css()` runs. `@use` may follow it, and in
+  a `@content` mixin it no longer sets another variable.
+- A module that `@import`, `meta.load-css()` or `meta.css()` runs again
+  writes the CSS it wrote first, with its configuration, and changes no
+  variable. Numbers with units and lists in those variables keep their
+  values.
 - A `with` clause configures the first `!default` of a name only: a module
   that forwards a variable and then declares it leaves the value to the
   forwarded one. The later of two `@forward` rules gives such a variable.
 - A local `!default` sees a variable of `sass:math` used without a namespace.
-- A mixin or function that calls a function its module lacks fails only when
-  it runs.
+- A mixin or function that calls a function its module lacks, also as a
+  default argument, fails only when it runs.
+- Compiling many files in one run no longer crashes or reads freed memory
+  after a file that builds lists at its top level.
 - Files compiled in a batch no longer see what another one assigned to a
   shared module, and the CSS cache notices a change to a file that
   `meta.load-css()` reads.

@@ -146,6 +146,43 @@ pub fn runTopDependencyAtCurrentPosition(self: anytype, module_id: u32, rerun_ea
     }
 }
 
+/// The global variables of the modules that were loaded when it was made.
+const KeptGlobals = struct {
+    modules: std.ArrayListUnmanaged(struct { id: usize, values: []Value, declared: []bool }) = .empty,
+
+    fn save(kept: *KeptGlobals, vm: anytype) std.mem.Allocator.Error!void {
+        for (vm.program.modules, 0..) |mod, id| {
+            if (id >= vm.mod_globals_bufs.len or vm.mod_globals_bufs[id].len == 0) continue;
+            if (!vm.isLoadCssModulePathLoaded(mod.module_path)) continue;
+            try kept.modules.ensureUnusedCapacity(vm.allocator, 1);
+            const values = try vm.allocator.dupe(Value, vm.mod_globals_bufs[id]);
+            errdefer vm.allocator.free(values);
+            const declared = try vm.allocator.dupe(bool, vm.mod_global_declared_bufs[id]);
+            kept.modules.appendAssumeCapacity(.{ .id = id, .values = values, .declared = declared });
+        }
+    }
+
+    /// A variable without a value is one that could not be brought here, such
+    /// as a function: it has the value the run gave it.
+    fn restore(kept: *const KeptGlobals, vm: anytype) void {
+        for (kept.modules.items) |m| {
+            for (m.values, m.declared, 0..) |value, declared, slot| {
+                if (!declared) continue;
+                vm.mod_globals_bufs[m.id][slot] = value;
+                vm.mod_global_declared_bufs[m.id][slot] = true;
+            }
+        }
+    }
+
+    fn deinit(kept: *KeptGlobals, alloc: std.mem.Allocator) void {
+        for (kept.modules.items) |m| {
+            alloc.free(m.values);
+            alloc.free(m.declared);
+        }
+        kept.modules.deinit(alloc);
+    }
+};
+
 pub fn runTopModuleWithSelectorPrefix(self: anytype, module_id: u32, selector_prefix: []const InternId, rerun_each_call: bool) !void {
     if (module_id >= self.program.modules.len) return error.InternalError;
     if (!rerun_each_call and module_id < self.executed_modules.len and self.executed_modules[module_id]) return;
@@ -180,13 +217,13 @@ pub fn runTopModuleWithSelectorPrefix(self: anytype, module_id: u32, selector_pr
     else
         "";
     const already_loaded = current_path.len != 0 and self.isLoadCssModulePathLoaded(current_path);
+    const is_dynamic_root = self.load_css_module_tag_override != null and module_id == self.program.root_index;
     if (already_loaded and !rerun_each_call) {
         if (self.moduleHasStaticConfigSeed(module_id)) {
             // `meta.load-css()` loaded it first.
             error_format.setContextMessage("This module was already loaded, so it can't be configured using \"with\".");
             return error.SassError;
         }
-        const is_dynamic_root = self.load_css_module_tag_override != null and module_id == self.program.root_index;
         if (!is_dynamic_root and !self.moduleTopEmitsCss(module_id)) {
             try self.saveCurrentModuleLoadCssState(module_id);
             return;
@@ -208,24 +245,24 @@ pub fn runTopModuleWithSelectorPrefix(self: anytype, module_id: u32, selector_pr
         self.open_rule_depth = outer_open_rule_depth;
         self.open_block_depth = outer_open_block_depth;
     }
-    // Running a module again only writes its CSS again: its variables keep
-    // the values assigned to them since.
-    const kept: ?struct { values: []Value, declared: []bool } = if (already_loaded and rerun_each_call and module_id < self.mod_globals_bufs.len) blk: {
-        const values = try self.allocator.dupe(Value, self.mod_globals_bufs[module_id]);
-        errdefer self.allocator.free(values);
-        break :blk .{ .values = values, .declared = try self.allocator.dupe(bool, self.mod_global_declared_bufs[module_id]) };
-    } else null;
-    defer if (kept) |k| {
-        self.allocator.free(k.values);
-        self.allocator.free(k.declared);
-    };
+    // Running a loaded module again only writes its CSS again: it starts
+    // afresh, and in the end the variables of the modules loaded before have
+    // the values they had.
+    const reruns = already_loaded and (rerun_each_call or is_dynamic_root) and module_id < self.mod_globals_bufs.len;
+    var kept: KeptGlobals = .{};
+    defer kept.deinit(self.allocator);
+    const outermost = reruns and !self.rerunning_loaded_module;
+    if (outermost) try kept.save(self);
+    if (reruns) {
+        @memset(self.mod_globals_bufs[module_id], Value.nil_v);
+        @memset(self.mod_global_declared_bufs[module_id], false);
+        try self.reconfigureGlobals(module_id);
+        self.rerunning_loaded_module = true;
+    }
     try self.runLoopTop();
-    if (kept) |k| {
-        for (k.values, k.declared, 0..) |value, declared, slot| {
-            if (!declared) continue;
-            self.mod_globals_bufs[module_id][slot] = value;
-            self.mod_global_declared_bufs[module_id][slot] = true;
-        }
+    if (outermost) {
+        self.rerunning_loaded_module = false;
+        kept.restore(self);
     }
     if (!rerun_each_call and module_id < self.executed_modules.len) {
         self.executed_modules[module_id] = true;
@@ -1085,6 +1122,7 @@ pub fn runLoadCssModule(self: anytype, resolved_path: []const u8, config: LoadCs
     defer freeLoadCssSeedBindingLists(self, &child_vm, seed_bindings);
     child_vm.load_css_seed_bindings = seed_bindings;
     defer child_vm.load_css_seed_bindings = &.{};
+    for (seed_bindings) |seed| try child_vm.noteConfiguredGlobal(seed.module_id, seed.slot, seed.value);
     const start_node_idx = self.rule_ir.nodes.items.len;
     if (parent_selector) |parent| {
         if (is_plain_css_source) {

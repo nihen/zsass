@@ -464,6 +464,9 @@ pub const ResolvedProgram = struct {
     /// A root statement fails whenever it runs; those after it are not
     /// resolved.
     halts: bool = false,
+    /// This module or one before it uses `meta.load-css()`, which can run
+    /// code that sets the variables of any module loaded.
+    loads_css: bool = false,
 
     stmts: std.ArrayListUnmanaged(ResolvedStmt) = .empty,
 
@@ -926,6 +929,8 @@ pub const ModuleResolver = struct {
     /// The module being loaded runs when a `meta.load-css()` in a callable or
     /// a flow block does, so the variables of others may have changed since.
     runs_later: bool = false,
+    /// A module resolved so far has `loads_css`.
+    loads_css: bool = false,
     /// How many Sass `@import`s deep the file being resolved is.
     import_depth: u32 = 0,
     /// Points at `PersistentResolveContext.shared_configurable` while
@@ -989,6 +994,9 @@ pub const ForwardRuleResolved = struct {
     hide: ?[]const []const u8,
     span: Span,
     from_import: bool = false,
+    /// The variables of the module that its `with` clause sets without
+    /// `!default`, which no other configuration changes.
+    fixed: []const []const u8 = &.{},
 };
 
 pub const ModuleExports = struct {
@@ -1000,6 +1008,11 @@ pub const ModuleExports = struct {
     /// `@forward` variable shadowed by local export.
     /// namespaced assign (`ns.$a: ...`) gives priority to write-through.
     shadowed_forward_vars: std.StringHashMapUnmanaged(VarTarget) = .empty,
+    /// The same of the modules this one forwards, which took what a `with`
+    /// clause gives the name.
+    configured_shadowed_vars: std.StringHashMapUnmanaged(VarTarget) = .empty,
+    /// Variables that a `with` clause of a `@forward` sets for good.
+    fixed_vars: std.StringHashMapUnmanaged(void) = .empty,
     /// Configurable export for `@use ... with` / `meta.load-css(..., $with: ...)`.
     /// key is the public variable name (after applying prefix/show/hide), value is the entity variable slot.
     default_vars: std.StringHashMapUnmanaged(VarTarget) = .empty,
@@ -1041,6 +1054,8 @@ pub const ModuleExports = struct {
         self.var_source_modules.deinit(alloc);
         self.ambiguous_vars.deinit(alloc);
         self.shadowed_forward_vars.deinit(alloc);
+        self.configured_shadowed_vars.deinit(alloc);
+        self.fixed_vars.deinit(alloc);
         self.default_vars.deinit(alloc);
         self.default_var_source_modules.deinit(alloc);
         self.private_default_vars.deinit(alloc);

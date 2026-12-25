@@ -849,6 +849,15 @@ pub const VM = struct {
     /// root VM owns list backing storage for values stored in `load_css_state_owner`.
     load_css_state_list_pool_owner: std.ArrayListUnmanaged([]Value) = .empty,
     load_css_state_list_pool_ptr: ?*std.ArrayListUnmanaged([]Value) = null,
+    load_css_state_number_pool_owner: value_mod.NumberPool = .empty,
+    load_css_state_number_pool_ptr: ?*value_mod.NumberPool = null,
+    /// The values modules were configured with, for when one runs again.
+    /// They refer to the pools of the saved states.
+    load_css_configs_owner: std.ArrayListUnmanaged(SavedConfig) = .empty,
+    load_css_configs_ptr: ?*std.ArrayListUnmanaged(SavedConfig) = null,
+    load_css_seeds_noted: bool = false,
+    /// A module already loaded runs again, for its CSS.
+    rerunning_loaded_module: bool = false,
     /// From which module/tag can the CSS copy loaded with `meta.load-css()` be extended?
     load_css_visible_modules_owner: std.ArrayListUnmanaged(VisibleLoadCssModule) = .empty,
     load_css_visible_modules_ptr: ?*std.ArrayListUnmanaged(VisibleLoadCssModule) = null,
@@ -1093,6 +1102,8 @@ pub const VM = struct {
             self.clearOwnedLoadCssSavedLists();
             self.load_css_state_list_pool_owner.deinit(self.allocator);
         }
+        self.load_css_state_number_pool_owner.deinit(self.allocator);
+        self.load_css_configs_owner.deinit(self.allocator);
         if (self.load_css_visible_modules_ptr == &self.load_css_visible_modules_owner) {
             self.load_css_visible_modules_owner.deinit(self.allocator);
         }
@@ -1504,6 +1515,9 @@ pub const VM = struct {
             self.allocator.free(items);
         }
         self.load_css_state_list_pool_owner.clearRetainingCapacity();
+        self.load_css_state_number_pool_owner.clearRetainingCapacity();
+        self.load_css_configs_owner.clearRetainingCapacity();
+        self.load_css_seeds_noted = false;
     }
 
     fn ensureLoadCssLoadedPathsMap(self: *VM) *std.StringHashMapUnmanaged(void) {
@@ -1525,6 +1539,18 @@ pub const VM = struct {
             self.load_css_state_list_pool_ptr = &self.load_css_state_list_pool_owner;
         }
         return self.load_css_state_list_pool_ptr.?;
+    }
+
+    /// The pools the values saved for `meta.load-css()` refer to.
+    fn loadCssStatePools(self: *VM) ValuePools {
+        if (self.load_css_state_number_pool_ptr == null) {
+            self.load_css_state_number_pool_ptr = &self.load_css_state_number_pool_owner;
+        }
+        return .{ .lists = self.ensureLoadCssStateListPool(), .numbers = self.load_css_state_number_pool_ptr.? };
+    }
+
+    fn valuePools(self: *VM) ValuePools {
+        return .{ .lists = &self.list_pool, .numbers = &self.number_pool };
     }
 
     fn ensureLoadCssVisibleModules(self: *VM) *std.ArrayListUnmanaged(VisibleLoadCssModule) {
@@ -1675,27 +1701,29 @@ pub const VM = struct {
         return true;
     }
 
-    fn clonePersistableLoadCssValue(
-        self: *VM,
-        dst_list_pool: *std.ArrayListUnmanaged([]Value),
-        src_list_pool: []const []Value,
-        value: Value,
-    ) VMError!?Value {
+    const SavedConfig = struct { path: InternId, slot: u32, value: Value };
+
+    const ValuePools = struct {
+        lists: *std.ArrayListUnmanaged([]Value),
+        numbers: *value_mod.NumberPool,
+    };
+
+    fn clonePersistableLoadCssValue(self: *VM, dst: ValuePools, src: ValuePools, value: Value) std.mem.Allocator.Error!?Value {
         try stack_guard.check();
         if (value.kind() == .list) {
             const handle: usize = @intCast(value.listHandle());
-            if (handle >= src_list_pool.len) return null;
-            const src_items = src_list_pool[handle];
+            if (handle >= src.lists.items.len) return null;
+            const src_items = src.lists.items[handle];
             const dst_items = try self.allocator.alloc(Value, src_items.len);
             errdefer self.allocator.free(dst_items);
             for (src_items, 0..) |item, i| {
-                dst_items[i] = (try self.clonePersistableLoadCssValue(dst_list_pool, src_list_pool, item)) orelse {
+                dst_items[i] = (try self.clonePersistableLoadCssValue(dst, src, item)) orelse {
                     self.allocator.free(dst_items);
                     return null;
                 };
             }
-            const dst_handle: u32 = @intCast(dst_list_pool.items.len);
-            try dst_list_pool.append(self.allocator, dst_items);
+            const dst_handle: u32 = @intCast(dst.lists.items.len);
+            try dst.lists.append(self.allocator, dst_items);
             return Value.listWithMetaEx(
                 dst_handle,
                 value.listSeparator(self.list_meta_pool.items),
@@ -1705,6 +1733,9 @@ pub const VM = struct {
             );
         }
         if (value.kind() == .callable or value.kind() == .calc_fragment or value.kind() == .interp_fragment) return null;
+        if (value.kind() == .number) {
+            return try Value.number(value.asF64(src.numbers), value.unitId(src.numbers), dst.numbers, self.allocator);
+        }
         return value;
     }
 
@@ -1712,16 +1743,16 @@ pub const VM = struct {
         self: *VM,
         dst_values: []Value,
         dst_declared: []bool,
-        dst_list_pool: *std.ArrayListUnmanaged([]Value),
+        dst: ValuePools,
         src_values: []const Value,
         src_declared: []const bool,
-        src_list_pool: []const []Value,
+        src: ValuePools,
     ) VMError!void {
         const n = @min(@min(dst_values.len, dst_declared.len), @min(src_values.len, src_declared.len));
         var i: usize = 0;
         while (i < n) : (i += 1) {
-            if (!persistableLoadCssValue(src_list_pool, src_values[i])) continue;
-            dst_values[i] = (try self.clonePersistableLoadCssValue(dst_list_pool, src_list_pool, src_values[i])) orelse continue;
+            if (!persistableLoadCssValue(src.lists.items, src_values[i])) continue;
+            dst_values[i] = (try self.clonePersistableLoadCssValue(dst, src, src_values[i])) orelse continue;
             dst_declared[i] = src_declared[i];
         }
     }
@@ -1765,10 +1796,10 @@ pub const VM = struct {
             self,
             values,
             declared,
-            self.ensureLoadCssStateListPool(),
+            self.loadCssStatePools(),
             values_src,
             declared_src,
-            self.list_pool.items,
+            self.valuePools(),
         );
 
         const map = self.ensureLoadCssStateMap();
@@ -1794,10 +1825,10 @@ pub const VM = struct {
                 self,
                 self.mod_globals_bufs[mid],
                 self.mod_global_declared_bufs[mid],
-                &self.list_pool,
+                self.valuePools(),
                 saved.values,
                 saved.declared,
-                self.ensureLoadCssStateListPool().items,
+                self.loadCssStatePools(),
             );
         }
     }
@@ -1820,10 +1851,10 @@ pub const VM = struct {
                 self,
                 self.mod_globals_bufs[parent_mid],
                 self.mod_global_declared_bufs[parent_mid],
-                &self.list_pool,
+                self.valuePools(),
                 child_vm.mod_globals_bufs[child_mid],
                 child_vm.mod_global_declared_bufs[child_mid],
-                child_vm.list_pool.items,
+                child_vm.valuePools(),
             );
         }
     }
@@ -2215,7 +2246,38 @@ pub const VM = struct {
 
         try self.ensureStaticEvalListsLoaded();
 
+        try self.setConfiguredGlobals(null);
+    }
+
+    /// Notes, for when the module runs again, a value that `meta.load()` or
+    /// `meta.load-css()` configured.
+    pub fn noteConfiguredGlobal(self: *VM, module_id: u32, slot: u32, value: Value) std.mem.Allocator.Error!void {
+        const saved = (try self.clonePersistableLoadCssValue(self.loadCssStatePools(), self.valuePools(), value)) orelse return;
+        const path = try self.intern_pool.intern(self.program.modules[module_id].module_path);
+        try self.loadCssConfigs().append(self.allocator, .{ .path = path, .slot = slot, .value = saved });
+    }
+
+    fn loadCssConfigs(self: *VM) *std.ArrayListUnmanaged(SavedConfig) {
+        return self.load_css_configs_ptr orelse &self.load_css_configs_owner;
+    }
+
+    /// Gives the variables of `module_id`, which runs again, the values they
+    /// were configured with, by this program or one that loaded it.
+    pub fn reconfigureGlobals(self: *VM, module_id: u32) VMError!void {
+        const row = self.mod_globals_bufs[module_id];
+        const path = try self.intern_pool.intern(self.program.modules[module_id].module_path);
+        for (self.loadCssConfigs().items) |saved| {
+            if (saved.path != path or saved.slot >= row.len) continue;
+            row[saved.slot] = (try self.clonePersistableLoadCssValue(self.valuePools(), self.loadCssStatePools(), saved.value)) orelse continue;
+        }
+        try self.setConfiguredGlobals(module_id);
+    }
+
+    /// Gives the variables of `only`, or of every module, the values that
+    /// `with` clauses configure.
+    pub fn setConfiguredGlobals(self: *VM, only: ?u32) error{InternalError}!void {
         for (self.program.module_config_seeds) |seed| {
+            if (only) |id| if (seed.module_id != id) continue;
             if (seed.module_id >= self.mod_globals_bufs.len) return error.InternalError;
             const row = self.mod_globals_bufs[seed.module_id];
             if (seed.slot >= row.len) return error.InternalError;
@@ -2228,6 +2290,7 @@ pub const VM = struct {
         }
 
         for (self.load_css_seed_bindings) |seed| {
+            if (only) |id| if (seed.module_id != id) continue;
             if (seed.module_id >= self.mod_globals_bufs.len) return error.InternalError;
             const row = self.mod_globals_bufs[seed.module_id];
             if (seed.slot >= row.len) return error.InternalError;
@@ -3465,6 +3528,10 @@ pub const VM = struct {
     inline fn opLoadLocalDeclared(self: *VM, inst: Instruction) VMError!void {
         const slot: usize = @intCast(inst.arg_b);
         const fr = self.frame_stack.items[self.frame_stack.items.len - 1];
+        if (resolver_mod.decodeCrossAssignSlot(inst.arg_b)) |cross| {
+            const set = cross.module_id >= self.program.modules.len or self.isModuleGlobalDeclared(cross.module_id, cross.slot);
+            return self.push(if (set) Value.true_v else Value.false_v);
+        }
         if (slot >= fr.declared.len) return error.BadJump;
         // A global may have been set outside this frame.
         const set = fr.declared[slot] or (inst.arg_a != 0 and self.isModuleGlobalDeclared(self.current_module, inst.arg_b));
@@ -10767,7 +10834,11 @@ pub const VM = struct {
         return vm_cross_module.runLoadCssModule(self, resolved_path, config, .{});
     }
 
-    pub fn initLoadCssChildVM(self: *VM, child_program: *Program, is_plain_css_source: bool, has_parent_selector: bool) std.mem.Allocator.Error!VM {
+    pub fn initLoadCssChildVM(self: *VM, child_program: *Program, is_plain_css_source: bool, has_parent_selector: bool) VMError!VM {
+        if (!self.load_css_seeds_noted) {
+            self.load_css_seeds_noted = true;
+            for (self.program.module_config_seeds) |seed| try self.noteConfiguredGlobal(seed.module_id, seed.slot, seed.value);
+        }
         var child_vm = try VM.init(self.allocator, self.intern_pool, self.color_pool, self.rule_ir, child_program);
         child_vm.error_sink_fd = self.error_sink_fd;
         child_vm.budget = self.budget;
@@ -10778,7 +10849,10 @@ pub const VM = struct {
         child_vm.load_css_stack_ptr = self.load_css_stack_ptr;
         child_vm.load_css_loaded_paths_ptr = self.load_css_loaded_paths_ptr;
         child_vm.load_css_state_ptr = self.load_css_state_ptr;
-        child_vm.load_css_state_list_pool_ptr = self.ensureLoadCssStateListPool();
+        const state_pools = self.loadCssStatePools();
+        child_vm.load_css_configs_ptr = self.loadCssConfigs();
+        child_vm.load_css_state_list_pool_ptr = state_pools.lists;
+        child_vm.load_css_state_number_pool_ptr = state_pools.numbers;
         child_vm.load_css_visible_modules_ptr = self.load_css_visible_modules_ptr;
         child_vm.load_css_next_tag_ptr = self.load_css_next_tag_ptr;
         child_vm.load_css_module_tag_override = self.load_css_next_tag_ptr.?.* - 1;

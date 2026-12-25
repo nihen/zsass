@@ -242,14 +242,21 @@ pub fn forwardTakesConfig(ctx: anytype, name: []const u8) bool {
         };
         const own = names.stripForwardPrefix(name, rule.prefix) orelse continue;
         if (!names.forwardAllowsVar(name, rule.show, rule.hide)) continue;
-        const ex = &loader.records_ptr.items[module_id].exports;
-        if (name_lookup.lookupConfigVarTargetInsensitive(&ex.default_vars, own) != null) return true;
-        // One already configured is no longer among them.
-        const target = name_lookup.lookupConfigVarTargetInsensitive(&ex.shadowed_forward_vars, own) orelse
-            name_lookup.lookupConfigVarTargetInsensitive(&ex.vars, own) orelse continue;
-        if (module_exports.loaderHasExplicitConfigForTarget(loader, target)) return true;
+        for (rule.fixed) |fixed| {
+            if (identifierEq(fixed, own)) break;
+        } else if (forwardedModuleTakesConfig(loader, module_id, own)) return true;
     }
     return false;
+}
+
+fn forwardedModuleTakesConfig(loader: *const ModuleResolver, module_id: u32, name: []const u8) bool {
+    const ex = &loader.records_ptr.items[module_id].exports;
+    if (name_lookup.lookupConfigVarTargetInsensitive(&ex.default_vars, name) != null) return true;
+    if (name_lookup.lookupVoidFlagInsensitive(&ex.fixed_vars, name)) return false;
+    // One already configured is no longer among them.
+    const target = module_exports.shadowedConfigTarget(ex, name) orelse
+        name_lookup.lookupConfigVarTargetInsensitive(&ex.vars, name) orelse return false;
+    return module_exports.loaderHasExplicitConfigForTarget(loader, target);
 }
 
 /// Whether the module's own `!default` variable came before the `@forward`
@@ -435,6 +442,10 @@ pub fn resolveForwardStmt(ctx: anytype, n: AstNode, span: Span, is_top_level_stm
         try deps.collectImplicitForwardConfigEntries(ctx, loader, mid, prefix, show, hide, &implicit_entries);
         try deps.applyImplicitImportConfigEntries(loader, mid, known_before_count, implicit_entries.items);
     }
+    var fixed: std.ArrayListUnmanaged([]const u8) = .empty;
+    for (config_entries) |entry| {
+        if (!entry.is_default) try fixed.append(ctx.a, try ctx.a.dupe(u8, entry.name));
+    }
     const conflict = try appendForwardRule(ctx, loader, .{
         .target = .{ .user_module = mid },
         .prefix = prefix,
@@ -442,6 +453,7 @@ pub fn resolveForwardStmt(ctx: anytype, n: AstNode, span: Span, is_top_level_stm
         .hide = hide,
         .span = span,
         .from_import = ctx.visiting_imports.items.len != 0,
+        .fixed = fixed.items,
     });
     if (conflict) |idx| return idx;
     const rerun_each_call = ctx.visiting_imports.items.len != 0;

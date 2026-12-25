@@ -158,9 +158,13 @@ pub const SharedValuePoolStorage = data_mod.SharedValuePoolStorage;
 pub const ResolvedBundle = data_mod.ResolvedBundle;
 const ModuleResolver = data_mod.ModuleResolver;
 
-fn builtinMixinIdToSentinel(bid: builtin_mod.Id) ?MixinId {
+fn builtinMixinIdToSentinel(ctx: *Ctx, bid: builtin_mod.Id) ?MixinId {
     if (bid == builtin_mod.meta_apply_mixin_id) return apply_mixin_sentinel;
-    if (bid == builtin_mod.meta_load_css_mixin_id) return load_css_mixin_sentinel;
+    if (bid == builtin_mod.meta_load_css_mixin_id) {
+        ctx.prog.loads_css = true;
+        if (ctx.loader) |loader| loader.loads_css = true;
+        return load_css_mixin_sentinel;
+    }
     if (bid == builtin_mod.meta_css_mixin_id) return css_mixin_sentinel;
     return null;
 }
@@ -1185,6 +1189,13 @@ fn removeStaticSlotValue(prog: *ResolvedProgram, slot: SlotId) void {
     }
 }
 
+/// The variable has a value that is not known, nor is it the one a `with`
+/// clause gave.
+fn forgetStaticSlotValue(prog: *ResolvedProgram, alloc: std.mem.Allocator, slot: SlotId) !void {
+    removeStaticSlotValue(prog, slot);
+    if (slotIsConfigurableDefault(prog, slot)) try prog.callable_set_slots.put(alloc, slot, {});
+}
+
 /// Keeps what is known of the variable at `slot` in step with an assignment
 /// to it that has been resolved, whose value is `value_expr`.
 fn noteAssignedValue(ctx: *Ctx, slot: SlotId, value_expr: ExprIndex, is_default: bool) ResolveError!void {
@@ -1202,7 +1213,7 @@ fn noteAssignedValue(ctx: *Ctx, slot: SlotId, value_expr: ExprIndex, is_default:
         return error.UsermoduleIoFailure;
     }
     std.debug.assert(cross.module_id < loader.records_ptr.items.len);
-    if (ctx.runsOnceInOrder()) {
+    if (ctx.runsOnceInOrder() and !loader.runs_later) {
         if (is_default) {
             const existing = lookupModuleStaticOrConfigSeedValue(loader, cross.module_id, cross.slot) orelse return;
             if (existing.kind() != .nil) return;
@@ -1210,8 +1221,9 @@ fn noteAssignedValue(ctx: *Ctx, slot: SlotId, value_expr: ExprIndex, is_default:
         return updateTopLevelStaticConfigValue(ctx, slot, value_expr);
     }
     const prog = &loader.records_ptr.items[cross.module_id].prog;
-    // A callable has not set it unless it is called.
-    if (!ctx.in_callable) removeStaticSlotValue(prog, cross.slot);
+    // A callable, or `meta.load-css()` in one, has not set it unless it is
+    // called.
+    if (!ctx.in_callable and !loader.runs_later) removeStaticSlotValue(prog, cross.slot);
     try prog.callable_set_slots.put(prog.arena.allocator(), cross.slot, {});
 }
 
@@ -1364,7 +1376,7 @@ const ResolverEvalEnv = struct {
 
     pub fn lookupCrossVar(self: *const ResolverEvalEnv, module_id: u32, slot: SlotId) ?value_mod.Value {
         if (self.ctx.loader) |loader| {
-            if (loader.runs_later) {
+            if (loader.runs_later or loader.loads_css) {
                 const used = self.used_callable_set orelse return null;
                 used.* = true;
             }
@@ -1397,9 +1409,13 @@ const ResolverEvalEnv = struct {
         is_map: bool,
         slash_coercible: bool,
     ) !value_mod.Value {
-        const stored = try self.ctx.prog.arena.allocator().dupe(value_mod.Value, items);
-        const handle: value_mod.ListHandle = @intCast(self.ctx.static_eval_store.lists.items.len);
-        try self.ctx.static_eval_store.lists.append(self.ctx.static_eval_store.alloc, stored);
+        // A store shared by the files of a batch outlives their programs;
+        // that of one file does not outlive its own.
+        const store = self.ctx.static_eval_store;
+        const alloc = if (store.owns_lists) self.ctx.prog.arena.allocator() else store.alloc;
+        const stored = try alloc.dupe(value_mod.Value, items);
+        const handle: value_mod.ListHandle = @intCast(store.lists.items.len);
+        try store.lists.append(store.alloc, stored);
         return value_mod.Value.listWithMetaEx(handle, separator, bracketed, is_map, slash_coercible);
     }
 };
@@ -2266,11 +2282,12 @@ fn updateTopLevelStaticConfigValue(ctx: *Ctx, slot: SlotId, value_expr: ExprInde
             if (decodeCrossAssignSlot(slot)) |cross| {
                 if (ctx.loader) |loader| {
                     if (cross.module_id < loader.records_ptr.items.len) {
-                        removeStaticSlotValue(&loader.records_ptr.items[cross.module_id].prog, cross.slot);
+                        const prog = &loader.records_ptr.items[cross.module_id].prog;
+                        try forgetStaticSlotValue(prog, prog.arena.allocator(), cross.slot);
                     }
                 }
             } else {
-                removeStaticSlotValue(ctx.prog, slot);
+                try forgetStaticSlotValue(ctx.prog, ctx.a, slot);
             }
             return;
         },
@@ -2349,7 +2366,7 @@ fn tryResolveCrossVarStaticExpr(
     // the variable may have been set.
     if (ctx.in_callable or ctx.content_block_depth != 0 or ctx.inLoop()) return null;
     const loader = ctx.loader orelse return null;
-    if (loader.runs_later) return null;
+    if (loader.runs_later or loader.loads_css) return null;
     if (cross.module_id < loader.records_ptr.items.len and
         loader.records_ptr.items[cross.module_id].prog.callable_set_slots.contains(cross.slot)) return null;
     if (lookupModuleStaticSlotValue(loader, cross.module_id, cross.slot)) |value| {
@@ -4784,7 +4801,7 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
                     return try appendExpr(ctx.prog, ctx.a, .{ .kind = .builtin_call, .payload = bidx, .span = span });
                 }
                 const target = lookupExportsFunctionTarget(ex, name_slice) orelse {
-                    if (mayNotRun(ctx)) return try appendRuntimeErrorExpr(ctx, "Undefined function.", span);
+                    if (mayNotRun(ctx) or ctx.resolving_callable_default) return try appendRuntimeErrorExpr(ctx, "Undefined function.", span);
                     return error.UnknownFunctionInUserNs;
                 };
                 try ctx.user_function_lookup_cache.put(ctx.a, user_fn_cache_key, target);
@@ -12017,11 +12034,11 @@ fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtI
         // (Example: `$i: 1; @while ... { @include m($i); $i: $i + 1; }` causes `$i` to be inlined to the initial value 1)
         if (ctx.in_callable and needs_global_path) try ctx.prog.callable_set_slots.put(ctx.a, slot, {});
         var current = slot;
-        removeStaticSlotValue(ctx.prog, current);
+        try forgetStaticSlotValue(ctx.prog, ctx.a, current);
         while (ctx.prog.local_fallbacks.get(current)) |fallback| {
             if (!fallback.assigns_outer) break;
             current = fallback.outer;
-            removeStaticSlotValue(ctx.prog, current);
+            try forgetStaticSlotValue(ctx.prog, ctx.a, current);
         }
     }
     if (declares_default) {
@@ -12927,7 +12944,7 @@ fn resolveIncludeStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex 
         switch (binding) {
             .builtin_module => |mod_name| {
                 const bid = builtin_mod.resolveMixin(mod_name, name_slice) orelse return error.UnknownMixin;
-                mid = builtinMixinIdToSentinel(bid) orelse return error.UnknownMixin;
+                mid = builtinMixinIdToSentinel(ctx, bid) orelse return error.UnknownMixin;
                 callee_module = local_module_id_sentinel;
             },
             .user_module => |mod_id| {
@@ -12940,7 +12957,7 @@ fn resolveIncludeStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex 
                     const ex = try requireModuleExports(ldr, mod_id);
                     if (lookupVoidFlagInsensitive(&ex.ambiguous_mixins, name_slice)) return error.SassError;
                     if (lookupIdentifierIdInsensitive(&ex.builtin_mixins, name_slice)) |bid| {
-                        mid = builtinMixinIdToSentinel(bid) orelse return error.UnknownMixin;
+                        mid = builtinMixinIdToSentinel(ctx, bid) orelse return error.UnknownMixin;
                         callee_module = local_module_id_sentinel;
                         try ctx.user_mixin_lookup_cache.put(ctx.a, user_mixin_cache_key, .{
                             .module_id = callee_module,
@@ -12992,7 +13009,7 @@ fn resolveIncludeStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex 
             mid = @intCast(target.id);
             callee_module = target.module_id;
         } else if (builtin_mod.resolveLegacyGlobalMixin(name_slice)) |bid| {
-            mid = builtinMixinIdToSentinel(bid) orelse return error.UnknownMixin;
+            mid = builtinMixinIdToSentinel(ctx, bid) orelse return error.UnknownMixin;
             callee_module = local_module_id_sentinel;
         } else if (gated_mid != null or local_shadowed_by_star) {
             // Nothing else of that name: an error if it runs before.
@@ -14293,6 +14310,7 @@ const preamble_prog_scalars = [_][]const u8{
     "max_slot",
     "top_level_locals_end",
     "halts",
+    "loads_css",
 };
 
 // "use_map" is special: UseBinding.builtin_module holds a slice.
@@ -14694,6 +14712,7 @@ fn preambleDupForwardRules(
         }
         if (row.prefix) |p| row.prefix = try arena.dupe(u8, p);
         if (row.show) |list| row.show = try preambleDupStringList(arena, list);
+        row.fixed = try preambleDupStringList(arena, row.fixed);
         if (row.hide) |list| row.hide = try preambleDupStringList(arena, list);
     }
     return out;
@@ -14988,6 +15007,7 @@ fn forkPreambleCheckpoint(
     inline for (preamble_prog_scalars) |name| {
         @field(prog, name) = @field(cp.prog_scalars, name);
     }
+    if (prog.loads_css) mr.loads_css = true;
     // body_direct slices are read-only after creation; shared with the store.
     try prog.rule_stmts.appendSlice(a, cp.rule_stmts);
     try prog.at_rule_stmts.appendSlice(a, cp.at_rule_stmts);
@@ -15155,6 +15175,7 @@ fn resolveSingleAst(
     try resolvePendingCallableDefaults(&ctx);
     try finalizeResolvedMixins(&ctx);
     prog.top_stmts = try top_list.toOwnedSlice(a2);
+    if (ctx.loader) |ld| prog.loads_css = prog.loads_css or ld.loads_css;
     {
         try copyStringMapWithOwnedKeys(CrossVarTarget, a2, &prog.star_vars, &ctx.star_vars);
         try copyStringSetWithOwnedKeys(a2, &prog.ambiguous_star_vars, &ctx.ambiguous_star_vars);
@@ -15221,7 +15242,9 @@ fn resolveEntryAst(self: *ModuleResolver, ast: *const ast_flat.Ast, entry_path: 
 }
 
 fn resolveUserModule(self: *ModuleResolver, from_path: []const u8, url: []const u8) ResolveError!u32 {
-    return module_loader.resolveUserModule(self, from_path, url, resolveParsedModule);
+    const id = try module_loader.resolveUserModule(self, from_path, url, resolveParsedModule);
+    if (self.records_ptr.items[id].prog.loads_css) self.loads_css = true;
+    return id;
 }
 
 fn resolveParsedModule(self: *ModuleResolver, ast: *const ast_flat.Ast, module_path: []const u8) ResolveError!u32 {

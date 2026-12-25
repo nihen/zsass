@@ -364,6 +364,11 @@ fn mergeForwardVarExport(
     try putExportSourceModule(alloc, &out.var_source_modules, name, source_module_id);
 }
 
+fn putFixedVar(alloc: std.mem.Allocator, out: *ModuleExports, prog: anytype, rule: ForwardRuleResolved, name: []const u8) !void {
+    const out_name = try withForwardPrefix(prog, rule.prefix, name);
+    if (forwardAllowsVar(out_name, rule.show, rule.hide)) try out.fixed_vars.put(alloc, out_name, {});
+}
+
 fn markForwardAmbiguousVarExport(
     alloc: std.mem.Allocator,
     out: *ModuleExports,
@@ -598,6 +603,19 @@ pub fn buildModuleExports(
                     const source_module_id = lookupIdentifierIdInsensitive(&dep.var_source_modules, name) orelse e.value_ptr.*.module_id;
                     try mergeForwardVarExport(meta_alloc, &out, loader, module_id, out_name, e.value_ptr.*, source_module_id, fr.from_import);
                 }
+                for (fr.fixed) |name| try putFixedVar(meta_alloc, &out, prog, fr, name);
+                var fixed = dep.fixed_vars.keyIterator();
+                while (fixed.next()) |name| try putFixedVar(meta_alloc, &out, prog, fr, name.*);
+                for ([_]*const std.StringHashMapUnmanaged(VarTarget){ &dep.shadowed_forward_vars, &dep.configured_shadowed_vars }) |shadowed| {
+                    var svit = shadowed.iterator();
+                    while (svit.next()) |e| {
+                        const out_name = try withForwardPrefix(prog, fr.prefix, e.key_ptr.*);
+                        if (!forwardAllowsVar(out_name, fr.show, fr.hide)) continue;
+                        if (!loaderHasExplicitConfigForTarget(loader, e.value_ptr.*)) continue;
+                        const gop = try out.configured_shadowed_vars.getOrPut(meta_alloc, out_name);
+                        if (!gop.found_existing) gop.value_ptr.* = e.value_ptr.*;
+                    }
+                }
                 var afvit = dep.ambiguous_vars.iterator();
                 while (afvit.next()) |e| {
                     const name = e.key_ptr.*;
@@ -800,6 +818,13 @@ pub fn configuresLoadedModule(
     return false;
 }
 
+/// The variable that a module's own variable `name`, or the one it forwards
+/// by that name, stands before.
+pub fn shadowedConfigTarget(ex: *const ModuleExports, name: []const u8) ?VarTarget {
+    return lookupConfigVarTargetInsensitive(&ex.shadowed_forward_vars, name) orelse
+        lookupConfigVarTargetInsensitive(&ex.configured_shadowed_vars, name);
+}
+
 pub fn applyUseOrForwardConfig(
     self: *ModuleResolver,
     module_id: u32,
@@ -817,7 +842,7 @@ pub fn applyUseOrForwardConfig(
         if (lookupVoidFlagInsensitive(&ex.ambiguous_default_vars, entry.name)) return error.SassError;
         const target = lookupVarTargetGated(&ex.default_vars, entry.name, ex.default_vars_has_mixed_alias_keys) orelse
             lookupVarTargetGated(&ex.private_default_vars, entry.name, ex.private_default_vars_has_mixed_alias_keys) orelse {
-            const already_configured = lookupConfigVarTargetInsensitive(&ex.shadowed_forward_vars, entry.name) orelse
+            const already_configured = shadowedConfigTarget(ex, entry.name) orelse
                 lookupVarTargetGated(&ex.vars, entry.name, ex.vars_has_mixed_alias_keys) orelse
                 return notDeclaredDefault();
             if (loaderExplicitConfigValueForTarget(self, already_configured)) |existing| {

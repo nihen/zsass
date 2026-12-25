@@ -279,6 +279,7 @@ fn applyLoadConfig(self: anytype, module_id: u32, entries: []const LoadConfigEnt
         if (target.slot >= row.len) return error.SassError;
         if (entry.value.kind() == .nil and row[target.slot].kind() != .nil) continue;
         row[target.slot] = entry.value;
+        try self.noteConfiguredGlobal(target.module_id, target.slot, entry.value);
     }
 }
 
