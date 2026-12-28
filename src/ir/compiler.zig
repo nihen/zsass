@@ -3318,6 +3318,18 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
             // replayed.
             var arg_b: u16 = if (dep.rerun_each_call) @as(u16, 1) else 0;
             if (dep.is_forward) arg_b |= 0b10;
+            for (resolved.run_configs.items[dep.run_config_start..][0..dep.run_config_count]) |config| {
+                const value = exprAt(resolved, config.value_expr);
+                if (config.implicit and value.kind == .var_ref) {
+                    try noteLocalFallbacks(ctx, value.payload);
+                    try ctx.cb.emit(.load_local, opcode_mod.load_local_flag_unset_ok, remapLocalSlot(ctx, value.payload));
+                } else {
+                    try compileExpr(assignValueCtx(ctx, config.value_expr), config.value_expr);
+                }
+                try noteValueOrigin(ctx, valueOriginOf(ctx, config.value_expr), 0);
+                const default_flag = if (config.is_default) opcode_mod.configure_global_flag_default else 0;
+                try ctx.cb.emit(.configure_global, try checkedU16(config.module_id, "configured module"), config.slot | default_flag);
+            }
             try ctx.cb.emit(.run_dependency, try checkedU16(dep.module_id, "dependency module"), arg_b);
         },
         .declaration => {

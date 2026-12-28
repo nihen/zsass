@@ -72,6 +72,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Files compiled in a batch no longer see what another one assigned to a
   shared module, and the CSS cache notices a change to a file that
   `meta.load-css()` reads.
+- A `with` clause takes any value, such as the result of a function of another
+  module, which failed unless it could be worked out while loading.
+- Configured variables reach a module that `meta.load-css()` loads before its
+  `@if` rules are resolved: these saw the default value.
+- An `@import` passes its variables to the modules that the imported file
+  forwards, with the values they have there, and no longer to those it uses.
+  The members it forwards are not visible in the imported file and replace
+  those of the importing file once it is done.
+- A file with `@use` or `@forward` that is imported in a style rule sets the
+  global variables that exist, its CSS is written after the declarations
+  before it instead of inside their block, and a module that it forwards after
+  another one loaded it is written once.
+- A module variable that a content block sets has its new value in the rest of
+  the mixin.
+- An empty `@media` or `@supports`, or a rule with only a placeholder selector,
+  separates the declarations around it.
+- Compressed output shortens colors as the official CLI does, and
+  `color.adjust()`, `color.change()`, `color.grayscale()`,
+  `color.complement()` and `color.invert()` treat missing channels as it does.
 
 ## 0.5.8 (2026-12-11)
 

@@ -2057,7 +2057,7 @@ fn familyForLegacyChannel(channel: ColorOpChannel) ?WorkingColorFamily {
 fn defaultWorkingSpace(ctx: *BuiltinContext, c: Value, first_channel: ?ColorOpChannel) color_mod.ColorSpace {
     const declared_space = declaredColorSpaceFromValue(ctx, c);
 
-    if (colorLegacyFlagFromValue(ctx, c)) {
+    if (colorLegacyCompatFlagFromValue(ctx, c)) {
         if (first_channel) |channel| {
             if (channel == .hue) {
                 return if (declared_space == .hwb) .hwb else .hsl;
@@ -2638,7 +2638,9 @@ fn applyColorOperation(
         return colorValueFromDeclaredColor(ctx, output_color, source_declared_space, output_missing, source_legacy);
     }
 
-    const working = color_mod.convert(localChannelColor(ctx, c), working_space);
+    const source = localChannelColor(ctx, c);
+    var working = color_mod.convert(source, working_space);
+    const working_missing = settleConversion(source_missing, source, source_declared_space, working_space, &working);
     var projected_channels = [3]f64{ working.channels[0], working.channels[1], working.channels[2] };
     if (legacy_rgb_channels) {
         projected_channels[0] *= 255.0;
@@ -2646,8 +2648,7 @@ fn applyColorOperation(
         projected_channels[2] *= 255.0;
     }
     var projected_alpha = working.channels[3];
-    var projected_missing = mapMissingChannels(source_missing, source_declared_space, working_space);
-    const working_missing = projected_missing;
+    var projected_missing = working_missing;
     // Only a conversion that the call asks for can lose the hue: a legacy
     // color is read as HSL or HWB for its channels without one.
     const lost_hue = if (parsed.has_space_arg) hueLostInConversion(source_declared_space, working) else 0;
@@ -2697,10 +2698,7 @@ fn applyColorOperation(
         result_working
     else
         color_mod.convert(result_working, source_declared_space);
-    var output_missing = if (working_space == source_declared_space)
-        projected_missing
-    else
-        mapMissingChannels(projected_missing, working_space, source_declared_space);
+    var output_missing = settleConversion(projected_missing, result_working, working_space, source_declared_space, &output_color);
     // Processing a legacy rgb/hsl value through another color space normalizes
     // the result as an actual color rather than preserving missing channels.
     const had_mapped_missing = output_missing != 0;
@@ -3247,6 +3245,22 @@ fn toSpaceMissingMask(
     return mapped_missing;
 }
 
+/// Zeroes the channels of `converted` that a conversion from `source` leaves
+/// missing, and gives their mask. A missing alpha becomes zero, as in the
+/// official CLI.
+fn settleConversion(
+    source_missing: ColorMissingMask,
+    source: color_mod.Color,
+    src_space: color_mod.ColorSpace,
+    target_space: color_mod.ColorSpace,
+    converted: *color_mod.Color,
+) ColorMissingMask {
+    if (src_space == target_space) return source_missing;
+    const missing = toSpaceMissingMask(source_missing, source, src_space, target_space, converted.*);
+    zeroMissingChannels(converted, missing);
+    return missing & 0x7;
+}
+
 fn zeroMissingChannels(color: *color_mod.Color, missing: ColorMissingMask) void {
     for (0..4) |i| {
         if ((missing & (@as(ColorMissingMask, 1) << @intCast(i))) != 0) color.channels[i] = 0.0;
@@ -3752,8 +3766,9 @@ fn complementInSpace(ctx: *BuiltinContext, c: Value, working_space: color_mod.Co
     const source_declared_space = declaredColorSpaceFromValue(ctx, c);
     const source_missing = colorMissingMaskFromValue(ctx, c);
     const source_legacy = colorLegacyCompatFlagFromValue(ctx, c);
-    var working = normalizeChannelColor(color_mod.convert(localChannelColor(ctx, c), working_space));
-    const base_missing = mapMissingChannels(source_missing, source_declared_space, working_space);
+    const source = localChannelColor(ctx, c);
+    var working = normalizeChannelColor(color_mod.convert(source, working_space));
+    const base_missing = settleConversion(source_missing, source, source_declared_space, working_space, &working);
     var projected_missing = base_missing;
     if (working_space != source_declared_space) {
         projected_missing |= powerlessChannelMask(working);
@@ -3776,14 +3791,11 @@ fn complementInSpace(ctx: *BuiltinContext, c: Value, working_space: color_mod.Co
         .hsl
     else
         source_declared_space;
-    const output_color = if (working_space == output_space)
+    var output_color = if (working_space == output_space)
         working
     else
         normalizeChannelColor(color_mod.convert(working, output_space));
-    var output_missing = if (working_space == output_space)
-        projected_missing
-    else
-        mapMissingChannels(projected_missing, working_space, output_space);
+    var output_missing = settleConversion(projected_missing, working, working_space, output_space, &output_color);
     if (working_space != output_space) if (hueChannelIndex(output_space)) |output_hue_idx| {
         const channels3 = [3]f64{ output_color.channels[0], output_color.channels[1], output_color.channels[2] };
         if (isPowerlessInSpace(output_space, channels3, output_hue_idx)) {
@@ -3850,12 +3862,12 @@ fn invertedChannelsForSpace(
             1.0 - channels[2],
         },
         .hsl => .{
-            normalizeHue(channels[0] + 180.0),
+            normalizeHueChannel(channels[0] + 180.0),
             channels[1],
             100.0 - channels[2],
         },
         .hwb => .{
-            normalizeHue(channels[0] + 180.0),
+            normalizeHueChannel(channels[0] + 180.0),
             channels[2],
             channels[1],
         },
@@ -3867,7 +3879,7 @@ fn invertedChannelsForSpace(
         .lch => .{
             100.0 - channels[0],
             channels[1],
-            normalizeHue(channels[2] + 180.0),
+            normalizeHueChannel(channels[2] + 180.0),
         },
         .oklab => .{
             1.0 - channels[0],
@@ -3877,15 +3889,9 @@ fn invertedChannelsForSpace(
         .oklch => .{
             1.0 - channels[0],
             channels[1],
-            normalizeHue(channels[2] + 180.0),
+            normalizeHueChannel(channels[2] + 180.0),
         },
     };
-}
-
-fn interpolateInvertHue(original: f64, inverted: f64, weight: f64) f64 {
-    var delta = normalizeHue(inverted - original);
-    if (delta >= 180.0) delta -= 360.0;
-    return normalizeHue(original + delta * weight);
 }
 
 fn color_invertImpl(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
@@ -3964,9 +3970,11 @@ fn color_invertImpl(ctx: *BuiltinContext, args: []const Value, arg_names: []cons
     const weight = weight_percent / 100.0;
 
     const working_space = if (explicit_space) |sp| sp.space else source_declared_space;
-    const working = color_mod.convert(localChannelColor(ctx, c), working_space);
-    const projected_missing = mapMissingChannels(source_missing, source_declared_space, working_space) |
-        (if (working_space != source_declared_space) powerlessChannelMask(working) else 0);
+    const source = localChannelColor(ctx, c);
+    // The rounding of the hue decides which way half a turn goes.
+    var working = normalizeChannelColor(color_mod.convert(source, working_space));
+    const powerless = if (working_space != source_declared_space) powerlessChannelMask(working) else 0;
+    const projected_missing = settleConversion(source_missing, source, source_declared_space, working_space, &working) | powerless;
     const blocked_missing = if (working_space == .hwb)
         projected_missing & ~@as(ColorMissingMask, 0x6)
     else
@@ -4000,7 +4008,7 @@ fn color_invertImpl(ctx: *BuiltinContext, args: []const Value, arg_names: []cons
             else => false,
         };
         projected_channels[i] = if (is_hue)
-            interpolateInvertHue(original_channels[i], inverted_channels[i], weight)
+            interpolateHueWithMethod(inverted_channels[i], original_channels[i], weight, .shorter)
         else
             original_channels[i] + (inverted_channels[i] - original_channels[i]) * weight;
     }
@@ -4021,8 +4029,8 @@ fn color_invertImpl(ctx: *BuiltinContext, args: []const Value, arg_names: []cons
     else
         projected_missing;
 
-    if (explicit_space) |space_spec| {
-        switch (space_spec.space) {
+    if (explicit_space != null and source_legacy) {
+        switch (working_space) {
             .hsl => {
                 const output_legacy = source_legacy and output_missing_working == 0;
                 return colorValueFromDeclaredColor(ctx, result_working, .hsl, output_missing_working, output_legacy);
@@ -4040,11 +4048,11 @@ fn color_invertImpl(ctx: *BuiltinContext, args: []const Value, arg_names: []cons
         }
     }
 
-    const converted_back = if (working_space == source_declared_space)
+    var converted_back = if (working_space == source_declared_space)
         result_working
     else
         color_mod.convert(result_working, source_declared_space);
-    var output_missing = mapMissingChannels(output_missing_working, working_space, source_declared_space);
+    var output_missing = settleConversion(output_missing_working, result_working, working_space, source_declared_space, &converted_back);
     if (!source_legacy and working_space != source_declared_space) {
         if (hueChannelIndex(source_declared_space)) |idx| {
             const channels3 = [3]f64{ converted_back.channels[0], converted_back.channels[1], converted_back.channels[2] };
@@ -4074,7 +4082,7 @@ fn grayscaleImpl(ctx: *BuiltinContext, args: []const Value, mode: GrayscaleMode)
     if (tryCoerceColorArg(ctx, args[0])) |c| {
         const source_declared_space = declaredColorSpaceFromValue(ctx, c);
         const source_missing = colorMissingMaskFromValue(ctx, c);
-        const source_legacy = colorLegacyFlagFromValue(ctx, c);
+        const source_legacy = colorLegacyCompatFlagFromValue(ctx, c);
         const source = localChannelColor(ctx, c);
 
         if (source_declared_space == .hsl) {
@@ -4089,9 +4097,8 @@ fn grayscaleImpl(ctx: *BuiltinContext, args: []const Value, mode: GrayscaleMode)
             var hsl = normalizeChannelColor(color_mod.convert(source, .hsl));
             hsl.channels[0] = 0.0;
             hsl.channels[1] = 0.0;
-            var output_missing = mapMissingChannels(source_missing, .hwb, .hsl);
-            output_missing &= ~@as(ColorMissingMask, 0x2);
-            return colorValueFromDeclaredColor(ctx, hsl, .hsl, output_missing, output_missing == 0);
+            _ = settleConversion(source_missing, source, .hwb, .hsl, &hsl);
+            return colorValueFromDeclaredColor(ctx, hsl, .hsl, 0, true);
         }
 
         if (source_legacy) {
@@ -4101,19 +4108,15 @@ fn grayscaleImpl(ctx: *BuiltinContext, args: []const Value, mode: GrayscaleMode)
             return colorValueFromDeclaredColor(ctx, rgb, .srgb, 0, true);
         }
 
+        // Only what oklch can hold stays missing on the way there and back.
         var oklch = normalizeChannelColor(color_mod.convert(source, .oklch));
+        const oklch_missing = settleConversion(source_missing, source, source_declared_space, .oklch, &oklch) & ~@as(ColorMissingMask, 0x2);
         oklch.channels[1] = 0.0;
-        const grayscale = if (source_declared_space == .oklch)
+        var grayscale = if (source_declared_space == .oklch)
             oklch
         else
             normalizeChannelColor(color_mod.convert(oklch, source_declared_space));
-
-        var output_missing = source_missing;
-        switch (source_declared_space) {
-            .hsl, .lch, .oklch => output_missing &= ~@as(ColorMissingMask, 0x2),
-            .lab, .oklab => output_missing &= ~@as(ColorMissingMask, 0x6),
-            else => {},
-        }
+        var output_missing = settleConversion(oklch_missing, oklch, .oklch, source_declared_space, &grayscale);
         if (source_declared_space != .oklch) {
             if (hueChannelIndex(source_declared_space)) |hue_idx| {
                 const channels3 = [3]f64{ grayscale.channels[0], grayscale.channels[1], grayscale.channels[2] };
@@ -4856,7 +4859,7 @@ fn convertToSpace(ctx: *BuiltinContext, c: Value, target_spec: ParsedColorSpaceA
     if (source_declared_space != target_space) {
         // A missing channel counts as zero when the color is converted again.
         zeroMissingChannels(&converted, mapped_missing);
-        if (legacy_missing == .zero and (target_space == .hsl or target_space == .hwb)) mapped_missing = 0;
+        if (legacy_missing == .zero) mapped_missing &= if (target_space == .hsl or target_space == .hwb) 0 else 0x7;
     }
 
     if (target_space == .srgb and target_spec.legacy_rgb_alias) {

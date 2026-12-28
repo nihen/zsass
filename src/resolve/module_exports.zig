@@ -875,3 +875,30 @@ pub fn applyUseOrForwardConfig(
         try applyConfigTarget(self, target, entry.value, entry.is_default, entry.origin);
     }
 }
+
+/// Adds what the entries of a `with` clause give when the module is loaded.
+/// `applyUseOrForwardConfig` has accepted them.
+pub fn appendRunConfigs(
+    self: *ModuleResolver,
+    prog: *ResolvedProgram,
+    alloc: std.mem.Allocator,
+    module_id: u32,
+    entries: []const WithConfigEntry,
+) ResolveError!void {
+    for (entries) |entry| {
+        const expr = entry.run_expr orelse continue;
+        const ex = try requireModuleExports(self, module_id);
+        // One that a module between configured already is not among them.
+        const target = lookupVarTargetGated(&ex.default_vars, entry.name, ex.default_vars_has_mixed_alias_keys) orelse
+            lookupVarTargetGated(&ex.private_default_vars, entry.name, ex.private_default_vars_has_mixed_alias_keys) orelse
+            shadowedConfigTarget(ex, entry.name) orelse
+            lookupVarTargetGated(&ex.vars, entry.name, ex.vars_has_mixed_alias_keys) orelse
+            return notDeclaredDefault();
+        try prog.run_configs.append(alloc, .{
+            .module_id = target.module_id,
+            .slot = target.slot,
+            .value_expr = expr,
+            .is_default = entry.is_default,
+        });
+    }
+}

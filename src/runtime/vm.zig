@@ -2263,7 +2263,36 @@ pub const VM = struct {
     pub fn noteConfigSeeds(self: *VM) std.mem.Allocator.Error!void {
         if (self.load_css_seeds_noted) return;
         self.load_css_seeds_noted = true;
-        for (self.program.module_config_seeds) |seed| try self.noteConfiguredGlobal(seed.module_id, seed.slot, seed.value);
+        for (self.program.module_config_seeds) |seed| {
+            if (seed.value.kind() != .nil) try self.noteConfiguredGlobal(seed.module_id, seed.slot, seed.value);
+        }
+    }
+
+    /// Sets a variable of the module about to be loaded to the value a `with`
+    /// clause gives it. `null` leaves it to its own value, and so does a
+    /// `!default` one when it is configured already.
+    fn opConfigureGlobal(self: *VM, inst: Instruction) VMError!void {
+        const module_id: u32 = inst.arg_a;
+        const slot = inst.arg_b & ~opcode_mod.configure_global_flag_default;
+        if (module_id >= self.mod_globals_bufs.len) return error.BadJump;
+        const row = self.mod_globals_bufs[module_id];
+        if (slot >= row.len) return error.BadJump;
+        const value = try self.coerceInterpolatedSlashListValue(try self.pop());
+        if (value.kind() == .nil) return;
+        if (slot != inst.arg_b and row[slot].kind() != .nil) return;
+        row[slot] = value;
+        // It takes the place of the `!default` value of a module between.
+        const path = try self.intern_pool.intern(self.program.modules[module_id].module_path);
+        const configs = self.loadCssConfigs();
+        for (configs.items, 0..) |saved, i| {
+            if (saved.path != path or saved.slot != slot) continue;
+            _ = configs.orderedRemove(i);
+            break;
+        }
+        try self.noteConfiguredGlobal(module_id, slot, value);
+        if (!self.track_value_origins or self.pc == 0) return;
+        const note = findValueOrigin(self.getChunk(self.current_module, self.current_chunk), @intCast(self.pc - 1), 0);
+        self.setVarOrigin(module_id, slot, if (note) |n| self.resolveValueOrigin(n) else null);
     }
 
     fn loadCssConfigs(self: *VM) *std.ArrayListUnmanaged(SavedConfig) {
@@ -2376,8 +2405,16 @@ pub const VM = struct {
             }
         }
 
-        for (self.frame_stack.items) |*frame| {
-            if (frame.caller_module_id != module_id) continue;
+        self.setGlobalInFrames(module_id, slot_usize, value);
+    }
+
+    /// The frames of a module hold copies of its globals: those of the calls
+    /// that are still running get the value as well.
+    fn setGlobalInFrames(self: *VM, module_id: u32, slot_usize: usize, value: Value) void {
+        const frames = self.frame_stack.items;
+        for (frames, 0..) |*frame, i| {
+            const frame_module = if (i + 1 < frames.len) frames[i + 1].caller_module_id else self.current_module;
+            if (frame_module != module_id) continue;
             if (slot_usize >= frame.locals.len or slot_usize >= frame.declared.len) continue;
             if (slot_usize >= frame.global_writeback.len) continue;
             frame.locals[slot_usize] = value;
@@ -3407,6 +3444,7 @@ pub const VM = struct {
             .call_builtin => return self.stepCallBuiltin(inst, chunk),
             .load_mod_global => try self.opLoadModGlobal(inst),
             .load_mod_global_strict => try self.opLoadModGlobalStrict(inst),
+            .configure_global => try self.opConfigureGlobal(inst),
             .run_dependency,
             .call_indirect,
             .ret,
@@ -3574,6 +3612,7 @@ pub const VM = struct {
             if (target_slot >= row.len) return error.BadJump;
             row[target_slot] = try self.coerceInterpolatedSlashListValue(try self.pop());
             self.markGlobalDeclared(target.module_id, target.slot);
+            self.setGlobalInFrames(target.module_id, target_slot, row[target_slot]);
             if (self.track_value_origins) self.noteStoredOrigin(slot_raw);
             if (self.trace_slot == target.slot and self.trace_slot != std.math.maxInt(u32)) {
                 vmStderrPrint(
@@ -6239,7 +6278,7 @@ pub const VM = struct {
         }
     }
 
-    fn closeRuleBlockIfOpen(self: *VM) VMError!void {
+    pub fn closeRuleBlockIfOpen(self: *VM) VMError!void {
         if (self.open_rule_depth == 0) return;
         self.noteMaybeCurrentRuleClosedByExplicitEnd();
         try self.finishRuleBlockClose();
@@ -7222,8 +7261,13 @@ pub const VM = struct {
                 // Channels that are not whole are written with ten
                 // decimals; the shortest form follows from the exact ones.
                 const entry = val.colorEntry(self.color_pool).*;
-                if (!entry.legacy) return;
+                if (!entry.legacy and (entry.space == .hsl or entry.space == .hwb)) return;
                 const text = self.intern_pool.get(try valueToInternIdDecl(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, val, false));
+                if (!entry.legacy) {
+                    const short = try color_format.formatColorCompressed(self.allocator, entry);
+                    defer self.allocator.free(short);
+                    return appendDeclToken(self.allocator, tokens, text, short);
+                }
                 const rgb: [3]f64 = .{ entry.channels[0] * 255.0, entry.channels[1] * 255.0, entry.channels[2] * 255.0 };
                 var whole = true;
                 for (rgb) |channel| {

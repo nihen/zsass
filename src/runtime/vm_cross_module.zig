@@ -70,6 +70,9 @@ pub fn runDependencyBody(self: anytype, module_id: u32, rerun_each_call: bool, i
     defer _ = self.module_run_sites.pop();
     const shadow_copy = rerun_each_call or
         (self.load_css_module_tag_override != null and self.load_css_module_tag_override.? != self.current_module);
+    // The rules of a file imported in a style rule come after what that rule
+    // has written, not in it.
+    if (rerun_each_call and self.selector_stack.items.len > 0) try self.closeRuleBlockIfOpen();
     const saved_state = self.saveState();
     defer self.restoreState(&saved_state);
     // Runs before the state is restored.
@@ -83,10 +86,8 @@ pub fn runDependencyBody(self: anytype, module_id: u32, rerun_each_call: bool, i
             if (self.reusableRerunShadowRoot(owner_module)) |context_root| {
                 if (self.findVisibleShadowModuleTag(context_root, module_id)) |existing_tag| {
                     try self.registerVisibleLoadCssModule(owner_module, context_root, module_id, existing_tag);
-                    if (!is_forward) return;
-                    self.load_css_module_tag_override = existing_tag;
-                    self.shadow_context_root_tag = context_root;
                     self.noteRerunShadowRoot(owner_module, context_root);
+                    return;
                 } else {
                     const child_tag = self.allocateLoadCssModuleTag();
                     try self.registerVisibleLoadCssModule(owner_module, context_root, module_id, child_tag);

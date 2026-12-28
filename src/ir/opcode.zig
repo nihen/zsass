@@ -14,6 +14,9 @@ pub const load_local_flag_unset_ok: u16 = 1;
 /// operation that follows it.
 pub const load_local_flag_own_span: u16 = 2;
 
+/// `configure_global` arg_b: the value has `!default`.
+pub const configure_global_flag_default: u32 = 0x8000_0000;
+
 /// `emit_error` arg_a 4: the built-in whose declaration arg_b names.
 pub const StaticArgumentCallable = enum(u32) {
     meta_call,
@@ -161,6 +164,10 @@ pub const Opcode = enum(u8) {
     /// Execute another module's top chunk at the current source-order position.
     /// argA: module_id (u16)
     run_dependency,
+    /// Pop the value a `with` clause gives a variable of the module that the
+    /// next `run_dependency` runs -- argA: module_id (u16), argB: global slot
+    /// index, with `configure_global_flag_default`
+    configure_global,
 
     //-- fused superinstructions (Stage 1b-B1) -------
     /// load_local + load_const + add -- argA: slot, argB: const_pool index
