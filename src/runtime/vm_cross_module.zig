@@ -106,7 +106,7 @@ pub fn runDependencyBody(self: anytype, module_id: u32, rerun_each_call: bool, i
             const context_root = self.shadow_context_root_tag orelse owner_module;
             if (self.findVisibleShadowModuleTag(context_root, module_id)) |existing_tag| {
                 try self.registerVisibleLoadCssModule(owner_module, context_root, module_id, existing_tag);
-                if (!rerun_each_call and !is_forward) return;
+                if (!rerun_each_call) return;
                 self.load_css_module_tag_override = existing_tag;
                 self.shadow_context_root_tag = context_root;
             } else {

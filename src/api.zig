@@ -6514,6 +6514,7 @@ test "api: a nested import of a file that loads modules sets the global variable
 
 test "api: a module comes once in what an `@import` writes" {
     // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "b{y: z}" }, .{ "_m.scss", "@forward \"b\"; m{q: r}" }, .{ "_a.scss", "@forward \"b\"; @forward \"m\"" } }, "@import \"a\"", "b {\n  y: z;\n}\n\nm {\n  q: r;\n}\n");
     try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 2 !default; b{y: $y}" }, .{ "_m.scss", "@use \"b\" with ($y: 5); m{q: r}" }, .{ "_a.scss", "@forward \"m\"; @forward \"b\"" } }, "@import \"a\"", "b {\n  y: 5;\n}\n\nm {\n  q: r;\n}\n");
     try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 2 !default; b{y: $y}" }, .{ "_m.scss", "@use \"b\"; m{q: r}" }, .{ "_a.scss", "@forward \"m\"; @forward \"b\"" } }, "@import \"a\"", "b {\n  y: 2;\n}\n\nm {\n  q: r;\n}\n");
     try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 2 !default; b{y: $y}" }, .{ "_m.scss", "@use \"b\"; m{q: r}" }, .{ "_a.scss", "@forward \"m\"; @forward \"b\"" } }, "@import \"a\"; @import \"a\"", "b {\n  y: 2;\n}\n\nm {\n  q: r;\n}\n\nb {\n  y: 2;\n}\n\nm {\n  q: r;\n}\n");
