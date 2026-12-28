@@ -6235,9 +6235,23 @@ test "api: an undefined function of a module fails only when it is called" {
     try expectFilesCompileError(&.{.{ "_a.scss", "$z: 1;\n" }}, "@use \"a\";\n@mixin m {b {p: a.foo()}}\n@include m;\n", "Undefined function.");
 }
 
-test "api: mixing with none of a color gives the other as it is" {
+test "api: mixing with none of a color converts the other to its space" {
+    // The expected values are what color.to-space() of the official CLI gives.
+    // Its color.mix() does not convert here, against the documentation.
+    try expectCompilesTo("@use \"sass:color\";\na {\n  a: color.mix(red, hsl(none 20% 30%), 0%, hsl);\n  b: color.mix(red, hsl(20 20% 30%), 0%, hsl);\n  c: color.mix(red, color(srgb 0 0 1), 0%, srgb);\n  d: color.mix(red, oklch(0.5 0.1 20), 0%, srgb);\n  e: color.mix(color(srgb 1 0 0), hsl(none 20% 30%), 0%, srgb);\n  f: color.mix(hsl(0 100% 50%), rgb(none 20 30), 0%, srgb);\n  g: color.mix(lab(50% 1 2), lch(50% 20 none), 0%, oklch);\n  h: color.mix(oklch(0.5 0.1 20), rgb(10 20 30 / 0.4), 0%, oklch);\n  i: color.mix(red, rgb(none 20 30), 0%, oklch);\n  j: color.mix(lch(50% 20 none), lch(40% 0 20), 0%, lab);\n}\n", "a {\n  a: rgb(36%, 24%, 24%);\n  b: rgb(36%, 28%, 24%);\n  c: blue;\n  d: rgb(57.9465229465%, 28.8383848363%, 29.4555260776%);\n  e: color(srgb 0.36 0.24 0.24);\n  f: hsl(200, 100%, 5.8823529412%);\n  g: lab(50% 20 0);\n  h: oklch(18.6989145594% 0.0253359348 249.3231163305deg / 0.4);\n  i: rgb(none 20 30);\n  j: lch(40% 0 20deg);\n}\n");
+}
+
+test "api: mixing with none of a color keeps the missing channels of the other" {
+    // The language specification: a conversion carries missing channels over,
+    // and only color.to-space() makes them zero in a legacy color.
+    try expectCompilesTo("@use \"sass:color\";\n$x: color.mix(red, color(srgb none 0 1), 0%, srgb);\n$y: color.mix(hsl(0 100% 50%), lch(50% 20 none), 0%, oklch);\n$z: color.mix(red, color(srgb 0 0 1 / none), 0%, srgb);\na {\n  x: $x color.is-missing($x, \"red\");\n  y: $y color.mix($y, hsl(120 100% 50%), 50%, hsl);\n  z: $z color.mix($z, red, 50%, srgb);\n  w: color.mix(hwb(0 0% 0%), hsl(none 20% 30%), 0%, srgb);\n  g: color.mix(red, gray, 0%, oklch);\n  t: color.to-space(color(srgb none 0 1), rgb);\n}\n", "a {\n  x: rgb(none 0 255) true;\n  y: hsl(none 17.7603229716% 50.4681714084%) hsl(120, 58.8801614858%, 50.2340857042%);\n  z: rgb(0 0 255 / none) rgb(50%, 0%, 50%);\n  w: hwb(none 24% 64%);\n  g: gray;\n  t: blue;\n}\n");
+}
+
+test "api: a missing channel counts as zero when the color is converted again" {
     // Verified with the official CLI.
-    try expectCompilesTo("@use \"sass:color\";\na {\n  a: color.mix(red, hsl(none 20% 30%), 0%, hsl);\n  b: color.mix(red, hsl(20 20% 30%), 0%, hsl);\n  c: color.mix(red, color(srgb 0 0 1), 0%, srgb);\n  d: color.mix(red, hsl(none 20% 30%), 0%, srgb);\n  e: color.mix(color(srgb 1 0 0), hsl(none 20% 30%), 0%, srgb);\n  f: color.mix(hsl(0 100% 50%), rgb(none 20 30), 0%, srgb);\n  g: color.mix(red, hsl(10.5 20% 30%), 0%, oklch);\n  h: color.mix(lab(50% 1 2), hsl(none 20% 30%), 0%, oklch);\n  i: color.mix(lab(50% 1 2), lch(50% 20 none), 0%, oklch);\n  j: color.mix(red, hwb(none 20% 30%), 0%, hsl);\n}\n", "a {\n  a: hsl(none 20% 30%);\n  b: hsl(20, 20%, 30%);\n  c: color(srgb 0 0 1);\n  d: hsl(none 20% 30%);\n  e: hsl(none 20% 30%);\n  f: rgb(none 20 30);\n  g: hsl(10.5, 20%, 30%);\n  h: hsl(none 20% 30%);\n  i: lch(50% 20 none);\n  j: hwb(none 20% 30%);\n}\n");
+    try expectCompilesTo("@use \"sass:color\";\na {\n  a: color.to-space(color.to-space(lch(50% 20 none), oklch), rgb);\n  b: color.to-space(color.to-space(oklch(0.5 0.1 none), lch), xyz);\n  c: color.to-space(color.to-space(color(display-p3 none 0.5 1), srgb), oklch);\n  d: color.to-space(color.mix(lch(50% 20 none), lch(60% 30 none), 50%, oklch), rgb);\n}\n", "a {\n  a: rgb(59.3091715704%, 41.668781389%, 46.8285052791%);\n  b: color(xyz 0.1607939941 0.115572503 0.1281059359);\n  c: oklch(62.5734804727% 0.2195335469 256.7075412864deg);\n  d: rgb(67.5262714081%, 45.1423771695%, 52.0559295182%);\n}\n");
+    // Green equals blue, as for the hue 0 of hsl(none 17.76% 50.47%).
+    try expectCompilesTo("@use \"sass:color\";\na {b: color.to-space(color.mix(hsl(0 100% 50%), lch(50% 20 none), 0%, oklch), rgb)}\n", "a {\n  b: rgb(59.26518414%, 41.6711586769%, 41.6711586769%);\n}\n");
 }
 
 test "api: numbers convert and compare with the precision of the official CLI" {

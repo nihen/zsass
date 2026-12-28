@@ -1575,10 +1575,16 @@ fn hueLostInConversion(source_space: color_mod.ColorSpace, converted: color_mod.
 }
 
 fn mixModernColors(ctx: *BuiltinContext, c1: Value, c2: Value, weight_percent: f64, method: ParsedMixMethod) BuiltinError!Value {
-    // All of one color is that color, transparent or not.
-    if (weight_percent >= 100.0) return c1;
-    if (weight_percent <= 0.0) return c2;
     const output_space = declaredColorSpaceFromValue(ctx, c1);
+    // All of one color is that color, transparent or not, in the space of
+    // the first. The official CLI leaves the second in its own space, which
+    // contradicts the documentation and the language specification.
+    if (weight_percent >= 100.0) return c1;
+    if (weight_percent <= 0.0) {
+        const legacy = colorLegacyCompatFlagFromValue(ctx, c1);
+        if (output_space == declaredColorSpaceFromValue(ctx, c2) and legacy == colorLegacyCompatFlagFromValue(ctx, c2)) return c2;
+        return convertToSpace(ctx, c2, .{ .space = output_space, .legacy_rgb_alias = legacy and output_space == .srgb }, .keep);
+    }
     const left = color_mod.convert(localChannelColor(ctx, c1), method.space);
     const right = color_mod.convert(localChannelColor(ctx, c2), method.space);
 
@@ -1649,6 +1655,7 @@ fn mixModernColors(ctx: *BuiltinContext, c1: Value, c2: Value, weight_percent: f
         output_missing = 0;
     }
     if (!legacy_input) output_missing |= hueLostInConversion(method.space, mixed_output);
+    zeroMissingChannels(&mixed_output, output_missing);
 
     const output_legacy = isLegacyColorSpace(output_space) and
         (colorLegacyFlagFromValue(ctx, c1) or (legacy_input and output_missing == 0));
@@ -4828,7 +4835,15 @@ pub fn color_to_space(ctx: *BuiltinContext, args: []const Value, arg_names: []co
     const space_arg = bound[1].?;
     // The color is checked before the space, as the official CLI does.
     const c = try expectColorArg(ctx, color_arg, "color");
-    const target_spec = try parseRequiredSpaceArgValue(ctx, space_arg);
+    return convertToSpace(ctx, c, try parseRequiredSpaceArgValue(ctx, space_arg), .zero);
+}
+
+/// What becomes of missing channels that a legacy color takes over from a
+/// color of another space: color.to-space() makes them zero, a conversion in
+/// color.mix() keeps them.
+const LegacyMissing = enum { zero, keep };
+
+fn convertToSpace(ctx: *BuiltinContext, c: Value, target_spec: ParsedColorSpaceArg, legacy_missing: LegacyMissing) BuiltinError!Value {
     const target_space = target_spec.space;
 
     const source_entry = colorEntryOf(ctx, c).*;
@@ -4838,11 +4853,10 @@ pub fn color_to_space(ctx: *BuiltinContext, args: []const Value, arg_names: []co
     const source_legacy = colorLegacyFlagFromValue(ctx, c);
     var converted = color_mod.convert(source, target_space);
     var mapped_missing = toSpaceMissingMask(source_missing, source, source_declared_space, target_space, converted);
-    if (source_declared_space != target_space and (target_space == .hsl or target_space == .hwb)) {
-        // Legacy targets cannot represent missing channels produced by a
-        // conversion, so they behave as zero.
+    if (source_declared_space != target_space) {
+        // A missing channel counts as zero when the color is converted again.
         zeroMissingChannels(&converted, mapped_missing);
-        mapped_missing = 0;
+        if (legacy_missing == .zero and (target_space == .hsl or target_space == .hwb)) mapped_missing = 0;
     }
 
     if (target_space == .srgb and target_spec.legacy_rgb_alias) {
@@ -4850,7 +4864,7 @@ pub fn color_to_space(ctx: *BuiltinContext, args: []const Value, arg_names: []co
         var g255 = converted.channels[1] * 255.0;
         var b255 = converted.channels[2] * 255.0;
 
-        const preserve_rgb_missing = blk: {
+        const preserve_rgb_missing = legacy_missing == .keep or blk: {
             if ((mapped_missing & 0x7) == 0) break :blk false;
             if (source_declared_space != .srgb) break :blk false;
             break :blk source_entry.inspect_repr == .legacy_rgb_function;
@@ -4864,7 +4878,7 @@ pub fn color_to_space(ctx: *BuiltinContext, args: []const Value, arg_names: []co
             output_missing &= ~@as(ColorMissingMask, 0x7);
         }
         var alpha = converted.channels[3];
-        if (!(source_legacy and source_declared_space == .srgb) and (output_missing & 0x8) != 0) {
+        if (legacy_missing == .zero and !(source_legacy and source_declared_space == .srgb) and (output_missing & 0x8) != 0) {
             // A legacy rgb result converted from another space cannot
             // carry a missing alpha; it behaves as zero.
             alpha = 0.0;
@@ -4874,7 +4888,7 @@ pub fn color_to_space(ctx: *BuiltinContext, args: []const Value, arg_names: []co
         const rgb = color_mod.Color.init(r255 / 255.0, g255 / 255.0, b255 / 255.0, alpha, .srgb);
         const out = try colorValueFromDeclaredColor(ctx, rgb, .srgb, output_missing, true);
         preserveLegacyRgbTargetSourceRepr(ctx, out, &source_entry, source_legacy);
-        if (out.kind() == .color and source_legacy and source_missing != 0 and source_declared_space == .srgb) {
+        if (out.kind() == .color and ((legacy_missing == .keep and output_missing != 0) or (source_legacy and source_missing != 0 and source_declared_space == .srgb))) {
             out.colorEntryMut(ctx.color_pool).inspect_repr = .legacy_rgb_function;
         }
         maybePreferLongHexResult(ctx, out, shouldPreferLongHexForToSpaceLegacyRgbTarget(&source_entry, source_declared_space));

@@ -44,13 +44,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `color.change()` or `color.scale()` in another space has a missing hue, and
   a color with a little chroma keeps its hue: `color.is-powerless()` took
   `lch(50% 0.04 30)` for gray.
+- A channel that is missing in the result of `color.to-space()` or `color.mix()`
+  counts as zero when that color is converted again: `lch(50% 20 none)` in
+  `oklch` and then in `rgb` came out slightly off.
 - `color.to-gamut()` with `$method: clip` no longer turns a color of 100% or
   0% lightness into white or black.
 - `127cm % 50in` is `0cm`, not `127cm`: units convert as in the official CLI.
   Numbers are equal if they round to the same eleventh decimal place, and
   `math.min()` and `math.max()` give the first of equal numbers.
 - Compressed output shortens `0.5em` in a calculation inside `calc()`.
-- `color.mix()` with a weight of 0% gives the second color in its own space.
 - An assignment to another module's variable is what a `with` clause or an
   `@if` after it takes, also when it is made in the module, by a function
   call or by a file that `meta.load-css()` runs. `@use` may follow it, and in
