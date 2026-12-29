@@ -493,7 +493,12 @@ pub const ResolvedProgram = struct {
         had_block: bool,
     }) = .empty,
     comment_stmts: std.ArrayListUnmanaged(CommentData) = .empty,
+    /// What `with` clauses give that only the run knows.
+    run_configs: std.ArrayListUnmanaged(RunConfig) = .empty,
     module_dep_stmts: std.ArrayListUnmanaged(struct {
+        /// The rows of `run_configs` this dependency is configured with.
+        run_config_start: u32 = 0,
+        run_config_count: u32 = 0,
         module_id: u32,
         /// true when emitted from an `@import`-expanded child context.
         /// Runtime should rerun this dependency at each callsite.
@@ -570,6 +575,8 @@ pub const ResolvedProgram = struct {
         /// The first `!default` of a variable set before: what the module
         /// is configured with replaces that.
         configurable: bool = false,
+        /// The value is that of a variable which may be unset.
+        unset_ok: bool = false,
     }) = .empty,
 
     mixins: std.ArrayListUnmanaged(ResolvedMixin) = .empty,
@@ -680,6 +687,7 @@ pub const ResolvedProgram = struct {
         self.decl_stmts.deinit(alloc);
         self.at_rule_stmts.deinit(alloc);
         self.comment_stmts.deinit(alloc);
+        self.run_configs.deinit(alloc);
         self.module_dep_stmts.deinit(alloc);
         self.meta_load_deps.deinit(alloc);
         self.decl_prop_part_exprs.deinit(alloc);
@@ -755,6 +763,23 @@ pub const ConfigSeed = struct {
     /// Where the value is written, for a source map: a module and an
     /// offset in it.
     origin: ?struct { module_id: u32, start: u32 } = null,
+    /// A `!default` value that one known only when the module runs replaces.
+    yields_to_run: bool = false,
+    /// The module that has the `with` clause.
+    configured_by: ?u32 = null,
+    /// A variable that an `@import` saw gives the value, not a `with` clause.
+    implicit: bool = false,
+};
+
+/// A variable of another module that a `with` clause sets to what
+/// `value_expr` gives when the module is loaded.
+pub const RunConfig = struct {
+    module_id: u32,
+    slot: SlotId,
+    value_expr: ExprIndex,
+    is_default: bool,
+    /// The expression reads a variable that may be unset.
+    implicit: bool = false,
 };
 
 /// Where a configured value is written: the path of its module, which has
@@ -933,6 +958,9 @@ pub const ModuleResolver = struct {
     runs_later: bool = false,
     /// A module resolved so far has `loads_css`.
     loads_css: bool = false,
+    /// The modules are those of a `meta.load-css()`, whose `$with`, or the
+    /// `with` clause of an earlier load, configures them when it runs.
+    configured_at_run: bool = false,
     /// How many Sass `@import`s deep the file being resolved is.
     import_depth: u32 = 0,
     /// Points at `PersistentResolveContext.shared_configurable` while
@@ -980,6 +1008,14 @@ pub const WithConfigEntry = struct {
     value: value_mod.Value,
     is_default: bool = false,
     origin: ?ConfigOrigin = null,
+    /// The expression that gives the value, in the module that configures,
+    /// when only the run knows it; `value` is then `null`.
+    run_expr: ?ExprIndex = null,
+    /// The path of the module that has the `with` clause.
+    configured_by: []const u8 = "",
+    /// The value is that of a variable an `@import` saw, which configures
+    /// what it can and is no error otherwise.
+    implicit: bool = false,
 };
 
 // Module resolver data records. Kept data-only so resolver logic can be split without
@@ -1112,6 +1148,12 @@ pub const ConfigSeedAccum = struct {
     default_set: bool = false,
     default_value: value_mod.Value = value_mod.Value.nil_v,
     default_origin: ?ConfigOrigin = null,
+    /// A `!default` value further out is known only when the module runs.
+    default_yields: bool = false,
+    /// The path of the module whose `with` clause came last.
+    configured_by: []const u8 = "",
+    /// A variable that an `@import` saw gives the explicit value.
+    implicit: bool = false,
 };
 
 pub const StaticEvalListStore = struct {

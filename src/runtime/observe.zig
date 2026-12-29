@@ -147,6 +147,11 @@ fn disassembleInstruction(
         .set_evaluating_defaults => try std.fmt.bufPrint(&arg_buf, "{d}", .{inst.arg_a}),
         .load_const => try std.fmt.bufPrint(&arg_buf, "{d}", .{inst.arg_b}),
         .load_local, .load_local_strict, .load_local_declared, .load_configured, .store_local, .store_local_writeback, .clear_local => try std.fmt.bufPrint(&arg_buf, "{d}", .{inst.arg_b}),
+        .configure_global => try std.fmt.bufPrint(&arg_buf, "mod={d} slot={d} default={}", .{
+            inst.arg_a,
+            inst.arg_b & ~opcode_mod.configure_global_flag_default,
+            inst.arg_b & opcode_mod.configure_global_flag_default != 0,
+        }),
         .unpack => try std.fmt.bufPrint(&arg_buf, "{d}", .{inst.arg_a}),
         .push_flow_scope, .pop_flow_scope => "",
         .call_mixin => try std.fmt.bufPrint(&arg_buf, "mod={d} packed={d}", .{ inst.arg_a, inst.arg_b }),

@@ -291,6 +291,14 @@ const ImportStarVar = struct {
     from_default: bool,
     /// How many scopes the `@import` was in.
     depth: u32,
+    /// How many assignments came before the `@import` ended: a variable of
+    /// the importing file that one of those set is out of use.
+    assigned_before: u32,
+    /// The variable of this file that flow control further on sets.
+    flow_slot: ?SlotId = null,
+    /// The `@import` is in a nested scope and hides a global variable of the
+    /// importing file that was in use.
+    hides_own: bool = false,
 };
 
 const UndoPrev = union {
@@ -426,11 +434,6 @@ const calc_interp_preserve_end = "\x02";
 const calc_interp_preserve_slash = "\x03";
 
 const Ctx = struct {
-    const StaticConfigVar = struct {
-        name: []const u8,
-        value: value_mod.Value,
-    };
-
     ast: *const ast_flat.Ast,
     pool: *InternPool,
     prog: *ResolvedProgram,
@@ -507,8 +510,9 @@ const Ctx = struct {
     /// When `@import` inline expands child top stmts to parent, the caller of resolveStmt
     /// Top_list / Temporarily retain extra data to be included in body_roots.
     pending_extra_top: std.ArrayListUnmanaged(StmtIndex) = .empty,
-    /// Static approximation of the most recent top-level variable. Used to resolve `$x` in `@use ... with ($a: $x)`.
-    static_config_vars: std.ArrayListUnmanaged(StaticConfigVar) = .empty,
+    /// What the variables that the `@import` of this file saw configure the
+    /// modules it forwards with.
+    import_config: std.ArrayListUnmanaged(WithConfigEntry) = .empty,
     /// Direct `@use ... with` / `@forward ... with` entries supplied by the
     /// parent while this module is being resolved. These entries must be
     /// visible to this module's own top-level `!default` variables before
@@ -520,6 +524,10 @@ const Ctx = struct {
     /// `scopes.items.len` and `nested_stmt_depth` at the top level of the
     /// file being resolved, which an @import nested in a rule raises.
     file_root_scopes: usize = 0,
+    /// How many scopes are around the statements of a file that is imported
+    /// in a nested scope and loads modules: these set the global variables
+    /// that exist, as its top level.
+    import_global_scopes: ?usize = null,
     /// The first of `forward_rules` in the file being resolved.
     file_forward_start: usize = 0,
     file_root_nested_depth: u32 = 0,
@@ -641,10 +649,7 @@ const Ctx = struct {
         self.pending_next_mixin_bindings.deinit(alloc);
         self.visiting_imports.deinit(alloc);
         self.pending_extra_top.deinit(alloc);
-        for (self.static_config_vars.items) |entry| {
-            alloc.free(entry.name);
-        }
-        self.static_config_vars.deinit(alloc);
+        self.import_config.deinit(alloc);
         self.pending_callable_defaults.deinit(alloc);
         self.literal_selector_syntax_cache.deinit(alloc);
         self.user_function_lookup_cache.deinit(alloc);
@@ -867,6 +872,27 @@ const Ctx = struct {
         return name_lookup.lookupStringMapIdentifierInsensitive(ImportStarVar, &self.import_star_vars, name);
     }
 
+    fn lookupImportStarVarPtr(self: *Ctx, name: []const u8) ?*ImportStarVar {
+        return self.import_star_vars.getPtr(self.importStarVarKey(name) orelse return null);
+    }
+
+    fn importStarVarKey(self: *const Ctx, name: []const u8) ?[]const u8 {
+        if (self.import_star_vars.getKey(name)) |key| return key;
+        var it = self.import_star_vars.keyIterator();
+        while (it.next()) |key| if (identifierEq(key.*, name)) return key.*;
+        return null;
+    }
+
+    /// The global of this file that a bare assignment made after an `@import`
+    /// forwarded a `!default` variable of the same name.
+    fn ownGlobalOverImport(self: *const Ctx, name: []const u8) ?SlotId {
+        const import_var = self.lookupImportStarVar(name) orelse return null;
+        if (!import_var.from_default) return null;
+        const slot = lookupGlobalSlot(self.prog, name) orelse return null;
+        for (self.prog.assign_stmts.items[import_var.assigned_before..]) |assign| if (assign.slot == slot) return slot;
+        return null;
+    }
+
     fn importStarVarIsDefault(self: *const Ctx, name: []const u8) bool {
         return if (self.lookupImportStarVar(name)) |found| found.from_default else false;
     }
@@ -907,7 +933,25 @@ const Ctx = struct {
     /// Top-level flow control sets the global variables that exist, as code
     /// outside it does.
     fn setsGlobalsInFlow(self: *Ctx) bool {
-        return !self.in_callable and self.flow_control_depth > 0 and self.nearestPersistentScopeIndex() == null;
+        return self.flow_control_depth > 0 and self.setsExistingGlobals();
+    }
+
+    /// Whether the code being resolved is that of a top level, or of flow
+    /// control there.
+    fn setsExistingGlobals(self: *Ctx) bool {
+        if (self.in_callable) return false;
+        const nearest = self.nearestPersistentScopeIndex() orelse return true;
+        return nearest < self.import_global_scopes orelse return false;
+    }
+
+    /// Whether an assignment in a file that is imported in a nested scope
+    /// sets the global variable of that name.
+    fn importSetsGlobal(self: *Ctx, name_id: InternId) bool {
+        if (self.import_global_scopes == null or self.flow_control_depth > 0 or !self.setsExistingGlobals()) return false;
+        const name = self.pool.get(name_id);
+        if (self.lookupScopedSlot(name_id) != null or self.lookupImportStarVar(name) != null) return false;
+        const slot = lookupGlobalSlot(self.prog, name) orelse return false;
+        return hasResolvedAssignToSlot(self.prog, slot);
     }
 
     /// Whether the global at `slot` is one only code that may not run sets.
@@ -927,72 +971,29 @@ const Ctx = struct {
         return lookupStarFunctionMapInsensitive(self, name);
     }
 
-    fn getStaticConfigVar(self: *const Ctx, name: []const u8) ?value_mod.Value {
-        for (self.static_config_vars.items) |entry| {
-            if (identifierEq(entry.name, name)) return entry.value;
+    /// What the module is configured with for the variable `name`.
+    fn lookupInitialConfig(self: *const Ctx, name: []const u8) ?WithConfigEntry {
+        var default_entry: ?WithConfigEntry = null;
+        for (self.initial_config_entries) |entry| {
+            if (!identifierEq(entry.name, name)) continue;
+            if (!entry.is_default) return entry;
+            if (default_entry == null) default_entry = entry;
         }
-        return null;
+        return default_entry;
     }
 
-    fn setStaticConfigVar(self: *Ctx, name: []const u8, value: value_mod.Value) !void {
-        for (self.static_config_vars.items) |*entry| {
-            if (identifierEq(entry.name, name)) {
-                entry.value = value;
-                return;
-            }
-        }
-        try self.static_config_vars.append(self.a, .{
-            .name = try self.a.dupe(u8, name),
-            .value = value,
-        });
+    /// What a module that this file forwards is configured with.
+    pub fn forwardedConfig(self: *const Ctx) []const WithConfigEntry {
+        return if (self.visiting_imports.items.len != 0) self.import_config.items else self.initial_config_entries;
     }
 
-    fn appendStaticConfigVarKnownAbsent(self: *Ctx, name: []const u8, value: value_mod.Value) !void {
-        try self.static_config_vars.append(self.a, .{
-            .name = try self.a.dupe(u8, name),
-            .value = value,
-        });
-    }
-
-    fn removeStaticConfigVar(self: *Ctx, name: []const u8) void {
-        var i: usize = 0;
-        while (i < self.static_config_vars.items.len) : (i += 1) {
-            if (!identifierEq(self.static_config_vars.items[i].name, name)) continue;
-            self.a.free(self.static_config_vars.items[i].name);
-            _ = self.static_config_vars.swapRemove(i);
+    /// A `!default` declaration of an imported file takes the value that the
+    /// variable `name` would give a module forwarded after it.
+    fn takeImportConfig(self: *Ctx, name: []const u8) void {
+        for (self.import_config.items, 0..) |entry, i| {
+            if (!identifierEq(entry.name, name)) continue;
+            _ = self.import_config.swapRemove(i);
             return;
-        }
-    }
-
-    fn lookupInitialConfigValue(self: *const Ctx, name: []const u8) ?value_mod.Value {
-        var default_value: ?value_mod.Value = null;
-        for (self.initial_config_entries) |entry| {
-            if (!identifierEq(entry.name, name)) continue;
-            if (!entry.is_default) return entry.value;
-            if (default_value == null) default_value = entry.value;
-        }
-        return default_value;
-    }
-
-    /// Where the configured value `lookupInitialConfigValue` finds is
-    /// written.
-    fn lookupInitialConfigOrigin(self: *const Ctx, name: []const u8) ?data_mod.ConfigOrigin {
-        var default_origin: ?data_mod.ConfigOrigin = null;
-        var found_default = false;
-        for (self.initial_config_entries) |entry| {
-            if (!identifierEq(entry.name, name)) continue;
-            if (!entry.is_default) return entry.origin;
-            if (!found_default) default_origin = entry.origin;
-            found_default = true;
-        }
-        return default_origin;
-    }
-
-    pub fn truncateStaticConfigVars(self: *Ctx, new_len: usize) void {
-        while (self.static_config_vars.items.len > new_len) {
-            const idx = self.static_config_vars.items.len - 1;
-            self.a.free(self.static_config_vars.items[idx].name);
-            self.static_config_vars.items.len = idx;
         }
     }
 
@@ -2236,17 +2237,23 @@ fn parseWithConfigEntries(ctx: *Ctx, config_extra: ExtraIndex) ResolveError![]Wi
             error.UnknownVar => return error.UnknownVar,
             else => return error.SassError,
         };
-        var used_callable_set = false;
+        // What a call gives, or a variable that a callable sets, is known
+        // only when the module is loaded.
+        var probe: ResolverEvalEnv = .{ .ctx = ctx, .allow_configurable_defaults = true, .canonical_literals = true };
+        const run_known = if (resolver_eval.eval(&probe, ctx.prog, expr_idx)) |_| false else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NonStaticExpr => true,
+            else => false,
+        };
         var env: ResolverEvalEnv = .{
             .ctx = ctx,
             .allow_configurable_defaults = true,
-            .used_callable_set = &used_callable_set,
             .keep_failure_message = true,
             .canonical_literals = true,
             .deprecation_opts = if (ctx.loader) |loader| loader.deprecation_opts else null,
             .direct_value = expr_idx,
         };
-        const value = resolver_eval.eval(&env, ctx.prog, expr_idx) catch |err| switch (err) {
+        const value = if (run_known) value_mod.Value.nil_v else resolver_eval.eval(&env, ctx.prog, expr_idx) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.SassError,
         };
@@ -2257,6 +2264,9 @@ fn parseWithConfigEntries(ctx: *Ctx, config_extra: ExtraIndex) ResolveError![]Wi
                 return error.SassError;
             }
         }
+        // The file that is imported is as part of the one that imports it.
+        const module_path = if (ctx.visiting_imports.items.len != 0) ctx.visiting_imports.items[0] else ctx.module_path;
+        const configured_by = ctx.pool.get(try ctx.pool.intern(module_path));
         const origin: ?data_mod.ConfigOrigin = if (note_value_origins)
             // The path outlives this module's resolution in the pool.
             .{ .module_path = ctx.pool.get(try ctx.pool.intern(ctx.module_path)), .start = ctx.ast.getNode(expr_node).span_start }
@@ -2267,6 +2277,8 @@ fn parseWithConfigEntries(ctx: *Ctx, config_extra: ExtraIndex) ResolveError![]Wi
             .value = value,
             .is_default = (flags & 0b0000_0001) != 0,
             .origin = origin,
+            .run_expr = if (run_known) expr_idx else null,
+            .configured_by = configured_by,
         });
     }
 
@@ -2315,32 +2327,6 @@ fn lookupStaticValueForSlotIncludingCross(ctx: *const Ctx, slot: SlotId) ?value_
     return lookupStaticSlotValue(ctx.prog, slot);
 }
 
-fn lookupVisibleConfigVarValue(ctx: *const Ctx, name: []const u8) ?value_mod.Value {
-    if (ctx.visiting_imports.items.len != 0) {
-        return ctx.getStaticConfigVar(name);
-    }
-
-    if (ctx.lookupInitialConfigValue(name)) |value| return value;
-
-    var scope_i: usize = ctx.scopes.items.len;
-    while (scope_i > 0) {
-        scope_i -= 1;
-        if (lookupSlotInsensitive(&ctx.scopes.items[scope_i], name)) |slot| {
-            return lookupStaticValueForSlotIncludingCross(ctx, slot);
-        }
-    }
-
-    if (lookupConfigVarTargetInsensitive(&ctx.star_vars, name)) |target| {
-        if (ctx.loader) |loader| return lookupModuleStaticOrConfigSeedValue(loader, target.module_id, target.slot);
-        return null;
-    }
-
-    if (lookupGlobalSlot(ctx.prog, name)) |slot| {
-        return lookupStaticValueForSlotIncludingCross(ctx, slot);
-    }
-    return null;
-}
-
 fn moduleSlotIsTopLevelDefaultVar(loader: *const ModuleResolver, module_id: u32, slot: SlotId) bool {
     if (module_id >= loader.records_ptr.items.len) return false;
     var it = loader.records_ptr.items[module_id].prog.default_vars.iterator();
@@ -2383,60 +2369,180 @@ fn tryResolveCrossVarStaticExpr(
     return null;
 }
 
-fn captureImportConfigSnapshot(ctx: *Ctx) ResolveError!void {
-    // Var exposed by import-through-@forward is placed in snapshot with top priority.
-    // However, import-forwarded `!default` var is only used if there is a subsequent bare assign
-    // Shadow on local/global side.
-    var import_default_sources: std.StringHashMapUnmanaged(bool) = .empty;
-    defer import_default_sources.deinit(ctx.a);
-    var star_it = ctx.star_vars.iterator();
-    while (star_it.next()) |entry| {
-        const name = entry.key_ptr.*;
-        if (ctx.getStaticConfigVar(name) != null) continue;
-        if (ctx.loader) |loader| {
-            const target = entry.value_ptr.*;
-            const value = lookupModuleStaticOrConfigSeedValue(loader, target.module_id, target.slot) orelse continue;
-            try ctx.appendStaticConfigVarKnownAbsent(name, value);
-            const from_default = ctx.importStarVarIsDefault(name);
-            try import_default_sources.put(ctx.a, name, from_default);
-        }
-    }
+/// What the variables that an `@import` sees configure the modules that the
+/// imported file forwards with. The caller frees the list.
+fn captureImportConfig(ctx: *Ctx) ResolveError!std.ArrayListUnmanaged(WithConfigEntry) {
+    var out: std.ArrayListUnmanaged(WithConfigEntry) = .empty;
+    errdefer out.deinit(ctx.a);
+    // By the name with `-` for `_`.
+    var seen: std.AutoHashMapUnmanaged(InternId, void) = .empty;
+    defer seen.deinit(ctx.a);
 
     var scope_i: usize = ctx.scopes.items.len;
     while (scope_i > 0) {
         scope_i -= 1;
         var sit = ctx.scopes.items[scope_i].iterator();
         while (sit.next()) |entry| {
-            const name = entry.key_ptr.*;
-            const slot = entry.value_ptr.*;
-            const value = lookupStaticValueForSlotIncludingCross(ctx, slot) orelse continue;
-            if (ctx.getStaticConfigVar(name) == null) {
-                try ctx.appendStaticConfigVarKnownAbsent(name, value);
-                continue;
-            }
-            const from_default_star = import_default_sources.get(name) orelse false;
-            if (!from_default_star) continue;
-            if (decodeCrossAssignSlot(slot) != null or !hasResolvedAssignToSlot(ctx.prog, slot)) continue;
-            try ctx.setStaticConfigVar(name, value);
-            try import_default_sources.put(ctx.a, name, false);
+            // One an `@import` in this scope or a deeper one forwards comes
+            // before it.
+            if (ctx.lookupImportStarVar(entry.key_ptr.*)) |import_var| if (import_var.depth > scope_i) continue;
+            try addImportConfig(ctx, &out, &seen, entry.key_ptr.*, entry.value_ptr.*);
         }
+    }
+
+    var assigned: std.AutoHashMapUnmanaged(SlotId, void) = .empty;
+    defer assigned.deinit(ctx.a);
+    for (ctx.prog.assign_stmts.items) |assign| try assigned.put(ctx.a, assign.slot, {});
+
+    // The members of a module that is used, not imported, are not among them.
+    var star_it = ctx.star_vars.iterator();
+    while (star_it.next()) |entry| {
+        const name = entry.key_ptr.*;
+        if (ctx.lookupImportStarVar(name) == null or ctx.ownGlobalOverImport(name) != null) continue;
+        const target = entry.value_ptr.*;
+        try addImportConfig(ctx, &out, &seen, name, try encodeCrossAssignSlot(target.module_id, target.slot));
     }
 
     var git = ctx.prog.global_slots.iterator();
     while (git.next()) |entry| {
-        const name = entry.key_ptr.*;
-        const slot = entry.value_ptr.*;
-        const value = lookupStaticValueForSlotIncludingCross(ctx, slot) orelse continue;
-        if (ctx.getStaticConfigVar(name) == null) {
-            try ctx.appendStaticConfigVarKnownAbsent(name, value);
-            continue;
-        }
-        const from_default_star = import_default_sources.get(name) orelse false;
-        if (!from_default_star) continue;
-        if (!hasResolvedAssignToSlot(ctx.prog, slot)) continue;
-        try ctx.setStaticConfigVar(name, value);
-        try import_default_sources.put(ctx.a, name, false);
+        if (!assigned.contains(entry.value_ptr.*)) continue;
+        try addImportConfig(ctx, &out, &seen, entry.key_ptr.*, entry.value_ptr.*);
     }
+    return out;
+}
+
+/// Keeps what the entries of `import_config` that only the run knows have as
+/// the `@import` starts, for a file that sets variables before it forwards.
+fn holdImportConfig(ctx: *Ctx, span: Span, out: *std.ArrayListUnmanaged(StmtIndex)) ResolveError!void {
+    for (ctx.import_config.items) |*entry| {
+        const expr = entry.run_expr orelse continue;
+        // Past every slot of the module, with no name.
+        const slot = @max(ctx.next_local_slot, ctx.prog.max_slot);
+        ctx.next_local_slot = slot + 1;
+        ctx.prog.max_slot = slot + 1;
+        if (!ctx.in_callable) ctx.prog.top_level_locals_end = @max(ctx.prog.top_level_locals_end, slot + 1);
+        try out.append(ctx.a, try appendHiddenAssign(ctx, slot, expr, span));
+        entry.run_expr = try appendExpr(ctx.prog, ctx.a, .{ .kind = .var_ref, .payload = slot, .span = span });
+    }
+}
+
+fn appendHiddenAssign(ctx: *Ctx, slot: SlotId, value_expr: ExprIndex, span: Span) ResolveError!StmtIndex {
+    const idx: StmtIndex = @intCast(ctx.prog.stmts.items.len);
+    const aidx: u32 = @intCast(ctx.prog.assign_stmts.items.len);
+    try ctx.prog.assign_stmts.append(ctx.a, .{
+        .slot = slot,
+        .value_expr = value_expr,
+        .default = false,
+        .global = false,
+        .unset_ok = true,
+    });
+    try ctx.prog.stmts.append(ctx.a, .{ .kind = .assign_var, .payload = aidx, .span = span, .origin_id = ctx.currentOrigin() });
+    return idx;
+}
+
+/// Flow control at the top level that sets a variable of this file, which a
+/// `!default` one that an `@import` forwards hides, brings it back in use if
+/// it runs. A callable declared between may run before or after that: for it,
+/// the variable of this file has the value of the other until then.
+fn keepFlowAssignedGlobals(ctx: *Ctx, ast: *const ast_flat.Ast, span: Span, out: *std.ArrayListUnmanaged(StmtIndex)) ResolveError!void {
+    const root = ast.getNode(ast.root);
+    if (root.tag != .stylesheet_root or ctx.import_star_vars.count() == 0) return;
+    for (readChildList(ast, root.payload)) |child| {
+        const node: NodeIndex = @fromBackingInt(@intCast(child));
+        const n = ast.getNode(node);
+        if (n.span_start < span.end or n.tag == .stmt_variable_decl) continue;
+        try keepFlowAssignedIn(ctx, ast, node, span, .imported, out);
+    }
+}
+
+const FlowAssignedAt = enum { imported, flow_control };
+
+fn keepFlowAssignedIn(ctx: *Ctx, ast: *const ast_flat.Ast, node: NodeIndex, span: Span, at: FlowAssignedAt, out: *std.ArrayListUnmanaged(StmtIndex)) ResolveError!void {
+    const n = ast.getNode(node);
+    const off: ExtraIndex = n.payload;
+    switch (n.tag) {
+        .stmt_variable_decl => {
+            const name = ctx.pool.get(@fromBackingInt(@intCast(ast.getExtraU32(off))));
+            // Not one with `!default` or `!global`.
+            if (ast.getExtraU32(off + 2) != 0) return;
+            // The official CLI makes a local of one that reads itself.
+            if (n.span_end > ast.source.len or mentionsName(ast.source[n.span_start..n.span_end], name, 0)) return;
+            const import_var = ctx.lookupImportStarVarPtr(name) orelse return;
+            if (!import_var.from_default or import_var.depth != 0 or ctx.ownGlobalOverImport(name) != null) return;
+            const slot = lookupGlobalSlot(ctx.prog, name) orelse return;
+            if (at == .imported and !hasResolvedAssignToSlot(ctx.prog, slot)) return;
+            if (at == .flow_control and import_var.flow_slot == null) return;
+            import_var.flow_slot = slot;
+            try copyImportedToOwn(ctx, name, import_var, slot, span, out);
+            // From here on it is in use.
+            if (at == .flow_control) import_var.assigned_before -= 1;
+        },
+        .stmt_if => {
+            try keepFlowAssignedInList(ctx, ast, ast.getExtraU32(off + 1), span, at, out);
+            const elseif_count = ast.getExtraU32(off + 2);
+            var q: ExtraIndex = off + 4;
+            for (0..elseif_count) |_| {
+                try keepFlowAssignedInList(ctx, ast, ast.getExtraU32(q), span, at, out);
+                q += 2;
+            }
+            try keepFlowAssignedInList(ctx, ast, ast.getExtraU32(q - 1), span, at, out);
+        },
+        .stmt_for => try keepFlowAssignedInList(ctx, ast, ast.getExtraU32(off + 3), span, at, out),
+        .stmt_each => try keepFlowAssignedInList(ctx, ast, ast.getExtraU32(off + 2 + ast.getExtraU32(off)), span, at, out),
+        .stmt_while => try keepFlowAssignedInList(ctx, ast, ast.getExtraU32(off + 1), span, at, out),
+        else => {},
+    }
+}
+
+fn keepFlowAssignedInList(ctx: *Ctx, ast: *const ast_flat.Ast, body_extra: u32, span: Span, at: FlowAssignedAt, out: *std.ArrayListUnmanaged(StmtIndex)) ResolveError!void {
+    if (body_extra == std.math.maxInt(u32)) return;
+    for (readChildList(ast, body_extra)) |child| try keepFlowAssignedIn(ctx, ast, @fromBackingInt(@intCast(child)), span, at, out);
+}
+
+/// Gives the variable of this file at `slot` the value of the one that an
+/// `@import` forwards by that name, which stays in use.
+fn copyImportedToOwn(ctx: *Ctx, name: []const u8, import_var: *ImportStarVar, slot: SlotId, span: Span, out: *std.ArrayListUnmanaged(StmtIndex)) ResolveError!void {
+    const target = lookupConfigVarTargetInsensitive(&ctx.star_vars, name) orelse return;
+    const cidx: u32 = @intCast(ctx.prog.cross_var_refs.items.len);
+    try ctx.prog.cross_var_refs.append(ctx.a, .{ .module_id = target.module_id, .slot = target.slot });
+    const expr = try appendExpr(ctx.prog, ctx.a, .{ .kind = .cross_var_ref, .payload = cidx, .span = span });
+    try noteAssignedValue(ctx, slot, expr, false);
+    try out.append(ctx.a, try appendHiddenAssign(ctx, slot, expr, span));
+    import_var.assigned_before = @intCast(ctx.prog.assign_stmts.items.len);
+}
+
+fn addImportConfig(
+    ctx: *Ctx,
+    out: *std.ArrayListUnmanaged(WithConfigEntry),
+    seen: *std.AutoHashMapUnmanaged(InternId, void),
+    name: []const u8,
+    slot: SlotId,
+) ResolveError!void {
+    const normalized = try ctx.a.dupe(u8, name);
+    defer ctx.a.free(normalized);
+    std.mem.replaceScalar(u8, normalized, '_', '-');
+    const key = try ctx.pool.intern(normalized);
+    if ((try seen.getOrPut(ctx.a, key)).found_existing) return;
+
+    var entry: WithConfigEntry = .{ .name = ctx.pool.get(key), .value = value_mod.Value.nil_v, .implicit = true };
+    const cross = decodeCrossAssignSlot(slot);
+    // What a callable may have set is known only when the import runs.
+    const may_change = if (cross) |target| blk: {
+        const loader = ctx.loader orelse return;
+        break :blk loader.runs_later or loader.loads_css or
+            loader.records_ptr.items[target.module_id].prog.callable_set_slots.contains(target.slot);
+    } else ctx.prog.callable_set_slots.contains(slot);
+    if (!may_change) if (lookupStaticValueForSlotIncludingCross(ctx, slot)) |value| {
+        entry.value = value;
+        return out.append(ctx.a, entry);
+    };
+    const span: Span = .{ .start = 0, .end = 0 };
+    entry.run_expr = if (cross) |target| blk: {
+        const cidx: u32 = @intCast(ctx.prog.cross_var_refs.items.len);
+        try ctx.prog.cross_var_refs.append(ctx.a, .{ .module_id = target.module_id, .slot = target.slot });
+        break :blk try appendExpr(ctx.prog, ctx.a, .{ .kind = .cross_var_ref, .payload = cidx, .span = span });
+    } else try appendExpr(ctx.prog, ctx.a, .{ .kind = .var_ref, .payload = slot, .span = span });
+    try out.append(ctx.a, entry);
 }
 
 const packSeedKey = data_mod.packConfigSeedKey;
@@ -3099,70 +3205,101 @@ fn requireModuleLoader(ctx: *const Ctx) ResolveError!*ModuleResolver {
 
 const requireModuleExports = module_exports.requireModuleExports;
 
-fn collectImplicitUseConfigEntries(
+/// The entries of `entries` that the module declares with `!default`, but for
+/// those an `@import` gave.
+fn declaredConfigEntries(
     ctx: *Ctx,
     loader: *ModuleResolver,
     module_id: u32,
+    entries: []const WithConfigEntry,
     out: *std.ArrayListUnmanaged(WithConfigEntry),
 ) ResolveError!void {
     const ex = try requireModuleExports(loader, module_id);
-    var it = ex.default_vars.iterator();
-    while (it.next()) |entry| {
-        const name = entry.key_ptr.*;
-        if (lookupVoidFlagInsensitive(&ex.ambiguous_default_vars, name)) continue;
-        const value = lookupVisibleConfigVarValue(ctx, name) orelse continue;
-        try out.append(ctx.a, .{
-            .name = name,
-            .value = value,
-            .is_default = false,
-            .origin = ctx.lookupInitialConfigOrigin(name),
-        });
+    for (entries) |entry| {
+        if (entry.implicit or lookupVoidFlagInsensitive(&ex.ambiguous_default_vars, entry.name)) continue;
+        if (lookupExportsDefaultVarTarget(ex, entry.name) == null) continue;
+        var given = entry;
+        given.is_default = false;
+        try out.append(ctx.a, given);
     }
 }
 
-fn collectImplicitForwardConfigEntries(
+/// The variable that `entry` configures, unless the module it is of was
+/// loaded before.
+fn unloadedConfigTarget(loader: *ModuleResolver, ex: *const ModuleExports, known_before_count: u32, name: []const u8) ?VarTarget {
+    if (lookupVoidFlagInsensitive(&ex.ambiguous_default_vars, name)) return null;
+    const target = lookupExportsDefaultVarTarget(ex, name) orelse
+        lookupStringMapIdentifierInsensitiveGated(VarTarget, &ex.private_default_vars, name, ex.private_default_vars_has_mixed_alias_keys) orelse
+        return null;
+    if (target.module_id < known_before_count and target.module_id >= loader.entry_records_baseline) return null;
+    return target;
+}
+
+/// Adds to `out` those of `entries` that configure a variable of a module
+/// that was not loaded before.
+fn takenConfigEntries(
     ctx: *Ctx,
     loader: *ModuleResolver,
     module_id: u32,
+    known_before_count: u32,
+    entries: []const WithConfigEntry,
+    out: *std.ArrayListUnmanaged(WithConfigEntry),
+) ResolveError!void {
+    if (module_id < known_before_count and module_id >= loader.entry_records_baseline) return;
+    const ex = try requireModuleExports(loader, module_id);
+    for (entries) |entry| {
+        if (unloadedConfigTarget(loader, ex, known_before_count, entry.name) != null) try out.append(ctx.a, entry);
+    }
+}
+
+/// The variables of the importing file that a module takes as it is forwarded
+/// are not passed to those after it.
+fn dropTakenImportConfig(
+    ctx: *Ctx,
+    loader: *ModuleResolver,
+    module_id: u32,
+    known_before_count: u32,
     prefix: ?[]const u8,
     show: ?[]const []const u8,
     hide: ?[]const []const u8,
-    out: *std.ArrayListUnmanaged(WithConfigEntry),
 ) ResolveError!void {
+    if (module_id < known_before_count and module_id >= loader.entry_records_baseline) return;
     const ex = try requireModuleExports(loader, module_id);
-    var it = ex.default_vars.iterator();
-    while (it.next()) |entry| {
-        const target_name = entry.key_ptr.*;
-        if (lookupVoidFlagInsensitive(&ex.ambiguous_default_vars, target_name)) continue;
-        const forwarded_name = try withForwardPrefix(ctx.prog, prefix, target_name);
-        if (!forwardAllowsVar(forwarded_name, show, hide)) continue;
-        if (module_stmt.ownDefaultTookConfig(ctx, forwarded_name)) continue;
-        const value = lookupVisibleConfigVarValue(ctx, forwarded_name) orelse continue;
-        try out.append(ctx.a, .{
-            .name = target_name,
-            .value = value,
-            .is_default = false,
-            .origin = ctx.lookupInitialConfigOrigin(forwarded_name),
-        });
+    var i: usize = 0;
+    while (i < ctx.import_config.items.len) {
+        const name = ctx.import_config.items[i].name;
+        const taken = names.forwardAllowsVar(name, show, hide) and
+            if (names.stripForwardPrefix(name, prefix)) |own| unloadedConfigTarget(loader, ex, known_before_count, own) != null else false;
+        if (taken) _ = ctx.import_config.swapRemove(i) else i += 1;
     }
 }
 
+/// Configures the module with those of `entries` that an `@import` gave. A
+/// module that is loaded already keeps what it has.
 fn applyImplicitImportConfigEntries(
+    ctx: *Ctx,
     loader: *ModuleResolver,
     module_id: u32,
     known_before_count: u32,
     entries: []const WithConfigEntry,
 ) ResolveError!void {
-    if (entries.len == 0) return;
-    // Sass @import-derived implicit configuration is sticky:
-    // once the target module is loaded, later imports don't reconfigure it.
     // With cross-entry persistent, the module of the prior entry is treated as "unloaded" for this entry.
     if (module_id < known_before_count and module_id >= loader.entry_records_baseline) return;
     const ex = try requireModuleExports(loader, module_id);
     for (entries) |entry| {
-        if (lookupVoidFlagInsensitive(&ex.ambiguous_default_vars, entry.name)) continue;
-        const target = lookupExportsDefaultVarTarget(ex, entry.name) orelse continue;
+        // `null` configures nothing.
+        if (!entry.implicit or (entry.value.kind() == .nil and entry.run_expr == null)) continue;
+        const target = unloadedConfigTarget(loader, ex, known_before_count, entry.name) orelse continue;
+        const with_clause = module_exports.loaderHasExplicitConfigForTarget(loader, target);
         try applyConfigTarget(loader, target, entry.value, false, entry.origin);
+        if (!with_clause) loader.config_seed_accum.getPtr(packSeedKey(target.module_id, target.slot)).?.implicit = true;
+        if (entry.run_expr) |expr| try ctx.prog.run_configs.append(ctx.a, .{
+            .module_id = target.module_id,
+            .slot = target.slot,
+            .value_expr = expr,
+            .is_default = false,
+            .implicit = true,
+        });
     }
 }
 
@@ -3365,7 +3502,7 @@ fn rebindUnassignedGlobalVarRefsToCrossTarget(
 
 /// Expose `@forward` reached via `@import` to importer scope.
 /// Inject the name after prefix/show/hide is applied to the same star map as `@use ... as *`.
-fn mergeForwardRuleIntoImportScope(ctx: *Ctx, fr: ForwardRuleResolved, remove_local_callables: bool) ResolveError!void {
+fn mergeForwardRuleIntoImportScope(ctx: *Ctx, fr: ForwardRuleResolved) ResolveError!void {
     ctx.markScopeRestoreDirty();
     switch (fr.target) {
         .builtin_module => |module_name| {
@@ -3415,8 +3552,18 @@ fn mergeForwardRuleIntoImportScope(ctx: *Ctx, fr: ForwardRuleResolved, remove_lo
                     try ctx.recordMapMut(ctx.a, .star_vars, out_name);
                     try ctx.star_vars.put(ctx.a, out_name, entry.value_ptr.*);
                 }
+                // Importing it again leaves the variable in use as it is.
+                const before = ctx.lookupImportStarVar(out_name);
+                const known = if (same_existing) before else null;
+                const depth: u32 = @intCast(ctx.scopes.items.len);
                 try ctx.recordMapMut(ctx.a, .import_star_vars, out_name);
-                try ctx.import_star_vars.put(ctx.a, out_name, .{ .from_default = is_default_export, .depth = @intCast(ctx.scopes.items.len) });
+                try ctx.import_star_vars.put(ctx.a, out_name, .{
+                    .from_default = is_default_export,
+                    .depth = depth,
+                    .flow_slot = if (known) |k| k.flow_slot else null,
+                    .hides_own = depth != 0 and (if (before) |b| (b.depth == depth and b.hides_own) or ctx.ownGlobalOverImport(out_name) != null else true),
+                    .assigned_before = if (known != null and known.?.depth == depth) known.?.assigned_before else @intCast(ctx.prog.assign_stmts.items.len),
+                });
                 try rebindUnassignedGlobalVarRefsToCrossTarget(ctx, out_name, entry.value_ptr.*);
             }
             var avit = ex.ambiguous_vars.iterator();
@@ -3432,11 +3579,9 @@ fn mergeForwardRuleIntoImportScope(ctx: *Ctx, fr: ForwardRuleResolved, remove_lo
                 const name = entry.key_ptr.*;
                 const out_name = try withForwardPrefix(ctx.prog, fr.prefix, name);
                 if (!forwardAllowsPlain(out_name, fr.show, fr.hide)) continue;
-                if (remove_local_callables) {
-                    if (lookupIdentifierIdKeyInsensitive(&ctx.prog.mixin_names, out_name)) |local_name| {
-                        try ctx.recordMapMut(ctx.a, .prog_mixin_names, local_name);
-                        _ = ctx.prog.mixin_names.remove(local_name);
-                    }
+                if (lookupIdentifierIdKeyInsensitive(&ctx.prog.mixin_names, out_name)) |local_name| {
+                    try ctx.recordMapMut(ctx.a, .prog_mixin_names, local_name);
+                    _ = ctx.prog.mixin_names.remove(local_name);
                 }
                 if (lookupStarMixinMapInsensitive(ctx, out_name)) |existing| {
                     if (existing.module_id == entry.value_ptr.*.module_id and existing.id == entry.value_ptr.*.id) {
@@ -3460,11 +3605,9 @@ fn mergeForwardRuleIntoImportScope(ctx: *Ctx, fr: ForwardRuleResolved, remove_lo
                 const name = entry.key_ptr.*;
                 const out_name = try withForwardPrefix(ctx.prog, fr.prefix, name);
                 if (!forwardAllowsPlain(out_name, fr.show, fr.hide)) continue;
-                if (remove_local_callables) {
-                    if (lookupIdentifierIdKeyInsensitive(&ctx.prog.function_names, out_name)) |local_name| {
-                        try ctx.recordMapMut(ctx.a, .prog_function_names, local_name);
-                        _ = ctx.prog.function_names.remove(local_name);
-                    }
+                if (lookupIdentifierIdKeyInsensitive(&ctx.prog.function_names, out_name)) |local_name| {
+                    try ctx.recordMapMut(ctx.a, .prog_function_names, local_name);
+                    _ = ctx.prog.function_names.remove(local_name);
                 }
                 if (lookupStarFunctionMapInsensitive(ctx, out_name)) |existing| {
                     if (existing.module_id == entry.value_ptr.*.module_id and existing.id == entry.value_ptr.*.id) {
@@ -3817,13 +3960,12 @@ fn resolveExprVariable(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         return error.SassError;
     }
     if (ctx.lookupStarVar(name_id)) |cross| {
-        if (ctx.importStarVarIsDefault(raw_name)) {
-            if (lookupGlobalSlot(ctx.prog, raw_name)) |global_slot| {
-                if (hasResolvedAssignToSlot(ctx.prog, global_slot)) {
-                    return try appendExpr(ctx.prog, ctx.a, .{ .kind = .var_ref, .payload = global_slot, .span = span });
-                }
-            }
+        if (ctx.ownGlobalOverImport(raw_name)) |global_slot| {
+            return try appendExpr(ctx.prog, ctx.a, .{ .kind = .var_ref, .payload = global_slot, .span = span });
         }
+        if (ctx.in_callable) if (ctx.lookupImportStarVar(raw_name)) |import_var| if (import_var.flow_slot) |own| {
+            return try appendExpr(ctx.prog, ctx.a, .{ .kind = .var_ref, .payload = own, .span = span });
+        };
         if (try tryResolveCrossVarStaticExpr(ctx, cross, span)) |static_expr| {
             return static_expr;
         }
@@ -11819,7 +11961,9 @@ fn localAssignTarget(ctx: *Ctx, name_id: InternId, is_default: bool, reads_unset
         }
         return .{ .slot = slot, .outside_callable = outside };
     }
-    const global = lookupGlobalSlot(ctx.prog, name);
+    // One an `@import` forwards comes before this file's own.
+    const import_hides = ctx.lookupImportStarVar(name) != null and ctx.ownGlobalOverImport(name) == null;
+    const global = if (import_hides) null else lookupGlobalSlot(ctx.prog, name);
     if (ctx.setsGlobalsInFlow()) {
         if (global) |slot| {
             if (!ctx.globalMayBeUnset(slot)) return .{ .slot = slot };
@@ -11920,7 +12064,21 @@ fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtI
     }
     const star_target = ctx.lookupStarVar(name_id);
     const from_import_default = ctx.importStarVarIsDefault(name);
-    const needs_global_path = ctx.scopes.items.len == 0 or is_global or ctx.nestedImportHasVar(name_id);
+    const import_sets_global = ctx.importSetsGlobal(name_id);
+    var sets_import = ctx.nestedImportHasVar(name_id);
+    if (sets_import and !is_default and !is_global and ctx.lookupScopedSlot(name_id) == null) {
+        const import_name = ctx.importStarVarKey(name).?;
+        const import_var = ctx.import_star_vars.get(import_name).?;
+        if (lookupGlobalSlot(ctx.prog, name)) |own| if (import_var.hides_own and hasResolvedAssignToSlot(ctx.prog, own)) {
+            // It hides a global of this file: the assignment makes a local.
+            sets_import = false;
+            if (import_var.depth == ctx.scopes.items.len) {
+                try ctx.recordMapMut(ctx.a, .import_star_vars, import_name);
+                _ = ctx.import_star_vars.remove(import_name);
+            }
+        };
+    }
+    const needs_global_path = ctx.scopes.items.len == 0 or is_global or sets_import or import_sets_global;
     // SAFETY: both branches below assign it.
     var slot: SlotId = undefined;
     // SAFETY: both branches below assign it.
@@ -11937,7 +12095,9 @@ fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtI
             // one an `@import` forwards is not: importing it again would
             // give CSS made with the new value.
             if (star_target) |target| {
-                if (!(is_top_level_decl and from_import_default and !is_global)) break :blk try encodeCrossAssignSlot(target.module_id, target.slot);
+                const makes_own = is_top_level_decl and from_import_default and !is_global and
+                    ctx.ownGlobalOverImport(name) != null;
+                if (!makes_own) break :blk try encodeCrossAssignSlot(target.module_id, target.slot);
             }
             const global_slot = lookupGlobalSlot(ctx.prog, name) orelse try ctx.declareGlobal(name_id);
             // Set by an assignment that may never run: reading it unset is
@@ -11977,19 +12137,23 @@ fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtI
         !module_stmt.forwardTakesConfig(ctx, name);
     const takes_config = declares_default and lookupIdentifierIdInsensitive(&ctx.prog.default_vars, name) == null;
     const configurable = takes_config and was_assigned;
+    const initial_config = if (takes_config) ctx.lookupInitialConfig(name) else null;
+    const configured_at_run = if (ctx.loader) |loader| loader.configured_at_run else false;
     const initial_config_value: ?value_mod.Value = blk: {
-        if (!takes_config) break :blk null;
-        const configured = ctx.lookupInitialConfigValue(name) orelse break :blk null;
+        const configured = (initial_config orelse break :blk null).value;
         // `null` leaves the variable to its own value.
         break :blk if (configured.kind() == .nil) null else configured;
     };
 
     if (decodeCrossAssignSlot(slot) != null) {
         try noteAssignedValue(ctx, slot, val_e, is_default);
+    } else if (takes_config and (if (initial_config) |config| config.run_expr != null or (config.is_default and configured_at_run) else configured_at_run)) {
+        // The run gives it its value.
+        removeStaticSlotValue(ctx.prog, slot);
+        try ctx.prog.callable_set_slots.put(ctx.a, slot, {});
     } else if (ctx.runsOnceInOrder() and !ctx.prog.local_fallbacks.contains(slot)) {
         if (initial_config_value) |configured| {
             try setStaticSlotValue(ctx.prog, ctx.a, slot, configured);
-            try ctx.setStaticConfigVar(name, configured);
         } else if (was_assigned and lookupStaticSlotValue(ctx.prog, slot) == null) {
             // It has a value that is known only when the module runs, which
             // decides whether this one is used.
@@ -12009,6 +12173,7 @@ fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtI
             try forgetStaticSlotValue(ctx.prog, ctx.a, current);
         }
     }
+    if (is_default and is_top_level_decl) ctx.takeImportConfig(name);
     if (declares_default) {
         const owned = try ctx.a.dupe(u8, name);
         const gop = try ctx.prog.default_vars.getOrPut(ctx.a, owned);
@@ -12025,7 +12190,7 @@ fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtI
         .slot = slot,
         .value_expr = val_e,
         .default = is_default,
-        .global = is_global or writes_outer,
+        .global = is_global or writes_outer or import_sets_global,
         .fresh = fresh,
         .configurable = configurable,
     });
@@ -12482,8 +12647,9 @@ const ModuleStmtDeps = struct {
     pub const resolveUserModule = resolverResolveUserModule;
     pub const applyUseOrForwardConfig = resolverApplyUseOrForwardConfig;
     pub const configuresLoadedModule = module_exports.configuresLoadedModule;
-    pub const collectImplicitUseConfigEntries = resolverCollectImplicitUseConfigEntries;
-    pub const collectImplicitForwardConfigEntries = resolverCollectImplicitForwardConfigEntries;
+    pub const declaredConfigEntries = resolverDeclaredConfigEntries;
+    pub const takenConfigEntries = resolverTakenConfigEntries;
+    pub const dropTakenImportConfig = resolverDropTakenImportConfig;
     pub const applyImplicitImportConfigEntries = resolverApplyImplicitImportConfigEntries;
     pub const mergeStarUserModule = resolverMergeStarUserModule;
     pub const appendNoop = resolverAppendNoop;
@@ -12500,7 +12666,9 @@ const ModuleStmtDeps = struct {
     pub const resolveMediaParenExpression = resolverResolveMediaParenExpression;
     pub const findMatchingParenSimple = resolverFindMatchingParenSimple;
     pub const resolverStderrPrint = resolverResolverStderrPrint;
-    pub const captureImportConfigSnapshot = resolverCaptureImportConfigSnapshot;
+    pub const captureImportConfig = resolverCaptureImportConfig;
+    pub const holdImportConfig = resolverHoldImportConfig;
+    pub const keepFlowAssignedGlobals = resolverKeepFlowAssignedGlobals;
     pub const snapshotStringMap = resolverSnapshotStringMap;
     pub const restoreStringMap = resolverRestoreStringMap;
     pub const predeclareTopLevelCallables = resolverPredeclareTopLevelCallables;
@@ -12513,8 +12681,9 @@ const resolverRequireModuleLoader = requireModuleLoader;
 const resolverRequireModuleBasePath = requireModuleBasePath;
 const resolverResolveUserModule = resolveUserModule;
 const resolverApplyUseOrForwardConfig = applyUseOrForwardConfig;
-const resolverCollectImplicitUseConfigEntries = collectImplicitUseConfigEntries;
-const resolverCollectImplicitForwardConfigEntries = collectImplicitForwardConfigEntries;
+const resolverDeclaredConfigEntries = declaredConfigEntries;
+const resolverTakenConfigEntries = takenConfigEntries;
+const resolverDropTakenImportConfig = dropTakenImportConfig;
 const resolverApplyImplicitImportConfigEntries = applyImplicitImportConfigEntries;
 const resolverMergeStarUserModule = mergeStarUserModule;
 const resolverAppendNoop = appendNoop;
@@ -12531,7 +12700,9 @@ const resolverParseSubExpr = parseSubExpr;
 const resolverResolveMediaParenExpression = resolveMediaParenText;
 const resolverFindMatchingParenSimple = findMatchingParenSimple;
 const resolverResolverStderrPrint = resolverStderrPrint;
-const resolverCaptureImportConfigSnapshot = captureImportConfigSnapshot;
+const resolverCaptureImportConfig = captureImportConfig;
+const resolverHoldImportConfig = holdImportConfig;
+const resolverKeepFlowAssignedGlobals = keepFlowAssignedGlobals;
 const resolverSnapshotStringMap = snapshotStringMap;
 const resolverRestoreStringMap = restoreStringMap;
 const resolverPredeclareTopLevelCallables = predeclareTopLevelCallables;
@@ -13890,16 +14061,20 @@ fn appendResolvedRootStmt(
     ctx: *Ctx,
     out: *std.ArrayListUnmanaged(StmtIndex),
     node: NodeIndex,
-    merge_import_forwards: bool,
 ) ResolveError!void {
     const n = ctx.ast.getNode(node);
-    const forward_before = ctx.forward_rules.items.len;
+    const at_top = ctx.scopes.items.len == 0 and ctx.nested_stmt_depth == 0 and ctx.import_star_vars.count() != 0;
+    const span: Span = .{ .start = n.span_start, .end = n.span_end };
+    if (at_top and n.tag != .stmt_variable_decl) try keepFlowAssignedIn(ctx, ctx.ast, node, span, .flow_control, out);
     const idx = try resolveStmt(ctx, node);
-    if (merge_import_forwards and n.tag == .stmt_forward and ctx.forward_rules.items.len > forward_before) {
-        var fi: usize = forward_before;
-        while (fi < ctx.forward_rules.items.len) : (fi += 1) {
-            try mergeForwardRuleIntoImportScope(ctx, ctx.forward_rules.items[fi], true);
-        }
+    copy: {
+        if (!at_top or n.tag != .stmt_variable_decl) break :copy;
+        const name = ctx.pool.get(@fromBackingInt(@intCast(ctx.ast.getExtraU32(n.payload))));
+        const import_var = ctx.lookupImportStarVarPtr(name) orelse break :copy;
+        const own = import_var.flow_slot orelse break :copy;
+        if (ctx.ownGlobalOverImport(name) != null) break :copy;
+        try out.append(ctx.a, idx);
+        return copyImportedToOwn(ctx, name, import_var, own, span, out);
     }
     if (ctx.pending_extra_top.items.len > 0) {
         try out.ensureUnusedCapacity(ctx.a, ctx.pending_extra_top.items.len + 1);
@@ -14063,7 +14238,7 @@ fn laterParseTimeError(ctx: *Ctx, rest: []const u32) ?ResolveError {
             else => {},
         }
         error_format.clearErrorContext();
-        appendResolvedRootStmt(ctx, &scratch, node, false) catch |err| {
+        appendResolvedRootStmt(ctx, &scratch, node) catch |err| {
             if (err == error.OutOfMemory) return err;
             if (isParseTimeError()) return err;
             // What is where it may not be after where this one failed.
@@ -14081,10 +14256,9 @@ fn appendResolvedRootStmtOrDeferError(
     ctx: *Ctx,
     out: *std.ArrayListUnmanaged(StmtIndex),
     node: NodeIndex,
-    merge_import_forwards: bool,
     rest: []const u32,
 ) ResolveError!void {
-    appendResolvedRootStmt(ctx, out, node, merge_import_forwards) catch |err| {
+    appendResolvedRootStmt(ctx, out, node) catch |err| {
         if (err == error.OutOfMemory or isParseTimeError()) return err;
         // Sass parses the whole file before it runs any of it.
         {
@@ -14111,14 +14285,13 @@ fn resolveRootStmtSequence(
     ctx: *Ctx,
     raw: []const u32,
     out: *std.ArrayListUnmanaged(StmtIndex),
-    merge_import_forwards: bool,
 ) ResolveError!void {
     var i: usize = 0;
     while (i < raw.len and !ctx.prog.halts) {
         const node: NodeIndex = @fromBackingInt(@intCast(raw[i]));
         const n = ctx.ast.getNode(node);
         if (n.tag != .stmt_import) {
-            try appendResolvedRootStmtOrDeferError(ctx, out, node, merge_import_forwards, raw[i + 1 ..]);
+            try appendResolvedRootStmtOrDeferError(ctx, out, node, raw[i + 1 ..]);
             i += 1;
             continue;
         }
@@ -14135,7 +14308,7 @@ fn resolveRootStmtSequence(
         }
 
         if (group_end == i + 1) {
-            try appendResolvedRootStmtOrDeferError(ctx, out, node, merge_import_forwards, raw[group_end..]);
+            try appendResolvedRootStmtOrDeferError(ctx, out, node, raw[group_end..]);
             i = group_end;
             continue;
         }
@@ -14148,7 +14321,7 @@ fn resolveRootStmtSequence(
                 const import_node: NodeIndex = @fromBackingInt(@intCast(raw[j]));
                 const import_stmt = ctx.ast.getNode(import_node);
                 if (importStmtIsCssOnly(ctx, import_stmt) != want_css_only) continue;
-                try appendResolvedRootStmtOrDeferError(ctx, out, import_node, merge_import_forwards, raw[group_end..]);
+                try appendResolvedRootStmtOrDeferError(ctx, out, import_node, raw[group_end..]);
             }
         }
 
@@ -14218,6 +14391,7 @@ const preamble_prog_pod_lists = [_][]const u8{
     "selector_part_exprs",
     "decl_stmts",
     "comment_stmts",
+    "run_configs",
     "module_dep_stmts",
     "meta_load_deps",
     "decl_prop_part_exprs",
@@ -14303,6 +14477,7 @@ const preamble_ctx_default_only = [_][]const u8{
     "scope_flags",
     "undo_layers",
     "visiting_imports",
+    "import_config",
     "pending_extra_top",
     "origin_stack",
     "initial_config_entries",
@@ -14314,6 +14489,7 @@ const preamble_ctx_default_only = [_][]const u8{
     "callable_decl_context",
     "nested_stmt_depth",
     "file_root_scopes",
+    "import_global_scopes",
     "file_forward_start",
     "file_root_nested_depth",
     "style_rule_depth",
@@ -14390,7 +14566,6 @@ const preamble_ctx_scalars = [_][]const u8{
 
 const preamble_ctx_special = [_][]const u8{
     "forward_rules",
-    "static_config_vars",
     "pending_callable_defaults",
 };
 
@@ -14522,7 +14697,6 @@ const PreambleCheckpoint = struct {
     ctx_auto_maps: PreambleAutoMapsSnapshot(preamble_ctx_auto_maps),
     ctx_scalars: PreambleScalarsSnapshot(Ctx, &preamble_ctx_scalars),
     forward_rules: []const ForwardRuleResolved,
-    static_config_vars: []const Ctx.StaticConfigVar,
     pending_callable_defaults: []const PendingCallableDefault,
 
     // Per-entry sidecar store prefixes at the boundary. The capture entry's
@@ -14814,6 +14988,7 @@ fn preambleBoundaryValid(
     if (ctx.undo_layers.items.len != 0) return false;
     if (ctx.origin_stack.items.len != 0) return false;
     if (ctx.visiting_imports.items.len != 0) return false;
+    if (ctx.import_config.items.len != 0) return false;
     if (ctx.pending_extra_top.items.len != 0) return false;
     if (ctx.in_callable or ctx.resolving_callable_default) return false;
     if (ctx.flow_control_depth != 0) return false;
@@ -14877,11 +15052,6 @@ fn capturePreambleCheckpoint(
         @field(cp.ctx_scalars, name) = @field(ctx, name);
     }
     cp.forward_rules = try preambleDupForwardRules(arena, ctx.forward_rules.items);
-    cp.static_config_vars = blk: {
-        const out = try arena.dupe(Ctx.StaticConfigVar, ctx.static_config_vars.items);
-        for (out) |*row| row.name = try arena.dupe(u8, row.name);
-        break :blk out;
-    };
     cp.pending_callable_defaults = try preambleDupPendingDefaults(arena, ctx.pending_callable_defaults.items);
 
     const pools = mr.shared_value_pools;
@@ -14997,17 +15167,6 @@ fn forkPreambleCheckpoint(
         @field(ctx, name) = @field(cp.ctx_scalars, name);
     }
     try ctx.forward_rules.appendSlice(a, cp.forward_rules);
-    {
-        // removeStaticConfigVar / truncateStaticConfigVars free names
-        // individually, so each fork owns its own copies.
-        try ctx.static_config_vars.ensureUnusedCapacity(a, cp.static_config_vars.len);
-        for (cp.static_config_vars) |row| {
-            ctx.static_config_vars.appendAssumeCapacity(.{
-                .name = try a.dupe(u8, row.name),
-                .value = row.value,
-            });
-        }
-    }
     // expr_text / use_bindings are read-only during deferred default
     // resolution; shared with the store.
     try ctx.pending_callable_defaults.appendSlice(a, cp.pending_callable_defaults);
@@ -15062,7 +15221,7 @@ fn resolvePreambleCheckpointPrefix(
     {
         const prev = deprecation_mod.swapActiveRecorder(&recorder);
         defer _ = deprecation_mod.swapActiveRecorder(prev);
-        try resolveRootStmtSequence(ctx, raw[0..1], top_list, false);
+        try resolveRootStmtSequence(ctx, raw[0..1], top_list);
     }
     if (!recorder.failed and preambleBoundaryValid(ctx, mr, records_before, top_list)) {
         const capture_t = perf.timeBegin();
@@ -15138,7 +15297,7 @@ fn resolveSingleAst(
     var top_list: std.ArrayListUnmanaged(StmtIndex) = .empty;
     defer top_list.deinit(a2);
     const rest = try resolvePreambleCheckpointPrefix(&ctx, mr, raw, &top_list);
-    try resolveRootStmtSequence(&ctx, rest, &top_list, false);
+    try resolveRootStmtSequence(&ctx, rest, &top_list);
     widenCallableLocalCounts(&ctx);
     try resolvePendingCallableDefaults(&ctx);
     try finalizeResolvedMixins(&ctx);
@@ -15415,6 +15574,7 @@ fn resolveWithEntryPathImpl(
         // SAFETY: Set by `bindRecordsToSelf` or `bindRecordsToPersistent` before any read.
         .import_origins_ptr = undefined,
         .loads_css = loads_css,
+        .configured_at_run = loads_css,
         .shared_value_pools = shared_pools_ptr,
         .shared_value_pools_alloc = shared_pools_alloc,
         .owns_shared_value_pools = shared_pools_owned,

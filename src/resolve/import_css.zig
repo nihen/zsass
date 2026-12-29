@@ -68,13 +68,6 @@ pub fn isBareImportLookupUrl(url: []const u8) bool {
     return std.mem.indexOfScalar(u8, url, '/') == null;
 }
 
-pub fn importSourceNeedsConfigSnapshot(source: []const u8) bool {
-    return std.mem.indexOf(u8, source, "!default") != null or
-        std.mem.indexOf(u8, source, "@import") != null or
-        std.mem.indexOf(u8, source, "@use") != null or
-        std.mem.indexOf(u8, source, "@forward") != null;
-}
-
 test "importUrlHasDynamicDollar treats quoted dollar as literal path text" {
     try std.testing.expect(!importUrlHasDynamicDollar("\"$pkg/module\""));
     try std.testing.expect(!importUrlHasDynamicDollar("'$pkg/module'"));

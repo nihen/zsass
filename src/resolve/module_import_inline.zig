@@ -23,7 +23,6 @@ const UseBinding = data.UseBinding;
 
 const readChildList = ast_text.readChildList;
 const loadImportChildAst = import_child_ast.loadImportChildAst;
-const importSourceNeedsConfigSnapshot = import_css.importSourceNeedsConfigSnapshot;
 const isBareImportLookupUrl = import_css.isBareImportLookupUrl;
 const adjustModuleStyleImportPreamble = import_preamble.adjustModuleStyleImportPreamble;
 const appendImportOrigin = module_resolver_state.appendImportOrigin;
@@ -36,13 +35,6 @@ const spanStartLineColOneBased = data.spanStartLineColOneBased;
 pub fn resolveImportedFile(ctx: anytype, url_text: []const u8, span: Span, url_span: Span, comptime deps: anytype) ResolveError!StmtIndex {
     // The URL's query and fragment name no part of the file.
     const url = url_text[0 .. std.mem.indexOfAny(u8, url_text, "?#") orelse url_text.len];
-    const entering_import_context = ctx.visiting_imports.items.len == 0;
-    const saved_static_config_len = ctx.static_config_vars.items.len;
-    var captured_import_config = false;
-    defer if (captured_import_config) {
-        ctx.truncateStaticConfigVars(saved_static_config_len);
-    };
-
     const loader = try deps.requireModuleLoader(ctx);
 
     // An empty URL resolves to the importing file itself.
@@ -137,11 +129,14 @@ pub fn resolveImportedFile(ctx: anytype, url_text: []const u8, span: Span, url_s
         }
     }
 
-    if (entering_import_context and importSourceNeedsConfigSnapshot(child_loaded.source)) {
-        ctx.truncateStaticConfigVars(saved_static_config_len);
-        try deps.captureImportConfigSnapshot(ctx);
-        captured_import_config = true;
+    const outer_import_config = ctx.import_config;
+    ctx.import_config = .empty;
+    defer {
+        ctx.import_config.deinit(ctx.a);
+        ctx.import_config = outer_import_config;
     }
+    // Only `@forward` passes it on.
+    if (std.mem.indexOf(u8, child_loaded.source, "@forward") != null) ctx.import_config = try deps.captureImportConfig(ctx);
 
     const child_ast_ptr = child_loaded.astPtr();
 
@@ -263,6 +258,13 @@ pub fn resolveImportedFile(ctx: anytype, url_text: []const u8, span: Span, url_s
         .span = span,
         .origin_id = ctx.currentOrigin(),
     });
+    for (child_raw) |u| {
+        const tag = child_ast_ptr.getNode(@fromBackingInt(@intCast(u))).tag;
+        if (tag == .stmt_forward) break;
+        if (tag != .stmt_variable_decl) continue;
+        try deps.holdImportConfig(ctx, span, &expanded_top);
+        break;
+    }
     try deps.predeclareTopLevelCallables(ctx, child_raw);
     const saved_root_scopes = ctx.file_root_scopes;
     const saved_root_nested = ctx.file_root_nested_depth;
@@ -270,12 +272,22 @@ pub fn resolveImportedFile(ctx: anytype, url_text: []const u8, span: Span, url_s
     ctx.file_forward_start = ctx.forward_rules.items.len;
     ctx.file_root_scopes = ctx.scopes.items.len;
     ctx.file_root_nested_depth = ctx.nested_stmt_depth;
+    const saved_global_scopes = ctx.import_global_scopes;
+    // A file that a file imports is as part of it.
+    if (import_is_top_level) {
+        ctx.import_global_scopes = null;
+    } else if (child_first_module_directive != null) {
+        ctx.import_global_scopes = ctx.scopes.items.len;
+    } else if (saved_global_scopes != ctx.scopes.items.len) {
+        ctx.import_global_scopes = null;
+    }
     defer {
+        ctx.import_global_scopes = saved_global_scopes;
         ctx.file_root_scopes = saved_root_scopes;
         ctx.file_forward_start = saved_forward_start;
         ctx.file_root_nested_depth = saved_root_nested;
     }
-    deps.resolveRootStmtSequence(ctx, child_raw, &expanded_top, true) catch |err| {
+    deps.resolveRootStmtSequence(ctx, child_raw, &expanded_top) catch |err| {
         if (error_format.verboseErrorsEnabled()) {
             deps.resolverStderrPrint("zsass resolver: inline @import resolve failed path={s} err={}\n", .{ resolved_path, err });
         }
@@ -295,7 +307,10 @@ pub fn resolveImportedFile(ctx: anytype, url_text: []const u8, span: Span, url_s
     }
     var fi: usize = import_forward_before;
     while (fi < ctx.forward_rules.items.len) : (fi += 1) {
-        try deps.mergeForwardRuleIntoImportScope(ctx, ctx.forward_rules.items[fi], false);
+        try deps.mergeForwardRuleIntoImportScope(ctx, ctx.forward_rules.items[fi]);
+    }
+    if (import_is_top_level and ctx.forward_rules.items.len != import_forward_before) {
+        try deps.keepFlowAssignedGlobals(ctx, saved_ast, span, &expanded_top);
     }
 
     if (child_first_module_directive != null) {

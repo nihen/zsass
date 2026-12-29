@@ -143,13 +143,10 @@ pub fn resolveUseStmt(ctx: anytype, n: AstNode, span: Span, is_top_level_stmt: b
             return appendNamespaceTaken(ctx, ns_key, span);
         }
     }
+    const run_config_start: u32 = @intCast(ctx.prog.run_configs.items.len);
     if (config_entries.len > 0) {
         try deps.applyUseOrForwardConfig(loader, mid, config_entries, known_before_count, false);
-    } else if (ctx.visiting_imports.items.len != 0) {
-        var implicit_entries: std.ArrayListUnmanaged(WithConfigEntry) = .empty;
-        defer implicit_entries.deinit(ctx.a);
-        try deps.collectImplicitUseConfigEntries(ctx, loader, mid, &implicit_entries);
-        try deps.applyImplicitImportConfigEntries(loader, mid, known_before_count, implicit_entries.items);
+        try module_exports.appendRunConfigs(loader, ctx.prog, ctx.a, mid, config_entries);
     }
     if (as_star) {
         try deps.mergeStarUserModule(ctx, mid);
@@ -165,7 +162,7 @@ pub fn resolveUseStmt(ctx: anytype, n: AstNode, span: Span, is_top_level_stmt: b
                     if (existing_mid != mid) return appendNamespaceTaken(ctx, ns_key, span);
                     if (config_entries.len != 0) return error.SassError;
                     if (ctx.visiting_imports.items.len != 0) {
-                        return try appendModuleDep(ctx, mid, span, true, false);
+                        return try appendModuleDep(ctx, mid, span, true, false, run_config_start);
                     }
                     return try deps.appendNoop(ctx, span);
                 },
@@ -175,7 +172,7 @@ pub fn resolveUseStmt(ctx: anytype, n: AstNode, span: Span, is_top_level_stmt: b
         try ctx.prog.use_spans.put(ctx.a, ns_key, .{ .span = span, .origin = ctx.currentOrigin() });
     }
     const rerun_each_call = ctx.visiting_imports.items.len != 0;
-    return try appendModuleDep(ctx, mid, span, rerun_each_call, false);
+    return try appendModuleDep(ctx, mid, span, rerun_each_call, false, run_config_start);
 }
 
 /// A module that `@use`s or `@forward`s one being loaded is a loop; an
@@ -227,7 +224,7 @@ fn moduleHalts(loader: *const ModuleResolver, module_id: u32) bool {
 /// Loads a module that `moduleHalts`: nothing after it runs.
 fn appendHaltingDep(ctx: anytype, module_id: u32, span: Span, is_forward: bool) ResolveError!StmtIndex {
     ctx.prog.halts = true;
-    return appendModuleDep(ctx, module_id, span, ctx.visiting_imports.items.len != 0, is_forward);
+    return appendModuleDep(ctx, module_id, span, ctx.visiting_imports.items.len != 0, is_forward, @intCast(ctx.prog.run_configs.items.len));
 }
 
 /// Whether a `with` clause for `name` configures a module this one forwards
@@ -326,7 +323,7 @@ fn forwardedInitialConfig(
     show: ?[]const []const u8,
     hide: ?[]const []const u8,
 ) ResolveError![]const WithConfigEntry {
-    const upstream: []const WithConfigEntry = ctx.initial_config_entries;
+    const upstream: []const WithConfigEntry = ctx.forwardedConfig();
     if (upstream.len == 0) return config_entries;
     if (config_entries.len == 0 and prefix == null and show == null and hide == null and ctx.prog.default_vars.count() == 0) return upstream;
 
@@ -342,8 +339,9 @@ fn forwardedInitialConfig(
                 if (!identifierEq(target_name, entry.name)) continue;
                 if (ownDefaultTookConfig(ctx, up.name)) break;
                 // Configuring a variable with `null` leaves its default in place.
-                if (up.value.kind() != .nil) {
-                    merged = .{ .name = entry.name, .value = up.value, .is_default = up.is_default, .origin = up.origin };
+                if (up.value.kind() != .nil or up.run_expr != null) {
+                    merged = up;
+                    merged.name = entry.name;
                 }
                 break;
             }
@@ -357,9 +355,32 @@ fn forwardedInitialConfig(
             if (identifierEq(entry.name, target_name)) break true;
         } else false;
         if (covered or ownDefaultTookConfig(ctx, up.name)) continue;
-        out.appendAssumeCapacity(.{ .name = target_name, .value = up.value, .is_default = up.is_default, .origin = up.origin });
+        var passed = up;
+        passed.name = target_name;
+        out.appendAssumeCapacity(passed);
     }
     return try out.toOwnedSlice(ctx.a);
+}
+
+/// Whether a variable of the importing file reaches the module that an
+/// imported file forwards, other than as the value of one of its `!default`
+/// `config_entries`.
+fn passesImportVariable(
+    ctx: anytype,
+    config_entries: []const WithConfigEntry,
+    prefix: ?[]const u8,
+    show: ?[]const []const u8,
+    hide: ?[]const []const u8,
+) bool {
+    for (ctx.forwardedConfig()) |up| {
+        if (!up.implicit or !names.forwardAllowsVar(up.name, show, hide)) continue;
+        const target_name = names.stripForwardPrefix(up.name, prefix) orelse continue;
+        if (ownDefaultTookConfig(ctx, up.name)) continue;
+        for (config_entries) |entry| {
+            if (entry.is_default and identifierEq(entry.name, target_name)) break;
+        } else return true;
+    }
+    return false;
 }
 
 pub fn resolveForwardStmt(ctx: anytype, n: AstNode, span: Span, is_top_level_stmt: bool, is_file_root_stmt: bool, comptime deps: anytype) ResolveError!StmtIndex {
@@ -408,39 +429,26 @@ pub fn resolveForwardStmt(ctx: anytype, n: AstNode, span: Span, is_top_level_stm
     loader.load_label = "@forward";
     const mid = deps.resolveUserModule(loader, module_path, url) catch |err| return noteModuleLoop(err);
     if (moduleHalts(loader, mid)) return appendHaltingDep(ctx, mid, span, true);
-    if (config_entries.len > 0) {
-        try deps.applyUseOrForwardConfig(loader, mid, config_entries, known_before_count, false);
-        if (ctx.visiting_imports.items.len != 0) {
-            var implicit_entries: std.ArrayListUnmanaged(WithConfigEntry) = .empty;
-            defer implicit_entries.deinit(ctx.a);
-            try deps.collectImplicitForwardConfigEntries(ctx, loader, mid, prefix, show, hide, &implicit_entries);
-
-            var filtered: std.ArrayListUnmanaged(WithConfigEntry) = .empty;
-            defer filtered.deinit(ctx.a);
-            try filtered.ensureTotalCapacity(ctx.a, implicit_entries.items.len);
-            for (implicit_entries.items) |entry| {
-                var blocked_by_explicit = false;
-                for (config_entries) |cfg| {
-                    if (!cfg.is_default and identifierEq(cfg.name, entry.name)) {
-                        blocked_by_explicit = true;
-                        break;
-                    }
-                }
-                if (blocked_by_explicit) continue;
-                filtered.appendAssumeCapacity(entry);
-            }
-            try deps.applyImplicitImportConfigEntries(loader, mid, known_before_count, filtered.items);
-        }
-    } else if (ctx.initial_config_entries.len != 0) {
-        var implicit_entries: std.ArrayListUnmanaged(WithConfigEntry) = .empty;
-        defer implicit_entries.deinit(ctx.a);
-        try deps.collectImplicitForwardConfigEntries(ctx, loader, mid, prefix, show, hide, &implicit_entries);
-        try deps.applyUseOrForwardConfig(loader, mid, implicit_entries.items, known_before_count, true);
-    } else if (ctx.visiting_imports.items.len != 0) {
-        var implicit_entries: std.ArrayListUnmanaged(WithConfigEntry) = .empty;
-        defer implicit_entries.deinit(ctx.a);
-        try deps.collectImplicitForwardConfigEntries(ctx, loader, mid, prefix, show, hide, &implicit_entries);
-        try deps.applyImplicitImportConfigEntries(loader, mid, known_before_count, implicit_entries.items);
+    const run_config_start: u32 = @intCast(ctx.prog.run_configs.items.len);
+    var given: std.ArrayListUnmanaged(WithConfigEntry) = .empty;
+    defer given.deinit(ctx.a);
+    if (config_entries.len > 0 and passesImportVariable(ctx, config_entries, prefix, show, hide)) {
+        // The configuration then counts as implicit: what the module does not
+        // take from it is no error.
+        try deps.takenConfigEntries(ctx, loader, mid, known_before_count, config_entries, &given);
+    } else try given.appendSlice(ctx.a, config_entries);
+    if (given.items.len > 0) {
+        try deps.applyUseOrForwardConfig(loader, mid, given.items, known_before_count, false);
+        try module_exports.appendRunConfigs(loader, ctx.prog, ctx.a, mid, given.items);
+    }
+    if (ctx.visiting_imports.items.len != 0) {
+        try deps.applyImplicitImportConfigEntries(ctx, loader, mid, known_before_count, forward_initial_entries);
+        try deps.dropTakenImportConfig(ctx, loader, mid, known_before_count, prefix, show, hide);
+    } else if (config_entries.len == 0 and forward_initial_entries.len != 0) {
+        var declared: std.ArrayListUnmanaged(WithConfigEntry) = .empty;
+        defer declared.deinit(ctx.a);
+        try deps.declaredConfigEntries(ctx, loader, mid, forward_initial_entries, &declared);
+        try deps.applyUseOrForwardConfig(loader, mid, declared.items, known_before_count, true);
     }
     var fixed: std.ArrayListUnmanaged([]const u8) = .empty;
     for (config_entries) |entry| {
@@ -457,7 +465,7 @@ pub fn resolveForwardStmt(ctx: anytype, n: AstNode, span: Span, is_top_level_stm
     });
     if (conflict) |idx| return idx;
     const rerun_each_call = ctx.visiting_imports.items.len != 0;
-    return try appendModuleDep(ctx, mid, span, rerun_each_call, true);
+    return try appendModuleDep(ctx, mid, span, rerun_each_call, true, run_config_start);
 }
 
 pub fn resolveImportStmt(ctx: anytype, n: AstNode, span: Span, comptime deps: anytype) ResolveError!StmtIndex {
@@ -808,13 +816,16 @@ fn resolveImportConditionParenExpr(ctx: anytype, inner: []const u8, span: Span, 
     return try deps.appendStringLiteralExpr(ctx.prog, ctx.a, id, span);
 }
 
-fn appendModuleDep(ctx: anytype, module_id: u32, span: Span, rerun_each_call: bool, is_forward: bool) ResolveError!StmtIndex {
+/// The rows of `run_configs` from `run_config_start` on are the module's.
+fn appendModuleDep(ctx: anytype, module_id: u32, span: Span, rerun_each_call: bool, is_forward: bool, run_config_start: u32) ResolveError!StmtIndex {
     const idx: StmtIndex = @intCast(ctx.prog.stmts.items.len);
     const dep_idx: u32 = @intCast(ctx.prog.module_dep_stmts.items.len);
     try ctx.prog.module_dep_stmts.append(ctx.a, .{
         .module_id = module_id,
         .rerun_each_call = rerun_each_call,
         .is_forward = is_forward,
+        .run_config_start = run_config_start,
+        .run_config_count = @intCast(ctx.prog.run_configs.items.len - run_config_start),
     });
     try ctx.prog.stmts.append(ctx.a, .{
         .kind = .module_dep,

@@ -854,6 +854,11 @@ pub const VM = struct {
     /// The values modules were configured with, for when one runs again.
     /// They refer to the pools of the saved states.
     load_css_configs_owner: std.ArrayListUnmanaged(SavedConfig) = .empty,
+    /// What `configure_global` gave the variables of this program's modules.
+    run_configured: std.ArrayListUnmanaged(RunConfigured) = .empty,
+    /// The modules that a `with` clause of this program configures although
+    /// the one that loads it with `meta.load-css()` has loaded them.
+    config_conflicts: std.ArrayListUnmanaged(u32) = .empty,
     load_css_configs_ptr: ?*std.ArrayListUnmanaged(SavedConfig) = null,
     load_css_seeds_noted: bool = false,
     /// While a module already loaded runs again for its CSS, the paths of
@@ -867,6 +872,8 @@ pub const VM = struct {
     /// load-css child VM: emitted RuleIR Bundle node/extend edge into this virtual module tag.
     load_css_module_tag_override: ?u32 = null,
     shadow_context_root_tag: ?u32 = null,
+    /// The `shadow_context_root_tag` of the code that is in no `@import`.
+    program_context_root_tag: ?u32 = null,
     /// load-css child VM: Do not include top-level declaration in caller's style-rule context.
     load_css_strict_top_level: bool = false,
     /// Set on a `meta.load-css()` child VM, which emits into the rule IR of
@@ -1105,6 +1112,8 @@ pub const VM = struct {
         }
         self.load_css_state_number_pool_owner.deinit(self.allocator);
         self.load_css_configs_owner.deinit(self.allocator);
+        self.run_configured.deinit(self.allocator);
+        self.config_conflicts.deinit(self.allocator);
         if (self.load_css_visible_modules_ptr == &self.load_css_visible_modules_owner) {
             self.load_css_visible_modules_owner.deinit(self.allocator);
         }
@@ -1481,7 +1490,7 @@ pub const VM = struct {
     }
 
     pub fn reusableRerunShadowRoot(self: *const VM, owner_module: u32) ?u32 {
-        if (self.shadow_context_root_tag != null) return null;
+        if (self.shadow_context_root_tag != self.program_context_root_tag) return null;
         if (self.rerun_shadow_owner_module != owner_module) return null;
         if (self.rerun_shadow_source_file != self.current_source_span.file_id) return null;
         if (self.current_source_span.start < self.rerun_shadow_last_end) return null;
@@ -1518,6 +1527,7 @@ pub const VM = struct {
         self.load_css_state_list_pool_owner.clearRetainingCapacity();
         self.load_css_state_number_pool_owner.clearRetainingCapacity();
         self.load_css_configs_owner.clearRetainingCapacity();
+        self.run_configured.clearRetainingCapacity();
         self.load_css_seeds_noted = false;
     }
 
@@ -1703,6 +1713,7 @@ pub const VM = struct {
     }
 
     const SavedConfig = struct { path: InternId, slot: u32, value: Value };
+    const RunConfigured = struct { module_id: u32, slot: u32, value: Value };
 
     const ValuePools = struct {
         lists: *std.ArrayListUnmanaged([]Value),
@@ -2263,7 +2274,60 @@ pub const VM = struct {
     pub fn noteConfigSeeds(self: *VM) std.mem.Allocator.Error!void {
         if (self.load_css_seeds_noted) return;
         self.load_css_seeds_noted = true;
-        for (self.program.module_config_seeds) |seed| try self.noteConfiguredGlobal(seed.module_id, seed.slot, seed.value);
+        for (self.program.module_config_seeds) |seed| {
+            if (seed.value.kind() != .nil) try self.noteConfiguredGlobal(seed.module_id, seed.slot, seed.value);
+        }
+    }
+
+    /// Sets a variable of the module about to be loaded to the value a `with`
+    /// clause gives it. `null` leaves it to its own value, and so does a
+    /// `!default` one when it is configured already.
+    fn opConfigureGlobal(self: *VM, inst: Instruction) VMError!void {
+        const module_id: u32 = inst.arg_a;
+        const slot = inst.arg_b & ~(opcode_mod.configure_global_flag_default | opcode_mod.configure_global_flag_implicit);
+        if (module_id >= self.mod_globals_bufs.len) return error.BadJump;
+        const row = self.mod_globals_bufs[module_id];
+        if (slot >= row.len) return error.BadJump;
+        const value = try self.coerceInterpolatedSlashListValue(try self.pop());
+        if (value.kind() == .nil) return;
+        const module_path = self.program.modules[module_id].module_path;
+        if (inst.arg_b & opcode_mod.configure_global_flag_implicit != 0 and self.isLoadCssModulePathLoaded(module_path)) return;
+        if (inst.arg_b & opcode_mod.configure_global_flag_default != 0 and row[slot].kind() != .nil) {
+            if (self.runConfigured(module_id, slot) != null or !self.configSeedYields(module_id, slot)) return;
+        }
+        row[slot] = value;
+        if (self.runConfigured(module_id, slot)) |known| {
+            known.value = value;
+        } else {
+            try self.run_configured.append(self.allocator, .{ .module_id = module_id, .slot = slot, .value = value });
+        }
+        // It takes the place of the `!default` value of a module between.
+        const path = try self.intern_pool.intern(module_path);
+        const configs = self.loadCssConfigs();
+        for (configs.items, 0..) |saved, i| {
+            if (saved.path != path or saved.slot != slot) continue;
+            _ = configs.orderedRemove(i);
+            break;
+        }
+        try self.noteConfiguredGlobal(module_id, slot, value);
+        if (!self.track_value_origins or self.pc == 0) return;
+        const note = findValueOrigin(self.getChunk(self.current_module, self.current_chunk), @intCast(self.pc - 1), 0);
+        self.setVarOrigin(module_id, slot, if (note) |n| self.resolveValueOrigin(n) else null);
+    }
+
+    /// What `opConfigureGlobal` gave the variable, if it did.
+    fn runConfigured(self: *VM, module_id: u32, slot: u32) ?*RunConfigured {
+        for (self.run_configured.items) |*entry| if (entry.module_id == module_id and entry.slot == slot) return entry;
+        return null;
+    }
+
+    /// Whether the known value the variable is configured with is a
+    /// `!default` one that a `@forward` further out gives another.
+    fn configSeedYields(self: *const VM, module_id: u32, slot: u32) bool {
+        for (self.program.module_config_seeds) |seed| {
+            if (seed.module_id == module_id and seed.slot == slot) return seed.yields_to_run;
+        }
+        return false;
     }
 
     fn loadCssConfigs(self: *VM) *std.ArrayListUnmanaged(SavedConfig) {
@@ -2279,6 +2343,10 @@ pub const VM = struct {
         for (self.loadCssConfigs().items) |saved| {
             if (saved.path != path or saved.slot >= row.len) continue;
             row[saved.slot] = (try self.clonePersistableLoadCssValue(self.valuePools(), self.loadCssStatePools(), saved.value)) orelse continue;
+        }
+        // Those that cannot be saved for another program, such as a function.
+        for (self.run_configured.items) |entry| {
+            if (entry.module_id == module_id) row[entry.slot] = entry.value;
         }
     }
 
@@ -2376,8 +2444,16 @@ pub const VM = struct {
             }
         }
 
-        for (self.frame_stack.items) |*frame| {
-            if (frame.caller_module_id != module_id) continue;
+        self.setGlobalInFrames(module_id, slot_usize, value);
+    }
+
+    /// The frames of a module hold copies of its globals: those of the calls
+    /// that are still running get the value as well.
+    fn setGlobalInFrames(self: *VM, module_id: u32, slot_usize: usize, value: Value) void {
+        const frames = self.frame_stack.items;
+        for (frames, 0..) |*frame, i| {
+            const frame_module = if (i + 1 < frames.len) frames[i + 1].caller_module_id else self.current_module;
+            if (frame_module != module_id) continue;
             if (slot_usize >= frame.locals.len or slot_usize >= frame.declared.len) continue;
             if (slot_usize >= frame.global_writeback.len) continue;
             frame.locals[slot_usize] = value;
@@ -3407,6 +3483,7 @@ pub const VM = struct {
             .call_builtin => return self.stepCallBuiltin(inst, chunk),
             .load_mod_global => try self.opLoadModGlobal(inst),
             .load_mod_global_strict => try self.opLoadModGlobalStrict(inst),
+            .configure_global => try self.opConfigureGlobal(inst),
             .run_dependency,
             .call_indirect,
             .ret,
@@ -3574,6 +3651,7 @@ pub const VM = struct {
             if (target_slot >= row.len) return error.BadJump;
             row[target_slot] = try self.coerceInterpolatedSlashListValue(try self.pop());
             self.markGlobalDeclared(target.module_id, target.slot);
+            self.setGlobalInFrames(target.module_id, target_slot, row[target_slot]);
             if (self.track_value_origins) self.noteStoredOrigin(slot_raw);
             if (self.trace_slot == target.slot and self.trace_slot != std.math.maxInt(u32)) {
                 vmStderrPrint(
@@ -6239,7 +6317,7 @@ pub const VM = struct {
         }
     }
 
-    fn closeRuleBlockIfOpen(self: *VM) VMError!void {
+    pub fn closeRuleBlockIfOpen(self: *VM) VMError!void {
         if (self.open_rule_depth == 0) return;
         self.noteMaybeCurrentRuleClosedByExplicitEnd();
         try self.finishRuleBlockClose();
@@ -7222,8 +7300,13 @@ pub const VM = struct {
                 // Channels that are not whole are written with ten
                 // decimals; the shortest form follows from the exact ones.
                 const entry = val.colorEntry(self.color_pool).*;
-                if (!entry.legacy) return;
+                if (!entry.legacy and (entry.space == .hsl or entry.space == .hwb)) return;
                 const text = self.intern_pool.get(try valueToInternIdDecl(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, val, false));
+                if (!entry.legacy) {
+                    const short = try color_format.formatColorCompressed(self.allocator, entry);
+                    defer self.allocator.free(short);
+                    return appendDeclToken(self.allocator, tokens, text, short);
+                }
                 const rgb: [3]f64 = .{ entry.channels[0] * 255.0, entry.channels[1] * 255.0, entry.channels[2] * 255.0 };
                 var whole = true;
                 for (rgb) |channel| {
@@ -10884,6 +10967,7 @@ pub const VM = struct {
         child_vm.load_css_next_tag_ptr = self.load_css_next_tag_ptr;
         child_vm.load_css_module_tag_override = self.load_css_next_tag_ptr.?.* - 1;
         child_vm.shadow_context_root_tag = child_vm.load_css_module_tag_override;
+        child_vm.program_context_root_tag = child_vm.shadow_context_root_tag;
         child_vm.load_css_strict_top_level = is_plain_css_source and has_parent_selector;
         child_vm.shares_parent_rule_ir = true;
         child_vm.shared_rule_ir_start = self.rule_ir.nodes.items.len;

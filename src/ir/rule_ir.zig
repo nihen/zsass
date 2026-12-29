@@ -5327,6 +5327,16 @@ pub const RuleIR = struct {
                     // The reopen immediately after the hoisted block is not merged because it is a different block in official Sass CLI.
                     if (!self.getOriginReopenAt(next_idx)) continue;
                     if (self.getOriginAtRootHoistedAt(open.idx)) continue;
+                    // A rule or at-rule between them that has nothing to
+                    // write separates them all the same.
+                    const separated = for (idx + 1..next_idx) |between| {
+                        switch (self.nodes.items[between].kind) {
+                            .at_rule_begin => break true,
+                            .rule_begin => if (!std.mem.eql(u8, rule_selector_trimmed[open.idx], rule_selector_trimmed[between])) break true,
+                            else => {},
+                        }
+                    } else false;
+                    if (separated) continue;
 
                     skip[idx] = true;
                     merge_same_rule_begin[next_idx] = true;

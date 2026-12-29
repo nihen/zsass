@@ -450,6 +450,70 @@ fn formatColorFunction(alloc: std.mem.Allocator, entry: ColorEntry) std.mem.Allo
     return out.toOwnedSlice(alloc);
 }
 
+/// How compressed output writes a color of a space that is not legacy: no
+/// units, no zero before a point, and no spaces around the slash.
+pub fn formatColorCompressed(alloc: std.mem.Allocator, entry: ColorEntry) std.mem.Allocator.Error![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(alloc);
+    const name = colorSpaceCssNameForFunction(entry.space);
+    switch (entry.space) {
+        .lab, .lch, .oklab, .oklch => if (labLightnessOutOfRange(entry)) {
+            if (entry.missing & 0x7 != 0) {
+                try out.print(alloc, "{s}(from red ", .{name});
+            } else {
+                const xyz = color_mod.convert(color_mod.Color.init(entry.channels[0], entry.channels[1], entry.channels[2], entry.channels[3], entry.space), .xyz_d65);
+                try out.print(alloc, "color-mix(in {s},color(xyz ", .{name});
+                // The conversion makes a missing alpha zero.
+                var channels = xyz.channels;
+                if (channelMissing(entry.missing, 3)) channels[3] = 0;
+                try appendCompressedChannels(alloc, &out, channels, 0);
+                try out.appendSlice(alloc, "100%,red)");
+                return out.toOwnedSlice(alloc);
+            }
+        } else try out.print(alloc, "{s}(", .{name}),
+        else => try out.print(alloc, "color({s} ", .{name}),
+    }
+    try appendCompressedChannels(alloc, &out, entry.channels, entry.missing);
+    return out.toOwnedSlice(alloc);
+}
+
+/// Three channels, the alpha and the closing parenthesis.
+fn appendCompressedChannels(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), channels: [4]f64, missing: ColorMissingMask) std.mem.Allocator.Error!void {
+    for (0..3) |i| {
+        if (i != 0) try out.append(alloc, ' ');
+        try appendCompressedChannel(alloc, out, channels[i], channelMissing(missing, @intCast(i)));
+    }
+    if (channelMissing(missing, 3) or @abs(channels[3] - 1.0) >= 1e-12) {
+        try out.append(alloc, '/');
+        try appendCompressedChannel(alloc, out, channels[3], channelMissing(missing, 3));
+    }
+    try out.append(alloc, ')');
+}
+
+fn appendCompressedChannel(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), value: f64, missing: bool) std.mem.Allocator.Error!void {
+    if (missing) return out.appendSlice(alloc, "none");
+    const text = try value_format.formatNumberCore(alloc, value);
+    defer alloc.free(text);
+    const negative = std.mem.startsWith(u8, text, "-0.");
+    if (!negative and !std.mem.startsWith(u8, text, "0.")) return out.appendSlice(alloc, text);
+    // As for other numbers, the zero stays when the number has ten decimals
+    // as it is, and after a minus sign unless the number was rounded.
+    var shortest_buf: [400]u8 = undefined;
+    const shortest = std.fmt.bufPrint(&shortest_buf, "{d}", .{value}) catch return out.appendSlice(alloc, text);
+    const dot = std.mem.indexOfScalar(u8, shortest, '.') orelse return out.appendSlice(alloc, text);
+    const decimals = shortest.len - dot - 1;
+    if (decimals == 10 or (negative and decimals < 10)) return out.appendSlice(alloc, text);
+    if (negative) try out.append(alloc, '-');
+    try out.appendSlice(alloc, text[if (negative) 2 else 1..]);
+}
+
+fn labLightnessOutOfRange(entry: ColorEntry) bool {
+    const lab_tol = 1e-10;
+    const white: f64 = if (entry.space == .lab or entry.space == .lch) 100.0 else 1.0;
+    const lightness = entry.channels[0];
+    return !channelMissing(entry.missing, 0) and (lightness < -lab_tol or lightness > white + lab_tol);
+}
+
 pub fn formatColorCss(alloc: std.mem.Allocator, entry: ColorEntry) std.mem.Allocator.Error![]u8 {
     perf.note(.format_color);
     if (entry.legacy and entry.space == .srgb) {
@@ -470,12 +534,7 @@ pub fn formatColorCss(alloc: std.mem.Allocator, entry: ColorEntry) std.mem.Alloc
         else
             formatHslLike(alloc, entry, "hwb", "%", "%", 1.0, 1.0, 1.0),
         .lab, .lch, .oklab, .oklch => {
-            const lab_tol = 1e-10;
-            const white: f64 = if (entry.space == .lab or entry.space == .lch) 100.0 else 1.0;
-            const lightness = entry.channels[0];
-            if (!channelMissing(entry.missing, 0) and (lightness < -lab_tol or lightness > white + lab_tol)) {
-                return formatLabLikeOutOfRange(alloc, entry);
-            }
+            if (labLightnessOutOfRange(entry)) return formatLabLikeOutOfRange(alloc, entry);
             return formatLabSpace(alloc, entry, "");
         },
         else => formatColorFunction(alloc, entry),

@@ -6254,6 +6254,19 @@ test "api: a missing channel counts as zero when the color is converted again" {
     try expectCompilesTo("@use \"sass:color\";\na {b: color.to-space(color.mix(hsl(0 100% 50%), lch(50% 20 none), 0%, oklch), rgb)}\n", "a {\n  b: rgb(59.26518414%, 41.6711586769%, 41.6711586769%);\n}\n");
 }
 
+test "api: missing channels in color operations follow the official CLI" {
+    try expectCompilesTo("@use \"sass:color\";\na {\n  a: color.adjust(lch(50% 20 none), $lightness: 1%, $space: oklch);\n  b: color.change(lch(none 20 30), $lightness: 1%, $space: lab);\n  c: color.grayscale(color(srgb 0.2 none 0.4));\n  d: color.grayscale(lch(50% 20 30 / none));\n  e: color.to-space(color(srgb 0.2 0.3 0.4 / none), lch);\n  f: color.complement(color(srgb 0.2 0.3 0.4 / none), hsl);\n  g: color.adjust(hsl(none 20% 30%), $red: 1);\n  h: color.grayscale(hwb(none 20% 30%));\n}\n", "a {\n  a: lch(51.1630798216% 20.0112646198 none);\n  b: lch(1% none none);\n  c: color(srgb 0.1557818449 0.1557818449 0.1557818449);\n  d: lch(50.5218739531% 0 none / 0);\n  e: lch(31.3295751464% 18.6257175137 257.371737151deg / 0);\n  f: color(srgb 0.4 0.3 0.2 / 0);\n  g: hsl(0, 20.5194805195%, 30.1960784314%);\n  h: hsl(0, 0%, 45%);\n}\n");
+}
+
+test "api: color.invert() with a weight of 0% gives the color itself" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@use \"sass:color\";\n$c: lch(50% 20 30 / none);\na {b: color.is-missing(color.invert($c, 0%, lab), \"alpha\"); c: color.invert($c, 0%, lab)}\n", "a {\n  b: true;\n  c: lch(50% 20 30deg / none);\n}\n");
+}
+
+test "api: color.invert() with a weight turns the hue as the official CLI does" {
+    try expectCompilesTo("@use \"sass:color\";\na {\n  a: color.invert(red, 30%, lch);\n  b: color.invert(lch(50% 20 200), 70%, lch);\n  c: color.invert(lch(50% 20 7.2451275), 25%, lch);\n  d: color.invert(lch(50% 20 30), 70%, hwb);\n  e: color.invert(lab(50% 1 2), 100%, hsl);\n}\n", "a {\n  a: hsl(58.3307567966, 269.6317265438%, 13.9772869201%);\n  b: lch(50% 20 74deg);\n  c: lch(50% 20 322.2451275deg);\n  d: lch(58.5306993567% 27.6104696441 147.1625318371deg);\n  e: lab(56.7478974599% -0.9359492895 -1.9340798065);\n}\n");
+}
+
 test "api: numbers convert and compare with the precision of the official CLI" {
     // Verified with the official CLI.
     try expectCompilesTo("@use \"sass:math\";\na {\n  mod: (127cm % 50in) (72px % 0.5pc) (-1.5turn % -1.5grad) (1dpcm % 0.254dpi);\n  div: math.floor(math.div(127cm, 50in) * 1000000000000);\n  min: math.min(50in, 127cm) math.max(72px, 19.05mm) min(1in, 2.54cm);\n  eq: (1 == 1 + 4e-12) (1 == 1 + 6e-12) (1 + 4e-12 == 1 + 6e-12) (96px == 1in + 4e-12in) (1in + 4e-12in == 96px);\n}\n", "a {\n  mod: 0cm 0px 0turn 0dpcm;\n  div: 999999999999;\n  min: 50in 72px 1in;\n  eq: true false false true false;\n}\n");
@@ -6410,9 +6423,192 @@ test "api: a `with` clause passes a variable that a `@forward` sets for good" {
     try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1 !default;\nq {x: $x}\n" }, .{ "_c.scss", "@forward \"a\" with ($x: 2);\n$x: 3 !default;\nw {x: $x}\n" } }, "@use \"c\" with ($x: 7);\nr {p: c.$x}\n", "q {\n  x: 2;\n}\n\nw {\n  x: 7;\n}\n\nr {\n  p: 7;\n}\n");
     try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1 !default;\nq {x: $x}\n" }, .{ "_c.scss", "@forward \"a\" as p-* with ($x: 2);\n$p-x: 3 !default;\nw {x: $p-x}\n" } }, "@use \"c\" with ($p-x: 7);\nr {p: c.$p-x}\n", "q {\n  x: 2;\n}\n\nw {\n  x: 7;\n}\n\nr {\n  p: 7;\n}\n");
     try expectFilesCompileError(&.{ .{ "_a.scss", "$x: 1 !default;\n" }, .{ "_c.scss", "@forward \"a\" with ($x: 2);\n" } }, "@use \"c\" with ($x: 7);\n", "This variable was not declared with !default in the @used module.");
+    try expectFilesCompileError(&.{ .{ "_a.scss", "$x: 1 !default;\n" }, .{ "_f.scss", "@function f($v) {@return $v}\n" }, .{ "_c.scss", "@use \"f\"; @forward \"a\" with ($x: f.f(2));\n" } }, "@use \"f\"; @use \"c\" with ($x: f.f(7));\n", "This variable was not declared with !default in the @used module.");
+    try expectFilesCompileError(&.{ .{ "_a.scss", "$x: 1 !default;\n" }, .{ "_f.scss", "@function f($v) {@return $v}\n" }, .{ "_c.scss", "@forward \"a\" with ($x: 2);\n" } }, "@use \"c\" with ($x: 2);\n", "This variable was not declared with !default in the @used module.");
     try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1 !default;\nq {x: $x}\n" }, .{ "_c.scss", "@forward \"a\" with ($x: 2);\n" }, .{ "_d.scss", "@forward \"c\";\n$x: 3 !default;\nw {x: $x}\n" } }, "@use \"d\" with ($x: 7);\nr {p: d.$x}\n", "q {\n  x: 2;\n}\n\nw {\n  x: 7;\n}\n\nr {\n  p: 7;\n}\n");
     try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1 !default;\na { p: $x }\n" }, .{ "_c.scss", "@forward \"a\";\n$x: 3 !default;\n" }, .{ "_d.scss", "@forward \"c\";\n" } }, "@use \"d\" with ($x: 7);\nr { p: d.$x }\n", "a {\n  p: 7;\n}\n\nr {\n  p: 3;\n}\n");
     try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1 !default;\na { p: $x }\n" }, .{ "_c.scss", "@forward \"a\";\n$x: 3 !default;\n" }, .{ "_d.scss", "@forward \"c\" as q-*;\n" } }, "@use \"d\" with ($q-x: 7);\nr { p: d.$q-x }\n", "a {\n  p: 7;\n}\n\nr {\n  p: 3;\n}\n");
+}
+
+test "api: module variables set in a content block" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{.{ "_a.scss", "$x: 1; @mixin m {p: $x; @content; q: $x}" }}, "@use \"a\"; c{@include a.m {a.$x: 5;}} d{s: a.$x}", "c {\n  p: 1;\n  q: 5;\n}\n\nd {\n  s: 5;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_a.scss", "$x: 1;" }}, "@use \"a\"; @mixin m {p: a.$x; @content; q: a.$x} c{@include m {a.$x: 5;}} d{s: a.$x}", "c {\n  p: 1;\n  q: 5;\n}\n\nd {\n  s: 5;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_a.scss", "$x: 1; @mixin w {$x: 7 !global} @mixin m {p: $x; @content; q: $x; $x: $x + 1 !global}" }}, "@use \"a\"; c{@include a.m {@include a.w;}} d{s: a.$x}", "c {\n  p: 1;\n  q: 7;\n}\n\nd {\n  s: 8;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_a.scss", "$x: 0; @mixin m {@each $i in 1 2 3 {@content; p: $x}}" }}, "@use \"a\"; c{@include a.m {a.$x: a.$x + 1;}} d{s: a.$x}", "c {\n  p: 1;\n  p: 2;\n  p: 3;\n}\n\nd {\n  s: 3;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_a.scss", "$x: 1; @mixin i {@content; i: $x} @mixin m {@include i {@content; r: $x} q: $x}" }}, "@use \"a\"; c{@include a.m {a.$x: a.$x + 4; s: a.$x}} d{s: a.$x}", "c {\n  s: 5;\n  r: 5;\n  i: 5;\n  q: 5;\n}\n\nd {\n  s: 5;\n}\n");
+}
+
+test "api: a `with` clause takes a value known only when it runs" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_f.scss", "@function f() {@return 5}" }, .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" } }, "@use \"f\"; @use \"b\" with ($y: f.f())", "b {\n  t: yes;\n}\n\nb {\n  y: 5;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_b.scss", "$y: 1 !default; @each $k, $v in $y {b-#{$k}{v: $v}} $n: length($y); b{y: $n}" }}, "@use \"sass:map\"; $m: (a: 1); $m: map.merge($m, (b: 2)); @use \"b\" with ($y: map.merge($m, (c: 3)))", "b-a {\n  v: 1;\n}\n\nb-b {\n  v: 2;\n}\n\nb-c {\n  v: 3;\n}\n\nb {\n  y: 3;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_b.scss", "$y: 1 !default; @if $y {b{t: yes}} @else {b{t: no}}" }}, "$v: true; $w: if($v, false, true); @use \"b\" with ($y: $w)", "b {\n  t: no;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_f.scss", "$z: 5; @function f() {@return $z} @function n() {@return null} @mixin s {$z: 7 !global} @function map() {@return (a: 5, b: (c 5))}" } }, "@use \"f\"; @use \"b\" with ($y: f.n())", "b {\n  y: 1;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_f.scss", "$z: 5; @function f() {@return $z} @function n() {@return null} @mixin s {$z: 7 !global} @function map() {@return (a: 5, b: (c 5))}" }, .{ "_c.scss", "@forward \"b\" with ($y: 3 !default)" } }, "@use \"f\"; @use \"c\" with ($y: f.f())", "b {\n  t: yes;\n}\n\nb {\n  y: 5;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_f.scss", "$z: 5; @function f() {@return $z} @function n() {@return null} @mixin s {$z: 7 !global} @function map() {@return (a: 5, b: (c 5))}" }, .{ "_c.scss", "@forward \"b\" with ($y: 3 !default)" } }, "@use \"f\"; @use \"c\" with ($y: f.n())", "b {\n  y: 3;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_f.scss", "$z: 5; @function f() {@return $z} @function n() {@return null} @mixin s {$z: 7 !global} @function map() {@return (a: 5, b: (c 5))}" }, .{ "_c.scss", "@use \"f\"; @forward \"b\" with ($y: f.f() + 1 !default)" } }, "@use \"f\"; @use \"c\" with ($y: f.n())", "b {\n  y: 6;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_f.scss", "$z: 5; @function f() {@return $z} @function n() {@return null} @mixin s {$z: 7 !global} @function map() {@return (a: 5, b: (c 5))}" }, .{ "_c.scss", "@forward \"b\" as p-*; $q: 1 !default; c{q: $q}" } }, "@use \"f\"; @use \"c\" with ($p-y: f.f(), $q: f.f() + 1)", "b {\n  t: yes;\n}\n\nb {\n  y: 5;\n}\n\nc {\n  q: 6;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_f.scss", "$z: 5; @function f() {@return $z} @function n() {@return null} @mixin s {$z: 7 !global} @function map() {@return (a: 5, b: (c 5))}" }, .{ "_c.scss", "$y: 8 !default; @forward \"b\"; c{y: $y}" } }, "@use \"f\"; @use \"c\" with ($y: f.f())", "b {\n  y: 1;\n}\n\nc {\n  y: 5;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_f.scss", "$z: 5; @function f() {@return $z} @function n() {@return null} @mixin s {$z: 7 !global} @function map() {@return (a: 5, b: (c 5))}" } }, "@use \"f\"; f.$z: 2; @use \"b\" with ($y: f.$z)", "b {\n  y: 2;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_f.scss", "$z: 5; @function f() {@return $z} @function n() {@return null} @mixin s {$z: 7 !global} @function map() {@return (a: 5, b: (c 5))}" }, .{ "_d.scss", "$y: 2; $y: 1 !default; d{y: $y}" } }, "@use \"f\"; @use \"d\" with ($y: f.f())", "d {\n  y: 5;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_f.scss", "$z: 5; @function f() {@return $z} @function n() {@return null} @mixin s {$z: 7 !global} @function map() {@return (a: 5, b: (c 5))}" }, .{ "_c.scss", "@use \"f\"; @forward \"b\" as p-* with ($y: f.f())" } }, "@use \"c\"; d{y: c.$p-y}", "b {\n  t: yes;\n}\n\nb {\n  y: 5;\n}\n\nd {\n  y: 5;\n}\n");
+}
+
+test "api: `meta.load-css()` runs a module with the values it is configured with" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_f.scss", "$z: 5; @function f() {@return $z} @function n() {@return null} @mixin s {$z: 7 !global} @function map() {@return (a: 5, b: (c 5))}" } }, "@use \"sass:meta\"; @use \"f\"; @use \"b\" with ($y: f.f()); q{@include meta.load-css(\"b\")}", "b {\n  t: yes;\n}\n\nb {\n  y: 5;\n}\n\nq b {\n  t: yes;\n}\nq b {\n  y: 5;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_f.scss", "$z: 5; @function f() {@return $z} @function n() {@return null} @mixin s {$z: 7 !global} @function map() {@return (a: 5, b: (c 5))}" }, .{ "_c.scss", "@use \"f\"; @use \"b\" with ($y: f.f()); c{y: b.$y}" } }, "@use \"sass:meta\"; q{@include meta.load-css(\"c\")} r{@include meta.load-css(\"c\")}", "q b {\n  t: yes;\n}\nq b {\n  y: 5;\n}\nq c {\n  y: 5;\n}\n\nr b {\n  t: yes;\n}\nr b {\n  y: 5;\n}\nr c {\n  y: 5;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_f.scss", "$z: 5; @function f() {@return $z}" } }, "@use \"sass:meta\"; @use \"b\" with ($y: 5); q{@include meta.load-css(\"b\")}", "b {\n  t: yes;\n}\n\nb {\n  y: 5;\n}\n\nq b {\n  t: yes;\n}\nq b {\n  y: 5;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }}, "@use \"sass:meta\"; @include meta.load-css(\"b\", $with: (y: 5))", "b {\n  t: yes;\n}\n\nb {\n  y: 5;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_c.scss", "@use \"b\" with ($y: 5); c{d: e}" } }, "@use \"sass:meta\"; @use \"c\"; @include meta.load-css(\"c\"); q{@include meta.load-css(\"b\")}", "b {\n  t: yes;\n}\n\nb {\n  y: 5;\n}\n\nc {\n  d: e;\n}\n\nb {\n  t: yes;\n}\n\nb {\n  y: 5;\n}\n\nc {\n  d: e;\n}\n\nq b {\n  t: yes;\n}\nq b {\n  y: 5;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_c.scss", "@forward \"b\"; c{d: e}" } }, "@use \"sass:meta\"; @include meta.load-css(\"c\", $with: (y: 5))", "b {\n  t: yes;\n}\n\nb {\n  y: 5;\n}\n\nc {\n  d: e;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_c.scss", "$y: 1 !default; $z: if($y == 5, 7, 8) !default; $w: $y + 1; @if $w == 6 {c{t: yes}} c{d: $z $w}" } }, "@use \"sass:meta\"; @include meta.load-css(\"c\", $with: (y: 5))", "c {\n  t: yes;\n}\n\nc {\n  d: 7 6;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_c.scss", "$k: 9 !default; $w: $k + 4; @use \"b\" with ($y: $w); c{d: $w}" } }, "@use \"sass:meta\"; @include meta.load-css(\"c\", $with: (k: 1))", "b {\n  t: yes;\n}\n\nb {\n  y: 5;\n}\n\nc {\n  d: 5;\n}\n");
+}
+
+test "api: values of a `with` clause that only the run knows follow the rules of known ones" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_f.scss", "@function f() {@return 5}" }, .{ "_b.scss", "$y: 1 !default; b{y: $y}" }, .{ "_c.scss", "@forward \"b\" with ($y: 2 !default);" }, .{ "_d.scss", "@use \"f\"; @forward \"c\" with ($y: f.f() !default);" } }, "@use \"d\";", "b {\n  y: 5;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_f.scss", "@function f() {@return null}" }, .{ "_b.scss", "$y: 1 !default; b{y: $y}" }, .{ "_c.scss", "@forward \"b\" with ($y: 2 !default);" }, .{ "_d.scss", "@use \"f\"; @forward \"c\" with ($y: f.f() !default);" } }, "@use \"d\";", "b {\n  y: 2;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_f.scss", "@function f() {@return 5}" }, .{ "_b.scss", "$y: 1 !default; b{y: $y}" }, .{ "_c.scss", "@forward \"b\" with ($y: 2 !default);" }, .{ "_d.scss", "@use \"f\"; @forward \"c\" with ($y: f.f() !default);" } }, "@use \"d\" with ($y: 7);", "b {\n  y: 7;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_f.scss", "@use \"sass:meta\";\n@function g() {@return 5}\n@function f() {@return meta.get-function(\"g\")}" }, .{ "_b.scss", "@use \"sass:meta\";\n$fn: null !default;\nb {y: if($fn, meta.call($fn), none)}" }, .{ "_x.scss", "@forward \"b\";" } }, "@use \"f\";\n@use \"b\" with ($fn: f.f());\n@import \"x\";", "b {\n  y: 5;\n}\n\nb {\n  y: 5;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_lib.scss", "$enabled: false !default;\n@if $enabled {\n  .feature { display: block; }\n}" }, .{ "_wrapper.scss", "@forward \"lib\" with ($enabled: false !default);" } }, "@use \"sass:meta\";\n@include meta.load-css(\"wrapper\", $with: (enabled: true));", ".feature {\n  display: block;\n}\n");
+}
+
+test "api: an `@import` passes the values its variables have as it starts to modules not loaded yet" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; b{y: $y}" }, .{ "_c.scss", "$y: 7; @forward \"b\";" } }, "@function g() {@return 5}\n$y: g(); @import \"c\"; d{y: $y}", "b {\n  y: 5;\n}\n\nd {\n  y: 5;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; b{y: $y}" }, .{ "_c.scss", "@forward \"b\";" }, .{ "_d.scss", "@function g() {@return 5}\n$y: g(); @import \"c\";" } }, "@use \"sass:meta\"; @use \"b\" with ($y: 3);\n@include meta.load-css(\"d\");\n@include meta.load-css(\"b\");", "b {\n  y: 3;\n}\n\nb {\n  y: 3;\n}\n\nb {\n  y: 3;\n}\n");
+    // The official CLI differs in blank lines here.
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 0 !default;\nb {y: $y}" }, .{ "_c.scss", "@forward \"b\";" } }, "@mixin twice {@each $i in 1 2 {@content($i)}}\nq {@include twice using ($i) {$y: $i; @import \"c\";}}", "q b {\n  y: 1;\n}\n\nq b {\n  y: 1;\n}\n");
+}
+
+test "api: variables that an `@import` forwards and the assignments after it" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default;" }, .{ "_c.scss", "@forward \"b\";" } }, "$y: 2; @import \"c\"; @if true {$y: 3} d{y: $y}", "d {\n  y: 3;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @mixin m{b{y:$y}}" }, .{ "_c.scss", "@forward \"b\";" } }, "$y: 2; @import \"c\"; @if true {$y: 3; e{y:$y}} d{y: $y} @include m; @each $i in 1 2 {$y: $y+$i} d{y: $y} @include m;", "e {\n  y: 3;\n}\n\nd {\n  y: 3;\n}\n\nb {\n  y: 2;\n}\n\nd {\n  y: 6;\n}\n\nb {\n  y: 2;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @mixin m{b{y:$y}}" }, .{ "_c.scss", "@forward \"b\";" } }, "$y: 2; r{@import \"c\"; $y: 3; d{y:$y} @include m} e{y:$y}", "r d {\n  y: 3;\n}\nr b {\n  y: 2;\n}\n\ne {\n  y: 2;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; b0{y:$y} @mixin m{b{y:$y}}" }, .{ "_c.scss", "@forward \"b\";" } }, "$y: 2; @import \"c\"; $y: 3; @import \"c\"; d{y:$y} @include m;", "b0 {\n  y: 2;\n}\n\nb0 {\n  y: 2;\n}\n\nd {\n  y: 3;\n}\n\nb {\n  y: 3;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; b0{y:$y} @mixin m{b{y:$y}}" }, .{ "_c.scss", "@forward \"b\";" } }, "@import \"c\"; $y: 3; @import \"c\"; d{y:$y} @include m; $y: 4 !default; $y: 5; @include m; d{y:$y}", "b0 {\n  y: 1;\n}\n\nb0 {\n  y: 1;\n}\n\nd {\n  y: 3;\n}\n\nb {\n  y: 3;\n}\n\nb {\n  y: 5;\n}\n\nd {\n  y: 5;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @mixin m{b{y:$y}}" }, .{ "_c.scss", "@forward \"b\";" } }, "$y: 2; @import \"c\"; @if true {e{y:$y} $y: 3} d{y:$y} @include m;", "e {\n  y: 2;\n}\n\nd {\n  y: 3;\n}\n\nb {\n  y: 2;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @mixin m{b{y:$y}}" }, .{ "_c.scss", "@forward \"b\";" } }, "$y: 2; @mixin k{f{y:$y}} @import \"c\"; @if true {$y: 3} @include k; d{y:$y} @include m;", "f {\n  y: 3;\n}\n\nd {\n  y: 3;\n}\n\nb {\n  y: 2;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_a.scss", "@use \"sass:math\";\n$x: 5;" }}, "$x: 2;\n@mixin w {@content; q: $x}\nn {@include w {@import \"a\";}}\nend {x: $x}", "n {\n  q: 5;\n}\n\nend {\n  x: 5;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @mixin m{b{y:$y}} @mixin s{$y: 8 !global}" }, .{ "_c.scss", "@forward \"b\";" } }, "$y: 2; r{@import \"c\"; @if true {$y: 3} d{y:$y} @include m} e{y:$y}", "r d {\n  y: 2;\n}\nr b {\n  y: 2;\n}\n\ne {\n  y: 2;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @mixin m{b{y:$y}} @mixin s{$y: 8 !global}" }, .{ "_c.scss", "@forward \"b\";" } }, "$y: 2; @import \"c\"; @mixin k{f{y:$y}} @include k; @if true {$y: 3} @include k; d{y:$y} @include m;", "f {\n  y: 2;\n}\n\nf {\n  y: 3;\n}\n\nd {\n  y: 3;\n}\n\nb {\n  y: 2;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @mixin m{b{y:$y}} @mixin s{$y: 8 !global}" }, .{ "_c.scss", "@forward \"b\";" } }, "$y: 2; @import \"c\"; @if true {$y: 3} @if true {$y: $y + 1} d{y:$y} @include m;", "d {\n  y: 4;\n}\n\nb {\n  y: 2;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @mixin m{b{y:$y}} @mixin s{$y: 8 !global}" }, .{ "_c.scss", "@forward \"b\";" } }, "$y: 2; @import \"c\"; $y: 3; d{y:$y} @include m;", "d {\n  y: 3;\n}\n\nb {\n  y: 3;\n}\n");
+}
+
+test "api: imports in a file that `meta.load-css()` loads each write their modules" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_base.scss", ".button { color: red; }" }, .{ "_theme.scss", "@forward \"base\";" }, .{ "_bridge.scss", "@use \"theme\";" }, .{ "_wrapper.scss", ".first { @import \"bridge\"; }\n.second { @import \"bridge\"; }" } }, "@use \"sass:meta\";\n@include meta.load-css(\"wrapper\");", ".first .button {\n  color: red;\n}\n\n.second .button {\n  color: red;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_base.scss", ".b{c:d}" }, .{ "_br.scss", "@use \"base\"; x{y:z}" }, .{ "_w.scss", "@use \"base\"; .f{@import \"br\"} .g{@import \"br\"} h{@extend .b}" } }, "@use \"sass:meta\"; @include meta.load-css(\"w\");", ".b, h {\n  c: d;\n}\n\n.f .b, .f h {\n  c: d;\n}\n\n.f x {\n  y: z;\n}\n\n.g .b, .g h {\n  c: d;\n}\n\n.g x {\n  y: z;\n}\n");
+}
+
+test "api: flow control after an `@import` brings back the variable that it hides" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @mixin m {b {y: $y}} @mixin s {$y: 8 !global}" }, .{ "_c.scss", "@forward \"b\";" } }, "$y: 2; @import \"c\"; $y: 3; @if false {$y: 4} @include m; d{y:$y}", "b {\n  y: 3;\n}\n\nd {\n  y: 3;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @mixin m {b {y: $y}} @mixin s {$y: 8 !global}" }, .{ "_c.scss", "@forward \"b\";" } }, "$y: 2; @if true {$y: 3} @import \"c\"; $y: 4; @include m; d{y:$y}", "b {\n  y: 4;\n}\n\nd {\n  y: 4;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @mixin m {b {y: $y}} @mixin s {$y: 8 !global}" }, .{ "_c.scss", "@forward \"b\";" } }, "@function no() {@return false} $y: 2; @import \"c\"; @mixin k {k{y: $y}} @include k; $y: 3; @include k; @if no() {$y: 4} @include k; @if not no() {$y: 5} @include k; @include m; d{y:$y}", "k {\n  y: 2;\n}\n\nk {\n  y: 3;\n}\n\nk {\n  y: 3;\n}\n\nk {\n  y: 5;\n}\n\nb {\n  y: 3;\n}\n\nd {\n  y: 5;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @mixin m{b{y:$y}} @mixin s{$y: 8 !global}" }, .{ "_c.scss", "@forward \"b\";" } }, "@function no(){@return false} @function yes(){@return true} @import \"c\"; @include s; @if no() {$y: 3; e{y:$y}} d{y:$y} @include m;", "d {\n  y: 8;\n}\n\nb {\n  y: 8;\n}\n");
+}
+
+test "api: a module that `meta.load-css()` loads configures only what is not loaded yet" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; b {y: $y}" }, .{ "_c.scss", "@use \"b\" with ($y: 5);" }, .{ "_d.scss", "@use \"c\"; @use \"b\"; e {f: g}" } }, "@use \"sass:meta\"; @use \"c\"; @include meta.load-css(\"d\");", "b {\n  y: 5;\n}\n\nb {\n  y: 5;\n}\n\ne {\n  f: g;\n}\n");
+    try expectFilesCompileError(&.{ .{ "_b.scss", "$y: 1 !default; b {y: $y}" }, .{ "_c.scss", "@forward \"b\";" }, .{ "_d.scss", "@use \"c\" with ($y: 5);" }, .{ "_e.scss", "@use \"d\"; e{f: g}" } }, "@use \"sass:meta\"; @use \"b\"; @include meta.load-css(\"e\");", "This module was already loaded, so it can't be configured using \"with\".");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; b {y: $y}" }, .{ "_c.scss", "@forward \"b\" with ($y: 5 !default);" } }, "@use \"sass:meta\"; @use \"c\"; @use \"b\"; @include meta.load-css(\"c\");", "b {\n  y: 5;\n}\n\nb {\n  y: 5;\n}\n");
+}
+
+test "api: the variables that an `@import` passes to forwarded modules" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_f.scss", "$z: 5; @function f() {@return $z} @function n() {@return null} @mixin s {$z: 7 !global} @function map() {@return (a: 5, b: (c 5))}" }, .{ "_c.scss", "@forward \"b\"" } }, "@function g() {@return 5} $y: g(); @import \"c\"; d{y: $y}", "b {\n  t: yes;\n}\n\nb {\n  y: 5;\n}\n\nd {\n  y: 5;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_f.scss", "$z: 5; @function f() {@return $z}" }, .{ "_c.scss", "@use \"b\"" } }, "@function g() {@return 5} $y: g(); @import \"c\"; d{y: $y}", "b {\n  y: 1;\n}\n\nd {\n  y: 5;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_f.scss", "$z: 5; @function f() {@return $z}" }, .{ "_c.scss", "@forward \"b\"" } }, "@function g($x) {@return $x} $y: g(5); @import \"c\"; $y: g(6); @import \"c\"; d{y: $y}", "b {\n  t: yes;\n}\n\nb {\n  y: 5;\n}\n\nb {\n  t: yes;\n}\n\nb {\n  y: 5;\n}\n\nd {\n  y: 6;\n}\n");
+    // The official CLI writes no blank line here.
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_f.scss", "$z: 5; @function f() {@return $z}" }, .{ "_c.scss", "@forward \"b\"" } }, "@function g($x) {@return $x} q{$y: g(5); @import \"c\"; y: $y}", "q b {\n  t: yes;\n}\n\nq b {\n  y: 5;\n}\n\nq {\n  y: 5;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_f.scss", "$z: 5; @function f() {@return $z}" }, .{ "_c.scss", "@forward \"b\"" } }, "@function g() {@return null} $y: g(); @import \"c\"; d{y: $y}", "b {\n  y: 1;\n}\n\nd {\n  y: 1;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_f.scss", "$z: 5; @function f() {@return $z}" }, .{ "_c.scss", "@forward \"b\"" } }, "@mixin s {$y: 5 !global} @import \"c\"; d{y: $y}", "b {\n  y: 1;\n}\n\nd {\n  y: 1;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_f.scss", "@function f() {@return 5}" }, .{ "_c.scss", "$y: 7; @forward \"b\"" } }, "$y: 5; @import \"c\"; d{y: $y}", "b {\n  t: yes;\n}\n\nb {\n  y: 5;\n}\n\nd {\n  y: 5;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_f.scss", "@function f() {@return 5}" }, .{ "_c.scss", "$y: 7 !default; @forward \"b\"" } }, "$y: 5; @import \"c\"; d{y: $y}", "b {\n  y: 1;\n}\n\nd {\n  y: 1;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_f.scss", "@function f() {@return 5}" }, .{ "_c.scss", "@forward \"b\"" } }, "@use \"b\"; $y: 5; @import \"c\"; d{y: $y}", "b {\n  y: 1;\n}\n\nb {\n  y: 1;\n}\n\nd {\n  y: 1;\n}\n");
+    // The official CLI writes no blank line here.
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_f.scss", "@function f() {@return 5}" }, .{ "_c.scss", "@forward \"b\"" } }, "$y: 2; q{$y: 5; @import \"c\"; y: $y} d{y: $y}", "q b {\n  t: yes;\n}\n\nq b {\n  y: 5;\n}\n\nq {\n  y: 5;\n}\n\nd {\n  y: 2;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_b0.scss", "@forward \"b\"" }, .{ "_c.scss", "@forward \"b\" with ($no: 1)" } }, "$v: 1; @import \"c\"; ", "b {\n  y: 1;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_b0.scss", "@forward \"b\"" }, .{ "_c.scss", "@forward \"b\" with ($no: 1 !default)" } }, "$y: 5; @import \"c\"; ", "b {\n  t: yes;\n}\n\nb {\n  y: 5;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_b0.scss", "@forward \"b\"" }, .{ "_c.scss", "@forward \"b\" with ($y: 5 !default)" } }, "$v: 1; @import \"b0\"; @import \"c\"; ", "b {\n  y: 1;\n}\n\nb {\n  y: 1;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_c.scss", "@forward \"e\"" }, .{ "_e.scss", "@forward \"b\" with ($no: 1 !default)" } }, "$v: 1; @import \"c\";", "b {\n  y: 1;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; @if $y == 5 {b{t: yes}} b{y: $y}" }, .{ "_c.scss", "@forward \"b\" as p-* with ($no: 1 !default)" } }, "$p-v: 1; @import \"c\";", "b {\n  y: 1;\n}\n");
+}
+
+test "api: the members that an imported file forwards" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1 !default; a{x: $x}" }, .{ "_b.scss", "$x: 3 !default; @forward \"a\";" } }, "@import \"b\"; c{x: $x}", "a {\n  x: 1;\n}\n\nc {\n  x: 1;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1 !default; a{x: $x}" }, .{ "_b.scss", "@forward \"a\"; $x: 3 !default;" } }, "@import \"b\"; c{x: $x}", "a {\n  x: 1;\n}\n\nc {\n  x: 1;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1; a{x: $x}" }, .{ "_b.scss", "$x: 3; @forward \"a\"; b{x: $x}" } }, "@import \"b\"; c{x: $x}", "a {\n  x: 1;\n}\n\nb {\n  x: 3;\n}\n\nc {\n  x: 1;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "$x: 1; a{x: $x}" }, .{ "_b.scss", "$x: 3; @forward \"a\"; b{x: $x}" } }, "q{@import \"b\"; x: $x}", "q a {\n  x: 1;\n}\nq b {\n  x: 3;\n}\nq {\n  x: 1;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; $z: 1; @function f() {@return b} @mixin m {m: b} b{y: $y}" }, .{ "_c.scss", "@forward \"b\"; c{y: f()}" } }, "@import \"c\"; d{y: f()}", "b {\n  y: 1;\n}\n\nc {\n  y: f();\n}\n\nd {\n  y: b;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; $z: 1; @function f() {@return b} @mixin m {m: b} b{y: $y}" }, .{ "_c.scss", "@forward \"b\"; @function f() {@return c} c{y: f()}" } }, "@import \"c\"; d{y: f()}", "b {\n  y: 1;\n}\n\nc {\n  y: c;\n}\n\nd {\n  y: b;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; $z: 1; @function f() {@return b} @mixin m {m: b} b{y: $y}" }, .{ "_c.scss", "@forward \"b\"; @mixin m {m: c} c{@include m}" } }, "@import \"c\"; d{@include m}", "b {\n  y: 1;\n}\n\nc {\n  m: c;\n}\n\nd {\n  m: b;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; $z: 1; @function f() {@return b} @mixin m {m: b} b{y: $y}" }, .{ "_c.scss", "@forward \"b\"" } }, "@import \"c\"; $y: 3 !default; $w: 3 !default; d{y: $y $w}", "b {\n  y: 1;\n}\n\nd {\n  y: 1 3;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; $z: 1; @function f() {@return b} @mixin m {m: b} b{y: $y}" }, .{ "_c.scss", "@forward \"b\"; c{e: variable-exists(y) function-exists(f) mixin-exists(m)}" } }, "@import \"c\"; d{e: variable-exists(y) function-exists(f) mixin-exists(m)}", "b {\n  y: 1;\n}\n\nc {\n  e: false false false;\n}\n\nd {\n  e: true true true;\n}\n");
+}
+
+test "api: a nested import of a file that loads modules sets the global variables" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$w: 1" }, .{ "_a.scss", "@use \"sass:math\"; $x: 5 ; a{x: $x}" } }, "$x: 2; n{@import \"a\"; i{x: inspect($x)}} @if variable-exists(x) {end{x: inspect($x)}}", "n a {\n  x: 5;\n}\nn i {\n  x: 5;\n}\n\nend {\n  x: 5;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$w: 1" }, .{ "_a.scss", "@use \"sass:math\"; $x: 5 !default; a{x: $x}" } }, "$x: 2; n{@import \"a\"; i{x: inspect($x)}} @if variable-exists(x) {end{x: inspect($x)}}", "n a {\n  x: 2;\n}\nn i {\n  x: 2;\n}\n\nend {\n  x: 2;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$w: 1" }, .{ "_a.scss", "@forward \"b\"; $x: 5 ; a{x: $x}" } }, "$x: 2; n{@import \"a\"; i{x: inspect($x)}} @if variable-exists(x) {end{x: inspect($x)}}", "n a {\n  x: 5;\n}\nn i {\n  x: 5;\n}\n\nend {\n  x: 5;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$w: 1" }, .{ "_a.scss", "@use \"sass:math\"; $x: 5 ; a{x: $x}" } }, "$x: 2; n{$x: 3; @import \"a\"; i{x: inspect($x)}} @if variable-exists(x) {end{x: inspect($x)}}", "n a {\n  x: 5;\n}\nn i {\n  x: 5;\n}\n\nend {\n  x: 2;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$w: 1" }, .{ "_a.scss", "@use \"sass:math\"; $x: 5 !default; a{x: $x}" } }, "$x: null; n{@import \"a\"; i{x: inspect($x)}} @if variable-exists(x) {end{x: inspect($x)}}", "n a {\n  x: 5;\n}\nn i {\n  x: 5;\n}\n\nend {\n  x: 5;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_a.scss", "@use \"sass:math\"; @if true {$x: 5} a{x: $x}" }}, "$x: 2; n{@import \"a\"; i{x: inspect($x)}} end{x: inspect($x)}", "n a {\n  x: 5;\n}\nn i {\n  x: 5;\n}\n\nend {\n  x: 5;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_c.scss", "$x: 5" }, .{ "_a.scss", "@use \"sass:math\"; @import \"c\"; a{x: $x}" } }, "$x: 2; n{@import \"a\"; i{x: inspect($x)}} end{x: inspect($x)}", "n a {\n  x: 5;\n}\nn i {\n  x: 5;\n}\n\nend {\n  x: 5;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_c.scss", "@use \"sass:math\"; $x: 5" }, .{ "_a.scss", "@import \"c\"; a{x: $x}" } }, "$x: 2; n{@import \"a\"; i{x: inspect($x)}} end{x: inspect($x)}", "n a {\n  x: 5;\n}\nn i {\n  x: 5;\n}\n\nend {\n  x: 5;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_v.scss", "$x: 2" }, .{ "_f.scss", "@forward \"v\"" }, .{ "_a.scss", "@use \"sass:math\"; $x: 5" } }, "@import \"f\"; n{@import \"a\"; i{x: inspect($x)}} end{x: inspect($x)}", "n i {\n  x: 5;\n}\n\nend {\n  x: 2;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_a.scss", "@use \"sass:math\"; $x: $x + 1; a{x: $x}" }}, "$x: 2; n{@import \"a\"; i{x: inspect($x)}}n{@import \"a\"; i{x: inspect($x)}} end{x: inspect($x)}", "n a {\n  x: 3;\n}\nn i {\n  x: 3;\n}\n\nn a {\n  x: 4;\n}\nn i {\n  x: 4;\n}\n\nend {\n  x: 4;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_a.scss", "@use \"sass:math\"; $x: 5;" }}, "$x: 2; n{@import \"a\"; $x: 7; i{x: $x}} end{x: inspect($x)}", "n i {\n  x: 7;\n}\n\nend {\n  x: 5;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_a.scss", "@use \"sass:math\"; @each $i in 1 2 {$x: $x + $i}" }}, "$x: 2; n{@import \"a\"; i{x: inspect($x)}} end{x: inspect($x)}", "n i {\n  x: 5;\n}\n\nend {\n  x: 5;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_a.scss", "@use \"sass:math\"; $x: 5;" }}, "$x: 2; @mixin r {r{x: $x}} n{@import \"a\"; @include r} end{x: inspect($x)}", "n r {\n  x: 5;\n}\n\nend {\n  x: 5;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_a.scss", "@use \"sass:math\"; $x: 5;" }}, "$x: 2; n{@import \"a\"; i{x: inspect($x)}} @if $x == 5 {y{a: b}} $y: $x + 1; y{y: $y}", "n i {\n  x: 5;\n}\n\ny {\n  a: b;\n}\n\ny {\n  y: 6;\n}\n");
+}
+
+test "api: a module comes once in what an `@import` writes" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "b{y: z}" }, .{ "_m.scss", "@forward \"b\"; m{q: r}" }, .{ "_a.scss", "@forward \"b\"; @forward \"m\"" } }, "@import \"a\"", "b {\n  y: z;\n}\n\nm {\n  q: r;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 2 !default; b{y: $y}" }, .{ "_m.scss", "@use \"b\" with ($y: 5); m{q: r}" }, .{ "_a.scss", "@forward \"m\"; @forward \"b\"" } }, "@import \"a\"", "b {\n  y: 5;\n}\n\nm {\n  q: r;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 2 !default; b{y: $y}" }, .{ "_m.scss", "@use \"b\"; m{q: r}" }, .{ "_a.scss", "@forward \"m\"; @forward \"b\"" } }, "@import \"a\"", "b {\n  y: 2;\n}\n\nm {\n  q: r;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 2 !default; b{y: $y}" }, .{ "_m.scss", "@use \"b\"; m{q: r}" }, .{ "_a.scss", "@forward \"m\"; @forward \"b\"" } }, "@import \"a\"; @import \"a\"", "b {\n  y: 2;\n}\n\nm {\n  q: r;\n}\n\nb {\n  y: 2;\n}\n\nm {\n  q: r;\n}\n");
+    // The official CLI writes no blank line here.
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "b{y: z}" }, .{ "_m.scss", "@use \"b\"; m{q: r}" }, .{ "_x.scss", "@forward \"m\"; @forward \"b\"" }, .{ "_z.scss", "@use \"b\"; z{a: b}" } }, "q{@import \"x\"; @import \"z\"}", "q b {\n  y: z;\n}\n\nq m {\n  q: r;\n}\n\nq b {\n  y: z;\n}\nq z {\n  a: b;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "b{y: z}" }, .{ "_m.scss", "@use \"b\"; m{q: r}" }, .{ "_x.scss", "@forward \"b\"; @forward \"b\"" } }, "@import \"x\"", "b {\n  y: z;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "b{y: z}" }, .{ "_m.scss", "@use \"b\"; m{q: r}" }, .{ "_x.scss", "@use \"b\"; @forward \"b\"; @use \"m\"" } }, "@import \"x\"; @import \"x\"", "b {\n  y: z;\n}\n\nm {\n  q: r;\n}\n\nb {\n  y: z;\n}\n\nm {\n  q: r;\n}\n");
+    // The official CLI writes no blank line here.
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "b{y: z}" }, .{ "_m.scss", "@use \"b\"; m{q: r}" }, .{ "_x.scss", "@forward \"m\"; @forward \"b\"" } }, "a{b: c; @import \"x\"; d: e}", "a {\n  b: c;\n}\n\na b {\n  y: z;\n}\n\na m {\n  q: r;\n}\na {\n  d: e;\n}\n");
+    // The official CLI writes no blank line here.
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "b{y: z}" }, .{ "_e.scss", "$q: 1" }, .{ "_p.scss", "@mixin m{m{n: o}} b{y: z}" }, .{ "_u.scss", "@use \"b\"; m{q: r}" } }, "a{b: c; @import \"u\"; d: e}", "a {\n  b: c;\n}\n\na b {\n  y: z;\n}\na m {\n  q: r;\n}\na {\n  d: e;\n}\n");
+    // The official CLI writes no blank line here.
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "b{y: z}" }, .{ "_e.scss", "$q: 1" }, .{ "_p.scss", "@mixin m{m{n: o}} b{y: z}" }, .{ "_u.scss", "@use \"b\"; m{q: r}" } }, "a{b: c; g{h: i; @import \"u\"; j: k} d: e}", "a {\n  b: c;\n}\na g {\n  h: i;\n}\n\na g b {\n  y: z;\n}\na g m {\n  q: r;\n}\na g {\n  j: k;\n}\na {\n  d: e;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "b{y: z}" }, .{ "_e.scss", "$q: 1" }, .{ "_p.scss", "@mixin m{m{n: o}} b{y: z}" }, .{ "_u.scss", "@use \"b\"; m{q: r}" } }, "@mixin w{@content} a{b: c; @include w{@media z{l: n; @import \"u\"; d: e}}}", "a {\n  b: c;\n}\n@media z {\n  a {\n    l: n;\n  }\n  a b {\n    y: z;\n  }\n  a m {\n    q: r;\n  }\n  a {\n    d: e;\n  }\n}\n");
+    // The official CLI writes no blank line here.
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "b{y: z}" }, .{ "_e.scss", "$q: 1" }, .{ "_p.scss", "@mixin m{m{n: o}} b{y: z}" }, .{ "_u.scss", "@use \"b\"; m{q: r}" } }, "a{b: c; /* t */ @import \"u\"; /* u */ d: e; g{h: i}}", "a {\n  b: c; /* t */\n}\n\na b {\n  y: z;\n}\na m {\n  q: r;\n}\na {\n  /* u */\n  d: e;\n}\na g {\n  h: i;\n}\n");
+}
+
+test "api: an empty at-rule or placeholder rule separates declarations" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{}, "a{b: c; @media screen {} d: e}", "a {\n  b: c;\n}\na {\n  d: e;\n}\n");
+    try expectFilesCompileTo(&.{}, "a{b: c; @media screen {%x{y: z}} d: e}", "a {\n  b: c;\n}\na {\n  d: e;\n}\n");
+    try expectFilesCompileTo(&.{}, "a{b: c; @supports (x: y) {} d: e}", "a {\n  b: c;\n}\na {\n  d: e;\n}\n");
+    try expectFilesCompileTo(&.{}, "a{b: c; &:hover {} d: e} a{b: c; &:hover {$q: 1} d: e} a{b: c; %x {y: z} d: e}", "a {\n  b: c;\n}\na {\n  d: e;\n}\n\na {\n  b: c;\n}\na {\n  d: e;\n}\n\na {\n  b: c;\n}\na {\n  d: e;\n}\n");
+    try expectFilesCompileTo(&.{}, "@mixin m {@media screen {@content}} a{b: c; @include m {} d: e; @include m {f: null} g: h}", "a {\n  b: c;\n}\na {\n  d: e;\n}\na {\n  g: h;\n}\n");
+    try expectFilesCompileTo(&.{}, "@media print{a{b: c; @media screen {} d: e}} a{@media screen{} d: e; f: g} a{b: c; @media screen{}}", "@media print {\n  a {\n    b: c;\n    d: e;\n  }\n}\na {\n  d: e;\n  f: g;\n}\n\na {\n  b: c;\n}\n");
+}
+
+test "api: compressed output writes colors as the official CLI does" {
+    // Verified with the official CLI.
+    const css = try compileSourceToCss(std.testing.allocator, "@use \"sass:color\"; a {p0: oklch(50% 0.1 20deg); p1: lch(50% 0.5 none / 0.5); p2: lab(none 0.5 -0.5); p3: color(srgb 0.5 0.25 none / 50%); p4: hsl(none 20% 30%); p5: hwb(none 20% 30%); p6: color.to-space(red, lab); p7: color.to-space(rgb(10 200 30 / 0.5), oklab); p8: color.to-space(red, hsl); p9: lab(150% 0 0); p10: color.change(oklch(50% 0.1 20deg), $lightness: 120%); p11: oklch(100% 0.4 0.5turn);}", "entry.scss", &.{}, .{ .quiet = true, .output_style = .compressed });
+    defer std.testing.allocator.free(css);
+    try std.testing.expectEqualStrings("a{p0:oklch(.5 .1 20);p1:lch(50 .5 none/.5);p2:lab(none .5 -0.5);p3:color(srgb .5 .25 none/.5);p4:hsl(none 20% 30%);p5:hwb(none 20% 30%);p6:lab(54.2905414047 80.8049281704 69.8909647686);p7:oklab(.722823804 -.1909049345 .1429990962/.5);p8:red;p9:lab(100 0 0);p10:color-mix(in oklch,color(xyz 1.8555234315 1.6778955374 1.5435312848)100%,red);p11:oklch(1 .4 180)}\n", css);
 }
 
 test "api: a loop's variable that an import then forwards" {
