@@ -95,6 +95,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Compressed output shortens colors as the official CLI does, and
   `color.adjust()`, `color.change()`, `color.grayscale()`,
   `color.complement()` and `color.invert()` treat missing channels as it does.
+- A `calc()` that a loop extends term by term compiles faster and reaches the
+  execution step limit sooner: its cost was counted at half of what it is.
 
 ## 0.5.8 (2026-12-11)
 

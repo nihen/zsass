@@ -1787,7 +1787,8 @@ fn calcExprHasMultiplicativeOp(expr: []const u8) bool {
 pub fn calcHasKnownIncompatibleUnits(expr: []const u8) bool {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
-    return (calcKnownIncompatibleTerms(arena.allocator(), expr) catch return false) != null;
+    var numbers: TermNumbers = .{ .a = arena.allocator() };
+    return (calcKnownIncompatibleTerms(&numbers, expr) catch return false) != null;
 }
 
 /// Two operands of a sum whose units are known to be incompatible, as Sass
@@ -1811,13 +1812,14 @@ pub fn recordCalcIncompatibleTermsMessage(allocator: std.mem.Allocator, expr: []
     defer arena.deinit();
     const message_numbers = value_format.MessageNumbers.begin();
     defer message_numbers.end();
-    if (calcCompoundTermInKeptSum(arena.allocator(), expr) catch return false) |number| {
+    var numbers: TermNumbers = .{ .a = arena.allocator() };
+    if (calcCompoundTermInKeptSum(&numbers, expr) catch return false) |number| {
         var number_buf: [256]u8 = undefined;
         const number_msg = std.fmt.bufPrint(&number_buf, "Number {s} isn't compatible with CSS calculations.", .{number}) catch return true;
         error_format.setContextMessage(number_msg);
         return true;
     }
-    const terms = (calcKnownIncompatibleTerms(arena.allocator(), expr) catch return false) orelse return false;
+    const terms = (calcKnownIncompatibleTerms(&numbers, expr) catch return false) orelse return false;
     last_incompatible_sum = terms.sum;
     var buf: [256]u8 = undefined;
     const msg = std.fmt.bufPrint(&buf, "{s} and {s} are incompatible.", .{ terms.a, terms.b }) catch return true;
@@ -1826,6 +1828,19 @@ pub fn recordCalcIncompatibleTermsMessage(allocator: std.mem.Allocator, expr: []
 }
 
 const CalcTermNumber = struct { text: []const u8, category: CalcUnitCategory };
+
+/// The numbers of the terms of one text. Both checks of a sum ask for the
+/// same terms, and a term can be a long calculation.
+const TermNumbers = struct {
+    a: std.mem.Allocator,
+    known: std.StringHashMapUnmanaged(?CalcTermNumber) = .empty,
+
+    fn get(self: *TermNumbers, term: []const u8) error{OutOfMemory}!?CalcTermNumber {
+        const entry = try self.known.getOrPut(self.a, term);
+        if (!entry.found_existing) entry.value_ptr.* = calcTermNumber(self.a, term);
+        return entry.value_ptr.*;
+    }
+};
 
 /// The term as a number, if it simplifies to one.
 fn calcTermNumber(a: std.mem.Allocator, term: []const u8) ?CalcTermNumber {
@@ -1846,7 +1861,8 @@ fn calcTermNumber(a: std.mem.Allocator, term: []const u8) ?CalcTermNumber {
 /// on its own.
 /// A number with more than one unit, or a unit below the line, in a sum
 /// the calculation keeps rather than adds up: CSS has no such number.
-fn calcCompoundTermInKeptSum(a: std.mem.Allocator, expr: []const u8) error{OutOfMemory}!?[]const u8 {
+fn calcCompoundTermInKeptSum(numbers: *TermNumbers, expr: []const u8) error{OutOfMemory}!?[]const u8 {
+    const a = numbers.a;
     if (stack_guard.overflowed()) return null;
     var terms: std.ArrayListUnmanaged([]const u8) = .empty;
     var ops: std.ArrayListUnmanaged(u8) = .empty;
@@ -1879,10 +1895,10 @@ fn calcCompoundTermInKeptSum(a: std.mem.Allocator, expr: []const u8) error{OutOf
     try terms.append(a, std.mem.trim(u8, expr[term_start..], " \t\n\r"));
     if (terms.items.len < 2) return null;
 
-    var left = calcTermNumber(a, terms.items[0]);
+    var left = try numbers.get(terms.items[0]);
     var left_text: ?[]const u8 = if (left) |l| l.text else null;
     for (terms.items[1..], ops.items) |term, op| {
-        const right = calcTermNumber(a, term);
+        const right = try numbers.get(term);
         if (left != null and right != null) {
             const joined = try std.fmt.allocPrint(a, "{s} {c} {s}", .{ left.?.text, op, right.?.text });
             if (calcTermNumber(a, joined)) |sum| {
@@ -1905,7 +1921,8 @@ fn isCompoundNumberText(text: []const u8) bool {
     return std.mem.startsWith(u8, text, "calc(");
 }
 
-pub fn calcKnownIncompatibleTerms(a: std.mem.Allocator, expr: []const u8) error{OutOfMemory}!?IncompatibleTerms {
+fn calcKnownIncompatibleTerms(numbers: *TermNumbers, expr: []const u8) error{OutOfMemory}!?IncompatibleTerms {
+    const a = numbers.a;
     if (stack_guard.overflowed()) return null;
     var terms: std.ArrayListUnmanaged([]const u8) = .empty;
     var ops: std.ArrayListUnmanaged(u8) = .empty;
@@ -1947,16 +1964,16 @@ pub fn calcKnownIncompatibleTerms(a: std.mem.Allocator, expr: []const u8) error{
             const close = findMatchingParen(term, j) orelse break;
             const is_call = j > 0 and (std.ascii.isAlphanumeric(term[j - 1]) or term[j - 1] == '-' or term[j - 1] == '_');
             if (!is_call) {
-                if (try calcKnownIncompatibleTerms(a, term[j + 1 .. close])) |inner| return inner;
+                if (try calcKnownIncompatibleTerms(numbers, term[j + 1 .. close])) |inner| return inner;
             }
             j = close;
         }
     }
     if (terms.items.len < 2) return null;
 
-    var left = calcTermNumber(a, terms.items[0]);
+    var left = try numbers.get(terms.items[0]);
     for (terms.items[1..], ops.items) |term, op| {
-        const right = calcTermNumber(a, term);
+        const right = try numbers.get(term);
         if (left != null and right != null) {
             if (areCategoriesKnownIncompatible(left.?.category, right.?.category)) {
                 const first = terms.items[0];

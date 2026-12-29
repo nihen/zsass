@@ -10324,7 +10324,7 @@ pub const VM = struct {
         if (trimmed.len == 0) return error.SassError;
         // Each pass below reads the whole text again: a calculation grown
         // term by term in a loop costs the square of its length.
-        if (!stack_guard.chargeWork(2 * trimmed.len)) return error.OutOfMemory;
+        if (!stack_guard.chargeWork(4 * trimmed.len)) return error.OutOfMemory;
         if (!source_interp_marked and self.hasTopLevelCommaInCalcText(trimmed)) return error.SassError;
         // Text the browser reads keeps its signs as written: calc(a -1).
         // One identifier is itself, hyphens and all: calc(pi-1).
