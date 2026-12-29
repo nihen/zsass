@@ -6516,6 +6516,7 @@ test "api: flow control after an `@import` brings back the variable that it hide
 
 test "api: a module that `meta.load-css()` loads configures only what is not loaded yet" {
     // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; b {y: $y}" }, .{ "_c.scss", "@use \"b\" with ($y: 5);" }, .{ "_d.scss", "@use \"c\"; @use \"b\"; e {f: g}" } }, "@use \"sass:meta\"; @use \"c\"; @include meta.load-css(\"d\");", "b {\n  y: 5;\n}\n\nb {\n  y: 5;\n}\n\ne {\n  f: g;\n}\n");
     try expectFilesCompileError(&.{ .{ "_b.scss", "$y: 1 !default; b {y: $y}" }, .{ "_c.scss", "@forward \"b\";" }, .{ "_d.scss", "@use \"c\" with ($y: 5);" }, .{ "_e.scss", "@use \"d\"; e{f: g}" } }, "@use \"sass:meta\"; @use \"b\"; @include meta.load-css(\"e\");", "This module was already loaded, so it can't be configured using \"with\".");
     try expectFilesCompileTo(&.{ .{ "_b.scss", "$y: 1 !default; b {y: $y}" }, .{ "_c.scss", "@forward \"b\" with ($y: 5 !default);" } }, "@use \"sass:meta\"; @use \"c\"; @use \"b\"; @include meta.load-css(\"c\");", "b {\n  y: 5;\n}\n\nb {\n  y: 5;\n}\n");
 }

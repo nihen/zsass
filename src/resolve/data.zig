@@ -765,6 +765,8 @@ pub const ConfigSeed = struct {
     origin: ?struct { module_id: u32, start: u32 } = null,
     /// A `!default` value that one known only when the module runs replaces.
     yields_to_run: bool = false,
+    /// The module that has the `with` clause.
+    configured_by: ?u32 = null,
     /// A variable that an `@import` saw gives the value, not a `with` clause.
     implicit: bool = false,
 };
@@ -1009,6 +1011,8 @@ pub const WithConfigEntry = struct {
     /// The expression that gives the value, in the module that configures,
     /// when only the run knows it; `value` is then `null`.
     run_expr: ?ExprIndex = null,
+    /// The path of the module that has the `with` clause.
+    configured_by: []const u8 = "",
     /// The value is that of a variable an `@import` saw, which configures
     /// what it can and is no error otherwise.
     implicit: bool = false,
@@ -1146,6 +1150,8 @@ pub const ConfigSeedAccum = struct {
     default_origin: ?ConfigOrigin = null,
     /// A `!default` value further out is known only when the module runs.
     default_yields: bool = false,
+    /// The path of the module whose `with` clause came last.
+    configured_by: []const u8 = "",
     /// A variable that an `@import` saw gives the explicit value.
     implicit: bool = false,
 };

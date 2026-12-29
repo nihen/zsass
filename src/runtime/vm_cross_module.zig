@@ -68,10 +68,7 @@ pub fn runDependencyBody(self: anytype, module_id: u32, rerun_each_call: bool, i
         .forward = is_forward,
     });
     defer _ = self.module_run_sites.pop();
-    // A module that was loaded itself only writes its CSS again.
-    if (std.mem.findScalar(u32, self.config_conflicts.items, module_id) != null and
-        !self.isLoadCssModulePathLoaded(self.program.modules[self.current_module].module_path))
-    {
+    if (std.mem.findScalar(u32, self.config_conflicts.items, module_id) != null) {
         error_format.setContextMessage("This module was already loaded, so it can't be configured using \"with\".");
         return error.SassError;
     }
@@ -1148,9 +1145,10 @@ pub fn runLoadCssModule(self: anytype, resolved_path: []const u8, config: LoadCs
     }
     try child_vm.noteConfigSeeds();
     for (child_program.module_config_seeds) |seed| {
-        if (!seed.implicit and self.isLoadCssModulePathLoaded(child_program.modules[seed.module_id].module_path)) {
-            try child_vm.config_conflicts.append(self.allocator, seed.module_id);
-        }
+        if (seed.implicit or !self.isLoadCssModulePathLoaded(child_program.modules[seed.module_id].module_path)) continue;
+        // A module that was loaded itself only writes its CSS again.
+        if (seed.configured_by) |by| if (self.isLoadCssModulePathLoaded(child_program.modules[by].module_path)) continue;
+        try child_vm.config_conflicts.append(self.allocator, seed.module_id);
     }
     const start_node_idx = self.rule_ir.nodes.items.len;
     if (parent_selector) |parent| {

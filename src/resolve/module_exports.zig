@@ -875,10 +875,11 @@ pub fn applyUseOrForwardConfig(
             return error.SassError;
         }
         try applyConfigTarget(self, target, entry.value, entry.is_default, entry.origin);
+        const acc = self.config_seed_accum.getPtr(packSeedKey(target.module_id, target.slot)).?;
+        acc.configured_by = entry.configured_by;
         if (!entry.is_default) continue;
         // One that only the run knows takes the place of what a `@forward`
         // further in gives.
-        const acc = self.config_seed_accum.getPtr(packSeedKey(target.module_id, target.slot)).?;
         acc.default_yields = entry.run_expr != null or (acc.default_yields and entry.value.kind() == .nil);
     }
 }

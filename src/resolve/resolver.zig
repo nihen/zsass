@@ -2264,6 +2264,9 @@ fn parseWithConfigEntries(ctx: *Ctx, config_extra: ExtraIndex) ResolveError![]Wi
                 return error.SassError;
             }
         }
+        // The file that is imported is as part of the one that imports it.
+        const module_path = if (ctx.visiting_imports.items.len != 0) ctx.visiting_imports.items[0] else ctx.module_path;
+        const configured_by = ctx.pool.get(try ctx.pool.intern(module_path));
         const origin: ?data_mod.ConfigOrigin = if (note_value_origins)
             // The path outlives this module's resolution in the pool.
             .{ .module_path = ctx.pool.get(try ctx.pool.intern(ctx.module_path)), .start = ctx.ast.getNode(expr_node).span_start }
@@ -2275,6 +2278,7 @@ fn parseWithConfigEntries(ctx: *Ctx, config_extra: ExtraIndex) ResolveError![]Wi
             .is_default = (flags & 0b0000_0001) != 0,
             .origin = origin,
             .run_expr = if (run_known) expr_idx else null,
+            .configured_by = configured_by,
         });
     }
 
