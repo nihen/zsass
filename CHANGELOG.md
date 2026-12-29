@@ -73,7 +73,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shared module, and the CSS cache notices a change to a file that
   `meta.load-css()` reads.
 - A `with` clause takes any value, such as the result of a function of another
-  module, which failed unless it could be worked out while loading.
+  module, which failed unless it could be worked out while loading. A variable
+  that a `@forward` sets without `!default` can no longer be given the same
+  value again.
 - Configured variables reach a module that `meta.load-css()` loads before its
   `@if` rules are resolved: these saw the default value.
 - An `@import` passes its variables to the modules that the imported file
@@ -84,6 +86,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   global variables that exist, its CSS is written after the declarations
   before it instead of inside their block, and a module that it forwards after
   another one loaded it is written once.
+- An assignment after an `@import` sets the `!default` variable that it
+  forwards, and importing the file again still writes the same CSS.
 - A module variable that a content block sets has its new value in the rest of
   the mixin.
 - An empty `@media` or `@supports`, or a rule with only a placeholder selector,

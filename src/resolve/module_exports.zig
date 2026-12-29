@@ -850,10 +850,12 @@ pub fn applyUseOrForwardConfig(
         if (lookupVoidFlagInsensitive(&ex.ambiguous_default_vars, entry.name)) return error.SassError;
         const target = lookupVarTargetGated(&ex.default_vars, entry.name, ex.default_vars_has_mixed_alias_keys) orelse
             lookupVarTargetGated(&ex.private_default_vars, entry.name, ex.private_default_vars_has_mixed_alias_keys) orelse {
-            const already_configured = shadowedConfigTarget(ex, entry.name) orelse
+            if (fixedVar(ex, entry.name) != null) return notDeclaredDefault();
+            // One that a `@forward` between passed on has its value already.
+            const passed_on = shadowedConfigTarget(ex, entry.name) orelse
                 lookupVarTargetGated(&ex.vars, entry.name, ex.vars_has_mixed_alias_keys) orelse
                 return notDeclaredDefault();
-            if (loaderExplicitConfigValueForTarget(self, already_configured)) |existing| {
+            if (loaderExplicitConfigValueForTarget(self, passed_on)) |existing| {
                 if (configValueEq(self, existing, entry.value)) continue;
             }
             return notDeclaredDefault();
@@ -873,6 +875,11 @@ pub fn applyUseOrForwardConfig(
             return error.SassError;
         }
         try applyConfigTarget(self, target, entry.value, entry.is_default, entry.origin);
+        if (!entry.is_default) continue;
+        // One that only the run knows takes the place of what a `@forward`
+        // further in gives.
+        const acc = self.config_seed_accum.getPtr(packSeedKey(target.module_id, target.slot)).?;
+        acc.default_yields = entry.run_expr != null or (acc.default_yields and entry.value.kind() == .nil);
     }
 }
 

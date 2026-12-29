@@ -463,7 +463,10 @@ pub fn formatColorCompressed(alloc: std.mem.Allocator, entry: ColorEntry) std.me
             } else {
                 const xyz = color_mod.convert(color_mod.Color.init(entry.channels[0], entry.channels[1], entry.channels[2], entry.channels[3], entry.space), .xyz_d65);
                 try out.print(alloc, "color-mix(in {s},color(xyz ", .{name});
-                try appendCompressedChannels(alloc, &out, xyz.channels, entry.missing & 0x8);
+                // The conversion makes a missing alpha zero.
+                var channels = xyz.channels;
+                if (channelMissing(entry.missing, 3)) channels[3] = 0;
+                try appendCompressedChannels(alloc, &out, channels, 0);
                 try out.appendSlice(alloc, "100%,red)");
                 return out.toOwnedSlice(alloc);
             }

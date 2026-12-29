@@ -575,6 +575,8 @@ pub const ResolvedProgram = struct {
         /// The first `!default` of a variable set before: what the module
         /// is configured with replaces that.
         configurable: bool = false,
+        /// The value is that of a variable which may be unset.
+        unset_ok: bool = false,
     }) = .empty,
 
     mixins: std.ArrayListUnmanaged(ResolvedMixin) = .empty,
@@ -761,6 +763,10 @@ pub const ConfigSeed = struct {
     /// Where the value is written, for a source map: a module and an
     /// offset in it.
     origin: ?struct { module_id: u32, start: u32 } = null,
+    /// A `!default` value that one known only when the module runs replaces.
+    yields_to_run: bool = false,
+    /// A variable that an `@import` saw gives the value, not a `with` clause.
+    implicit: bool = false,
 };
 
 /// A variable of another module that a `with` clause sets to what
@@ -1138,6 +1144,10 @@ pub const ConfigSeedAccum = struct {
     default_set: bool = false,
     default_value: value_mod.Value = value_mod.Value.nil_v,
     default_origin: ?ConfigOrigin = null,
+    /// A `!default` value further out is known only when the module runs.
+    default_yields: bool = false,
+    /// A variable that an `@import` saw gives the explicit value.
+    implicit: bool = false,
 };
 
 pub const StaticEvalListStore = struct {

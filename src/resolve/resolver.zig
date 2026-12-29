@@ -294,6 +294,11 @@ const ImportStarVar = struct {
     /// How many assignments came before the `@import` ended: a variable of
     /// the importing file that one of those set is out of use.
     assigned_before: u32,
+    /// The variable of this file that flow control further on sets.
+    flow_slot: ?SlotId = null,
+    /// The `@import` is in a nested scope and hides a global variable of the
+    /// importing file that was in use.
+    hides_own: bool = false,
 };
 
 const UndoPrev = union {
@@ -865,6 +870,17 @@ const Ctx = struct {
 
     fn lookupImportStarVar(self: *const Ctx, name: []const u8) ?ImportStarVar {
         return name_lookup.lookupStringMapIdentifierInsensitive(ImportStarVar, &self.import_star_vars, name);
+    }
+
+    fn lookupImportStarVarPtr(self: *Ctx, name: []const u8) ?*ImportStarVar {
+        return self.import_star_vars.getPtr(self.importStarVarKey(name) orelse return null);
+    }
+
+    fn importStarVarKey(self: *const Ctx, name: []const u8) ?[]const u8 {
+        if (self.import_star_vars.getKey(name)) |key| return key;
+        var it = self.import_star_vars.keyIterator();
+        while (it.next()) |key| if (identifierEq(key.*, name)) return key.*;
+        return null;
     }
 
     /// The global of this file that a bare assignment made after an `@import`
@@ -2391,6 +2407,106 @@ fn captureImportConfig(ctx: *Ctx) ResolveError!std.ArrayListUnmanaged(WithConfig
     return out;
 }
 
+/// Keeps what the entries of `import_config` that only the run knows have as
+/// the `@import` starts, for a file that sets variables before it forwards.
+fn holdImportConfig(ctx: *Ctx, span: Span, out: *std.ArrayListUnmanaged(StmtIndex)) ResolveError!void {
+    for (ctx.import_config.items) |*entry| {
+        const expr = entry.run_expr orelse continue;
+        // Past every slot of the module, with no name.
+        const slot = @max(ctx.next_local_slot, ctx.prog.max_slot);
+        ctx.next_local_slot = slot + 1;
+        ctx.prog.max_slot = slot + 1;
+        if (!ctx.in_callable) ctx.prog.top_level_locals_end = @max(ctx.prog.top_level_locals_end, slot + 1);
+        try out.append(ctx.a, try appendHiddenAssign(ctx, slot, expr, span));
+        entry.run_expr = try appendExpr(ctx.prog, ctx.a, .{ .kind = .var_ref, .payload = slot, .span = span });
+    }
+}
+
+fn appendHiddenAssign(ctx: *Ctx, slot: SlotId, value_expr: ExprIndex, span: Span) ResolveError!StmtIndex {
+    const idx: StmtIndex = @intCast(ctx.prog.stmts.items.len);
+    const aidx: u32 = @intCast(ctx.prog.assign_stmts.items.len);
+    try ctx.prog.assign_stmts.append(ctx.a, .{
+        .slot = slot,
+        .value_expr = value_expr,
+        .default = false,
+        .global = false,
+        .unset_ok = true,
+    });
+    try ctx.prog.stmts.append(ctx.a, .{ .kind = .assign_var, .payload = aidx, .span = span, .origin_id = ctx.currentOrigin() });
+    return idx;
+}
+
+/// Flow control at the top level that sets a variable of this file, which a
+/// `!default` one that an `@import` forwards hides, brings it back in use if
+/// it runs. A callable declared between may run before or after that: for it,
+/// the variable of this file has the value of the other until then.
+fn keepFlowAssignedGlobals(ctx: *Ctx, ast: *const ast_flat.Ast, span: Span, out: *std.ArrayListUnmanaged(StmtIndex)) ResolveError!void {
+    const root = ast.getNode(ast.root);
+    if (root.tag != .stylesheet_root or ctx.import_star_vars.count() == 0) return;
+    for (readChildList(ast, root.payload)) |child| {
+        const node: NodeIndex = @fromBackingInt(@intCast(child));
+        const n = ast.getNode(node);
+        if (n.span_start < span.end or n.tag == .stmt_variable_decl) continue;
+        try keepFlowAssignedIn(ctx, ast, node, span, .imported, out);
+    }
+}
+
+const FlowAssignedAt = enum { imported, flow_control };
+
+fn keepFlowAssignedIn(ctx: *Ctx, ast: *const ast_flat.Ast, node: NodeIndex, span: Span, at: FlowAssignedAt, out: *std.ArrayListUnmanaged(StmtIndex)) ResolveError!void {
+    const n = ast.getNode(node);
+    const off: ExtraIndex = n.payload;
+    switch (n.tag) {
+        .stmt_variable_decl => {
+            const name = ctx.pool.get(@fromBackingInt(@intCast(ast.getExtraU32(off))));
+            // Not one with `!default` or `!global`.
+            if (ast.getExtraU32(off + 2) != 0) return;
+            // The official CLI makes a local of one that reads itself.
+            if (n.span_end > ast.source.len or mentionsName(ast.source[n.span_start..n.span_end], name, 0)) return;
+            const import_var = ctx.lookupImportStarVarPtr(name) orelse return;
+            if (!import_var.from_default or import_var.depth != 0 or ctx.ownGlobalOverImport(name) != null) return;
+            const slot = lookupGlobalSlot(ctx.prog, name) orelse return;
+            if (at == .imported and !hasResolvedAssignToSlot(ctx.prog, slot)) return;
+            if (at == .flow_control and import_var.flow_slot == null) return;
+            import_var.flow_slot = slot;
+            try copyImportedToOwn(ctx, name, import_var, slot, span, out);
+            // From here on it is in use.
+            if (at == .flow_control) import_var.assigned_before -= 1;
+        },
+        .stmt_if => {
+            try keepFlowAssignedInList(ctx, ast, ast.getExtraU32(off + 1), span, at, out);
+            const elseif_count = ast.getExtraU32(off + 2);
+            var q: ExtraIndex = off + 4;
+            for (0..elseif_count) |_| {
+                try keepFlowAssignedInList(ctx, ast, ast.getExtraU32(q), span, at, out);
+                q += 2;
+            }
+            try keepFlowAssignedInList(ctx, ast, ast.getExtraU32(q - 1), span, at, out);
+        },
+        .stmt_for => try keepFlowAssignedInList(ctx, ast, ast.getExtraU32(off + 3), span, at, out),
+        .stmt_each => try keepFlowAssignedInList(ctx, ast, ast.getExtraU32(off + 2 + ast.getExtraU32(off)), span, at, out),
+        .stmt_while => try keepFlowAssignedInList(ctx, ast, ast.getExtraU32(off + 1), span, at, out),
+        else => {},
+    }
+}
+
+fn keepFlowAssignedInList(ctx: *Ctx, ast: *const ast_flat.Ast, body_extra: u32, span: Span, at: FlowAssignedAt, out: *std.ArrayListUnmanaged(StmtIndex)) ResolveError!void {
+    if (body_extra == std.math.maxInt(u32)) return;
+    for (readChildList(ast, body_extra)) |child| try keepFlowAssignedIn(ctx, ast, @fromBackingInt(@intCast(child)), span, at, out);
+}
+
+/// Gives the variable of this file at `slot` the value of the one that an
+/// `@import` forwards by that name, which stays in use.
+fn copyImportedToOwn(ctx: *Ctx, name: []const u8, import_var: *ImportStarVar, slot: SlotId, span: Span, out: *std.ArrayListUnmanaged(StmtIndex)) ResolveError!void {
+    const target = lookupConfigVarTargetInsensitive(&ctx.star_vars, name) orelse return;
+    const cidx: u32 = @intCast(ctx.prog.cross_var_refs.items.len);
+    try ctx.prog.cross_var_refs.append(ctx.a, .{ .module_id = target.module_id, .slot = target.slot });
+    const expr = try appendExpr(ctx.prog, ctx.a, .{ .kind = .cross_var_ref, .payload = cidx, .span = span });
+    try noteAssignedValue(ctx, slot, expr, false);
+    try out.append(ctx.a, try appendHiddenAssign(ctx, slot, expr, span));
+    import_var.assigned_before = @intCast(ctx.prog.assign_stmts.items.len);
+}
+
 fn addImportConfig(
     ctx: *Ctx,
     out: *std.ArrayListUnmanaged(WithConfigEntry),
@@ -3170,7 +3286,9 @@ fn applyImplicitImportConfigEntries(
         // `null` configures nothing.
         if (!entry.implicit or (entry.value.kind() == .nil and entry.run_expr == null)) continue;
         const target = unloadedConfigTarget(loader, ex, known_before_count, entry.name) orelse continue;
+        const with_clause = module_exports.loaderHasExplicitConfigForTarget(loader, target);
         try applyConfigTarget(loader, target, entry.value, false, entry.origin);
+        if (!with_clause) loader.config_seed_accum.getPtr(packSeedKey(target.module_id, target.slot)).?.implicit = true;
         if (entry.run_expr) |expr| try ctx.prog.run_configs.append(ctx.a, .{
             .module_id = target.module_id,
             .slot = target.slot,
@@ -3431,12 +3549,15 @@ fn mergeForwardRuleIntoImportScope(ctx: *Ctx, fr: ForwardRuleResolved) ResolveEr
                     try ctx.star_vars.put(ctx.a, out_name, entry.value_ptr.*);
                 }
                 // Importing it again leaves the variable in use as it is.
-                const known = if (same_existing) ctx.lookupImportStarVar(out_name) else null;
+                const before = ctx.lookupImportStarVar(out_name);
+                const known = if (same_existing) before else null;
                 const depth: u32 = @intCast(ctx.scopes.items.len);
                 try ctx.recordMapMut(ctx.a, .import_star_vars, out_name);
                 try ctx.import_star_vars.put(ctx.a, out_name, .{
                     .from_default = is_default_export,
                     .depth = depth,
+                    .flow_slot = if (known) |k| k.flow_slot else null,
+                    .hides_own = depth != 0 and (if (before) |b| (b.depth == depth and b.hides_own) or ctx.ownGlobalOverImport(out_name) != null else true),
                     .assigned_before = if (known != null and known.?.depth == depth) known.?.assigned_before else @intCast(ctx.prog.assign_stmts.items.len),
                 });
                 try rebindUnassignedGlobalVarRefsToCrossTarget(ctx, out_name, entry.value_ptr.*);
@@ -3838,6 +3959,9 @@ fn resolveExprVariable(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         if (ctx.ownGlobalOverImport(raw_name)) |global_slot| {
             return try appendExpr(ctx.prog, ctx.a, .{ .kind = .var_ref, .payload = global_slot, .span = span });
         }
+        if (ctx.in_callable) if (ctx.lookupImportStarVar(raw_name)) |import_var| if (import_var.flow_slot) |own| {
+            return try appendExpr(ctx.prog, ctx.a, .{ .kind = .var_ref, .payload = own, .span = span });
+        };
         if (try tryResolveCrossVarStaticExpr(ctx, cross, span)) |static_expr| {
             return static_expr;
         }
@@ -11936,7 +12060,21 @@ fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtI
     }
     const star_target = ctx.lookupStarVar(name_id);
     const from_import_default = ctx.importStarVarIsDefault(name);
-    const needs_global_path = ctx.scopes.items.len == 0 or is_global or ctx.nestedImportHasVar(name_id) or ctx.importSetsGlobal(name_id);
+    const import_sets_global = ctx.importSetsGlobal(name_id);
+    var sets_import = ctx.nestedImportHasVar(name_id);
+    if (sets_import and !is_default and !is_global and ctx.lookupScopedSlot(name_id) == null) {
+        const import_name = ctx.importStarVarKey(name).?;
+        const import_var = ctx.import_star_vars.get(import_name).?;
+        if (lookupGlobalSlot(ctx.prog, name)) |own| if (import_var.hides_own and hasResolvedAssignToSlot(ctx.prog, own)) {
+            // It hides a global of this file: the assignment makes a local.
+            sets_import = false;
+            if (import_var.depth == ctx.scopes.items.len) {
+                try ctx.recordMapMut(ctx.a, .import_star_vars, import_name);
+                _ = ctx.import_star_vars.remove(import_name);
+            }
+        };
+    }
+    const needs_global_path = ctx.scopes.items.len == 0 or is_global or sets_import or import_sets_global;
     // SAFETY: both branches below assign it.
     var slot: SlotId = undefined;
     // SAFETY: both branches below assign it.
@@ -11954,7 +12092,7 @@ fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtI
             // give CSS made with the new value.
             if (star_target) |target| {
                 const makes_own = is_top_level_decl and from_import_default and !is_global and
-                    (!is_default or ctx.ownGlobalOverImport(name) != null);
+                    ctx.ownGlobalOverImport(name) != null;
                 if (!makes_own) break :blk try encodeCrossAssignSlot(target.module_id, target.slot);
             }
             const global_slot = lookupGlobalSlot(ctx.prog, name) orelse try ctx.declareGlobal(name_id);
@@ -11996,6 +12134,7 @@ fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtI
     const takes_config = declares_default and lookupIdentifierIdInsensitive(&ctx.prog.default_vars, name) == null;
     const configurable = takes_config and was_assigned;
     const initial_config = if (takes_config) ctx.lookupInitialConfig(name) else null;
+    const configured_at_run = if (ctx.loader) |loader| loader.configured_at_run else false;
     const initial_config_value: ?value_mod.Value = blk: {
         const configured = (initial_config orelse break :blk null).value;
         // `null` leaves the variable to its own value.
@@ -12004,7 +12143,7 @@ fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtI
 
     if (decodeCrossAssignSlot(slot) != null) {
         try noteAssignedValue(ctx, slot, val_e, is_default);
-    } else if (if (initial_config) |config| config.run_expr != null else takes_config and ctx.loader != null and ctx.loader.?.configured_at_run) {
+    } else if (takes_config and (if (initial_config) |config| config.run_expr != null or (config.is_default and configured_at_run) else configured_at_run)) {
         // The run gives it its value.
         removeStaticSlotValue(ctx.prog, slot);
         try ctx.prog.callable_set_slots.put(ctx.a, slot, {});
@@ -12047,7 +12186,7 @@ fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtI
         .slot = slot,
         .value_expr = val_e,
         .default = is_default,
-        .global = is_global or writes_outer,
+        .global = is_global or writes_outer or import_sets_global,
         .fresh = fresh,
         .configurable = configurable,
     });
@@ -12524,6 +12663,8 @@ const ModuleStmtDeps = struct {
     pub const findMatchingParenSimple = resolverFindMatchingParenSimple;
     pub const resolverStderrPrint = resolverResolverStderrPrint;
     pub const captureImportConfig = resolverCaptureImportConfig;
+    pub const holdImportConfig = resolverHoldImportConfig;
+    pub const keepFlowAssignedGlobals = resolverKeepFlowAssignedGlobals;
     pub const snapshotStringMap = resolverSnapshotStringMap;
     pub const restoreStringMap = resolverRestoreStringMap;
     pub const predeclareTopLevelCallables = resolverPredeclareTopLevelCallables;
@@ -12556,6 +12697,8 @@ const resolverResolveMediaParenExpression = resolveMediaParenText;
 const resolverFindMatchingParenSimple = findMatchingParenSimple;
 const resolverResolverStderrPrint = resolverStderrPrint;
 const resolverCaptureImportConfig = captureImportConfig;
+const resolverHoldImportConfig = holdImportConfig;
+const resolverKeepFlowAssignedGlobals = keepFlowAssignedGlobals;
 const resolverSnapshotStringMap = snapshotStringMap;
 const resolverRestoreStringMap = restoreStringMap;
 const resolverPredeclareTopLevelCallables = predeclareTopLevelCallables;
@@ -13915,7 +14058,20 @@ fn appendResolvedRootStmt(
     out: *std.ArrayListUnmanaged(StmtIndex),
     node: NodeIndex,
 ) ResolveError!void {
+    const n = ctx.ast.getNode(node);
+    const at_top = ctx.scopes.items.len == 0 and ctx.nested_stmt_depth == 0 and ctx.import_star_vars.count() != 0;
+    const span: Span = .{ .start = n.span_start, .end = n.span_end };
+    if (at_top and n.tag != .stmt_variable_decl) try keepFlowAssignedIn(ctx, ctx.ast, node, span, .flow_control, out);
     const idx = try resolveStmt(ctx, node);
+    copy: {
+        if (!at_top or n.tag != .stmt_variable_decl) break :copy;
+        const name = ctx.pool.get(@fromBackingInt(@intCast(ctx.ast.getExtraU32(n.payload))));
+        const import_var = ctx.lookupImportStarVarPtr(name) orelse break :copy;
+        const own = import_var.flow_slot orelse break :copy;
+        if (ctx.ownGlobalOverImport(name) != null) break :copy;
+        try out.append(ctx.a, idx);
+        return copyImportedToOwn(ctx, name, import_var, own, span, out);
+    }
     if (ctx.pending_extra_top.items.len > 0) {
         try out.ensureUnusedCapacity(ctx.a, ctx.pending_extra_top.items.len + 1);
         for (ctx.pending_extra_top.items) |ex| {

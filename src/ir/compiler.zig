@@ -3328,7 +3328,8 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
                 }
                 try noteValueOrigin(ctx, valueOriginOf(ctx, config.value_expr), 0);
                 const default_flag = if (config.is_default) opcode_mod.configure_global_flag_default else 0;
-                try ctx.cb.emit(.configure_global, try checkedU16(config.module_id, "configured module"), config.slot | default_flag);
+                const implicit_flag = if (config.implicit) opcode_mod.configure_global_flag_implicit else 0;
+                try ctx.cb.emit(.configure_global, try checkedU16(config.module_id, "configured module"), config.slot | default_flag | implicit_flag);
             }
             try ctx.cb.emit(.run_dependency, try checkedU16(dep.module_id, "dependency module"), arg_b);
         },
@@ -4222,7 +4223,13 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
                 skip = ctx.cb.code.items.len;
                 try ctx.cb.emit(.jmp_if_false, 0, 0);
             }
-            try compileExpr(assignValueCtx(ctx, a.value_expr), a.value_expr);
+            const value = exprAt(resolved, a.value_expr);
+            if (a.unset_ok and value.kind == .var_ref) {
+                try noteLocalFallbacks(ctx, value.payload);
+                try ctx.cb.emit(.load_local, opcode_mod.load_local_flag_unset_ok, remapLocalSlot(ctx, value.payload));
+            } else {
+                try compileExpr(assignValueCtx(ctx, a.value_expr), a.value_expr);
+            }
             try emitStoreVariable(ctx, store_op, a.slot, valueOriginOf(ctx, a.value_expr));
             const j_else = skip orelse return;
             // A `!default` that sets nothing makes no variable where the slot

@@ -258,6 +258,13 @@ pub fn resolveImportedFile(ctx: anytype, url_text: []const u8, span: Span, url_s
         .span = span,
         .origin_id = ctx.currentOrigin(),
     });
+    for (child_raw) |u| {
+        const tag = child_ast_ptr.getNode(@fromBackingInt(@intCast(u))).tag;
+        if (tag == .stmt_forward) break;
+        if (tag != .stmt_variable_decl) continue;
+        try deps.holdImportConfig(ctx, span, &expanded_top);
+        break;
+    }
     try deps.predeclareTopLevelCallables(ctx, child_raw);
     const saved_root_scopes = ctx.file_root_scopes;
     const saved_root_nested = ctx.file_root_nested_depth;
@@ -301,6 +308,9 @@ pub fn resolveImportedFile(ctx: anytype, url_text: []const u8, span: Span, url_s
     var fi: usize = import_forward_before;
     while (fi < ctx.forward_rules.items.len) : (fi += 1) {
         try deps.mergeForwardRuleIntoImportScope(ctx, ctx.forward_rules.items[fi]);
+    }
+    if (import_is_top_level and ctx.forward_rules.items.len != import_forward_before) {
+        try deps.keepFlowAssignedGlobals(ctx, saved_ast, span, &expanded_top);
     }
 
     if (child_first_module_directive != null) {

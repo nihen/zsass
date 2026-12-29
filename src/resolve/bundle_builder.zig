@@ -126,6 +126,8 @@ pub fn buildResolvedBundleFromResolver(
             .module_id = unpacked.module_id,
             .slot = unpacked.slot,
             .value = if (use_explicit) acc.explicit_value else acc.default_value,
+            .implicit = acc.implicit,
+            .yields_to_run = !use_explicit and acc.default_yields,
             .origin = origin: {
                 const o = (if (use_explicit) acc.explicit_origin else acc.default_origin) orelse break :origin null;
                 const id = mr.id_by_path_ptr.get(o.module_path) orelse break :origin null;

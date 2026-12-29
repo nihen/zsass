@@ -68,6 +68,13 @@ pub fn runDependencyBody(self: anytype, module_id: u32, rerun_each_call: bool, i
         .forward = is_forward,
     });
     defer _ = self.module_run_sites.pop();
+    // A module that was loaded itself only writes its CSS again.
+    if (std.mem.findScalar(u32, self.config_conflicts.items, module_id) != null and
+        !self.isLoadCssModulePathLoaded(self.program.modules[self.current_module].module_path))
+    {
+        error_format.setContextMessage("This module was already loaded, so it can't be configured using \"with\".");
+        return error.SassError;
+    }
     const shadow_copy = rerun_each_call or
         (self.load_css_module_tag_override != null and self.load_css_module_tag_override.? != self.current_module);
     // The rules of a file imported in a style rule come after what that rule
@@ -82,7 +89,14 @@ pub fn runDependencyBody(self: anytype, module_id: u32, rerun_each_call: bool, i
     const start_node_idx = self.rule_ir.nodes.items.len;
     if (shadow_copy) {
         const owner_module = self.effectiveModuleTag();
-        if (rerun_each_call and self.shadow_context_root_tag == null) {
+        if (rerun_each_call and self.shadow_context_root_tag == self.program_context_root_tag) {
+            // `@extend` in the imported file also reaches the CSS that a module
+            // `meta.load-css()` runs has of it already.
+            if (self.program_context_root_tag) |program_root| {
+                if (self.findVisibleShadowModuleTag(program_root, module_id)) |loaded_tag| {
+                    try self.registerVisibleLoadCssModule(owner_module, program_root, module_id, loaded_tag);
+                }
+            }
             if (self.reusableRerunShadowRoot(owner_module)) |context_root| {
                 if (self.findVisibleShadowModuleTag(context_root, module_id)) |existing_tag| {
                     try self.registerVisibleLoadCssModule(owner_module, context_root, module_id, existing_tag);
@@ -1133,6 +1147,11 @@ pub fn runLoadCssModule(self: anytype, resolved_path: []const u8, config: LoadCs
         if (seed.value.kind() != .nil) try child_vm.noteConfiguredGlobal(seed.module_id, seed.slot, seed.value);
     }
     try child_vm.noteConfigSeeds();
+    for (child_program.module_config_seeds) |seed| {
+        if (!seed.implicit and self.isLoadCssModulePathLoaded(child_program.modules[seed.module_id].module_path)) {
+            try child_vm.config_conflicts.append(self.allocator, seed.module_id);
+        }
+    }
     const start_node_idx = self.rule_ir.nodes.items.len;
     if (parent_selector) |parent| {
         if (is_plain_css_source) {

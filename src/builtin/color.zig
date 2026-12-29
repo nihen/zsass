@@ -3987,6 +3987,8 @@ fn color_invertImpl(ctx: *BuiltinContext, args: []const Value, arg_names: []cons
         return error.BuiltinType;
     }
 
+    if (weight == 0.0) return c;
+
     const legacy_rgb_channels = source_legacy and working_space == .srgb;
     const original_channels = if (legacy_rgb_channels)
         [3]f64{
