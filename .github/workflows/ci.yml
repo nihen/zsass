@@ -24,11 +24,6 @@ jobs:
             experimental: false
             run_spec: true
             run_fmt: true
-          - os: macos-latest
-            zig: '0.17.1'
-            experimental: false
-            run_spec: false
-            run_fmt: false
           - os: windows-latest
             zig: '0.17.1'
             experimental: false
@@ -95,6 +90,24 @@ jobs:
         run: |
           zig build -Doptimize=ReleaseFast
           scripts/security_regression.sh zig-out/bin/zsass
+
+  # The unit tests run on macOS after the merge and daily (macos.yml).
+  macos-build:
+    name: Build for macOS (cross-compiled)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29  # v2
+        with:
+          version: 0.17.1
+
+      - name: Build
+        run: |
+          zig build -Dtarget=aarch64-macos
+          zig build -Dtarget=x86_64-macos
 
   shellcheck:
     name: Shellcheck

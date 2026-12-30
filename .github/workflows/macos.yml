@@ -1,0 +1,32 @@
+name: macOS
+
+# Not run for pull requests: the hosted macOS runners are often not
+# available, and a job that gets none is cancelled after 15 minutes.
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 20 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Unit tests on macOS
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29  # v2
+        with:
+          version: 0.17.1
+
+      - name: Build
+        run: zig build
+
+      - name: Unit tests
+        run: zig build unit-test
