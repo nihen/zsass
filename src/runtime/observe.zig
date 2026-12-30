@@ -186,7 +186,7 @@ fn disassembleInstruction(
         .local_binop_local_store => try std.fmt.bufPrint(&arg_buf, "binop={d}", .{inst.arg_a}),
         .local_inc_const, .store_const_local => try std.fmt.bufPrint(&arg_buf, "slot={d} const={d}", .{ inst.arg_a, inst.arg_b }),
         .emit_rule_end_pop => try std.fmt.bufPrint(&arg_buf, "", .{}),
-        .jmp, .jmp_if_false, .jmp_if_true => try std.fmt.bufPrint(&arg_buf, "rel={d}", .{@as(i32, @bitCast(inst.arg_b))}),
+        .jmp, .jmp_if_false, .jmp_if_true, .jmp_if_no_callee => try std.fmt.bufPrint(&arg_buf, "rel={d}", .{@as(i32, @bitCast(inst.arg_b))}),
         .enter_frame => try std.fmt.bufPrint(&arg_buf, "locals={d}", .{inst.arg_a}),
         .load_arg => try std.fmt.bufPrint(&arg_buf, "idx={d}", .{inst.arg_a}),
         .set_content => try std.fmt.bufPrint(&arg_buf, "mod={d} content={d}", .{ inst.arg_a, inst.arg_b }),

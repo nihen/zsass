@@ -1013,7 +1013,7 @@ fn peepholeFuseSuperinstructions(
 
     for (code, 0..) |inst, i| {
         switch (inst.opcode()) {
-            .jmp, .jmp_if_false, .jmp_if_true, .for_test, .for_step, .branch_local_cmp_local_false, .each_test, .each_step => {
+            .jmp, .jmp_if_false, .jmp_if_true, .jmp_if_no_callee, .for_test, .for_step, .branch_local_cmp_local_false, .each_test, .each_step => {
                 const off: i32 = @bitCast(inst.arg_b);
                 const dst: i64 = @as(i64, @intCast(i)) + 1 + @as(i64, off);
                 if (dst >= 0 and dst < n) {
@@ -1327,7 +1327,7 @@ fn peepholeFuseSuperinstructions(
 
     for (code, 0..) |inst, j| {
         switch (inst.opcode()) {
-            .jmp, .jmp_if_false, .jmp_if_true, .for_test, .for_step, .branch_local_cmp_local_false, .each_test, .each_step => {
+            .jmp, .jmp_if_false, .jmp_if_true, .jmp_if_no_callee, .for_test, .for_step, .branch_local_cmp_local_false, .each_test, .each_step => {
                 const new_j: usize = @intCast(old_to_new[j]);
                 const off_old: i32 = @bitCast(inst.arg_b);
                 const dst_old: i64 = @as(i64, @intCast(j)) + 1 + @as(i64, off_old);
@@ -2484,80 +2484,20 @@ fn emitStaticArgumentError(ctx: CompileCtx, message: []const u8, callable: opcod
     try ctx.cb.emit(.emit_error, 4, @backingInt(callable));
 }
 
-fn emitForcedSassError(ctx: CompileCtx) CompileError!void {
-    const nil_idx = try ctx.cb.addConst(Value.nil_v);
-    try ctx.cb.emit(.load_const, 0, nil_idx);
-    try ctx.cb.emit(.emit_error, 0, 0);
-}
+/// A call of a built-in function that a function declared later may take the
+/// place of: `call`, when that one is there, and `other` have the same
+/// arguments.
+const LateCall = struct { call: ExprIndex, other: ExprIndex };
 
-fn builtinRejectsSassScriptModulo(builtin_id: u32) bool {
-    return switch (builtin_id) {
-        // global round() must still prefer Sass builtin dispatch for SassScript `%`
-        // so `round(7 % 3, 1)` errors as a two-arg builtin call rather than
-        // lowering as CSS round().
-        3 => true,
-        // math.sqrt / pow / log / trig / atan2 / hypot / exp / sign / mod / rem
-        11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 105, 106, 107, 108 => true,
-        else => false,
-    };
-}
-
-fn exprContainsModulo(resolved: *const ResolvedProgram, idx: ExprIndex) bool {
-    // The arguments of each call are walked, those of the calls in it again.
-    if (!stack_guard.chargeWork(1)) return false;
-    const ex = exprAt(resolved, idx);
-    return switch (ex.kind) {
-        .binary => blk: {
-            const b = resolved.binary_exprs.items[ex.payload];
-            if (b.op == .mod) break :blk true;
-            break :blk exprContainsModulo(resolved, b.lhs) or exprContainsModulo(resolved, b.rhs);
-        },
-        .unary => blk: {
-            const u = resolved.unary_exprs.items[ex.payload];
-            break :blk exprContainsModulo(resolved, u.operand);
-        },
-        .call => blk: {
-            const c = resolved.call_exprs.items[ex.payload];
-            var i: u32 = 0;
-            while (i < c.arg_count) : (i += 1) {
-                if (exprContainsModulo(resolved, resolved.call_args.items[c.arg_start + i])) break :blk true;
-            }
-            break :blk false;
-        },
-        .builtin_call => blk: {
-            const c = resolved.builtin_calls.items[ex.payload];
-            var i: u32 = 0;
-            while (i < c.arg_count) : (i += 1) {
-                if (exprContainsModulo(resolved, resolved.call_args.items[c.arg_start + i])) break :blk true;
-            }
-            break :blk false;
-        },
-        .if_builtin => blk: {
-            const c = resolved.call_exprs.items[ex.payload];
-            var i: u32 = 0;
-            while (i < c.arg_count) : (i += 1) {
-                if (exprContainsModulo(resolved, resolved.call_args.items[c.arg_start + i])) break :blk true;
-            }
-            break :blk false;
-        },
-        .list => blk: {
-            const l = resolved.list_exprs.items[ex.payload];
-            var i: u32 = 0;
-            while (i < l.elem_count) : (i += 1) {
-                if (exprContainsModulo(resolved, resolved.list_elems.items[l.elem_start + i])) break :blk true;
-            }
-            break :blk false;
-        },
-        .interp => blk: {
-            const ip = resolved.interp_exprs.items[ex.payload];
-            var i: u32 = 0;
-            while (i < ip.part_count) : (i += 1) {
-                if (exprContainsModulo(resolved, resolved.interp_parts.items[ip.part_start + i])) break :blk true;
-            }
-            break :blk false;
-        },
-        else => false,
-    };
+fn lateCall(resolved: *const ResolvedProgram, payload: u32) ?LateCall {
+    const c = resolved.call_exprs.items[payload];
+    const args = resolved.call_args.items[c.arg_start..][0..c.arg_count];
+    if (args.len != 3) return null;
+    const call = exprAt(resolved, args[1]);
+    if (call.kind != .call) return null;
+    const late = resolved.call_exprs.items[call.payload];
+    if (late.late_callee == data_mod.no_expr or late.late_callee != args[0] or late.callee_id != data_mod.no_callable_id) return null;
+    return .{ .call = args[1], .other = args[2] };
 }
 
 fn mapUnaryOpcode(op: UnaryOp) Opcode {
@@ -2739,6 +2679,78 @@ fn noteCallArgOrigins(ctx: CompileCtx, arg_start: u32, arg_count: u32) CompileEr
     }
 }
 
+/// Calls the callee below the arguments, which are on the stack.
+fn emitCall(ctx: CompileCtx, payload: u32) CompileError!void {
+    const c = ctx.resolved.call_exprs.items[payload];
+    const meta_idx = try addBuiltinCallMeta(ctx, c.arg_start, c.arg_count, std.math.maxInt(u32));
+    if (!c.callee_is_css or c.late_callee != data_mod.no_expr) try noteCallArgOrigins(ctx, c.arg_start, c.arg_count);
+    try ctx.cb.emit(.call_indirect, 0, meta_idx);
+}
+
+/// Calls the built-in function with the arguments on the stack.
+fn emitBuiltinCall(ctx: CompileCtx, payload: u32) CompileError!void {
+    const c = ctx.resolved.builtin_calls.items[payload];
+    if (c.local_slot_hint != std.math.maxInt(u32)) try noteLocalFallbacks(ctx, c.local_slot_hint);
+    const meta_idx = try addBuiltinCallMeta(ctx, c.arg_start, c.arg_count, remapLocalSlotHint(ctx, c.local_slot_hint));
+    if (c.global_name != .none) {
+        if (!c.calculation) ctx.cb.builtin_call_meta.items[meta_idx].global_replacement = builtin_mod.globalBuiltinRow(ctx.pool.get(c.global_name));
+        ctx.cb.builtin_call_meta.items[meta_idx].quiet_global = c.quiet_global;
+        ctx.cb.builtin_call_meta.items[meta_idx].global_call = true;
+        ctx.cb.builtin_call_meta.items[meta_idx].sass_function = c.sass_function;
+        ctx.cb.builtin_call_meta.items[meta_idx].calculation_call = !c.sass_function and
+            css_utils.isCalculationFunctionName(ctx.pool.get(c.global_name));
+    }
+    try ctx.cb.emit(.call_builtin, try checkedU16(c.builtin_id, "builtin id"), meta_idx);
+}
+
+/// Compiles the arguments of `late` once, for whichever is called. False when
+/// the built-in function does not just take them.
+fn compileLateCall(ctx: CompileCtx, late: LateCall) CompileError!bool {
+    const resolved = ctx.resolved;
+    const call_ex = exprAt(resolved, late.call);
+    const call = resolved.call_exprs.items[call_ex.payload];
+    // Each declaration that may come first has put a call around the others.
+    var other_ex = exprAt(resolved, late.other);
+    while (other_ex.kind == .if_builtin) {
+        const next = lateCall(resolved, other_ex.payload) orelse return false;
+        if (resolved.call_exprs.items[exprAt(resolved, next.call).payload].arg_start != call.arg_start) return false;
+        other_ex = exprAt(resolved, next.other);
+    }
+    if (other_ex.kind != .builtin_call) return false;
+    const other = resolved.builtin_calls.items[other_ex.payload];
+    if (other.arg_start != call.arg_start or other.arg_count != call.arg_count or
+        other.prebound_kind != .none or other.builtin_id == meta_call_builtin_id) return false;
+    const args = resolved.call_args.items[call.arg_start..][0..call.arg_count];
+    const argc = std.math.cast(u16, args.len) orelse return false;
+
+    const span = ctx.cb.current_span;
+    defer ctx.cb.current_span = span;
+    ctx.cb.setSourceSpan(call_ex.span);
+    try compileExpr(ctx, call.late_callee);
+    var ex = exprAt(resolved, late.other);
+    while (ex.kind == .if_builtin) {
+        const next = lateCall(resolved, ex.payload).?;
+        try ctx.cb.emit(.dup, 0, 0);
+        const jmp_known = ctx.cb.code.items.len;
+        try ctx.cb.emit(.jmp_if_true, 0, 0);
+        try ctx.cb.emit(.pop, 0, 0);
+        try compileExpr(ctx, resolved.call_exprs.items[exprAt(resolved, next.call).payload].late_callee);
+        ctx.cb.patchJmp(jmp_known, ctx.cb.code.items.len);
+        ex = exprAt(resolved, next.other);
+    }
+    for (args) |arg| try compileExpr(ctx, arg);
+    const jmp_other = ctx.cb.code.items.len;
+    try ctx.cb.emit(.jmp_if_no_callee, argc, 0);
+    try emitCall(ctx, call_ex.payload);
+    const jmp_end = ctx.cb.code.items.len;
+    try ctx.cb.emit(.jmp, 0, 0);
+    ctx.cb.patchJmp(jmp_other, ctx.cb.code.items.len);
+    ctx.cb.setSourceSpan(other_ex.span);
+    try emitBuiltinCall(ctx, other_ex.payload);
+    ctx.cb.patchJmp(jmp_end, ctx.cb.code.items.len);
+    return true;
+}
+
 fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
     try stack_guard.check();
     const resolved = ctx.resolved;
@@ -2804,7 +2816,9 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
                 const legacy_if = resolver.isLegacyIfMissingMessage(ctx.pool.get(@fromBackingInt(ex.payload)));
                 try ctx.cb.emit(.emit_error, if (legacy_if) 2 else 1, 0);
             } else {
-                try emitForcedSassError(ctx);
+                const nil_idx = try ctx.cb.addConst(Value.nil_v);
+                try ctx.cb.emit(.load_const, 0, nil_idx);
+                try ctx.cb.emit(.emit_error, 0, 0);
             }
         },
         .var_ref => {
@@ -2879,16 +2893,6 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
         },
         .call => {
             const c = resolved.call_exprs.items[ex.payload];
-            if (c.callee_is_css and c.late_callee == data_mod.no_expr and c.arg_count >= 2 and c.callee_name != .none) {
-                const call_name = ctx.pool.get(c.callee_name);
-                if (std.ascii.eqlIgnoreCase(call_name, "calc-size")) {
-                    const second = resolved.call_args.items[c.arg_start + 1];
-                    if (exprContainsModulo(resolved, second)) {
-                        try emitForcedSassError(ctx);
-                        return;
-                    }
-                }
-            }
             var flags: u16 = 0;
             var module_bits: u16 = 0;
             var handle: u32 = c.callee_id;
@@ -2914,9 +2918,7 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
                 const ai = resolved.call_args.items[c.arg_start + i];
                 try compileExpr(ctx, ai);
             }
-            const meta_idx = try addBuiltinCallMeta(ctx, c.arg_start, c.arg_count, std.math.maxInt(u32));
-            if (!c.callee_is_css or c.late_callee != data_mod.no_expr) try noteCallArgOrigins(ctx, c.arg_start, c.arg_count);
-            try ctx.cb.emit(.call_indirect, 0, meta_idx);
+            try emitCall(ctx, ex.payload);
         },
         .builtin_call => {
             const c = resolved.builtin_calls.items[ex.payload];
@@ -2934,16 +2936,6 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
                 const idx = try ctx.cb.addConst(target);
                 try ctx.cb.emit(.load_const, 0, idx);
                 return;
-            }
-            if (builtinRejectsSassScriptModulo(c.builtin_id)) {
-                var i: u32 = 0;
-                while (i < c.arg_count) : (i += 1) {
-                    const ai = resolved.call_args.items[c.arg_start + i];
-                    if (exprContainsModulo(resolved, ai)) {
-                        try emitForcedSassError(ctx);
-                        return;
-                    }
-                }
             }
             if (c.builtin_id == meta_call_builtin_id) {
                 const control_idx = findMetaControlArgIndex(ctx, c.arg_start, c.arg_count, "function") orelse {
@@ -2974,17 +2966,7 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
                 const ai = resolved.call_args.items[c.arg_start + i];
                 try compileExpr(ctx, ai);
             }
-            if (c.local_slot_hint != std.math.maxInt(u32)) try noteLocalFallbacks(ctx, c.local_slot_hint);
-            const meta_idx = try addBuiltinCallMeta(ctx, c.arg_start, c.arg_count, remapLocalSlotHint(ctx, c.local_slot_hint));
-            if (c.global_name != .none) {
-                if (!c.calculation) ctx.cb.builtin_call_meta.items[meta_idx].global_replacement = builtin_mod.globalBuiltinRow(ctx.pool.get(c.global_name));
-                ctx.cb.builtin_call_meta.items[meta_idx].quiet_global = c.quiet_global;
-                ctx.cb.builtin_call_meta.items[meta_idx].global_call = true;
-                ctx.cb.builtin_call_meta.items[meta_idx].sass_function = c.sass_function;
-                ctx.cb.builtin_call_meta.items[meta_idx].calculation_call = !c.sass_function and
-                    css_utils.isCalculationFunctionName(ctx.pool.get(c.global_name));
-            }
-            try ctx.cb.emit(.call_builtin, try checkedU16(c.builtin_id, "builtin id"), meta_idx);
+            try emitBuiltinCall(ctx, ex.payload);
         },
         .cross_var_ref => {
             const c = resolved.cross_var_refs.items[ex.payload];
@@ -2993,6 +2975,12 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
         .if_builtin => {
             const c = resolved.call_exprs.items[ex.payload];
             std.debug.assert(c.arg_count == 3);
+            if (lateCall(resolved, ex.payload)) |late| {
+                if (try compileLateCall(ctx, late)) return;
+                // The arguments are compiled twice, and those of calls in
+                // them twice as often again.
+                if (!stack_guard.chargeWork(1024)) return error.OutOfMemory;
+            }
             const cond = resolved.call_args.items[c.arg_start];
             const a = resolved.call_args.items[c.arg_start + 1];
             const b = resolved.call_args.items[c.arg_start + 2];
@@ -6168,6 +6156,7 @@ fn compileWithColorAllocAndCache(
         }
         perf.note(.ir_compile_module);
         const compiled = try compileOneModule(arena_parent_alloc, chunks_data_alloc, bundle.modules, rp, @intCast(i), color_pool, color_pool_alloc, pool, bundle.shared_value_pools_alloc);
+        if (stack_guard.limitReached()) return error.OutOfMemory;
         mods[i] = compiled;
         if (chunks_cache) |cache| {
             if (i < cache.items.len) {

@@ -16035,6 +16035,11 @@ fn resolveParsedModule(self: *ModuleResolver, ast: *const ast_flat.Ast, module_p
         return err;
     };
 
+    if (stack_guard.limitReached()) {
+        exports.deinit(self.records_alloc);
+        tmp.prog.deinit();
+        return error.OutOfMemory;
+    }
     self.records_ptr.append(self.records_alloc, .{
         .path = key,
         .prog = tmp.prog,

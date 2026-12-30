@@ -210,7 +210,7 @@ const ForwardedMembers = struct {
             },
             .builtin_module => |module| {
                 self.owns_builtins = true;
-                // Each `@forward` is compared with all before it.
+                // The names are put in a map for each comparison.
                 if (!stack_guard.chargeWork(256)) return error.OutOfMemory;
                 errdefer self.builtins.deinit(alloc);
                 switch (kind) {
@@ -293,6 +293,7 @@ const ForwardedMembers = struct {
         first: *?[]const u8,
         first_id: *u32,
     ) ResolveError!void {
+        if (!stack_guard.chargeWork(4 * @as(u64, map.count()))) return error.OutOfMemory;
         var it = map.iterator();
         while (it.next()) |e| {
             const key = e.key_ptr.*;
@@ -328,6 +329,8 @@ pub fn forwardConflict(
     old: ForwardRuleResolved,
     new: ForwardRuleResolved,
 ) ResolveError!?ForwardConflict {
+    // Each `@forward` is compared with all before it.
+    if (!stack_guard.chargeWork(1)) return error.OutOfMemory;
     if (!prefixesMeet(old.prefix, new.prefix)) return null;
     for ([_]MemberKind{ .variable, .function, .mixin }) |kind| {
         var a = try ForwardedMembers.init(alloc, loader, old, kind);

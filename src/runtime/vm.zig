@@ -871,6 +871,8 @@ pub const VM = struct {
     load_css_configs_owner: std.ArrayListUnmanaged(SavedConfig) = .empty,
     /// What `configure_global` gave the variables of this program's modules.
     run_configured: std.ArrayListUnmanaged(RunConfigured) = .empty,
+    /// What `configuredCopy` made.
+    configured_copies: std.ArrayListUnmanaged(RunConfigured) = .empty,
     /// The modules that a `with` clause of this program configures although
     /// the one that loads it with `meta.load-css()` has loaded them.
     config_conflicts: std.ArrayListUnmanaged(u32) = .empty,
@@ -1131,6 +1133,7 @@ pub const VM = struct {
         self.load_css_state_number_pool_owner.deinit(self.allocator);
         self.load_css_configs_owner.deinit(self.allocator);
         self.run_configured.deinit(self.allocator);
+        self.configured_copies.deinit(self.allocator);
         self.config_conflicts.deinit(self.allocator);
         if (self.load_css_visible_modules_ptr == &self.load_css_visible_modules_owner) {
             self.load_css_visible_modules_owner.deinit(self.allocator);
@@ -1547,6 +1550,7 @@ pub const VM = struct {
         self.load_css_state_usage_owner = .{};
         self.load_css_configs_owner.clearRetainingCapacity();
         self.run_configured.clearRetainingCapacity();
+        self.configured_copies.clearRetainingCapacity();
         self.load_css_seeds_noted = false;
     }
 
@@ -1762,10 +1766,12 @@ pub const VM = struct {
                         return null;
                     };
                 }
+                // Nothing fails once the pool has the items.
+                try lists.ensureUnusedCapacity(self.allocator, 1);
                 const handle: u32 = @intCast(dst.lists.items.len);
                 try dst.lists.append(self.allocator, dst_items);
                 if (dst.usage) |usage| usage.held += 1 + dst_items.len;
-                try lists.put(self.allocator, src_handle, handle);
+                lists.putAssumeCapacity(src_handle, handle);
                 break :copy handle;
             };
             return Value.listWithMetaEx(
@@ -2013,7 +2019,7 @@ pub const VM = struct {
     /// kinds we can re-materialize by value, with no sidecar state keyed by
     /// this VM's list handles (slash-preserve, arglist keywords, source
     /// shapes). A false here disqualifies the whole module snapshot.
-    fn crossEntryValueMovable(self: *const VM, value: Value) bool {
+    fn crossEntryValueMovable(self: *const VM, value: Value, walk: *ListWalk) bool {
         if (stack_guard.overflowed()) return false;
         switch (value.kind()) {
             .nil, .boolean, .string, .number, .color => return true,
@@ -2024,8 +2030,8 @@ pub const VM = struct {
                 if (self.slash_list_preserve.contains(handle)) return false;
                 if (self.arglist_keyword_lists.contains(handle)) return false;
                 if (self.list_source_shapes.contains(handle)) return false;
-                for (self.list_pool.items[hidx]) |item| {
-                    if (!self.crossEntryValueMovable(item)) return false;
+                for (walk.enter(self.list_pool.items, value) orelse return true) |item| {
+                    if (!self.crossEntryValueMovable(item, walk)) return false;
                 }
                 return true;
             },
@@ -2037,6 +2043,7 @@ pub const VM = struct {
         self: *const VM,
         cache: *cross_entry_state_mod.CrossEntryModuleStates,
         value: Value,
+        lists: *std.AutoHashMapUnmanaged(u32, u32),
     ) std.mem.Allocator.Error!Value {
         try stack_guard.check();
         switch (value.kind()) {
@@ -2051,14 +2058,21 @@ pub const VM = struct {
                 return Value.colorWithHandle(handle);
             },
             .list => {
-                const src_items = self.list_pool.items[@intCast(value.listHandle())];
-                const dst_items = try cache.allocator.alloc(Value, src_items.len);
-                errdefer cache.allocator.free(dst_items);
-                for (src_items, 0..) |item, i| {
-                    dst_items[i] = try self.cloneValueIntoCrossEntryCache(cache, item);
-                }
-                const dst_handle: u32 = std.math.cast(u32, cache.list_pool.items.len) orelse return error.OutOfMemory;
-                try cache.list_pool.append(cache.allocator, dst_items);
+                const src_handle: u32 = @intCast(value.listHandle());
+                const dst_handle: u32 = lists.get(src_handle) orelse copy: {
+                    const src_items = self.list_pool.items[src_handle];
+                    if (!stack_guard.chargeWork(1 + src_items.len)) return error.OutOfMemory;
+                    const dst_items = try cache.allocator.alloc(Value, src_items.len);
+                    errdefer cache.allocator.free(dst_items);
+                    for (src_items, 0..) |item, i| {
+                        dst_items[i] = try self.cloneValueIntoCrossEntryCache(cache, item, lists);
+                    }
+                    try lists.ensureUnusedCapacity(self.allocator, 1);
+                    const handle: u32 = std.math.cast(u32, cache.list_pool.items.len) orelse return error.OutOfMemory;
+                    try cache.list_pool.append(cache.allocator, dst_items);
+                    lists.putAssumeCapacity(src_handle, handle);
+                    break :copy handle;
+                };
                 return Value.listWithMetaEx(
                     dst_handle,
                     value.listSeparator(self.list_meta_pool.items),
@@ -2075,6 +2089,7 @@ pub const VM = struct {
         self: *VM,
         cache: *const cross_entry_state_mod.CrossEntryModuleStates,
         value: Value,
+        lists: *std.AutoHashMapUnmanaged(u32, u32),
     ) std.mem.Allocator.Error!Value {
         try stack_guard.check();
         switch (value.kind()) {
@@ -2089,14 +2104,21 @@ pub const VM = struct {
                 return Value.colorWithHandle(handle);
             },
             .list => {
-                const src_items = cache.list_pool.items[@intCast(value.listHandle())];
-                const dst_items = try self.allocator.alloc(Value, src_items.len);
-                errdefer self.allocator.free(dst_items);
-                for (src_items, 0..) |item, i| {
-                    dst_items[i] = try self.materializeValueFromCrossEntryCache(cache, item);
-                }
-                const dst_handle: u32 = std.math.cast(u32, self.list_pool.items.len) orelse return error.OutOfMemory;
-                try self.list_pool.append(self.allocator, dst_items);
+                const src_handle: u32 = @intCast(value.listHandle());
+                const dst_handle: u32 = lists.get(src_handle) orelse copy: {
+                    const src_items = cache.list_pool.items[src_handle];
+                    if (!stack_guard.chargeWork(1 + src_items.len)) return error.OutOfMemory;
+                    const dst_items = try self.allocator.alloc(Value, src_items.len);
+                    errdefer self.allocator.free(dst_items);
+                    for (src_items, 0..) |item, i| {
+                        dst_items[i] = try self.materializeValueFromCrossEntryCache(cache, item, lists);
+                    }
+                    try lists.ensureUnusedCapacity(self.allocator, 1);
+                    const handle: u32 = std.math.cast(u32, self.list_pool.items.len) orelse return error.OutOfMemory;
+                    try self.list_pool.append(self.allocator, dst_items);
+                    lists.putAssumeCapacity(src_handle, handle);
+                    break :copy handle;
+                };
                 return Value.listWithMetaEx(
                     dst_handle,
                     value.listSeparator(value_mod.empty_list_meta_pool),
@@ -2262,8 +2284,10 @@ pub const VM = struct {
             const saved = cache.map.get(mod.module_path) orelse continue;
             const dst_values = self.mod_globals_bufs[mid];
             const dst_declared = self.mod_global_declared_bufs[mid];
+            var lists: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+            defer lists.deinit(self.allocator);
             for (saved.values, 0..) |sv, i| {
-                dst_values[i] = try self.materializeValueFromCrossEntryCache(cache, sv);
+                dst_values[i] = try self.materializeValueFromCrossEntryCache(cache, sv, &lists);
             }
             @memcpy(dst_declared, saved.declared);
             self.executed_modules[mid] = true;
@@ -2291,18 +2315,24 @@ pub const VM = struct {
 
         const src_values = self.mod_globals_bufs[mid];
         const src_declared = self.mod_global_declared_bufs[mid];
+        var walk: ListWalk = .{};
+        defer walk.deinit();
         for (src_values) |v| {
-            if (!self.crossEntryValueMovable(v)) {
+            if (!self.crossEntryValueMovable(v, &walk)) {
                 perf.note(.cross_entry_save_rejected);
                 return;
             }
         }
+        // The search ends early at a limit: what it did not see is not known.
+        if (stack_guard.limitReached()) return;
         perf.note(.cross_entry_save);
 
+        var lists: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        defer lists.deinit(self.allocator);
         const values = cache.allocator.alloc(Value, src_values.len) catch return;
         var cloned: usize = 0;
         for (src_values, 0..) |v, i| {
-            values[i] = self.cloneValueIntoCrossEntryCache(cache, v) catch {
+            values[i] = self.cloneValueIntoCrossEntryCache(cache, v, &lists) catch {
                 cache.allocator.free(values);
                 return;
             };
@@ -2475,13 +2505,32 @@ pub const VM = struct {
         for (self.loadCssConfigs().items) |saved| {
             if (saved.path != path or saved.slot >= row.len) continue;
             if (self.runConfigured(module_id, saved.slot) != null) continue;
-            row[saved.slot] = (try self.clonePersistableLoadCssValue(self.valuePools(), self.loadCssStatePools(), saved.value)) orelse continue;
+            row[saved.slot] = (try self.configuredCopy(module_id, saved, row[saved.slot])) orelse continue;
         }
         // What this program gave needs no copy, and may be a value that cannot
         // be saved for another one, such as a function.
         for (self.run_configured.items) |entry| {
             if (entry.module_id == module_id) row[entry.slot] = entry.value;
         }
+    }
+
+    /// The value of `saved` in this run: `current` or the copy made before
+    /// when it is the same, as a copy stays for the rest of the run.
+    fn configuredCopy(self: *VM, module_id: u32, saved: SavedConfig, current: ?Value) std.mem.Allocator.Error!?Value {
+        const own = self.valuePools();
+        const pools = self.loadCssStatePools();
+        if (current) |value| if (try self.sameSavedValue(pools, own, saved.value, value)) return value;
+        const known: ?*RunConfigured = for (self.configured_copies.items) |*entry| {
+            if (entry.module_id == module_id and entry.slot == saved.slot) break entry;
+        } else null;
+        if (known) |entry| if (try self.sameSavedValue(pools, own, saved.value, entry.value)) return entry.value;
+        const copy = (try self.clonePersistableLoadCssValue(own, pools, saved.value)) orelse return null;
+        if (known) |entry| {
+            entry.value = copy;
+        } else {
+            try self.configured_copies.append(self.allocator, .{ .module_id = module_id, .slot = saved.slot, .value = copy });
+        }
+        return copy;
     }
 
     /// Gives the variables of `only`, or of every module, the values that
@@ -3605,6 +3654,7 @@ pub const VM = struct {
             .local_inc_const => try self.opLocalIncConst(inst, chunk),
             .for_step => try self.opForStep(inst, chunk),
             .jmp_if_true => try self.opJmpIfTrue(inst),
+            .jmp_if_no_callee => try self.opJmpIfNoCallee(inst),
             .push_flow_scope => try self.pushFlowScope(),
             .pop_flow_scope => self.popFlowScope(),
 
@@ -3792,7 +3842,7 @@ pub const VM = struct {
         const path = try self.intern_pool.intern(self.program.modules[module_id].module_path);
         for (self.loadCssConfigs().items) |saved| {
             if (saved.path != path or saved.slot != slot) continue;
-            return (try self.clonePersistableLoadCssValue(self.valuePools(), self.loadCssStatePools(), saved.value)) orelse Value.nil_v;
+            return (try self.configuredCopy(module_id, saved, null)) orelse Value.nil_v;
         }
         for (self.load_css_seed_bindings) |seed| {
             if (seed.module_id == module_id and seed.slot == slot and seed.value.kind() != .nil) return seed.value;
@@ -4174,6 +4224,20 @@ pub const VM = struct {
             const off: i32 = @bitCast(inst.arg_b);
             self.pc = @intCast(@as(i64, @intCast(self.pc)) + @as(i64, off));
         }
+    }
+
+    fn opJmpIfNoCallee(self: *VM, inst: Instruction) VMError!void {
+        const argc: usize = inst.arg_a;
+        if (self.stack.items.len < argc + 1) return error.StackUnderflow;
+        const at = self.stack.items.len - argc - 1;
+        if (self.stack.items[at].isTruthy()) return;
+        _ = self.stack.orderedRemove(at);
+        if (self.track_stack_source_spans) {
+            if (self.stack_source_spans.items.len < argc + 1) return error.InternalError;
+            _ = self.stack_source_spans.orderedRemove(self.stack_source_spans.items.len - argc - 1);
+        }
+        const off: i32 = @bitCast(inst.arg_b);
+        self.pc = @intCast(@as(i64, @intCast(self.pc)) + @as(i64, off));
     }
 
     inline fn opJmpIfTrue(self: *VM, inst: Instruction) VMError!void {
@@ -6758,13 +6822,16 @@ pub const VM = struct {
         const child_label = if (comment) "this is not a style rule\n(try converting to a //-style comment)" else "this is not a style rule";
         self.setSecondarySpan(child, "invalid selector", child_label);
         const has_child_span = error_format.error_state.has_secondary;
-        defer error_format.error_state.has_secondary = false;
+        defer error_format.clearSecondarySpan();
         var reports: selector_helpers_mod.BogusReports = .init(self.intern_pool.get(last.selector));
         while (try reports.next(self.allocator)) |report| {
             defer self.allocator.free(report.text);
             // Shown again: writing a warning puts its labels away.
-            error_format.error_state.has_secondary = has_child_span and report.kind == .trailing;
-            if (error_format.error_state.has_secondary) error_format.setSpanLabelsSharedBox("invalid selector", child_label);
+            error_format.clearSecondarySpan();
+            if (has_child_span and report.kind == .trailing) {
+                error_format.error_state.has_secondary = true;
+                error_format.setSpanLabelsSharedBox("invalid selector", child_label);
+            }
             try self.warnBogusRule(last, written, report);
         }
     }
@@ -14971,9 +15038,9 @@ const ListWalk = struct {
         const items = list_pool[handle];
         self.entered +|= 1;
         if (self.entered > unnoted) {
-            if (!stack_guard.chargeWork(1 + items.len)) return null;
+            if (!stack_guard.chargeWork(1)) return null;
             const known = self.seen.getOrPut(std.heap.page_allocator, handle) catch return items;
-            if (known.found_existing) return null;
+            if (known.found_existing or !stack_guard.chargeWork(items.len)) return null;
         }
         return items;
     }
