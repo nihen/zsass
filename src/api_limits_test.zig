@@ -1603,7 +1603,10 @@ test "a calculation in a callable fails as one until a later function has its na
         const src = try a.print("@mixin m {{a {{b: {s}}}}}", .{call});
         try std.testing.expectError(error.SassError, compile(a, try a.print("{s}@include m;{s}", .{ src, later }), "", &.{}, quiet));
         try std.testing.expectEqualStrings("a {\n  b: 1;\n}\n", try compile(a, try a.print("{s}{s}@include m;", .{ src, later }), "", &.{}, quiet));
+        try std.testing.expectError(error.SassError, compile(a, try a.print("c {{@mixin m {{b: {s}}}@include m;{s}}}", .{ call, later }), "", &.{}, quiet));
+        try std.testing.expectEqualStrings("c {\n  b: 1;\n}\n", try compile(a, try a.print("c {{@mixin m {{b: {s}}}{s}@include m;}}", .{ call, later }), "", &.{}, quiet));
     }
+    try std.testing.expectError(error.BuiltinArity, compile(a, "@mixin m {a {b: round(7 % 3, 1)}}@include m;@function round($x, $y) {@return $x}", "", &.{}, quiet));
 }
 
 test "meta.load-css(): an argument list that a list takes the place of is one no more" {

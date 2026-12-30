@@ -58,6 +58,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `round()` and `calc-size()` accept a function with a modulo in its arguments:
   `round(length(7 % 3) + 1.5)` was an error.
+- A calculation in a mixin or function is checked as one also when a function
+  with its name is declared later: `calc-size(auto, 7 % 3)` gave a value.
 
 ### Security
 - Stylesheets that made compilation take time or memory out of proportion to

@@ -4713,34 +4713,15 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         arg_count < calculationArity(name_slice).min and calculationArgsMayExpand(ast, off, arg_count);
     // What is no calculation fails when it is evaluated, as in the
     // official CLI: not in a function that is never called.
+    var arity_buf: [128]u8 = undefined;
     if (is_calculation_call) {
-        var arity_buf: [128]u8 = undefined;
-        const problem: ?CalcProblem = if (isStrictCalculationFunctionName(name_slice))
-            calculationArgsProblem(ast, ctx, name_slice, off, arg_count, &arity_buf, span)
-        else if (identifierEq(name_slice, "round") or identifierEq(name_slice, "abs")) blk: {
-            // These fall back to the Sass functions, but not for a count of
-            // arguments neither takes.
-            // A rest argument is counted once it is expanded.
-            const max: u32 = if (identifierEq(name_slice, "round")) 3 else 1;
-            // Keywords make it the Sass function, which binds them.
-            for (0..arg_count) |i| {
-                const arg_name: InternId = @fromBackingInt(@intCast(ast.getExtraU32(off + 3 + arg_count + @as(u32, @intCast(i)))));
-                if (arg_name != .none) break :blk null;
-            }
-            if (arg_count == 0 or (arg_count > max and !calculationArgsHaveSplat(ast, off, arg_count))) {
-                break :blk .{ .msg = calculationArityMessage(&arity_buf, arg_count, 1, max), .span = span };
-            }
-            break :blk null;
-        } else null;
-        // One that would be the Sass function only for how its values
-        // are set side by side is a calculation written wrong.
-        const arrangement: ?CalcProblem = if (problem == null and isSassFallbackCalculationName(name_slice) and
-            !calculationArgsHaveIssue(ast, ctx, off, arg_count))
-            calculationArrangementProblem(ast, ctx, off, arg_count)
-        else
-            null;
-        if (problem orelse arrangement) |p| return try appendRuntimeErrorExpr(ctx, p.msg, p.span);
+        if (calculationCallProblem(ast, ctx, name_slice, off, arg_count, &arity_buf, span)) |p| return try appendRuntimeErrorExpr(ctx, p.msg, p.span);
     }
+    // Until the declaration further on that gives the name to a function has
+    // run, the call is a calculation all the same.
+    const waits_for_function = local_function_declared and !raw_name_is_interpolated and
+        try declaredCallable(ctx, .function, lookup_name) == null and ctx.lookupStarFunction(lookup_name) == null and
+        lookupIdentifierIdInsensitive(&ctx.star_builtin_fns, lookup_name) == null;
 
     if (ns_id == .none and !has_custom_function_binding and span.start <= span.end and span.end <= ast.source.len and identifierEq(name_slice, "calc")) {
         const raw_calc_call = ast.source[span.start..span.end];
@@ -5232,7 +5213,7 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         } else {
             // min(), max(), round(), and abs() are the Sass functions when their
             // arguments are no calculation; they warn as such.
-            const sass_fallback = is_calculation_call and isCssCalculationFunctionName(name_slice) and
+            const sass_fallback = (is_calculation_call or waits_for_function) and isCssCalculationFunctionName(name_slice) and
                 !isStrictCalculationFunctionName(name_slice) and calculationArgsHaveIssue(ast, ctx, off, arg_count);
             // The Sass functions are named in lower case: in any other case
             // the call is a plain CSS function.
@@ -5307,13 +5288,8 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
             });
         }
     };
-    // Where the function of that name is not declared yet it is a calculation,
-    // and fails as one.
-    if (replaced_later and ns_id == .none and !raw_name_is_interpolated and isStrictCalculationFunctionName(name_slice) and
-        ctx.lookupStarFunction(lookup_name) == null and lookupIdentifierIdInsensitive(&ctx.star_builtin_fns, lookup_name) == null)
-    {
-        var arity_buf: [128]u8 = undefined;
-        if (calculationArgsProblem(ast, ctx, name_slice, off, arg_count, &arity_buf, span)) |p| {
+    if (waits_for_function) {
+        if (calculationCallProblem(ast, ctx, name_slice, off, arg_count, &arity_buf, span)) |p| {
             const failing = try appendRuntimeErrorExpr(ctx, p.msg, p.span);
             ctx.prog.exprs.items[call_expr] = ctx.prog.exprs.items[failing];
         }
@@ -5919,6 +5895,30 @@ fn calculationArrangementProblem(ast: *const ast_flat.Ast, ctx: *Ctx, call_extra
         };
         return .{ .msg = msg, .span = calcIssueSpan(ast, found) };
     }
+    return null;
+}
+
+/// What makes the call of a calculation function an error, if anything.
+fn calculationCallProblem(ast: *const ast_flat.Ast, ctx: *Ctx, name: []const u8, call_extra: ExtraIndex, arg_count: u32, buf: []u8, span: Span) ?CalcProblem {
+    if (isStrictCalculationFunctionName(name)) return calculationArgsProblem(ast, ctx, name, call_extra, arg_count, buf, span);
+    if (identifierEq(name, "round") or identifierEq(name, "abs")) {
+        // These fall back to the Sass functions, but not for a count of
+        // arguments neither takes.
+        // A rest argument is counted once it is expanded.
+        const max: u32 = if (identifierEq(name, "round")) 3 else 1;
+        // Keywords make it the Sass function, which binds them.
+        const has_keyword = for (0..arg_count) |i| {
+            const arg_name: InternId = @fromBackingInt(@intCast(ast.getExtraU32(call_extra + 3 + arg_count + @as(u32, @intCast(i)))));
+            if (arg_name != .none) break true;
+        } else false;
+        if (!has_keyword and (arg_count == 0 or (arg_count > max and !calculationArgsHaveSplat(ast, call_extra, arg_count)))) {
+            return .{ .msg = calculationArityMessage(buf, arg_count, 1, max), .span = span };
+        }
+    }
+    // One that would be the Sass function only for how its values
+    // are set side by side is a calculation written wrong.
+    if (isSassFallbackCalculationName(name) and !calculationArgsHaveIssue(ast, ctx, call_extra, arg_count))
+        return calculationArrangementProblem(ast, ctx, call_extra, arg_count);
     return null;
 }
 
