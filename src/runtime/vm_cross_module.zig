@@ -1068,6 +1068,8 @@ pub fn runLoadCssModule(self: anytype, resolved_path: []const u8, config: LoadCs
     const source = try readFileToStringAlloc(self, resolved_path);
     defer self.allocator.free(source);
     if (self.budget) |b| try b.checkSourceBytes(source.len);
+    // The file is compiled again for each load.
+    if (!stack_guard.chargeWork(4 * @as(u64, source.len))) return error.OutOfMemory;
 
     var scratch = std.heap.ArenaAllocator.init(self.allocator);
     defer scratch.deinit();
@@ -1125,6 +1127,11 @@ pub fn runLoadCssModule(self: anytype, resolved_path: []const u8, config: LoadCs
         else => return error.SassError,
     };
     defer child_program.deinit();
+    // So are the modules it loads, and their variables are copied.
+    for (child_program.modules, 0..) |mod, id| {
+        const source_len: u64 = if (id == child_program.root_index) 0 else mod.source_len;
+        if (!stack_guard.chargeWork(4 * source_len + 64)) return error.OutOfMemory;
+    }
 
     const parent_selector = if (self.selector_stack.items.len > 0)
         self.selector_stack.items[self.selector_stack.items.len - 1]

@@ -1683,6 +1683,7 @@ pub const VM = struct {
         tag: u32,
     ) VMError!void {
         const list = self.ensureLoadCssVisibleModules();
+        if (!stack_guard.chargeWork(list.items.len / 8 + self.rule_ir.extend_edges.items.len / 4)) return error.OutOfMemory;
         for (list.items) |entry| {
             if (entry.owner_module == owner_module and entry.tag == tag) return;
         }
@@ -1815,6 +1816,9 @@ pub const VM = struct {
                 const old_handle: u32 = @intCast(old.listHandle());
                 const handle: u32 = @intCast(value.listHandle());
                 if (old_handle >= dst.lists.items.len or handle >= src.lists.items.len) return false;
+                // What is known of a list by its handle is not in the copy.
+                if (dst.lists == &self.list_pool and (self.arglist_keyword_lists.contains(old_handle) or
+                    self.slash_list_preserve.contains(old_handle) or self.list_source_shapes.contains(old_handle))) return false;
                 if (lists.get(handle)) |known| return known == old_handle;
                 const old_items = dst.lists.items[old_handle];
                 const items = src.lists.items[handle];
@@ -1884,6 +1888,7 @@ pub const VM = struct {
         src: ValuePools,
     ) VMError!void {
         const n = @min(@min(dst_values.len, dst_declared.len), @min(src_values.len, src_declared.len));
+        if (!stack_guard.chargeWork(n)) return error.OutOfMemory;
         var i: usize = 0;
         while (i < n) : (i += 1) {
             if (!persistableLoadCssValue(src.lists.items, src_values[i])) continue;
@@ -1952,16 +1957,15 @@ pub const VM = struct {
             self.valuePools(),
         );
 
-        const gop = try map.getOrPut(self.allocator, path);
-        if (!gop.found_existing) {
-            gop.key_ptr.* = try self.allocator.dupe(u8, path);
-            gop.value_ptr.* = .{ .values = values, .declared = declared };
+        if (map.getPtr(path)) |saved| {
+            self.allocator.free(saved.values);
+            self.allocator.free(saved.declared);
+            saved.* = .{ .values = values, .declared = declared };
             return;
         }
-
-        self.allocator.free(gop.value_ptr.*.values);
-        self.allocator.free(gop.value_ptr.*.declared);
-        gop.value_ptr.* = .{ .values = values, .declared = declared };
+        const key = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(key);
+        try map.put(self.allocator, key, .{ .values = values, .declared = declared });
     }
 
     fn seedModulesFromLoadCssState(self: *VM) VMError!void {
@@ -2426,6 +2430,7 @@ pub const VM = struct {
     /// Only the first load of a module configures it.
     pub fn noteConfiguredGlobal(self: *VM, module_id: u32, slot: u32, value: Value) std.mem.Allocator.Error!void {
         const path = try self.intern_pool.intern(self.program.modules[module_id].module_path);
+        if (!stack_guard.chargeWork(self.loadCssConfigs().items.len / 4)) return error.OutOfMemory;
         for (self.loadCssConfigs().items) |saved| if (saved.path == path and saved.slot == slot) return;
         const saved = (try self.clonePersistableLoadCssValue(self.loadCssStatePools(), self.valuePools(), value)) orelse return;
         try self.loadCssConfigs().append(self.allocator, .{ .path = path, .slot = slot, .value = saved });
@@ -2479,6 +2484,7 @@ pub const VM = struct {
 
     /// What `opConfigureGlobal` gave the variable, if it did.
     fn runConfigured(self: *VM, module_id: u32, slot: u32) ?*RunConfigured {
+        _ = stack_guard.chargeWork(self.run_configured.items.len / 8);
         for (self.run_configured.items) |*entry| if (entry.module_id == module_id and entry.slot == slot) return entry;
         return null;
     }
@@ -2520,6 +2526,7 @@ pub const VM = struct {
         const own = self.valuePools();
         const pools = self.loadCssStatePools();
         if (current) |value| if (try self.sameSavedValue(pools, own, saved.value, value)) return value;
+        if (!stack_guard.chargeWork(self.configured_copies.items.len / 8)) return error.OutOfMemory;
         const known: ?*RunConfigured = for (self.configured_copies.items) |*entry| {
             if (entry.module_id == module_id and entry.slot == saved.slot) break entry;
         } else null;
@@ -3840,6 +3847,7 @@ pub const VM = struct {
     fn configuredValue(self: *VM, module_id: u32, slot: u32) std.mem.Allocator.Error!Value {
         if (self.runConfigured(module_id, slot)) |known| return known.value;
         const path = try self.intern_pool.intern(self.program.modules[module_id].module_path);
+        if (!stack_guard.chargeWork(self.loadCssConfigs().items.len / 8)) return error.OutOfMemory;
         for (self.loadCssConfigs().items) |saved| {
             if (saved.path != path or saved.slot != slot) continue;
             return (try self.configuredCopy(module_id, saved, null)) orelse Value.nil_v;
@@ -6931,7 +6939,7 @@ pub const VM = struct {
         defer self.goToPlace(extend_place);
         self.goToPlace(last.place);
         self.setSecondarySpan(extend_place, "invalid selector", "@extend rule");
-        defer error_format.error_state.has_secondary = false;
+        defer error_format.clearSecondarySpan();
         const has_extend_span = error_format.error_state.has_secondary;
         const written = self.bogusSelectorWritten(last);
         var reports: selector_helpers_mod.BogusReports = .init(self.intern_pool.get(last.selector));

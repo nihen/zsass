@@ -5168,7 +5168,7 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
             if (err != error.SassError or !ctx.in_callable or !isLegacyIfMissingMessage(msg)) return err;
             const msg_id = try ctx.pool.intern(msg);
             error_format.clearContextMessage();
-            error_format.error_state.has_secondary = false;
+            error_format.clearSecondarySpan();
             return try appendExpr(ctx.prog, ctx.a, .{ .kind = .sass_error, .payload = @backingInt(msg_id), .span = span });
         };
     }
@@ -5307,6 +5307,17 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
             });
         }
     };
+    // Where the function of that name is not declared yet it is a calculation,
+    // and fails as one.
+    if (replaced_later and ns_id == .none and !raw_name_is_interpolated and isStrictCalculationFunctionName(name_slice) and
+        ctx.lookupStarFunction(lookup_name) == null and lookupIdentifierIdInsensitive(&ctx.star_builtin_fns, lookup_name) == null)
+    {
+        var arity_buf: [128]u8 = undefined;
+        if (calculationArgsProblem(ast, ctx, name_slice, off, arg_count, &arity_buf, span)) |p| {
+            const failing = try appendRuntimeErrorExpr(ctx, p.msg, p.span);
+            ctx.prog.exprs.items[call_expr] = ctx.prog.exprs.items[failing];
+        }
+    }
     try noteLateLookup(ctx, .{
         .key = .{ .kind = .function, .name = .none },
         .use = .call,
@@ -15821,6 +15832,7 @@ fn resolvePreambleCheckpointPrefix(
         defer _ = deprecation_mod.swapActiveRecorder(prev);
         try resolveRootStmtSequence(ctx, raw[0..1], top_list);
     }
+    if (stack_guard.limitReached()) return error.OutOfMemory;
     if (!recorder.failed and preambleBoundaryValid(ctx, mr, records_before, top_list)) {
         const capture_t = perf.timeBegin();
         const cp = try capturePreambleCheckpoint(store, ctx, mr, top_list.items, recorder.items.items);

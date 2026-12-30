@@ -418,6 +418,7 @@ pub fn clearErrorContext() void {
     error_state.reported = false;
     error_state.has_text_frame = false;
     error_state.text_frame_is_location = false;
+    clearSecondarySpan();
 }
 
 /// CLI-FIX-E Step 2c+: dart compatible multi-level stack trace (`{inner} {l}:{c} @use\n {entry} {l}:{c} root stylesheet`)

@@ -1593,3 +1593,57 @@ test "limits: running out of memory at any point is an error" {
     }
     try std.testing.expect(kept == 3);
 }
+
+test "a calculation in a callable fails as one until a later function has its name" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const later = "@function sqrt($x) {@return $x}@function pow($x, $y) {@return $x}@function calc-size($x, $y) {@return $y}";
+    for ([_][]const u8{ "sqrt(7 % 3)", "pow(7 % 3, 2)", "calc-size(auto, 7 % 3)" }) |call| {
+        const src = try a.print("@mixin m {{a {{b: {s}}}}}", .{call});
+        try std.testing.expectError(error.SassError, compile(a, try a.print("{s}@include m;{s}", .{ src, later }), "", &.{}, quiet));
+        try std.testing.expectEqualStrings("a {\n  b: 1;\n}\n", try compile(a, try a.print("{s}{s}@include m;", .{ src, later }), "", &.{}, quiet));
+    }
+}
+
+test "meta.load-css(): an argument list that a list takes the place of is one no more" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "_m.scss", "$l: null;@mixin set($a...) {$l: $a !global}@mixin plain {$l: (1, 2) !global}");
+    try writeFile(tmp.dir, "_e.scss", "@use 'm'; @include m.plain;");
+    const css = try compile(a, "@use 'sass:meta'; @use 'm'; @include m.set(1, 2); @include meta.load-css('e'); a {b: meta.type-of(m.$l)}", "", &.{try tmpPath(a, &tmp)}, quiet);
+    try std.testing.expectEqualStrings("a {\n  b: list;\n}\n", css);
+}
+
+test "limits: modules loaded again and lists known before the run count as execution" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "_big.scss", try repeat(a, &.{"@mixin m {a: b}"}, &.{2000}));
+    try writeFile(tmp.dir, "_e.scss", "@use 'big';");
+    try std.testing.expectError(error.ExecutionLimit, compile(a, "@use 'sass:meta'; @for $i from 1 through 100 {@include meta.load-css('e')}", "", &.{try tmpPath(a, &tmp)}, few_steps));
+    var src: std.ArrayListUnmanaged(u8) = .empty;
+    try src.appendSlice(a, "@use 'sass:list';");
+    for (0..8000) |i| try src.print(a, "$a{d}: list.length(1 2);", .{i});
+    try std.testing.expectError(error.ExecutionLimit, compile(a, src.items, "", &.{}, few_steps));
+}
+
+test "a warning that is not written leaves no labels for an error after it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const head = "@function g($a: 1, $r...) {@return 1}$l: 1 2;.b {c: d}@mixin q {a > {@extend .b}}";
+    const tail = [_][]const u8{ "@include q;@include q;", "a >> b {c: d}", try repeat(a, &.{ "a {", "b: g($l..., 1);", "}" }, &.{ 1, 7, 1 }) };
+    for (tail) |warned| {
+        _ = try compile(a, try a.print("{s}{s}", .{ head, warned }), "", &.{}, .{});
+        try std.testing.expect(!error_format.error_state.has_secondary);
+        try std.testing.expect(!error_format.error_state.custom_labels);
+    }
+}

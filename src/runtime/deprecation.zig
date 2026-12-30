@@ -825,6 +825,8 @@ fn emitDeprecationAt(
         error_format.setContextMessage(text);
         return error.FatalDeprecation;
     }
+    // The second span is this warning's, also when it is not written.
+    defer error_format.clearSecondarySpan();
     if (opts.quiet) return;
     if (opts.silenced.contains(kind)) return;
     // Another compilation may write what this one keeps back.
