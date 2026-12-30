@@ -1855,6 +1855,14 @@ fn calcTermNumber(a: std.mem.Allocator, term: []const u8) ?CalcTermNumber {
     }
 }
 
+/// Whether the calculation comes to one number. One with `var()`, a function
+/// left for the browser or units that do not add up is an operation.
+pub fn isCalcNumber(text: []const u8) bool {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    return calcTermNumber(arena.allocator(), text) != null;
+}
+
 /// Sass folds a sum left to right and checks two operands only once both
 /// are numbers: `calc(1px + 1in + 1s)` fails on `97px and 1s`, while
 /// `calc(1px + 1em + 1s)` stays as written. A parenthesized term is checked

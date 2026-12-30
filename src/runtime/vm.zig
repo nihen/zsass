@@ -10516,13 +10516,16 @@ pub const VM = struct {
             while (j < text.len and (text[j] == ' ' or text[j] == '\t' or text[j] == '\n' or text[j] == '\r')) : (j += 1) {}
             if (j + 5 <= text.len and std.ascii.eqlIgnoreCase(text[j .. j + 5], "calc(")) {
                 const end = findMatchingParenText(text, j + 4) orelse return text[j..];
+                // One that is multiplied or divided is only part of the term.
+                const after = std.mem.trimStart(u8, text[end + 1 ..], " \t\r\n");
+                if (after.len > 0 and (after[0] == '*' or after[0] == '/')) continue;
                 const inner = text[j + 5 .. end];
                 // A degenerate number with a unit is written the same way
                 // (`calc(infinity * 1%)`) and is a calculation's own.
                 const degenerate = std.ascii.startsWithIgnoreCase(inner, "infinity") or
                     std.ascii.startsWithIgnoreCase(inner, "-infinity") or std.ascii.startsWithIgnoreCase(inner, "nan");
                 const one_unit = std.mem.count(u8, inner, " * ") == 1 and std.mem.indexOf(u8, inner, " / ") == null;
-                if (!(degenerate and one_unit) and calcInnerLooksComplexUnit(inner)) return text[j .. end + 1];
+                if (!(degenerate and one_unit) and calcInnerLooksComplexUnit(inner) and calc_utils.isCalcNumber(inner)) return text[j .. end + 1];
             }
         }
         return null;

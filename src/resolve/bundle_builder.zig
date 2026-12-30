@@ -119,6 +119,8 @@ pub fn buildResolvedBundleFromResolver(
     var sit = mr.config_seed_accum.iterator();
     while (sit.next()) |entry| {
         const unpacked = unpackConfigSeedKey(entry.key_ptr.*);
+        // One that fails to load has no variables to set.
+        if (unpacked.module_id < reachable_mask.len and !reachable_mask[unpacked.module_id]) continue;
         const acc = entry.value_ptr.*;
         const use_explicit = acc.explicit_set and (acc.explicit_value.kind() != .nil or !acc.default_set);
         if (!use_explicit and !acc.default_set) continue;

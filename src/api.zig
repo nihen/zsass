@@ -6692,3 +6692,56 @@ test "api: a default that calls an undefined built-in function fails only when u
     try expectCompilesTo("@use \"sass:math\";\n@mixin m($p: math.foo()) { b { p: $p; } }\nc { d: e; }\n", "c {\n  d: e;\n}\n");
     try expectCompileErrorMessage("@use \"sass:math\";\n@mixin m($p: math.foo()) { b { p: $p; } }\nc { d: e; }\n@include m;\n", "/tmp/in.scss", "Undefined function.");
 }
+
+test "api: a mixin or function in a block sees the variables the block sets after it" {
+    // Verified with the official CLI.
+    try expectCompilesTo("r {@mixin m {p: $a} $a: 24; @include m}\n", "r {\n  p: 24;\n}\n");
+    try expectCompilesTo("$a: 1; r {@mixin m {p: $a} @include m; $a: 24; @include m} s {p: $a}\n", "r {\n  p: 1;\n  p: 24;\n}\n\ns {\n  p: 1;\n}\n");
+    try expectCompilesTo("$a: 1; r {@function f() {@return $a} p: f(); $a: 24; q: f()}\n", "r {\n  p: 1;\n  q: 24;\n}\n");
+    try expectCompilesTo("$a: 1; r {@mixin m {$a: 5; p: $a} $a: 24; @include m; q: $a} s {q: $a}\n", "r {\n  p: 5;\n  q: 5;\n}\n\ns {\n  q: 1;\n}\n");
+    try expectCompilesTo("r {@mixin m($b: $a) {p: $b} $a: 24; @include m}\n", "r {\n  p: 24;\n}\n");
+    try expectCompilesTo("r {@mixin m {p: $a} $a: 24; s {$a: 3; @include m}}\n", "r s {\n  p: 3;\n}\n");
+    try expectCompilesTo("r {@mixin m {p: $a_b} $a-b: 24; @include m}\n", "r {\n  p: 24;\n}\n");
+    try expectCompilesTo("$a: null; r {@mixin m {p: $a} $a: 24 !default; @include m; q: $a} s {p: a $a}\n", "r {\n  p: 24;\n  q: 24;\n}\n\ns {\n  p: a;\n}\n");
+    try expectCompilesTo("@use \"sass:meta\"; r {@mixin m {p: meta.variable-exists(\"a\")} @include m; $a: 24; @include m}\n", "r {\n  p: false;\n  p: true;\n}\n");
+    try expectCompilesTo("@media x {@mixin m {p {q: $a}} $a: 24; @include m}\n", "@media x {\n  p {\n    q: 24;\n  }\n}\n");
+    try expectCompilesTo("@at-root {@mixin m {p {q: $a}} $a: 24; @include m}\n", "p {\n  q: 24;\n}\n");
+    try expectCompileErrorMessage("r {@mixin m {p: $a} @include m; $a: 24}\n", "/tmp/in.scss", "Undefined variable.");
+    try expectCompileErrorMessage("r {@mixin m {p: $a} s {$a: 24; @include m}}\n", "/tmp/in.scss", "Undefined variable.");
+    try expectCompileErrorMessage("r {@mixin m {p: $a} $a: 24} s {p: $a}\n", "/tmp/in.scss", "Undefined variable.");
+}
+
+test "api: a mixin or function in a block sees the variables a file imported there sets after it" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{.{ "_y.scss", "@mixin m {p: $a} $a: 24;\n" }}, "$a: 1; r {@import \"y\"; @include m; s {@include m}} t {p: $a}\n", "r {\n  p: 24;\n}\nr s {\n  p: 24;\n}\n\nt {\n  p: 1;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_u.scss", "$z: 1;\n" }, .{ "_x.scss", "@use \"u\"; @mixin m {p: $a} $a: 24; @include m;\n" } }, "$a: 1; r {@import \"x\"} s {p: $a}\n", "r {\n  p: 24;\n}\n\ns {\n  p: 24;\n}\n");
+}
+
+test "api: a calculation with a unit product that is not one number is an operand" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {w: calc(100% - calc(var(--v) * 1px))}\n", "a {\n  w: calc(100% - var(--v) * 1px);\n}\n");
+    try expectCompilesTo("a {$x: calc(var(--v) * 1px); w: calc(1px + $x)}\n", "a {\n  w: calc(1px + var(--v) * 1px);\n}\n");
+    try expectCompilesTo("a {w: calc(1px - (4em / 1px) * (var(--v) + 1px))}\n", "a {\n  w: calc(1px - 4em / 1px * (var(--v) + 1px));\n}\n");
+    try expectCompileErrorMessage("a {w: calc(1% + calc(2px * 1px))}\n", "/tmp/in.scss", "Number calc(2px * 1px) isn't compatible with CSS calculations.");
+    try expectCompileErrorMessage("a {w: calc(1px - (4em / 1px))}\n", "/tmp/in.scss", "Number calc(4em / 1px) isn't compatible with CSS calculations.");
+}
+
+test "api: a number of a complex unit after `/` in a calculation is in parentheses" {
+    // Verified with the official CLI.
+    try expectCompilesTo("a {w: calc((1px + 3vw) / (4% / 1in))}\n", "a {\n  w: calc((1px + 3vw) / (4% / 1in));\n}\n");
+    try expectCompilesTo("a {w: calc(var(--v) / (4em * 2%))}\n", "a {\n  w: calc(var(--v) / (8em * 1%));\n}\n");
+    try expectCompilesTo("a {w: calc((1px + 3vw) * (4em / 2%))}\n", "a {\n  w: calc((1px + 3vw) * 2em / 1%);\n}\n");
+}
+
+test "api: nested negated media queries count repeated conditions" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@media not screen and (a) and (b) {@media not screen and (a) and (a) {a {b: c}}}\n", "@media not screen and (a) and (b) {\n  @media not screen and (a) and (a) {\n    a {\n      b: c;\n    }\n  }\n}\n");
+    try expectCompilesTo("@media not screen and (a) and (a) {@media not screen and (a) and (b) {a {b: c}}}\n", "@media not screen and (a) and (b) {\n  a {\n    b: c;\n  }\n}\n");
+    try expectCompilesTo("@media not screen and (a) and (a) {@media not screen and (a) {a {b: c}}}\n", "@media not screen and (a) and (a) {\n  a {\n    b: c;\n  }\n}\n");
+    try expectCompilesTo("@media not SCREEN {@media not screen and (a) {a {b: c}}}\n", "@media not SCREEN and (a) {\n  a {\n    b: c;\n  }\n}\n");
+}
+
+test "api: a module that is not loaded for a conflict takes no configuration" {
+    // Verified with the official CLI.
+    try expectFilesCompileError(&.{ .{ "_a.scss", "$x: 1;\n" }, .{ "_b.scss", "$x: 2 !default;\n" }, .{ "_c.scss", "@forward \"a\"; @forward \"b\" with ($x: 40);\n" } }, "@use \"c\";\n", "Two forwarded modules both define a variable named $x.");
+}

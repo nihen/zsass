@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+- A mixin or function declared in a rule or at-rule sees the variables that
+  block sets after it: `r {@mixin m {p: $a} $a: 24; @include m;}` was an error,
+  or used the global `$a` of an earlier value.
+- `calc(100% - calc(var(--v) * 1px))` is no longer an error: a nested
+  calculation with a product of units counts as a number only if it is one.
+- `calc((1px + 3vw) / (4% / 1in))` keeps the parentheses around a number with
+  a complex unit.
+- `@media not screen and (a) and (b)` no longer drops a nested
+  `@media not screen and (a) and (a)`.
+- `@forward "a"; @forward "b" with (...)`, where both define a variable of the
+  same name, reports the conflict instead of an internal error.
+
 ## 0.5.9 (2026-12-29)
 
 ### Fixed

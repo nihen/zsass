@@ -1044,6 +1044,49 @@ const Ctx = struct {
         return false;
     }
 
+    /// Declares the variables of a block that a mixin or function in it names
+    /// before the statement that sets them: a call after that statement reads
+    /// them, one before it what the name stands for outside. `children` are
+    /// the statements of the block, whose scope is the current one.
+    pub fn declareVariablesOfCallables(self: *Ctx, children: []const u32) ResolveError!void {
+        if (self.in_callable) return;
+        var arena = std.heap.ArenaAllocator.init(self.a);
+        defer arena.deinit();
+        // The words of the mixins and functions so far, and the variables set.
+        var named: std.StringHashMapUnmanaged(void) = .empty;
+        var set: std.StringHashMapUnmanaged(void) = .empty;
+        const first_callable = for (children, 0..) |child, i| {
+            const tag = self.ast.getNode(@fromBackingInt(@intCast(child))).tag;
+            if (tag == .stmt_mixin_decl or tag == .stmt_function_decl) break i;
+        } else return;
+        for (children, 0..) |child, i| {
+            const n = self.ast.getNode(@fromBackingInt(@intCast(child)));
+            switch (n.tag) {
+                .stmt_mixin_decl, .stmt_function_decl => {
+                    if (n.span_start > n.span_end or n.span_end > self.ast.source.len) continue;
+                    try collectWords(arena.allocator(), self.ast.source[n.span_start..n.span_end], &named);
+                },
+                .stmt_variable_decl => {
+                    const flags = self.ast.getExtraU32(n.payload + 2);
+                    if ((flags & 2) != 0) continue;
+                    const name_id: InternId = @fromBackingInt(@intCast(self.ast.getExtraU32(n.payload)));
+                    const name = self.pool.get(name_id);
+                    const key = try name_lookup.canonicalAliasKeyAlloc(arena.allocator(), name);
+                    if ((try set.getOrPut(arena.allocator(), key)).found_existing) continue;
+                    if (i < first_callable or !named.contains(key)) continue;
+                    if (lookupSlotInsensitive(self.currentScope(), name) != null or self.importSetsGlobal(name_id)) continue;
+                    // It may be read before it is set, as in flow control.
+                    self.flow_control_depth += 1;
+                    defer self.flow_control_depth -= 1;
+                    const target = try localAssignTarget(self, name_id, (flags & 1) != 0, true);
+                    const outer = target.outer orelse continue;
+                    _ = try self.declareLocalOver(name_id, outer, target.assigns_outer);
+                },
+                else => {},
+            }
+        }
+    }
+
     /// Declares a local variable that stands for the one at `outer` while it
     /// is not set.
     fn declareLocalOver(self: *Ctx, name_id: InternId, outer: SlotId, assigns_outer: bool) !SlotId {
@@ -11394,6 +11437,7 @@ fn resolveStyleRuleStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtInde
         if (ctx.style_rule_depth > 0) ctx.style_rule_depth -= 1;
         ctx.nested_stmt_depth -= 1;
     }
+    try ctx.declareVariablesOfCallables(raw);
     try direct.ensureTotalCapacity(ctx.a, raw.len);
     for (raw) |u| {
         const child_idx = try resolveStmt(ctx, @fromBackingInt(@intCast(u)));
@@ -12011,6 +12055,20 @@ fn declareLoopVariables(ctx: *Ctx, body_extra: u32, from: u32) ResolveError!Fres
         try ctx.prog.each_slots.append(ctx.a, slot);
     }
     return .{ .start = start, .count = @intCast(ctx.prog.each_slots.items.len - start) };
+}
+
+/// Adds each identifier in `text`, spelled as `canonicalAliasKeyAlloc` does.
+fn collectWords(arena: std.mem.Allocator, text: []const u8, out: *std.StringHashMapUnmanaged(void)) !void {
+    var i: usize = 0;
+    while (i < text.len) {
+        const start = i;
+        while (i < text.len and (isIdentifierChar(text[i]) or text[i] >= 0x80)) i += 1;
+        if (i == start) {
+            i += 1;
+            continue;
+        }
+        try out.put(arena, try name_lookup.canonicalAliasKeyAlloc(arena, text[start..i]), {});
+    }
 }
 
 /// Whether `text` has the name of the variable whose declaration starts at

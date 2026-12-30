@@ -287,6 +287,7 @@ pub fn resolveImportedFile(ctx: anytype, url_text: []const u8, span: Span, url_s
         ctx.file_forward_start = saved_forward_start;
         ctx.file_root_nested_depth = saved_root_nested;
     }
+    if (ctx.scopes.items.len > 0) try ctx.declareVariablesOfCallables(child_raw);
     deps.resolveRootStmtSequence(ctx, child_raw, &expanded_top) catch |err| {
         if (error_format.verboseErrorsEnabled()) {
             deps.resolverStderrPrint("zsass resolver: inline @import resolve failed path={s} err={}\n", .{ resolved_path, err });
