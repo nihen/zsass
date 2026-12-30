@@ -91,12 +91,24 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
-      # A release build starts from an empty cache, so that nothing another
-      # workflow left in the cache goes into the published binaries.
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29  # v2
-        with:
-          version: 0.17.1
-          use-cache: false
+      # Nothing another workflow left in the Actions cache goes into the
+      # published binaries. setup-zig is not used here: it takes the Zig
+      # archive from that cache without checking its signature again. The
+      # checksum is the one in https://ziglang.org/download/index.json.
+      - name: Install Zig
+        shell: bash
+        env:
+          ZIG_VERSION: 0.17.1
+          ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+        run: |
+          set -euo pipefail
+          name="zig-x86_64-linux-${ZIG_VERSION}"
+          archive="${RUNNER_TEMP}/${name}.tar.xz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-all-errors \
+            -o "${archive}" "https://ziglang.org/download/${ZIG_VERSION}/${name}.tar.xz"
+          echo "${ZIG_SHA256}  ${archive}" | sha256sum -c -
+          tar -xJf "${archive}" -C "${RUNNER_TEMP}"
+          echo "${RUNNER_TEMP}/${name}" >> "${GITHUB_PATH}"
 
       - name: Build (${{ matrix.target }})
         run: |
