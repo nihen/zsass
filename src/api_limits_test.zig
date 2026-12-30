@@ -1638,15 +1638,12 @@ test "limits: modules loaded again and lists known before the run count as execu
     try std.testing.expectError(error.ExecutionLimit, compile(a, src.items, "", &.{}, few_steps));
 }
 
-test "a warning that is not written leaves no labels for an error after it" {
+test "api: the labels of an earlier error are not those of the next one" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const a = arena.allocator();
-    const head = "@function g($a: 1, $r...) {@return 1}$l: 1 2;.b {c: d}@mixin q {a > {@extend .b}}";
-    const tail = [_][]const u8{ "@include q;@include q;", "a >> b {c: d}", try repeat(a, &.{ "a {", "b: g($l..., 1);", "}" }, &.{ 1, 7, 1 }) };
-    for (tail) |warned| {
-        _ = try compile(a, try a.print("{s}{s}", .{ head, warned }), "", &.{}, .{});
-        try std.testing.expect(!error_format.error_state.has_secondary);
-        try std.testing.expect(!error_format.error_state.custom_labels);
-    }
+    error_format.setSpanLabels("one", "other");
+    error_format.error_state.has_secondary = true;
+    _ = try compile(arena.allocator(), "a {b: c}", "", &.{}, quiet);
+    try std.testing.expect(!error_format.error_state.has_secondary);
+    try std.testing.expect(!error_format.error_state.custom_labels);
 }

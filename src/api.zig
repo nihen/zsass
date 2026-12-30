@@ -250,6 +250,7 @@ pub fn compileSourceToCss(
     // as the lists built-in functions return, have no other owner.
     // A guess an earlier compile on this thread left explains nothing here.
     error_format_mod.setFallbackMessage(null);
+    error_format_mod.clearSecondarySpan();
     var budget = resource_budget.ResourceBudget.init(opts.limits, opts.cancellation_check, opts.cancellation_ctx);
     var limited_alloc = resource_budget.LimitedAllocator.init(&budget, alloc);
     var arena = std.heap.ArenaAllocator.init(limited_alloc.allocator());
@@ -342,6 +343,7 @@ pub fn compileSourceToCssWithSourceMap(
 ) anyerror!CompileCssWithSourceMapResult {
     // A guess an earlier compile on this thread left explains nothing here.
     error_format_mod.setFallbackMessage(null);
+    error_format_mod.clearSecondarySpan();
     var budget = resource_budget.ResourceBudget.init(opts.limits, opts.cancellation_check, opts.cancellation_ctx);
     var limited_alloc = resource_budget.LimitedAllocator.init(&budget, alloc);
     var arena = std.heap.ArenaAllocator.init(limited_alloc.allocator());
