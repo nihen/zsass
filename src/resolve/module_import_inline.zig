@@ -140,6 +140,13 @@ pub fn resolveImportedFile(ctx: anytype, url_text: []const u8, span: Span, url_s
 
     const child_ast_ptr = child_loaded.astPtr();
 
+    const saved_content_block_depth = ctx.file_content_block_depth;
+    ctx.file_content_block_depth = ctx.content_block_depth;
+    defer ctx.file_content_block_depth = saved_content_block_depth;
+    const block_statements_before = ctx.block_statements.items.len;
+    defer ctx.block_statements.shrinkRetainingCapacity(block_statements_before);
+    if (block_statements_before != 0) ctx.block_statements.items[block_statements_before - 1].at = span.start;
+
     const saved_ast = ctx.ast;
     const saved_path = ctx.module_path;
     const saved_file_source = ctx.file_source;
@@ -156,6 +163,8 @@ pub fn resolveImportedFile(ctx: anytype, url_text: []const u8, span: Span, url_s
     defer ctx.a.free(use_map_snapshot);
 
     ctx.ast = child_ast_ptr;
+    const saved_misplaced_rules = ctx.misplaced_rules;
+    ctx.misplaced_rules = null;
     ctx.module_path = resolved_path;
     ctx.file_source = child_ast_ptr.source;
     ctx.sub_source_delta = 0;
@@ -182,6 +191,8 @@ pub fn resolveImportedFile(ctx: anytype, url_text: []const u8, span: Span, url_s
     };
     defer {
         ctx.ast = saved_ast;
+        if (ctx.misplaced_rules) |rules| ctx.a.free(rules);
+        ctx.misplaced_rules = saved_misplaced_rules;
         ctx.module_path = saved_path;
         ctx.file_source = saved_file_source;
         ctx.sub_source_delta = saved_sub_source_delta;
@@ -287,6 +298,10 @@ pub fn resolveImportedFile(ctx: anytype, url_text: []const u8, span: Span, url_s
         ctx.file_forward_start = saved_forward_start;
         ctx.file_root_nested_depth = saved_root_nested;
     }
+    if (ctx.scopes.items.len > 0) {
+        try ctx.declareVariablesOfImport(child_ast_ptr, child_raw);
+        try ctx.declareVariablesOfCallables(child_raw);
+    }
     deps.resolveRootStmtSequence(ctx, child_raw, &expanded_top) catch |err| {
         if (error_format.verboseErrorsEnabled()) {
             deps.resolverStderrPrint("zsass resolver: inline @import resolve failed path={s} err={}\n", .{ resolved_path, err });
@@ -307,7 +322,7 @@ pub fn resolveImportedFile(ctx: anytype, url_text: []const u8, span: Span, url_s
     }
     var fi: usize = import_forward_before;
     while (fi < ctx.forward_rules.items.len) : (fi += 1) {
-        try deps.mergeForwardRuleIntoImportScope(ctx, ctx.forward_rules.items[fi]);
+        try deps.mergeForwardRuleIntoImportScope(ctx, ctx.forward_rules.items[fi], span, &expanded_top);
     }
     if (import_is_top_level and ctx.forward_rules.items.len != import_forward_before) {
         try deps.keepFlowAssignedGlobals(ctx, saved_ast, span, &expanded_top);

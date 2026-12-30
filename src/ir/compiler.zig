@@ -40,6 +40,7 @@ const ResolvedProgram = resolver.ResolvedProgram;
 const ResolvedExpr = resolver.ResolvedExpr;
 const ExprIndex = resolver.ExprIndex;
 const StmtIndex = resolver.StmtIndex;
+const data_mod = @import("../resolve/data.zig");
 const MixinId = resolver.MixinId;
 const BinOp = resolver.BinOp;
 const UnaryOp = resolver.UnaryOp;
@@ -2198,7 +2199,7 @@ fn compileParamDefaultLeafBuiltinCallExpr(ctx: CompileCtx, payload: u32) Compile
 fn compileParamDefaultLeafCallExpr(ctx: CompileCtx, payload: u32) CompileError!?Chunk.ParamDefaultExpr {
     if (payload >= ctx.resolved.call_exprs.items.len) return null;
     const call = ctx.resolved.call_exprs.items[payload];
-    if (call.callee_capture_callers_locals) return null;
+    if (call.callee_capture_callers_locals or call.late_callee != data_mod.no_expr) return null;
     if (call.arg_count > Chunk.max_param_default_call_args) return null;
 
     var out: Chunk.ParamDefaultLeafCall = .{
@@ -2316,10 +2317,26 @@ fn compileParamDefaultBuiltinCall(ctx: CompileCtx, payload: u32) CompileError!?C
     return .{ .builtin_call = out };
 }
 
+/// Loads what `late` holds when it is a callable, or `target`.
+fn compileCallee(ctx: CompileCtx, late: ExprIndex, target: ?Value) CompileError!void {
+    var jmp_end: ?usize = null;
+    if (late != data_mod.no_expr) {
+        try compileExpr(ctx, late);
+        if (target != null) {
+            try ctx.cb.emit(.dup, 0, 0);
+            jmp_end = ctx.cb.code.items.len;
+            try ctx.cb.emit(.jmp_if_true, 0, 0);
+            try ctx.cb.emit(.pop, 0, 0);
+        }
+    }
+    if (target) |value| try ctx.cb.emit(.load_const, 0, try ctx.cb.addConst(value));
+    if (jmp_end) |pc| ctx.cb.patchJmp(pc, ctx.cb.code.items.len);
+}
+
 fn compileParamDefaultCall(ctx: CompileCtx, payload: u32) CompileError!?Chunk.ParamDefault {
     if (payload >= ctx.resolved.call_exprs.items.len) return null;
     const call = ctx.resolved.call_exprs.items[payload];
-    if (call.callee_capture_callers_locals) return null;
+    if (call.callee_capture_callers_locals or call.late_callee != data_mod.no_expr) return null;
     if (call.arg_count > Chunk.max_param_default_call_args) return null;
 
     var out: Chunk.ParamDefaultCall = .{
@@ -2858,7 +2875,7 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
         },
         .call => {
             const c = resolved.call_exprs.items[ex.payload];
-            if (c.callee_is_css and c.arg_count >= 2 and c.callee_name != .none) {
+            if (c.callee_is_css and c.late_callee == data_mod.no_expr and c.arg_count >= 2 and c.callee_name != .none) {
                 const call_name = ctx.pool.get(c.callee_name);
                 if (std.ascii.eqlIgnoreCase(call_name, "calc-size")) {
                     const second = resolved.call_args.items[c.arg_start + 1];
@@ -2887,15 +2904,14 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
                 }
             }
             const target = try Value.callableMake(handle, flags, module_bits, name, ctx.resolved.value_callable_payload_pool, ctx.cb.shared_pool_alloc);
-            const target_idx = try ctx.cb.addConst(target);
-            try ctx.cb.emit(.load_const, 0, target_idx);
+            try compileCallee(ctx, c.late_callee, if (c.callee_id == data_mod.no_callable_id) null else target);
             var i: u32 = 0;
             while (i < c.arg_count) : (i += 1) {
                 const ai = resolved.call_args.items[c.arg_start + i];
                 try compileExpr(ctx, ai);
             }
             const meta_idx = try addBuiltinCallMeta(ctx, c.arg_start, c.arg_count, std.math.maxInt(u32));
-            if (!c.callee_is_css) try noteCallArgOrigins(ctx, c.arg_start, c.arg_count);
+            if (!c.callee_is_css or c.late_callee != data_mod.no_expr) try noteCallArgOrigins(ctx, c.arg_start, c.arg_count);
             try ctx.cb.emit(.call_indirect, 0, meta_idx);
         },
         .builtin_call => {
@@ -3610,6 +3626,7 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
                             ctx.module_id,
                             inc.callee_module,
                             inc.mixin_id,
+                            inc.late_callee,
                             inc.arg_start,
                             inc.arg_count,
                             inc.content_block,
@@ -3693,6 +3710,7 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
                             ctx.module_id,
                             inc.callee_module,
                             inc.mixin_id,
+                            inc.late_callee,
                             inc.arg_start,
                             inc.arg_count,
                             inc.content_block,
@@ -4134,7 +4152,7 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
                 try ctx.cb.emit(.call_indirect, 1, meta_idx);
             } else {
                 const callee_mod: u32 = if (inc.callee_module == resolver.local_module_id_sentinel) ctx.module_id else inc.callee_module;
-                if (inc.callee_module == resolver.local_module_id_sentinel and
+                if (inc.late_callee == data_mod.no_expr and inc.callee_module == resolver.local_module_id_sentinel and
                     (inc.mixin_id >= resolved.mixins.items.len or resolved.mixins.items[inc.mixin_id].name == .none))
                 {
                     const msg_id = try ctx.pool.intern("Undefined mixin.");
@@ -4151,8 +4169,7 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
                     module_bits = try checkedU16(callee_mod, "include callee module");
                 }
                 const target = try Value.callableMake(inc.mixin_id, flags, module_bits, inc.callee_name, ctx.resolved.value_callable_payload_pool, ctx.cb.shared_pool_alloc);
-                const target_idx = try ctx.cb.addConst(target);
-                try ctx.cb.emit(.load_const, 0, target_idx);
+                try compileCallee(ctx, inc.late_callee, if (inc.mixin_id == data_mod.no_callable_id) null else target);
                 var i: u32 = 0;
                 while (i < inc.arg_count) : (i += 1) {
                     const ai = resolved.call_args.items[inc.arg_start + i];
@@ -4448,6 +4465,7 @@ fn compileSourceOrderedBody(
                     ctx.module_id,
                     inc.callee_module,
                     inc.mixin_id,
+                    inc.late_callee,
                     inc.arg_start,
                     inc.arg_count,
                     inc.content_block,
@@ -4898,13 +4916,14 @@ fn analyzeIncludeCall(
     current_module: u32,
     callee_module: u32,
     mixin_id: MixinId,
+    late_callee: ExprIndex,
     arg_start: u32,
     arg_count: u32,
     content_block: u32,
     content_analysis: MixinAnalysis,
     depth: u8,
 ) MixinAnalysis {
-    if (depth >= 64) return conservativeMixinAnalysis();
+    if (depth >= 64 or late_callee != data_mod.no_expr) return conservativeMixinAnalysis();
     const attached_content_analysis = if (content_block == std.math.maxInt(u32))
         no_content_analysis
     else
@@ -5228,9 +5247,10 @@ fn analyzeStmtShape(
             };
         },
         .content_call => return content_analysis,
+        // The VM closes the rule around it if it writes anything.
         .module_dep => return .{
             .may_emit_decl = false,
-            .needs_mid_close = true,
+            .needs_mid_close = false,
         },
         .include => {
             if (st.payload >= resolved.include_stmts.items.len) return conservativeMixinAnalysis();
@@ -5242,6 +5262,7 @@ fn analyzeStmtShape(
                 module_id,
                 inc.callee_module,
                 inc.mixin_id,
+                inc.late_callee,
                 inc.arg_start,
                 inc.arg_count,
                 inc.content_block,
@@ -5334,6 +5355,7 @@ fn ruleUsesPushOnlyOuter(
                     module_id,
                     inc.callee_module,
                     inc.mixin_id,
+                    inc.late_callee,
                     inc.arg_start,
                     inc.arg_count,
                     inc.content_block,

@@ -28,6 +28,7 @@ const VM = vm_mod.VM;
 const error_format = @import("error_format.zig");
 const deprecation_mod = @import("deprecation.zig");
 const vm_module_load = @import("vm_module_load.zig");
+const vm_dispatch = @import("vm_dispatch.zig");
 
 fn getVM(ctx: *BuiltinContext) *VM {
     return @ptrCast(@alignCast(ctx.vm));
@@ -151,17 +152,6 @@ fn moduleDeclaredVarExists(vm: *VM, module_id: u32, name: []const u8) bool {
     const mod = &vm.program.modules[module_id];
     const local = lookupIdentifierId(&mod.global_slots, name) orelse return false;
     return vm.isModuleGlobalDeclared(module_id, local.value);
-}
-
-/// Whether the top-level declaration of a function or mixin named `name`
-/// has not run yet, for one a callable refers to before it.
-fn callableDeclarationPending(ctx: *BuiltinContext, kind: []const u8, name: []const u8) BuiltinError!bool {
-    const vm = getVM(ctx);
-    const mod = &vm.program.modules[vm.current_module];
-    const hidden = try std.fmt.allocPrint(ctx.allocator, "-\x00declared-{s}-{s}", .{ kind, name });
-    defer ctx.allocator.free(hidden);
-    const slot = lookupIdentifierId(&mod.global_slots, hidden) orelse return false;
-    return !vm.isModuleGlobalDeclared(vm.current_module, slot.value);
 }
 
 fn internDisplayIdentifier(ctx: *BuiltinContext, raw: []const u8) BuiltinError!InternId {
@@ -1070,7 +1060,7 @@ fn meta_accepts_content(ctx: *BuiltinContext, args: []const Value, arg_names: []
     const b = try shared.bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &params, 1);
     const mixinv = b[0] orelse return error.BuiltinArity;
     if (mixinv.kind() != .callable or !mixinv.callableIsMixin(ctx.callable_payload_pool)) return reportArgumentTypeMismatch(ctx, "mixin", mixinv, "mixin reference");
-    return if (mixinv.callableAcceptsContent(ctx.callable_payload_pool)) Value.true_v else Value.false_v;
+    return if (vm_dispatch.mixinTakesContent(getVM(ctx), mixinv)) Value.true_v else Value.false_v;
 }
 
 /// A member two `@use ... as *` modules both provide.
@@ -1252,10 +1242,9 @@ fn resolveCurrentFunctionCallable(ctx: *BuiltinContext, name: []const u8) Builti
     const mod = &vm.program.modules[vm.current_module];
     const builtin_mod = @import("../builtin/mod.zig");
 
-    if (lookupIdentifierId(&mod.function_names, name)) |entry| {
-        if (!try callableDeclarationPending(ctx, "function", name)) {
-            return try makeUserFunctionCallable(ctx, vm.current_module, entry.value, entry.key);
-        }
+    if (try vm_dispatch.declaredCallable(vm, .function, name)) |callable| {
+        const shown = if (lookupIdentifierId(&mod.function_names, name)) |entry| entry.key else name;
+        return try makeUserFunctionCallable(ctx, callable.callableModuleId(&vm.callable_payload_pool), callable.callableHandle(&vm.callable_payload_pool), shown);
     }
     if (voidMapContainsIdentifier(&mod.ambiguous_star_functions, name)) {
         return reportAmbiguousGlobal("function");
@@ -1318,10 +1307,11 @@ fn mixinAcceptsContent(vm: *VM, module_id: u32, mixin_id: u32) bool {
 fn resolveCurrentMixinCallable(ctx: *BuiltinContext, name: []const u8) BuiltinError!?Value {
     const vm = getVM(ctx);
     const mod = &vm.program.modules[vm.current_module];
-    if (lookupIdentifierId(&mod.mixin_names, name)) |entry| {
-        if (!try callableDeclarationPending(ctx, "mixin", name)) {
-            return try makeUserMixinCallable(ctx, vm.current_module, entry.value, entry.key, mixinAcceptsContent(vm, vm.current_module, entry.value));
-        }
+    if (try vm_dispatch.declaredCallable(vm, .mixin, name)) |callable| {
+        const module_id = callable.callableModuleId(&vm.callable_payload_pool);
+        const id = callable.callableHandle(&vm.callable_payload_pool);
+        const shown = if (lookupIdentifierId(&mod.mixin_names, name)) |entry| entry.key else name;
+        return try makeUserMixinCallable(ctx, module_id, id, shown, mixinAcceptsContent(vm, module_id, id));
     }
     if (voidMapContainsIdentifier(&mod.ambiguous_star_mixins, name)) {
         return reportAmbiguousGlobal("mixin");

@@ -161,6 +161,54 @@ pub const ResolvedExpr = struct {
     span: Span,
 };
 
+pub const CallableKind = enum { function, mixin };
+
+/// `name` is unescaped, with `-` for `_`.
+pub const CallableKey = struct { kind: CallableKind, name: InternId };
+
+/// Ends the entries of one key, each of which has the index of the one
+/// before it.
+pub const no_prev: u32 = std.math.maxInt(u32);
+
+/// No expression: see `late_callee`.
+pub const no_expr: ExprIndex = std.math.maxInt(ExprIndex);
+
+/// In place of a callable's id, for a call that has only a `late_callee`.
+pub const no_callable_id: u32 = std.math.maxInt(u32);
+
+/// A name looked up in a callable, which may run after a declaration that
+/// is resolved after it.
+pub const LateLookup = struct {
+    key: CallableKey,
+    prev: u32 = no_prev,
+    use: Use,
+    /// The expression that looks a function up, or the `@include`.
+    node: u32,
+    name_id: InternId = .none,
+    arg_start: u32 = 0,
+    arg_count: u32 = 0,
+    content_block: u32 = std.math.maxInt(u32),
+    /// The number of scopes where what `node` finds is declared: a
+    /// declaration in a scope around that one is hidden by it.
+    level: u32,
+    /// How many global callables had been declared.
+    global_count: u32 = 0,
+    /// The variable of the last declaration `node` was given.
+    slot: u32 = std.math.maxInt(u32),
+
+    pub const Use = enum { call, exists, get };
+};
+
+/// The variable that holds the last function or mixin of that name declared
+/// in the global scope: a private name with a NUL in it, which no Sass code
+/// can write.
+pub fn declaredCallableVariable(alloc: std.mem.Allocator, kind: CallableKind, name: []const u8) error{OutOfMemory}![]u8 {
+    return std.fmt.allocPrint(alloc, "-\x00declared-{s}-{s}", .{ @tagName(kind), name });
+}
+
+/// `id` is `no_callable_id` for one that an `@import` brings from a module.
+pub const GlobalCallable = struct { id: u32, prev: u32 };
+
 pub const StmtKind = enum(u8) {
     rule,
     declaration,
@@ -368,6 +416,9 @@ pub const ResolvedProgram = struct {
         callee_is_css: bool = false,
         callee_css_late_sass_resolution: bool = false,
         callee_capture_callers_locals: bool = false,
+        /// The function called instead when it is one: what a variable that
+        /// declarations set as they run holds.
+        late_callee: ExprIndex = no_expr,
         arg_start: u32,
         arg_count: u32,
     }) = .empty,
@@ -548,10 +599,20 @@ pub const ResolvedProgram = struct {
         mixin_id: MixinId,
         callee_name: InternId = .none,
         capture_callers_locals: bool = false,
+        /// As in `call_exprs`.
+        late_callee: ExprIndex = no_expr,
         arg_start: u32,
         arg_count: u32,
         content_block: u32,
     }) = .empty,
+    late_lookups: std.ArrayListUnmanaged(LateLookup) = .empty,
+    /// The last entry of each in `late_lookups`, `global_callables` and the
+    /// resolver's `block_callables`.
+    last_late_lookup: std.AutoHashMapUnmanaged(CallableKey, u32) = .empty,
+    last_global_callable: std.AutoHashMapUnmanaged(CallableKey, u32) = .empty,
+    last_block_callable: std.AutoHashMapUnmanaged(CallableKey, u32) = .empty,
+    /// The declarations in the global scope, in order.
+    global_callables: std.ArrayListUnmanaged(GlobalCallable) = .empty,
     content_stmts: std.ArrayListUnmanaged(struct { arg_start: u32, arg_count: u32 }) = .empty,
     extend_stmts: std.ArrayListUnmanaged(struct {
         target_selector: InternId,
@@ -698,6 +759,11 @@ pub const ResolvedProgram = struct {
         self.while_stmts.deinit(alloc);
         self.each_slots.deinit(alloc);
         self.include_stmts.deinit(alloc);
+        self.late_lookups.deinit(alloc);
+        self.last_late_lookup.deinit(alloc);
+        self.last_global_callable.deinit(alloc);
+        self.last_block_callable.deinit(alloc);
+        self.global_callables.deinit(alloc);
         self.content_stmts.deinit(alloc);
         self.extend_stmts.deinit(alloc);
         self.content_blocks.deinit(alloc);

@@ -60,10 +60,13 @@ pub fn resolveContentBlock(ctx: anytype, using_extra: u32, body_extra: u32, comp
     var defaults: std.ArrayListUnmanaged(?ExprIndex) = .empty;
     defer defaults.deinit(ctx.a);
     var has_rest = false;
-    const global_slot_base = ctx.prog.next_global_slot;
+    // As the mixin it is in: the locals of the rule that is declared in are
+    // no locals of its own.
+    const global_slot_base = @max(ctx.prog.next_global_slot, ctx.mixin_global_slot_base);
 
     try ctx.pushScope(ctx.a);
     errdefer ctx.popScope(ctx.a);
+    ctx.scope_flags.items[ctx.scope_flags.items.len - 1].is_content_boundary = true;
     // Caller scope captures are allowed; keep the running local allocator, but
     // never let content-block locals alias the reserved global slot prefix.
     //
@@ -76,6 +79,7 @@ pub fn resolveContentBlock(ctx: anytype, using_extra: u32, body_extra: u32, comp
     try parseContentParamList(ctx, using_extra, deps, &param_names, &param_slots, &defaults, &has_rest);
 
     const raw = readChildList(ctx.ast, body_extra);
+    try ctx.declareVariablesOfCallables(raw);
     var roots_buf: std.ArrayListUnmanaged(StmtIndex) = .empty;
     defer roots_buf.deinit(ctx.a);
     try roots_buf.ensureTotalCapacity(ctx.a, raw.len);
@@ -91,7 +95,9 @@ pub fn resolveContentBlock(ctx: anytype, using_extra: u32, body_extra: u32, comp
     }
     const roots = try ctx.prog.arena.allocator().dupe(StmtIndex, roots_buf.items);
     const local_count = ctx.next_local_slot;
+    const has_callables = ctx.scope_flags.items[ctx.scope_flags.items.len - 1].has_callables;
     ctx.popScope(ctx.a);
+    if (has_callables) deps.reserveGlobalSlotPrefix(ctx, local_count);
 
     const pn = try ctx.prog.arena.allocator().dupe(InternId, param_names.items);
     const ps = try ctx.prog.arena.allocator().dupe(SlotId, param_slots.items);
@@ -104,7 +110,9 @@ pub fn resolveContentBlock(ctx: anytype, using_extra: u32, body_extra: u32, comp
         .param_slots = ps,
         .defaults = ds,
         .has_rest = has_rest,
-        .global_slot_base = global_slot_base,
+        // The mixins and functions a file imported there declares read its
+        // variables where they are.
+        .global_slot_base = if (has_callables) local_count else global_slot_base,
         .local_count = local_count,
         .body_roots = roots,
     });

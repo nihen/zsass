@@ -146,6 +146,12 @@ fn parseMediaQuery(allocator: std.mem.Allocator, query: []const u8) !ParsedMedia
     return .{ .modifier = modifier, .media_type = media_type, .conditions = try conditions.toOwnedSlice(allocator) };
 }
 
+/// The start of `text`, which `query` was parsed from, up to the end of its type.
+fn throughMediaType(text: []const u8, query: ParsedMediaQuery) []const u8 {
+    const media_type = query.media_type orelse return "";
+    return text[0 .. @intFromPtr(media_type.ptr) - @intFromPtr(text.ptr) + media_type.len];
+}
+
 /// No type at all, or `all`.
 fn matchesAllTypes(query: ParsedMediaQuery) bool {
     return query.media_type == null or std.ascii.eqlIgnoreCase(query.media_type.?, "all");
@@ -167,13 +173,18 @@ fn mergeTwoMediaQueries(allocator: std.mem.Allocator, parent: []const u8, child:
     // Both have "not" modifier
     if (p_is_not and c_is_not) {
         if (std.ascii.eqlIgnoreCase(p_type, c_type)) {
-            // The one with all the conditions of the other: "not screen" +
-            // "not screen and (color)" = "not screen and (color)".
-            if (cq.conditions.len > 0 and allFeaturesPresent(pq.conditions, cq.conditions))
-                return .{ .merged = try allocator.dupe(u8, child) };
-            if (allFeaturesPresent(cq.conditions, pq.conditions))
+            // The longer one, if it has all the conditions of the other:
+            // "not screen" + "not screen and (color)" = "not screen and
+            // (color)". Conditions count as written, so `(a) and (a)` is not
+            // the shorter of it and `(a) and (b)`. The type is written as
+            // the parent has it.
+            if (pq.conditions.len > cq.conditions.len) {
+                if (!allFeaturesPresent(cq.conditions, pq.conditions)) return .unresolvable;
                 return .{ .merged = try allocator.dupe(u8, parent) };
-            return .unresolvable;
+            }
+            if (!allFeaturesPresent(pq.conditions, cq.conditions)) return .unresolvable;
+            const merged = try std.mem.concat(allocator, u8, &.{ throughMediaType(parent, pq), child[throughMediaType(child, cq).len..] });
+            return .{ .merged = merged };
         }
         // Different types with "not": e.g. "not screen" + "not print"
         return .unresolvable;

@@ -1362,6 +1362,20 @@ pub const RuleIR = struct {
         self.last_visible_emit_node_count = self.nodes.items.len;
     }
 
+    /// Takes back the `rule_end` before the node at `start`, unless more than
+    /// gaps follow it.
+    pub fn reopenLastRule(self: *RuleIR, start: usize) bool {
+        for (self.nodes.items[start..]) |node| switch (node.kind) {
+            .stmt_gap, .group_boundary, .sourcemap_gap => {},
+            else => return false,
+        };
+        std.debug.assert(self.nodes.items[start - 1].kind == .rule_end);
+        self.nodes.shrinkRetainingCapacity(start - 1);
+        self.node_source_files.shrinkRetainingCapacity(start - 1);
+        self.last_visible_emit_node_count = start - 1;
+        return true;
+    }
+
     pub fn appendDecl(self: *RuleIR, allocator: std.mem.Allocator, prop_intern: u32, value_intern: u32, span: Span) !void {
         const extra_off: u32 = @intCast(self.extra.items.len);
         try self.extra.append(allocator, prop_intern);

@@ -1036,8 +1036,10 @@ fn writeCss(
     if (value.* == .number) {
         const n = value.number;
         const special_with_unit = n.unit != null and (std.math.isNan(n.value) or std.math.isInf(n.value));
-        const needs_special_divide_parens = special_with_unit and parent_op == .divide and is_right_child;
-        if (needs_special_divide_parens) try buf.append(allocator, '(');
+        // A number with more than one unit is written with operators of its own.
+        const written_as_operation = special_with_unit or (n.unit != null and isGeneratedUnitDescription(n.unit.?));
+        const needs_divide_parens = written_as_operation and parent_op == .divide and is_right_child;
+        if (needs_divide_parens) try buf.append(allocator, '(');
         if (n.unit) |u| {
             if (isGeneratedUnitDescription(u)) {
                 // Format generated units as calc()-compatible CSS:
@@ -1084,7 +1086,7 @@ fn writeCss(
         } else {
             try writeNumber(buf, allocator, n.value);
         }
-        if (needs_special_divide_parens) try buf.append(allocator, ')');
+        if (needs_divide_parens) try buf.append(allocator, ')');
         return;
     }
 

@@ -243,6 +243,7 @@ pub fn resolveAtRuleStmt(ctx: anytype, n: AstNode, span: Span, comptime deps: an
                 ctx.popScope(ctx.a);
                 ctx.nested_stmt_depth -= 1;
             }
+            try ctx.declareVariablesOfCallables(raw);
             try roots_buf.ensureTotalCapacity(ctx.a, raw.len);
             for (raw) |u| {
                 const child_idx = try deps.resolveStmt(ctx, @fromBackingInt(@intCast(u)));
@@ -308,6 +309,7 @@ pub fn resolveAtRootStmt(ctx: anytype, n: AstNode, span: Span, comptime deps: an
 
             var roots_buf: std.ArrayListUnmanaged(StmtIndex) = .empty;
             defer roots_buf.deinit(ctx.a);
+            try ctx.declareVariablesOfCallables(raw);
             try roots_buf.ensureTotalCapacity(ctx.a, raw.len);
             for (raw) |u| {
                 const child_idx = try deps.resolveStmt(ctx, @fromBackingInt(@intCast(u)));

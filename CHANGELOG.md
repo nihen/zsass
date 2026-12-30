@@ -4,6 +4,46 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+- A mixin or function declared in a rule or at-rule sees the variables that
+  block sets after it: `r {@mixin m {p: $a} $a: 24; @include m;}` was an error,
+  or used the global `$a` of an earlier value.
+- The same holds for the variables that a file sets which the block imports
+  after the mixin: `r {@mixin m {p: $a} @import "y"; @include m;}`.
+- A mixin or function calls the declaration that ran last, also in a rule and
+  through several calls: `r {@function f() {@return g()} @function g()
+  {@return 1} p: f()}` wrote `g()`.
+- A variable that a content block sets is seen by the mixins and functions of
+  the rule it is in: `r {$a: 24; @mixin m {@content; p: $a} @include m {$a:
+  25}}` used 24.
+- A mixin or function that `@import` brings from a module replaces the one
+  declared in the same scope for the calls in earlier mixins and functions
+  too, and does not hide one declared outside the block it is imported in.
+- The mixins and functions of a file imported in a block or a content block
+  see the variables set there after the `@import`.
+- A default argument that fails, such as `$p: math.$foo`, has the message of
+  what failed instead of "Missing argument".
+- `@import` of a file with `@forward` in an `@at-root` in a rule is no longer an
+  internal error, and one that writes no CSS does not split the rule it is in.
+- `@import` in a rule after about a thousand declarations keeps the selector of
+  that rule for a rule in `@media` in a file it forwards.
+- `meta.get-function` and `meta.get-mixin` find what such an `@import` brings
+  into the block they are in.
+- `@import`, `@at-root`, `@extend`, `@mixin` and `@function` in a nested
+  property (`p: {...}`) are errors.
+- `@mixin` and `@function` in a content block are errors, and so are those in
+  an `@if` or `@else` branch that does not run.
+- `calc(100% - calc(var(--v) * 1px))` is no longer an error: a nested
+  calculation with a product of units counts as a number only if it is one.
+- `calc((1px + 3vw) / (4% / 1in))` keeps the parentheses around a number with
+  a complex unit.
+- `@media not screen and (a) and (b)` no longer drops a nested
+  `@media not screen and (a) and (a)`.
+- `@forward "a"; @forward "b" with (...)`, where both define a variable of the
+  same name, reports the conflict instead of an internal error.
+
 ## 0.5.9 (2026-12-29)
 
 ### Fixed
