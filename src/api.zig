@@ -6870,3 +6870,33 @@ test "api: a mixin or function that an import forwards is found by name in its b
     try expectFilesCompileTo(&.{ .{ "_a.scss", "@mixin g {p: 2}\n@function h() {@return 2}\n" }, .{ "_x.scss", "@forward \"a\";\n" } }, "@use \"sass:meta\"; @function k() {@return meta.accepts-content(meta.get-mixin(\"g\"))} @import \"x\"; r {q: k()}\n", "r {\n  q: false;\n}\n");
     try expectFilesCompileTo(&.{ .{ "_a.scss", "@mixin g {p: 2}\n@function h() {@return 2}\n" }, .{ "_x.scss", "@forward \"a\";\n" } }, "r {@function h() {@return 1} @function k() {@return h()} @import \"x\"; @function h() {@return 4} q: k()}\n", "r {\n  q: 4;\n}\n");
 }
+
+test "api: a mixin that an import forwards takes a content block if it has a place for it" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "@mixin g {@content}\n@mixin h {p: 2}\n" }, .{ "_x.scss", "@forward \"a\";\n" } }, "@mixin k {@include g {p: 1}} @import \"x\"; r {@include k}\n", "r {\n  p: 1;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "@mixin g {@content}\n@mixin h {p: 2}\n" }, .{ "_x.scss", "@forward \"a\";\n" } }, "@use \"sass:meta\"; r {@import \"x\"; @include meta.apply(meta.get-mixin(\"g\")) {p: 1}}\n", "r {\n  p: 1;\n}\n");
+    try expectFilesCompileError(&.{ .{ "_a.scss", "@mixin g {@content}\n@mixin h {p: 2}\n" }, .{ "_x.scss", "@forward \"a\";\n" } }, "@mixin k {@include h {p: 1}} @import \"x\"; r {@include k}\n", "Mixin doesn't accept a content block.");
+}
+
+test "api: a content block in a nested property may have an import" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{.{ "_w.scss", "$a: 25;\n" }}, "@mixin m {@content} r {p: {@include m {@import \"w\"; a: $a}}}\n", "r {\n  p-a: 25;\n}\n");
+}
+
+test "api: an import in a rule after a long part of the file is put in the rule" {
+    // Verified with the official CLI.
+    const alloc = std.testing.allocator;
+    var src: std.ArrayListUnmanaged(u8) = .empty;
+    defer src.deinit(alloc);
+    var want: std.ArrayListUnmanaged(u8) = .empty;
+    defer want.deinit(alloc);
+    try src.appendSlice(alloc, "a {\n");
+    try want.appendSlice(alloc, "a {\n");
+    for (0..1100) |_| {
+        try src.appendSlice(alloc, "  b: c;\n");
+        try want.appendSlice(alloc, "  b: c;\n");
+    }
+    try src.appendSlice(alloc, "}\nr {@import \"x\"}\n");
+    try want.appendSlice(alloc, "}\n\n@media print {\n  r s {\n    d: e;\n  }\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_m.scss", "@media print {s {d: e}}\n" }, .{ "_x.scss", "@forward \"m\";\n" } }, src.items, want.items);
+}

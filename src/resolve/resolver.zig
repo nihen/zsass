@@ -574,6 +574,8 @@ const Ctx = struct {
     plain_css_style_rule_depth: u32 = 0,
     /// nested property-namespace depth (`foo: { ... }`).
     property_namespace_depth: u32 = 0,
+    /// `property_namespace_depth` around the innermost content block.
+    content_property_namespace_depth: u32 = 0,
     /// enclosing `@include` content-block depth.
     content_block_depth: u32 = 0,
     /// `content_block_depth` where the file being resolved is imported.
@@ -12963,7 +12965,7 @@ fn appendErrorForRuntime(ctx: *Ctx, err: ResolveError, span: Span) ResolveError!
 
 fn resolveStmtRecorded(ctx: *Ctx, n: ast_flat.AstNode, span: Span) ResolveError!StmtIndex {
     const in_plain_css_module = isPlainCssStylesheetPath(ctx.module_path);
-    if (ctx.property_namespace_depth > 0) switch (n.tag) {
+    if (ctx.property_namespace_depth > ctx.content_property_namespace_depth) switch (n.tag) {
         .stmt_import, .stmt_at_root, .stmt_extend, .stmt_mixin_decl, .stmt_function_decl => {
             error_format.setContextMessage(not_allowed_here_message);
             return error.SassError;
@@ -13188,6 +13190,9 @@ const resolverResolveExpr = resolveExpr;
 const resolverResolveStmt = resolveStmt;
 
 fn resolveContentBlock(ctx: *Ctx, using_extra: u32, body_extra: u32) ResolveError!u32 {
+    const saved_property_depth = ctx.content_property_namespace_depth;
+    ctx.content_property_namespace_depth = ctx.property_namespace_depth;
+    defer ctx.content_property_namespace_depth = saved_property_depth;
     ctx.content_block_depth += 1;
     defer ctx.content_block_depth -= 1;
     return stmt_content.resolveContentBlock(ctx, using_extra, body_extra, ContentStmtDeps);
@@ -14901,6 +14906,7 @@ const preamble_ctx_default_only = [_][]const u8{
     "style_rule_depth",
     "plain_css_style_rule_depth",
     "property_namespace_depth",
+    "content_property_namespace_depth",
     "content_block_depth",
     "file_content_block_depth",
     "block_statements",

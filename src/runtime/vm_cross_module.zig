@@ -79,6 +79,11 @@ pub fn runDependencyBody(self: anytype, module_id: u32, rerun_each_call: bool, i
     const closes_rule = rerun_each_call and self.selector_stack.items.len > 0 and self.open_rule_depth > 0;
     if (closes_rule) try self.rule_ir.appendRuleEnd(self.allocator, self.currentSourceSpan());
     const rule_closed_at = self.rule_ir.nodes.items.len;
+    // What is written before stays where it is until the rules of the file are
+    // put in this rule.
+    const saved_flush = self.stream_chunk_flush_enabled;
+    defer self.stream_chunk_flush_enabled = saved_flush;
+    if (self.selector_stack.items.len > 0 or self.open_block_depth > 0) self.stream_chunk_flush_enabled = false;
     const saved_state = self.saveState();
     defer {
         self.restoreState(&saved_state);

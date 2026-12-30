@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   what failed instead of "Missing argument".
 - `@import` of a file with `@forward` in an `@at-root` in a rule is no longer an
   internal error, and one that writes no CSS does not split the rule it is in.
+- `@import` in a rule after about a thousand declarations keeps the selector of
+  that rule for a rule in `@media` in a file it forwards.
 - `meta.get-function` and `meta.get-mixin` find what such an `@import` brings
   into the block they are in.
 - `@import`, `@at-root`, `@extend`, `@mixin` and `@function` in a nested

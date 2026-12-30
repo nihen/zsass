@@ -491,7 +491,7 @@ pub fn invokeCallable(
         );
         return error.BuiltinType;
     }
-    if (expect_mixin and self.pending_content_chunk != content_none_sentinel and !target_v.callableAcceptsContent(&self.callable_payload_pool)) {
+    if (expect_mixin and self.pending_content_chunk != content_none_sentinel and !mixinTakesContent(self, target_v)) {
         error_format.setContextMessage("Mixin doesn't accept a content block.");
         return error.SassError;
     }
@@ -598,4 +598,15 @@ pub fn invokeCallable(
         capture_callers_locals,
     );
     return null;
+}
+
+/// Whether a mixin has a `@content`. What the reference says of that holds for
+/// a built-in one; a mixin of another module is not known as it is made.
+pub fn mixinTakesContent(vm: anytype, mixin: Value) bool {
+    const pool = &vm.callable_payload_pool;
+    if (!mixin.callableHasModule(pool) or mixin.callableIsBuiltin(pool)) return mixin.callableAcceptsContent(pool);
+    const module_id = mixin.callableModuleId(pool);
+    const id = mixin.callableHandle(pool);
+    if (module_id >= vm.program.modules.len or id >= vm.program.modules[module_id].mixins.len) return false;
+    return vm.program.modules[module_id].mixins[id].has_content;
 }
