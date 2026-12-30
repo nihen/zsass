@@ -450,6 +450,8 @@ const BlockCallable = struct {
 const BlockStatements = struct {
     ast: *const ast_flat.Ast,
     children: []const u32,
+    /// The names of the functions it declares, `_` as `-`.
+    functions: *const std.StringHashMapUnmanaged(void),
     /// `scopes.items.len` in the block.
     level: u32,
     /// Where the `@import` being resolved is.
@@ -537,6 +539,7 @@ const Ctx = struct {
     /// The blocks, and the files imported there, that have rules an earlier
     /// one of theirs may need to know of.
     block_statements: std.ArrayListUnmanaged(BlockStatements) = .empty,
+    multiline_comma_line: MultilineCommaLine = .{},
     /// While a deferred default is resolved: how many global callables were
     /// declared before the one it belongs to.
     callable_default_global_count: ?u32 = null,
@@ -1115,15 +1118,27 @@ const Ctx = struct {
 
     /// Whether a block around what is resolved declares a function `name`,
     /// here or further on.
-    fn blockDeclaresFunction(self: *Ctx, name: []const u8) bool {
+    fn blockDeclaresFunction(self: *Ctx, name: []const u8) ResolveError!bool {
+        var key: ?[]const u8 = null;
+        defer if (key) |k| self.a.free(k);
         for (self.block_statements.items) |block| {
-            for (block.children) |child| {
-                const n = block.ast.getNode(@fromBackingInt(@intCast(child)));
-                if (n.tag != .stmt_function_decl) continue;
-                if (identifierEq(self.pool.get(@fromBackingInt(@intCast(block.ast.getExtraU32(n.payload)))), name)) return true;
-            }
+            if (block.functions.count() == 0) continue;
+            if (key == null) key = try name_lookup.canonicalAliasKeyAlloc(self.a, name);
+            if (block.functions.contains(key.?)) return true;
         }
         return false;
+    }
+
+    fn functionsDeclaredIn(self: *Ctx, children: []const u32) ResolveError!*const std.StringHashMapUnmanaged(void) {
+        const functions = try self.a.create(std.StringHashMapUnmanaged(void));
+        functions.* = .empty;
+        for (children) |child| {
+            const n = self.ast.getNode(@fromBackingInt(@intCast(child)));
+            if (n.tag != .stmt_function_decl) continue;
+            const name = self.pool.get(@fromBackingInt(@intCast(self.ast.getExtraU32(n.payload))));
+            try functions.put(self.a, try name_lookup.canonicalAliasKeyAlloc(self.a, name), {});
+        }
+        return functions;
     }
 
     /// Declares the variables of a block that a mixin or function in it names
@@ -1139,7 +1154,7 @@ const Ctx = struct {
                 else => {},
             }
         } else return;
-        const block: BlockStatements = .{ .ast = self.ast, .children = children, .level = @intCast(self.scopes.items.len) };
+        const block: BlockStatements = .{ .ast = self.ast, .children = children, .functions = try self.functionsDeclaredIn(children), .level = @intCast(self.scopes.items.len) };
         try self.block_statements.append(self.a, block);
         const first_callable = for (children[first..], first..) |child, i| {
             const tag = self.ast.getNode(@fromBackingInt(@intCast(child))).tag;
@@ -4679,7 +4694,7 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
     // its declaration has run.
     const local_function_declared = ns_id == .none and (try declaredCallable(ctx, .function, lookup_name) != null or
         (ctx.in_callable and (lookupIdentifierIdInsensitive(&ctx.prog.function_names, lookup_name) != null or
-            (canonicalCalculationFunctionName(lookup_name) != null and ctx.blockDeclaresFunction(lookup_name)))));
+            (canonicalCalculationFunctionName(lookup_name) != null and try ctx.blockDeclaresFunction(lookup_name)))));
     const has_custom_function_binding = ns_id == .none and
         (local_function_declared or ctx.lookupStarFunction(lookup_name) != null);
     // A module's function brought in by `@use ... as *` is no calculation.
@@ -6641,15 +6656,30 @@ fn rawValueLooksLikeTrailingCommaCandidate(raw_val: []const u8) bool {
     return std.mem.indexOfScalar(u8, raw_val, ',') != null;
 }
 
-fn sourceSpanLooksLikeBareMultilineComma(text: []const u8, span: Span) bool {
+fn sourceSpanLooksLikeBareMultilineComma(ctx: *Ctx, span: Span) bool {
+    const text = ctx.ast.source;
     const start: usize = @min(@as(usize, @intCast(span.start)), text.len);
     if (start >= text.len) return false;
+    // It is about the line, which may hold a whole minified file.
+    const known = &ctx.multiline_comma_line;
+    if (known.source.ptr != text.ptr or known.source.len != text.len or start < known.start or start > known.end) known.* = readMultilineCommaLine(text, start);
+    return known.result;
+}
 
+/// What `sourceSpanLooksLikeBareMultilineComma` found out about the line from
+/// `start` to `end` of `source`.
+const MultilineCommaLine = struct { source: []const u8 = "", start: usize = 0, end: usize = 0, result: bool = false };
+
+fn readMultilineCommaLine(text: []const u8, start: usize) MultilineCommaLine {
     var line_start = start;
     while (line_start > 0 and text[line_start - 1] != '\n' and text[line_start - 1] != '\r') : (line_start -= 1) {}
     var line_end = start;
     while (line_end < text.len and text[line_end] != '\n' and text[line_end] != '\r') : (line_end += 1) {}
 
+    return .{ .source = text, .start = line_start, .end = line_end, .result = lineLooksLikeBareMultilineComma(text, line_start, line_end) };
+}
+
+fn lineLooksLikeBareMultilineComma(text: []const u8, line_start: usize, line_end: usize) bool {
     const line_raw = text[line_start..line_end];
     const line_trimmed = std.mem.trim(u8, line_raw, " \t");
     if (line_trimmed.len == 0) return false;
@@ -9484,6 +9514,8 @@ fn findMatchingParenSimple(text: []const u8, open_idx: usize) ?usize {
     var depth: i32 = 0;
     var in_string: u8 = 0;
     var i = open_idx;
+    if (!stack_guard.chargeWork(1)) return null;
+    defer _ = stack_guard.chargeWork((i -| open_idx) / 4);
     while (i < text.len) : (i += 1) {
         const c = text[i];
         if (in_string != 0) {
@@ -10319,6 +10351,7 @@ fn warnOnParse(ctx: *Ctx) ResolveError!void {
             .private_configuration => .with_private,
             .function_declaration_name, .prefixed_expression, .invalid_prefixed_expression, .prefixed_url, .prefixed_progid => .function_name,
         };
+        if (!deprecation_mod.mayReport(opts, kind)) continue;
         try warnings.append(ctx.a, .{ .start = w.start, .end = w.end, .kind = kind, .parsed = w });
     }
     if (!isPlainCssStylesheetPath(ctx.module_path)) {
@@ -10475,6 +10508,8 @@ fn writeFunctionTextAsString(ctx: *Ctx, node: NodeIndex, part: enum { progid, ar
             continue;
         }
         var text = ctx.pool.get(@fromBackingInt(@intCast(slots[i + 1])));
+        // A function in another one has its text in both warnings.
+        if (!stack_guard.chargeWork(text.len)) return error.WriteFailed;
         if (i == 0) {
             const open = std.mem.indexOfScalar(u8, text, '(') orelse 0;
             switch (part) {
@@ -12200,7 +12235,7 @@ fn resolvePlainCssDeclarationStmtFast(
     // Heavy functions to do. A typical plain CSS declaration does not have trailing `,`, so
     // Check raw_val first; if it has no comma, skip the more expensive source scan.
     if (rawValueLooksLikeTrailingCommaCandidate(raw_val) and
-        sourceSpanLooksLikeBareMultilineComma(ctx.ast.source, span))
+        sourceSpanLooksLikeBareMultilineComma(ctx, span))
     {
         emit_decl_flags |= opcode_mod.emit_decl_flag_bare_multiline_comma_syntax;
     }
@@ -12387,7 +12422,7 @@ fn resolveDeclarationStmt(ctx: *Ctx, n: AstNode, span: Span, in_plain_css_module
         emit_decl_flags |= opcode_mod.emit_decl_flag_value_source_multiline;
     }
     if (rawValueLooksLikeTrailingCommaCandidate(value_source) and
-        sourceSpanLooksLikeBareMultilineComma(ctx.ast.source, span))
+        sourceSpanLooksLikeBareMultilineComma(ctx, span))
     {
         emit_decl_flags |= opcode_mod.emit_decl_flag_bare_multiline_comma_syntax;
     }
@@ -15057,6 +15092,7 @@ const preamble_ctx_default_only = [_][]const u8{
     "content_block_depth",
     "file_content_block_depth",
     "block_statements",
+    "multiline_comma_line",
     "declaration_at_rule_depth",
     "allow_unknown_var_literal",
     "calc_arg_mode",

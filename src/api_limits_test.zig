@@ -1364,3 +1364,105 @@ test "limits: color mix diagnostic does not expand a shared exponential list" {
         try std.testing.expect(err != error.OutOfMemory and err != error.MemoryLimit);
     }
 }
+
+// ---------------------------------------------------------------------
+// Work that grows faster than its input
+// ---------------------------------------------------------------------
+
+const few_steps = withLimits(.{ .max_vm_steps = 2_000_000 });
+
+test "limits: looking ahead in text counts as execution" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "\";@supports #{$s} {a{b:c}}", ")\";@supports #{$s} {a{b:c}}" }, [_][]const u8{ "$s:\"", "$s:\"(a:" }) |end, start| {
+        const few = try repeat(a, &.{ start, "url(\\#{", end }, &.{ 1, 10, 1 });
+        if (compile(a, few, "", &.{}, few_steps)) |_| {} else |err| try std.testing.expect(err != error.ExecutionLimit);
+        const many = try repeat(a, &.{ start, "url(\\#{", end }, &.{ 1, 8000, 1 });
+        try std.testing.expectError(error.ExecutionLimit, compile(a, many, "", &.{}, few_steps));
+    }
+}
+
+test "limits: a list in many places of a value is searched once" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Written out, the list has 2^40 parts.
+    const list = "$l:(1,2);@for $i from 1 through 40 {$l:($l,$l);}";
+    try std.testing.expectError(error.SassError, compile(a, list ++ "a{b:((k:1),$l)}", "", &.{}, few_steps));
+    try std.testing.expectError(error.SassError, compile(a, list ++ "a{b:($l,(k:1))}", "", &.{}, few_steps));
+    try std.testing.expectError(error.ExecutionLimit, compile(a, list ++ "a{b:$l}", "", &.{}, few_steps));
+    const css = try compile(a, "$l:(1,2);@for $i from 1 through 7 {$l:($l,$l);}a{b:$l}", "", &.{}, few_steps);
+    try std.testing.expectEqual(@as(usize, 255), std.mem.countScalar(u8, css, ','));
+}
+
+test "limits: values saved for modules that run again are not kept forever" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpPath(a, &tmp);
+    const many = try repeat(a, &.{"1,"}, &.{5000});
+    try writeFile(tmp.dir, "_m.scss", try a.print("@use 'sass:list'; $l: ({s}); $n: 0; $s: ((1px, 2.5em), a); $t: ($s, $s);@mixin next {{$n: $n + 1.5px !global}}", .{many}));
+    try writeFile(tmp.dir, "_e.scss", "@use 'm'; c {n: m.$n; t: m.$t; l: length(m.$l)}");
+    const css = try compile(a,
+        \\@use "sass:meta"; @use "m";
+        \\@for $i from 1 through 600 {@include m.next; @include meta.load-css("e");}
+    , "", &.{root}, withLimits(.{ .max_memory_bytes = 24 << 20 }));
+    try std.testing.expect(std.mem.startsWith(u8, css, "c {\n  n: 1.5px;\n"));
+    try std.testing.expectEqual(@as(usize, 600), std.mem.count(u8, css, "  t: 1px, 2.5em, a, 1px, 2.5em, a;\n  l: 5000;\n}"));
+}
+
+test "limits: values a loop configures a module with are not kept forever" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpPath(a, &tmp);
+    const many = try repeat(a, &.{"1,"}, &.{5000});
+    try writeFile(tmp.dir, "_m.scss", "$l: null !default;");
+    try writeFile(tmp.dir, "_n.scss", try a.print("$z: 0; $big: ({s}); @function g() {{$z: $z + 1 !global; @return ($z, $big)}}", .{many}));
+    try writeFile(tmp.dir, "_i.scss", "@use 'sass:list'; @use 'n'; @use 'm' with ($l: n.g()); .r {z: list.nth(m.$l, 1); n: list.length(list.nth(m.$l, 2))}");
+    // The run itself makes a list of 40 kB each time, and one more copy of
+    // each would not fit.
+    const css = try compile(a, "@mixin c {@for $i from 1 through 400 {@content}} .a {@include c {@import 'i';}}", "", &.{root}, withLimits(.{ .max_memory_bytes = 64 << 20 }));
+    try std.testing.expect(std.mem.startsWith(u8, css, ".a .r {\n  z: 1;\n  n: 5000;\n}"));
+}
+
+test "limits: a list saved for a module is copied once however often it is in the value" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpPath(a, &tmp);
+    try writeFile(tmp.dir, "_m.scss", "@use 'sass:list'; $l: (1, 2); @for $i from 1 through 40 {$l: ($l, $l) !global} @function first() {$x: $l; @for $i from 1 through 41 {$x: list.nth($x, 2)} @return $x}");
+    try writeFile(tmp.dir, "_e.scss", "@use 'm'; c {d: m.first()}");
+    const css = try compile(a, "@use 'sass:meta'; @use 'm'; @include meta.load-css('e');", "", &.{root}, few_steps);
+    try std.testing.expectEqualStrings("c {\n  d: 2;\n}", std.mem.trimEnd(u8, css, "\n"));
+}
+
+test "@forward: a member takes the place of the built-in one, however its name is spelled" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpPath(a, &tmp);
+    try writeFile(tmp.dir, "_f.scss", "@forward 'sass:string' as s-*; @forward 'sass:math' as m-*; @function s_to_upper_case($x) {@return own}");
+    const css = try compile(a, "@use 'f'; a {b: f.s-to-upper-case(x); c: f.s-to-lower-case(X); d: f.m_round(1.6)}", "", &.{root}, quiet);
+    try std.testing.expectEqualStrings("a {\n  b: own;\n  c: x;\n  d: 2;\n}", std.mem.trimEnd(u8, css, "\n"));
+}
+
+test "functions: one a block declares is found however its name is spelled" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const css = try compile(arena.allocator(), "a {@function my_f($x) {@return own $x} b: my-f(1); c {d: my_f(round(1.6))}}", "", &.{}, quiet);
+    try std.testing.expectEqualStrings("a {\n  b: own 1;\n}\na c {\n  d: own 2;\n}", std.mem.trimEnd(u8, css, "\n"));
+}

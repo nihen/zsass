@@ -56,6 +56,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Errors for `@function` names that are not allowed point at the name, and the
   range of `$alpha` is shown with the unit of the value.
 
+### Security
+- Stylesheets that made compilation take time or memory out of proportion to
+  their size now compile in time that grows with it, or stop at the step limit:
+  many functions in one block, many selectors that misuse combinators or are
+  equal in one list, many `@forward`s of built-in modules with a prefix, lists
+  that hold one list many times, unclosed `url(` in `@supports`, nested
+  vendor-prefixed functions, long lines of declarations with commas, and an
+  `@extend` in a rule with many selectors.
+- `meta.load-css()` and `@use ... with` in a loop no longer keep a copy of each
+  list in the variables of the loaded modules for every round. The embedding
+  API and the compilation of several files use the memory they free again.
+
 ## 0.5.10 (2026-12-30)
 
 ### Fixed

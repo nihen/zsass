@@ -2989,6 +2989,8 @@ pub const Parser = struct {
         var depth: i32 = 0;
         var in_string: u8 = 0;
         var i: usize = open_idx;
+        if (!stack_guard.chargeWork(1)) return null;
+        defer _ = stack_guard.chargeWork((i -| open_idx) / 4);
         while (i < text.len) : (i += 1) {
             const c = text[i];
             if (in_string != 0) {
@@ -9603,6 +9605,8 @@ pub const Parser = struct {
         }
 
         const stop_idx = self.pos;
+        // Its text is read again for each function it is in.
+        if (!stack_guard.chargeWork(stop_idx - open_pos)) return error.OutOfMemory;
         const base_name = cssFunctionBaseName(fn_name);
         const drop_silent_comments =
             std.ascii.eqlIgnoreCase(base_name, "calc") or

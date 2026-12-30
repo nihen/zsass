@@ -864,6 +864,7 @@ pub const RuleModuleExtendState = struct {
     }
 
     fn selectorListHasExactBranch(list: *const SelectorList, branch: *const ComplexSelector) !bool {
+        if (!stack_guard.chargeWork(8 * list.selectors.items.len)) return error.OutOfMemory;
         for (list.selectors.items) |*existing| {
             if (try complexHasExactCssText(existing, branch)) return true;
         }
@@ -895,6 +896,7 @@ pub const RuleModuleExtendState = struct {
             if (existing_ext.eval_order <= current_eval_order) continue;
             if (!compoundSelectorEql(&existing_ext.target, target)) continue;
             var idx: usize = existing_ext.extender.selectors.items.len;
+            if (!stack_guard.chargeWork(8 * idx)) return error.OutOfMemory;
             while (idx > 0) {
                 idx -= 1;
                 if (!try complexHasExactCssText(&existing_ext.extender.selectors.items[idx], branch)) continue;
@@ -949,10 +951,22 @@ pub const RuleModuleExtendState = struct {
         // `.b { @extend %x }` keeps `.a, .b` rather than becoming `.b, .a`.
         var filtered_extender = SelectorList.init(self.allocator);
         errdefer filtered_extender.deinit();
+        // Enough of them are looked up by their text, not each with all others.
+        var by_text = std.heap.ArenaAllocator.init(self.allocator);
+        defer by_text.deinit();
+        var texts: std.StringHashMapUnmanaged(void) = .empty;
+        const index_texts = extender.selectors.items.len > 16;
         for (extender.selectors.items) |*branch| {
-            if (try selectorListHasExactBranch(&filtered_extender, branch)) continue;
+            var text: []const u8 = "";
+            if (index_texts) {
+                const css = try complexCssResult(branch);
+                defer css.deinit();
+                text = try by_text.allocator().print("{d} {s}", .{ branch.components.items.len, css.css });
+                if (texts.contains(text)) continue;
+            } else if (try selectorListHasExactBranch(&filtered_extender, branch)) continue;
             const removed_later = try storeRemoveLaterExactExtensionBranch(store, target, branch, eval_order);
             if (!removed_later and try storeHasExactExtensionBranch(store, target, branch)) continue;
+            if (index_texts) try texts.put(by_text.allocator(), text, {});
             try filtered_extender.selectors.append(self.allocator, try branch.clone(self.allocator));
         }
         if (filtered_extender.selectors.items.len == 0) return false;

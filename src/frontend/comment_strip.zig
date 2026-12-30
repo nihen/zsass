@@ -1,4 +1,5 @@
 const std = @import("std");
+const stack_guard = @import("../runtime/stack_guard.zig");
 const string_scan = @import("string_scan.zig");
 const css_utils = @import("../runtime/css_utils.zig");
 
@@ -119,6 +120,7 @@ pub fn stripSupportsComments(allocator: std.mem.Allocator, text: []const u8) ![]
                     // Preserve newlines only for "anything" conditions
                     // (no colon AND no top-level and/or AND not starting with "not").
                     // Condition lists with and/or/not use normal (collapsed) whitespace.
+                    if (!stack_guard.chargeWork((pk - i) / 4)) return error.OutOfMemory;
                     const starts_with_not = blk_not: {
                         const after_ws = std.mem.trimStart(u8, text[j..], " \t\n\r");
                         break :blk_not after_ws.len >= 4 and after_ws[0] == 'n' and after_ws[1] == 'o' and after_ws[2] == 't' and isWs(after_ws[3]);

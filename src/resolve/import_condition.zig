@@ -1,4 +1,5 @@
 const std = @import("std");
+const stack_guard = @import("../runtime/stack_guard.zig");
 const error_format = @import("../runtime/error_format.zig");
 const supports_prelude = @import("supports_prelude.zig");
 const prelude = @import("prelude.zig");
@@ -74,6 +75,8 @@ fn findMatchingParenSimple(text: []const u8, open_idx: usize) ?usize {
     var depth: i32 = 0;
     var in_string: u8 = 0;
     var i = open_idx;
+    if (!stack_guard.chargeWork(1)) return null;
+    defer _ = stack_guard.chargeWork((i -| open_idx) / 4);
     while (i < text.len) : (i += 1) {
         const c = text[i];
         if (in_string != 0) {

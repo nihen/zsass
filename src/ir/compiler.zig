@@ -2503,6 +2503,8 @@ fn builtinRejectsSassScriptModulo(builtin_id: u32) bool {
 }
 
 fn exprContainsModulo(resolved: *const ResolvedProgram, idx: ExprIndex) bool {
+    // The arguments of each call are walked, those of the calls in it again.
+    if (!stack_guard.chargeWork(1)) return false;
     const ex = exprAt(resolved, idx);
     return switch (ex.kind) {
         .binary => blk: {

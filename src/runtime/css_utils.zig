@@ -1,6 +1,7 @@
 //! CSS text scanning/escaping helpers shared by resolver, IR, selector, and VM.
 
 const std = @import("std");
+const stack_guard = @import("stack_guard.zig");
 const error_format = @import("error_format.zig");
 const expr_scan = @import("expr_scan.zig");
 
@@ -401,6 +402,8 @@ pub fn findMatchingParen(text: []const u8, start: usize) ?usize {
     var in_string: u8 = 0;
     var interpolation_depth: u32 = 0;
     var i = start;
+    if (!stack_guard.chargeWork(1)) return null;
+    defer _ = stack_guard.chargeWork((i -| start) / 4);
     while (i < text.len) : (i += 1) {
         const ch = text[i];
         if (in_string != 0) {
@@ -1860,6 +1863,8 @@ pub fn interpolationEnd(text: []const u8, from: usize, nesting: usize) ?usize {
     var in_string: u8 = 0;
     var braces: usize = 1;
     var i = from;
+    if (!stack_guard.chargeWork(1)) return null;
+    defer _ = stack_guard.chargeWork((i -| from) / 4);
     while (i < text.len) : (i += 1) {
         const c = text[i];
         if (c == '\\') {
@@ -2014,6 +2019,8 @@ pub fn unquotedUrlClose(text: []const u8, open: usize) ?usize {
         if (std.ascii.isAlphanumeric(before) or before == '_' or before == '-' or before == '\\' or before >= 0x80) return null;
     }
     var i = open + 1;
+    if (!stack_guard.chargeWork(1)) return null;
+    defer _ = stack_guard.chargeWork((i -| open) / 4);
     while (i < text.len and std.ascii.isWhitespace(text[i])) i += 1;
     var interpolations: usize = 0;
     while (i < text.len) : (i += 1) {

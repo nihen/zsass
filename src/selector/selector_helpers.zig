@@ -558,40 +558,54 @@ fn pseudoSelectorArgument(text: []const u8, open: usize) ?PseudoSelectorArgument
 /// How a complex selector misuses combinators, worst first.
 pub const BogusCombinators = enum { none, leading, trailing, repeated };
 
-/// The first complex selector of `list`, from the one at `from`, that
-/// misuses combinators, with whitespace around its combinators, and how it
-/// does. `index` is its position in `list` of `count`.
+/// A complex selector that misuses combinators, with whitespace around its
+/// combinators, and how it does. `index` is its position in a list of `count`.
 pub const BogusReport = struct { kind: BogusCombinators, text: []u8, index: usize, count: usize };
 
-pub fn bogusCombinatorReport(allocator: std.mem.Allocator, list: []const u8, from: usize) !?BogusReport {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer out.deinit(allocator);
-    var worst: BogusCombinators = .none;
-    var first: usize = 0;
-    var index: usize = 0;
-    var it: ComplexIterator = .{ .list = list };
-    while (it.next()) |complex| : (index += 1) {
-        if (worst != .none or index < from) continue;
-        worst = complexBogusCombinators(complex);
-        if (worst == .none) continue;
-        first = index;
-        try appendSpacedCombinators(allocator, &out, complex);
+/// The complex selectors of a selector list that misuse combinators.
+pub const BogusReports = struct {
+    it: ComplexIterator,
+    index: usize = 0,
+    count: usize = 0,
+
+    pub fn init(list: []const u8) BogusReports {
+        var self: BogusReports = .{ .it = .{ .list = list } };
+        var all = self.it;
+        while (all.next() != null) self.count += 1;
+        return self;
     }
-    if (worst == .none) {
-        out.deinit(allocator);
+
+    /// The caller owns the text.
+    pub fn next(self: *BogusReports, allocator: std.mem.Allocator) error{OutOfMemory}!?BogusReport {
+        while (self.it.next()) |complex| {
+            const index = self.index;
+            self.index += 1;
+            if (!stack_guard.chargeWork(complex.len / 4)) return error.OutOfMemory;
+            const kind = complexBogusCombinators(complex);
+            if (kind == .none) continue;
+            var out: std.ArrayListUnmanaged(u8) = .empty;
+            errdefer out.deinit(allocator);
+            try appendSpacedCombinators(allocator, &out, complex);
+            return .{ .kind = kind, .text = try out.toOwnedSlice(allocator), .index = index, .count = self.count };
+        }
         return null;
     }
-    return .{ .kind = worst, .text = try out.toOwnedSlice(allocator), .index = first, .count = index };
+};
+
+/// Whether a complex selector of `list` misuses combinators in any way.
+pub fn misusesCombinators(list: []const u8) bool {
+    if (std.mem.indexOfAny(u8, list, ">+~") == null) return false;
+    var it: ComplexIterator = .{ .list = list };
+    while (it.next()) |complex| {
+        if (complexBogusCombinators(complex) != .none) return true;
+    }
+    return false;
 }
 
 /// `list` with whitespace around its combinators when one of its complex
 /// selectors misuses them.
 pub fn bogusSelectorList(allocator: std.mem.Allocator, list: []const u8) !?[]u8 {
-    if (std.mem.indexOfAny(u8, list, ">+~") == null) return null;
-    var it: ComplexIterator = .{ .list = list };
-    while (it.next()) |complex| {
-        if (complexBogusCombinators(complex) != .none) break;
-    } else return null;
+    if (!misusesCombinators(list)) return null;
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(allocator);
     try appendSpacedList(allocator, &out, list);
@@ -680,24 +694,19 @@ fn appendSpacedCombinators(allocator: std.mem.Allocator, out: *std.ArrayListUnma
 
 test "selector helpers: bogus combinator report" {
     const a = std.testing.allocator;
-    const r1 = (try bogusCombinatorReport(a, "a, b >", 0)).?;
-    defer a.free(r1.text);
-    try std.testing.expectEqual(BogusCombinators.trailing, r1.kind);
-    try std.testing.expectEqualStrings("b >", r1.text);
-    try std.testing.expectEqual(@as(usize, 1), r1.index);
-    try std.testing.expect((try bogusCombinatorReport(a, "a, b >", 2)) == null);
-    const r2 = (try bogusCombinatorReport(a, "a >> b", 0)).?;
-    defer a.free(r2.text);
-    try std.testing.expectEqual(BogusCombinators.repeated, r2.kind);
-    try std.testing.expectEqualStrings("a > > b", r2.text);
-    const r3 = (try bogusCombinatorReport(a, "> a", 0)).?;
-    defer a.free(r3.text);
-    try std.testing.expectEqual(BogusCombinators.leading, r3.kind);
-    try std.testing.expect((try bogusCombinatorReport(a, "a > b, [c=\">\"]", 0)) == null);
-    const r4 = (try bogusCombinatorReport(a, "a:is(b,c  >)", 0)).?;
-    defer a.free(r4.text);
-    try std.testing.expectEqual(BogusCombinators.repeated, r4.kind);
-    try std.testing.expectEqualStrings("a:is(b, c >)", r4.text);
+    var reports: BogusReports = .init("a, b >, a >> b, > a, a > b, [c=\">\"], a:is(b,c  >)");
+    for ([_]BogusReport{
+        .{ .kind = .trailing, .text = @constCast("b >"), .index = 1, .count = 7 },
+        .{ .kind = .repeated, .text = @constCast("a > > b"), .index = 2, .count = 7 },
+        .{ .kind = .leading, .text = @constCast("> a"), .index = 3, .count = 7 },
+        .{ .kind = .repeated, .text = @constCast("a:is(b, c >)"), .index = 6, .count = 7 },
+    }) |want| {
+        const got = (try reports.next(a)).?;
+        defer a.free(got.text);
+        try std.testing.expectEqualDeep(want, got);
+    }
+    try std.testing.expect(try reports.next(a) == null);
+    try std.testing.expect(!misusesCombinators("a > b, [c=\">\"]"));
 }
 
 test "selector helpers: bogus combinators in a pseudo selector" {

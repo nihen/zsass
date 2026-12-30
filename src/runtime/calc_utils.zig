@@ -2000,6 +2000,8 @@ fn calcKnownIncompatibleTerms(numbers: *TermNumbers, expr: []const u8) error{Out
 pub fn findMatchingParen(text: []const u8, open: usize) ?usize {
     var depth: u32 = 0;
     var j = open;
+    if (!stack_guard.chargeWork(1)) return null;
+    defer _ = stack_guard.chargeWork((j -| open) / 4);
     while (j < text.len) : (j += 1) {
         switch (text[j]) {
             '(' => depth += 1,
