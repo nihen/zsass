@@ -407,6 +407,13 @@ fn warnCallByName(self: anytype, name: Value) !void {
     try self.emitDeprecationHere(.call_string, msg);
 }
 
+/// The global name of the built-in function `callable` was made from; null
+/// for a function of a module.
+fn referencedGlobalName(self: anytype, callable: Value) ?[]const u8 {
+    if (callable.callableRawFlags(&self.callable_payload_pool) & value_mod.callable_flag_is_global == 0) return null;
+    return self.intern_pool.get(callable.callableNameIntern(&self.callable_payload_pool));
+}
+
 /// Run a built-in function that meta.call() was given, by its global name
 /// unless it is a module's.
 fn dispatchReferencedBuiltin(self: anytype, builtin_id: u32, global_name: ?[]const u8, args: []const Value, arg_names: []const InternId) !Value {
@@ -534,6 +541,8 @@ pub fn invokeCallable(
             };
             const target = try callableWithPreboundFlag(self, args[control_idx]);
             try self.validateMetaCallTarget(target, false);
+            const row = if (referencedGlobalName(self, target_v)) |name| builtin_mod.globalBuiltinRow(name) else 0;
+            if (row != 0) try self.warnGlobalBuiltin(handle, row, args, arg_names);
             var forwarded_args = std.ArrayListUnmanaged(Value).empty;
             defer forwarded_args.deinit(self.allocator);
             var forwarded_names = std.ArrayListUnmanaged(InternId).empty;
@@ -547,9 +556,7 @@ pub fn invokeCallable(
             }
             return try invokeCallable(self, false, target, forwarded_args.items, if (arg_names.len != 0) forwarded_names.items else &.{}, rest_separator_override);
         }
-        const is_global = target_v.callableRawFlags(&self.callable_payload_pool) & value_mod.callable_flag_is_global != 0;
-        const global_name = if (is_global) self.intern_pool.get(target_v.callableNameIntern(&self.callable_payload_pool)) else null;
-        return try dispatchReferencedBuiltin(self, handle, global_name, args, arg_names);
+        return try dispatchReferencedBuiltin(self, handle, referencedGlobalName(self, target_v), args, arg_names);
     }
 
     const target_module: u32 = if (target_v.callableHasModule(&self.callable_payload_pool))

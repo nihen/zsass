@@ -13389,7 +13389,7 @@ pub const RuleIR = struct {
         var out: std.ArrayListUnmanaged(u8) = .empty;
         errdefer out.deinit(allocator);
         for (parts.items) |part| {
-            if (selector_helpers_mod.hasBogusCombinatorsSimple(part)) continue;
+            if (selector_helpers_mod.repeatsCombinators(part)) continue;
             if (out.items.len > 0) try out.appendSlice(allocator, ", ");
             try out.appendSlice(allocator, part);
         }
@@ -13430,8 +13430,6 @@ pub const RuleIR = struct {
         }
 
         if (compound_count == 0) return true;
-        const last = complex.components.items[complex.components.items.len - 1];
-        if (last == .combinator and last.combinator != .descendant) return true;
         return false;
     }
 
@@ -13657,6 +13655,11 @@ pub const RuleIR = struct {
             var i = start;
             while (i < selector_list.len) : (i += 1) {
                 switch (selector_list[i]) {
+                    '\\' => i += 1,
+                    '"', '\'' => |quote| {
+                        i += 1;
+                        while (i < selector_list.len and selector_list[i] != quote) i += if (selector_list[i] == '\\') 2 else 1;
+                    },
                     '(' => depth_paren += 1,
                     ')' => {
                         if (depth_paren > 0) depth_paren -= 1;

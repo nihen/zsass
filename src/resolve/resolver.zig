@@ -10290,6 +10290,11 @@ fn noteLegacyIfDeclaration() void {
     error_format.error_state.callee_label_len = 0;
 }
 
+/// The variable that an assignment written as `text` sets.
+fn writtenVariableName(text: []const u8) []const u8 {
+    return std.mem.trim(u8, text[0 .. std.mem.indexOfScalar(u8, text, ':') orelse text.len], " \t\r\n");
+}
+
 /// What Sass reports as it parses a file, before anything in it is
 /// evaluated: a misplaced `@import`, then in source order the deprecation
 /// of each `@import` of a Sass file and of each `@-moz-document` other than
@@ -12730,6 +12735,7 @@ fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtI
         .fresh = fresh,
         .configurable = configurable,
         .global_flag = if (!is_global) .none else if (is_top_level_decl) .at_root else .nested,
+        .written_name = if (is_global) try ctx.pool.intern(writtenVariableName(ctx.ast.source[span.start..span.end])) else .none,
     });
     try ctx.prog.stmts.append(ctx.a, .{
         .kind = .assign_var,
@@ -15950,6 +15956,14 @@ fn resolveParsedModule(self: *ModuleResolver, ast: *const ast_flat.Ast, module_p
     error_format.pushFrame(module_path, ast.source, _label);
     defer error_format.popFrame();
 
+    // Records that other entries take over keep what they warn of.
+    var recorder: deprecation_mod.DeprecationRecorder = .{ .alloc = self.records_alloc };
+    const outer_recorder = deprecation_mod.swapActiveRecorder(null);
+    const records_warnings = self.config_unsafe != null and (if (self.deprecation_opts) |opts| !opts.quiet else false);
+    recorder.outer = outer_recorder;
+    _ = deprecation_mod.swapActiveRecorder(if (records_warnings) &recorder else outer_recorder);
+    defer _ = deprecation_mod.swapActiveRecorder(outer_recorder);
+
     const t_single = perf.timeBegin();
     var tmp = try resolveSingleAst(self.prog_arena_alloc, ast, self.pool, module_path, self, &self.static_eval_store, self.color_pool);
     perf.timeEnd(.resolve_single_ast_ns, t_single);
@@ -15985,6 +15999,7 @@ fn resolveParsedModule(self: *ModuleResolver, ast: *const ast_flat.Ast, module_p
         .path = key,
         .prog = tmp.prog,
         .exports = exports,
+        .deprecations = recorder.items.items,
     }) catch |err| {
         exports.deinit(self.records_alloc);
         tmp.prog.deinit();

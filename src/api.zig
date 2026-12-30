@@ -6986,3 +6986,39 @@ test "api: an import in a rule after a long part of the file is put in the rule"
     try want.appendSlice(alloc, "}\n\n@media print {\n  r s {\n    d: e;\n  }\n}\n");
     try expectFilesCompileTo(&.{ .{ "_m.scss", "@media print {s {d: e}}\n" }, .{ "_x.scss", "@forward \"m\";\n" } }, src.items, want.items);
 }
+
+test "api: escapes in a list with a selector that misuses combinators stay" {
+    // Verified with the official CLI.
+    try expectCompilesTo(".base {x: y}\n.a\\,b, .bad + {@extend .base}\n", ".base, .a\\,b {\n  x: y;\n}\n");
+    try expectCompilesTo("@use \"sass:selector\";\na {b: selector.simple-selectors(\".\\\\31 a.b\")}\n", "a {\n  b: .\\31 a, .b;\n}\n");
+}
+
+test "api: a selector that ends with a combinator extends what a selector follows" {
+    // Verified with the official CLI.
+    try expectCompilesTo(".c .d {p: q}\n.z > {@extend .c}\n", ".c .d, .z > .d {\n  p: q;\n}\n");
+    try expectCompilesTo(".c > .d {p: q}\n.z > {@extend .c}\n", ".c > .d {\n  p: q;\n}\n");
+    try expectCompilesTo("a:is(.c) {p: q}\n.z ~ {@extend .c}\n", "");
+    try expectCompilesTo("@use \"sass:selector\";\na {b: selector.replace(\".c > .d\", \".c\", \".z >\")}\n", "a {\n  b: .c > .d;\n}\n");
+}
+
+test "api: warnings of references to call() and of imported files" {
+    // Verified with the official CLI.
+    try expectDeprecationCodes("@use \"sass:meta\";\n@function f() {@return 1}\na {b: meta.call(meta.get-function(\"call\"), meta.get-function(\"f\"))}\n", "global-builtin");
+
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    try td.dir.writeFile(std.testing.io, .{ .sub_path = "_n.scss", .data = "@mixin e {$new_one: 1 !global}\n" });
+    const root = try std.testing.allocator.print(".zig-cache/tmp/{s}", .{td.sub_path[0..]});
+    defer std.testing.allocator.free(root);
+    const path = try std.testing.allocator.print("{s}/in.scss", .{root});
+    defer std.testing.allocator.free(path);
+    var recorder: deprecation_mod.DeprecationRecorder = .{ .alloc = std.testing.allocator };
+    defer recorder.deinit();
+    const prev = deprecation_mod.swapActiveRecorder(&recorder);
+    defer _ = deprecation_mod.swapActiveRecorder(prev);
+    // An embedder is not asked for the source of the imported file.
+    const out = try compileSourceToCss(std.testing.allocator, "@import \"n\";\n@include e;\n", path, &.{root}, .{ .quiet = true });
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqual(1, recorder.items.items.len);
+    try std.testing.expect(std.mem.endsWith(u8, recorder.items.items[0].msg, "add `$new_one: null` at the stylesheet root."));
+}

@@ -13,6 +13,8 @@ const signatures = @import("signatures.zig");
 const declarations = @import("declarations.zig");
 const global_builtins = @import("global_builtins.zig");
 const error_format = @import("../runtime/error_format.zig");
+const value_mod = @import("../runtime/value.zig");
+const color_diagnose = @import("color_diagnose.zig");
 
 const Value = shared.Value;
 const InternId = shared.InternId;
@@ -444,6 +446,44 @@ pub fn globalBuiltinReplacement(row: u16) []const u8 {
 
 pub fn globalBuiltinName(row: u16) []const u8 {
     return global_builtins.rows[row - 1].name;
+}
+
+/// The `global-builtin` deprecation of a call by the global name of `row`,
+/// as the official CLI warns: null when the arguments do not fit, and for a
+/// CSS filter function (`grayscale(50%)`).
+pub fn globalBuiltinWarning(
+    buf: []u8,
+    pool: anytype,
+    number_pool: *const value_mod.NumberPool,
+    string_flags: *const value_mod.StringFlagsPool,
+    id: Id,
+    row: u16,
+    args: []const Value,
+    arg_names: []const InternId,
+) ?[]const u8 {
+    if (!signatureFits(pool, id, args.len, arg_names)) return null;
+    const name = globalBuiltinName(row);
+    // A number or a special function such as var() makes it CSS's
+    // filter function, which is no Sass function to warn about.
+    for ([_][]const u8{ "grayscale", "invert", "opacity" }) |filter| {
+        if (std.mem.eql(u8, name, filter) and (args.len == 0 or isCssFilterArgument(pool, string_flags, args[0]))) return null;
+    }
+    // saturate() with one argument is CSS's, whatever the argument.
+    if (std.mem.eql(u8, name, "saturate") and args.len <= 1) return null;
+    // abs() warns for a number only, and a percentage has its own
+    // deprecation instead.
+    if (std.mem.eql(u8, name, "abs")) {
+        if (args.len != 1 or args[0].kind() != .number) return null;
+        const unit = args[0].unitId(number_pool);
+        if (unit != .none and std.mem.eql(u8, pool.get(unit), "%")) return null;
+    }
+    return std.fmt.bufPrint(buf, "Global built-in functions are deprecated and will be removed in Dart Sass 3.0.0.\nUse {s} instead.\n\nMore info and automated migrator: https://sass-lang.com/d/import", .{globalBuiltinReplacement(row)}) catch null;
+}
+
+fn isCssFilterArgument(pool: anytype, string_flags: *const value_mod.StringFlagsPool, v: Value) bool {
+    if (v.isNumber() or v.kind() == .calc_fragment or v.kind() == .interp_fragment) return true;
+    if (!v.isString() or v.stringQuoted(string_flags.items)) return false;
+    return color_diagnose.isSpecialText(pool.get(v.stringIntern()));
 }
 
 /// Whether arguments fit the function, as far as its signature says.

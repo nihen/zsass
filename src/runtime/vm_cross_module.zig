@@ -291,14 +291,19 @@ pub fn runTopModuleWithSelectorPrefix(self: anytype, module_id: u32, selector_pr
         @memset(self.mod_global_declared_bufs[module_id], false);
         try self.reconfigureGlobals(module_id);
     }
+    // What the module warns of, each entry that loads it is warned of.
+    const wrote_before = error_format.diagnostics_written;
+    error_format.diagnostics_written = false;
     try self.runLoopTop();
+    const warned = error_format.diagnostics_written;
+    error_format.diagnostics_written = warned or wrote_before;
     if (restores) kept.restore(self);
     if (!rerun_each_call and module_id < self.executed_modules.len) {
         self.executed_modules[module_id] = true;
         // Snapshot pure-top dependency state right after its top ran, before
         // the entry root can mutate it (cross-assign / !global writes stay
         // per-entry, exactly as they would by re-running the top).
-        if (selector_prefix.len == 0 and self.load_css_module_tag_override == null) {
+        if (!warned and selector_prefix.len == 0 and self.load_css_module_tag_override == null) {
             self.saveModuleToCrossEntryStates(module_id);
         }
     }

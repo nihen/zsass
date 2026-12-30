@@ -263,8 +263,8 @@ pub const Opcode = enum(u8) {
     /// argB: slot index
     load_local_declared,
     /// Warn that a `!global` assignment makes its variable, unless the
-    /// variable is declared. argA: 1 at the root of the stylesheet,
-    /// argB: slot index
+    /// variable is declared. argA: 0 at the root of the stylesheet, or 1 +
+    /// the constant pool index of the variable as written, argB: slot index
     warn_new_global,
     /// argB: global slot. Pushes the value `with` configures the module's
     /// variable with, or null.

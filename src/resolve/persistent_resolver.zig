@@ -19,6 +19,8 @@ const resolver_mod = @import("resolver.zig");
 const compiler_mod = @import("../ir/compiler.zig");
 const preamble_checkpoint_mod = @import("preamble_checkpoint.zig");
 const batch_reuse = @import("../runtime/batch_reuse.zig");
+const deprecation_mod = @import("../runtime/deprecation.zig");
+const error_format = @import("../runtime/error_format.zig");
 
 pub const PersistentResolverState = struct {
     pub const PreambleStore = preamble_checkpoint_mod.PreambleCheckpointStore;
@@ -172,4 +174,70 @@ test "persistent resolver: an entry adds colors to a pool of its own" {
     }
     try std.testing.expect(state.color_pool.items.len > 0);
     try std.testing.expect(result.color_pool.items.ptr != state.color_pool.items.ptr);
+}
+
+test "persistent resolver: each entry is warned of the modules it loads" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    try td.dir.writeFile(std.testing.io, .{ .sub_path = "_inner.scss", .data = "$x: 1 !default !default;\n" });
+    try td.dir.writeFile(std.testing.io, .{ .sub_path = "_outer.scss", .data = "@use \"inner\";\n" });
+    const root = try a.print(".zig-cache/tmp/{s}", .{td.sub_path[0..]});
+    const entry_path = try a.print("{s}/in.scss", .{root});
+
+    var pool = try intern_pool_mod.InternPool.init(a);
+    var source_cache = source_cache_mod.SharedSourceCache.init(alloc);
+    defer source_cache.deinit();
+    var ast_cache = ast_cache_mod.ParsedAstCache.init(alloc, &pool);
+    defer ast_cache.deinit();
+    var state = PersistentResolverState.init(alloc, &pool, &source_cache, &ast_cache);
+    defer state.deinit();
+    for (0..2) |entry| {
+        var report: std.Io.Writer.Allocating = .init(alloc);
+        defer report.deinit();
+        const saved_capture = error_format.stderr_capture;
+        error_format.stderr_capture = &report;
+        defer error_format.stderr_capture = saved_capture;
+        var opts: deprecation_mod.DeprecationOpts = .{};
+        // Another path for each entry, which is recorded too.
+        const path = try a.print("{s}{d}", .{ entry_path, entry });
+        var result = try compiler_mod.parseResolveCompileWithPoolPhaseTimerCachesAndPersistent(a, "@use \"outer\";\n", path, &.{root}, null, &pool, &source_cache, &ast_cache, state.compileContext(), &opts, null, null);
+        defer {
+            result.color_pool.deinit(a);
+            result.resolved.deinit();
+            result.program.deinit();
+        }
+        try std.testing.expectEqual(1, std.mem.count(u8, report.written(), "[duplicate-var-flags]"));
+    }
+}
+
+test "persistent resolver: a configuration warns as its call would when it runs" {
+    // Verified with the official CLI.
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    try td.dir.writeFile(std.testing.io, .{ .sub_path = "_m.scss", .data = "$f: null !default;\n" });
+    const root = try a.print(".zig-cache/tmp/{s}", .{td.sub_path[0..]});
+    const path = try a.print("{s}/in.scss", .{root});
+    for ([_][]const u8{ "invert(50%)", "red(#abc)" }, [_][]const []const u8{ &.{}, &.{ "Global built-in functions", "red() is deprecated." } }) |value, messages| {
+        var pool = try intern_pool_mod.InternPool.init(a);
+        var recorder: deprecation_mod.DeprecationRecorder = .{ .alloc = a };
+        const prev = deprecation_mod.swapActiveRecorder(&recorder);
+        defer _ = deprecation_mod.swapActiveRecorder(prev);
+        var opts: deprecation_mod.DeprecationOpts = .{ .quiet = true };
+        var result = try compiler_mod.parseResolveCompileWithPoolPhaseTimerCachesAndPersistent(a, try a.print("@use \"m\" with ($f: {s});\n", .{value}), path, &.{root}, null, &pool, null, null, null, &opts, null, null);
+        defer {
+            result.color_pool.deinit(a);
+            result.resolved.deinit();
+            result.program.deinit();
+        }
+        try std.testing.expectEqual(messages.len, recorder.items.items.len);
+        for (messages, recorder.items.items) |message, item| try std.testing.expect(std.mem.startsWith(u8, item.msg, message));
+    }
 }

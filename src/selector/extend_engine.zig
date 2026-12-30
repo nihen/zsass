@@ -904,6 +904,8 @@ pub const Engine = struct {
             }
             if (position == pieces.len) break;
         }
+        // Where nothing fits in its place, the selector stands.
+        if (results.items.len == 0) return null;
         return results.items;
     }
 
@@ -1849,11 +1851,10 @@ fn weaveChoice(a: Allocator, budget: ?*Budget, pieces: []const Piece, options: [
         var next: std.ArrayList([]const Piece) = .empty;
         if (piece == .combinator) {
             // A combinator an extender brought along stands; the
-            // descendant combinator gives way to it, another one clashes.
+            // descendant combinator gives way to it, any other clashes.
             for (prefixes.items) |prefix| {
                 if (prefix.len != 0 and prefix[prefix.len - 1] == .combinator) {
-                    const brought = prefix[prefix.len - 1].combinator;
-                    if (piece.combinator == .descendant or piece.combinator == brought) {
+                    if (piece.combinator == .descendant) {
                         try next.append(a, prefix);
                     } else if (index == 0) {
                         try next.append(a, try concat(a, prefix, pieces[index .. index + 1]));

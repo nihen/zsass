@@ -4223,7 +4223,10 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
         .assign_var => {
             const a = resolved.assign_stmts.items[st.payload];
             const store_op: Opcode = if (a.global) .store_local_writeback else .store_local;
-            if (a.global_flag != .none) try ctx.cb.emit(.warn_new_global, @intFromBool(a.global_flag == .at_root), remapLocalSlot(ctx, a.slot));
+            if (a.global_flag != .none) {
+                const name: u16 = if (a.global_flag == .at_root) 0 else try checkedU16(1 + try ctx.cb.addConst(Value.string(a.written_name, false)), "chunk constants");
+                try ctx.cb.emit(.warn_new_global, name, remapLocalSlot(ctx, a.slot));
+            }
             if (a.fresh) try ctx.cb.emit(.clear_local, 0, remapLocalSlot(ctx, a.slot));
             if (a.configurable) {
                 try ctx.cb.emit(.load_configured, 0, a.slot);

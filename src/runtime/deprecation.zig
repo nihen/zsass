@@ -528,11 +528,15 @@ pub const RecordedDeprecation = struct {
     path: []const u8,
     line: u32,
     col: u32,
+    end_line: u32 = 0,
+    end_col: u32 = 0,
 };
 
 pub const DeprecationRecorder = struct {
     alloc: std.mem.Allocator,
     items: std.ArrayListUnmanaged(RecordedDeprecation) = .empty,
+    /// The recorder this one is nested in, which records the same.
+    outer: ?*DeprecationRecorder = null,
     /// Set on any allocation failure; the capture is then rejected instead of
     /// risking an incomplete replay.
     failed: bool = false,
@@ -546,7 +550,8 @@ pub const DeprecationRecorder = struct {
         self.* = undefined;
     }
 
-    fn record(self: *DeprecationRecorder, kind: DeprecationKind, msg: []const u8, path: []const u8, line: u32, col: u32) void {
+    fn record(self: *DeprecationRecorder, kind: DeprecationKind, msg: []const u8, path: []const u8, line: u32, col: u32, end_line: u32, end_col: u32) void {
+        if (self.outer) |outer| outer.record(kind, msg, path, line, col, end_line, end_col);
         if (self.failed) return;
         const msg_copy = self.alloc.dupe(u8, msg) catch {
             self.failed = true;
@@ -563,6 +568,8 @@ pub const DeprecationRecorder = struct {
             .path = path_copy,
             .line = line,
             .col = col,
+            .end_line = end_line,
+            .end_col = end_col,
         }) catch {
             self.alloc.free(msg_copy);
             self.alloc.free(path_copy);
@@ -729,7 +736,7 @@ pub fn emitDeprecationOnLine(
     line_text: []const u8,
 ) !void {
     if (opts.probe) return error.SassError;
-    if (active_recorder) |recorder| recorder.record(kind, msg, path, line, col);
+    if (active_recorder) |recorder| recorder.record(kind, msg, path, line, col, line, end_col);
     if (opts.fatal.contains(kind)) {
         var buf: [2048]u8 = undefined;
         const text = std.fmt.bufPrint(&buf, "{s}\n\nThis is only an error because you've set the {s} deprecation to be fatal.\nRemove this setting if you need to keep using this feature.", .{ msg, kind.kindName() }) catch msg;
@@ -738,6 +745,8 @@ pub fn emitDeprecationOnLine(
     }
     if (opts.quiet) return;
     if (opts.silenced.contains(kind)) return;
+    // Another compilation may write what this one keeps back.
+    error_format.diagnostics_written = true;
     if (opts.alreadyWarned(warningKey(kind, msg, path, line, col))) return;
     if (!opts.verbose) {
         const shown = opts.shown_counts.get(kind);
@@ -772,7 +781,7 @@ fn emitDeprecationAt(
     end_col: u32,
 ) !void {
     if (opts.probe) return error.SassError;
-    if (active_recorder) |recorder| recorder.record(kind, msg, path, line, col);
+    if (active_recorder) |recorder| recorder.record(kind, msg, path, line, col, end_line, end_col);
     // A fatal deprecation fails the compilation even when warnings are
     // quiet or this one is silenced, as in the official CLI.
     // The error is reported with the deprecation's message where it
@@ -785,6 +794,8 @@ fn emitDeprecationAt(
     }
     if (opts.quiet) return;
     if (opts.silenced.contains(kind)) return;
+    // Another compilation may write what this one keeps back.
+    error_format.diagnostics_written = true;
     if (opts.alreadyWarned(warningKey(kind, msg, path, line, col))) return;
     if (!opts.verbose) {
         const shown = opts.shown_counts.get(kind);

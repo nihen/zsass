@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const stack_guard = @import("../runtime/stack_guard.zig");
+const selector_mod = @import("selector.zig");
 const selector_check = @import("selector_check.zig");
 const SelectorPart = struct {
     text: []const u8,
@@ -497,7 +498,7 @@ pub fn compoundEnd(text: []const u8) usize {
 /// `i`, or after the one character there.
 fn skipSelectorToken(text: []const u8, i: usize) usize {
     switch (text[i]) {
-        '\\' => return @min(i + 2, text.len),
+        '\\' => return @min(i + @max(selector_mod.cssEscapeSequenceLen(text, i), 1), text.len),
         '"', '\'' => |quote| {
             var j = i + 1;
             while (j < text.len and text[j] != quote) j += if (text[j] == '\\') 2 else 1;
@@ -718,6 +719,11 @@ pub fn hasBogusCombinatorsSimple(list: []const u8) bool {
         .trailing, .repeated => return true,
     };
     return false;
+}
+
+/// Whether the complex selector has combinators nothing can be between.
+pub fn repeatsCombinators(complex: []const u8) bool {
+    return complexBogusCombinators(complex) == .repeated;
 }
 
 test "selector helpers: escaped plus is not a bogus combinator" {

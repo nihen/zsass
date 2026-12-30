@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `sass:selector` functions, for a selector with `@extend`, and for a pseudo
   selector such as `:is(> a)`; `global-builtin` for a function that
   `meta.call()` calls, and for `call()` itself.
+- Expressions in the interpolations of selectors and property names and in the
+  arguments of `@include`, and global functions in `with (...)`, are warned
+  about like others.
 
 ### Fixed
 - A positional argument written after a rest argument keeps its place among the
@@ -32,10 +35,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   selectors with a misplaced combinator are omitted from the CSS.
 - A selector such as `a + ~ b` is omitted also in a stylesheet with `@extend`.
 - One selector of a list that misuses combinators does not keep the others of
-  the list from extending: `.a, .b + {@extend .c}`.
+  the list from extending: `.a, .b + {@extend .c}`. One that ends with a
+  combinator extends what a selector follows: `.z >` with `@extend .c` gives
+  `.z > .d` for `.c .d`.
 - `.a .b` extended by `> .c` gives `.a > .c`, not `> .a .c`.
 - `selector.extend()` and `selector.replace()` refuse to extend a selector with
   a combinator, such as `> .a`.
+- `selector.replace()` leaves a selector as it is when the replacement does not
+  fit there: `.c > .d` with `.z >` for `.c`.
 - `selector.simple-selectors()` accepts one compound selector only.
 - `color.invert()` with `$space: hsl` or `hwb` gives the color in the space it
   was in.
@@ -43,6 +50,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `invert()` does.
 - `meta.get-function()` takes any value for `$css`, as true unless it is `false`
   or `null`.
+- When several files are compiled at once, each is warned of the modules it
+  loads (deprecations and `@warn`), not only the first one to load them. The
+  CSS cache no longer keeps a result whose warnings were left out this way.
 - Errors for `@function` names that are not allowed point at the name, and the
   range of `$alpha` is shown with the unit of the value.
 

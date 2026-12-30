@@ -182,6 +182,10 @@ pub const Parser = struct {
     /// Sub-parsers start from the parent's depth.
     syntax_depth: u32 = 0,
     max_syntax_depth: u32 = resource_budget.default_max_syntax_depth,
+    /// Step over interpolations rather than parse them: they were parsed
+    /// before, and parsing them again at each level of nesting would take
+    /// exponential time.
+    skip_interpolations: bool = false,
     /// Set while an at-rule's prelude is read as text.
     collapse_text_range_whitespace: bool = false,
     /// Whitespace and comments a prelude's text leaves out.
@@ -290,13 +294,25 @@ pub const Parser = struct {
         sub.is_indented_syntax = self.is_indented_syntax;
         sub.is_plain_css = self.is_plain_css;
         sub.in_interpolation_body = self.in_interpolation_body;
-        sub.inheritSyntaxDepth(self);
+        sub.inheritFrom(self);
         return sub;
     }
 
-    fn inheritSyntaxDepth(self: *Parser, parent: *const Parser) void {
+    fn inheritFrom(self: *Parser, parent: *const Parser) void {
         self.syntax_depth = parent.syntax_depth;
         self.max_syntax_depth = parent.max_syntax_depth;
+        self.skip_interpolations = parent.skip_interpolations;
+    }
+
+    /// What an interpolation stepped over leaves in the tree.
+    fn skippedInterpolation(self: *Parser, ast: *Ast, start: u32, end: u32) ParseError!NodeIndex {
+        return try ast.addNode(.{
+            .tag = .expr_unquoted_ident,
+            .flags = 0,
+            .payload = @backingInt(try self.intern_pool.intern("")),
+            .span_start = start,
+            .span_end = end,
+        });
     }
 
     /// Enter one level of syntax nesting. Pair with `leaveSyntax` through
@@ -1546,6 +1562,7 @@ pub const Parser = struct {
         // trivia before the value.
         if (!is_custom) self.skipWhitespaceAndComments();
 
+        try self.noteNameWarnings(ast, prop_start, prop_end);
         const prop_id = try self.intern_pool.intern(prop_text);
         const prop_node = try ast.addNode(.{
             .tag = .expr_unquoted_ident,
@@ -3682,6 +3699,7 @@ pub const Parser = struct {
 
         var args_extra: u32 = std.math.maxInt(u32);
         if (!self.isAtEnd() and self.current().tag == .lparen) {
+            const args_pos = self.pos;
             var depth: u32 = 0;
             var expect_value: bool = true;
             // A positional argument after a keyword one is an error as the
@@ -3722,6 +3740,7 @@ pub const Parser = struct {
             }
             // Sentinel marker: args were present.
             args_extra = try ast.appendExtraU32(0);
+            try self.noteArgumentWarnings(ast, args_pos);
         }
 
         self.skipInlineWhitespaceAndComments();
@@ -3923,6 +3942,44 @@ pub const Parser = struct {
         return false;
     }
 
+    /// Reads the arguments of an `@include` from the `(` at `from` to the
+    /// current token for what they are warned about. They are parsed for
+    /// their values, and their errors, when the call is resolved.
+    fn noteArgumentWarnings(self: *Parser, ast: *Ast, from: usize) error{OutOfMemory}!void {
+        const saved_state = error_format.error_state;
+        const saved_hints = .{ syntax_hint, weak_syntax_hint };
+        defer {
+            error_format.error_state = saved_state;
+            syntax_hint, weak_syntax_hint = saved_hints;
+        }
+        var sub = self.createSubParser(self.tokens[from..self.pos]);
+        var nodes: std.ArrayListUnmanaged(NodeIndex) = .empty;
+        defer nodes.deinit(self.allocator);
+        var names: std.ArrayListUnmanaged(InternId) = .empty;
+        defer names.deinit(self.allocator);
+        var end: u32 = 0;
+        sub.parseCallArgsListRaw(ast, &nodes, &names, &end, false, false, false) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        };
+    }
+
+    /// Reads the interpolations in the name of a declaration for what they
+    /// are warned about; their errors are found when the name is resolved.
+    fn noteNameWarnings(self: *Parser, ast: *Ast, start: u32, end: u32) error{OutOfMemory}!void {
+        if (std.mem.find(u8, self.source[start..end], "#{") == null) return;
+        const saved_state = error_format.error_state;
+        const saved_hints = .{ syntax_hint, weak_syntax_hint };
+        defer {
+            error_format.error_state = saved_state;
+            syntax_hint, weak_syntax_hint = saved_hints;
+        }
+        self.checkSelectorInterpolations(ast, start, end) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        };
+    }
+
     fn parseIncludeRule(self: *Parser, ast: *Ast) ParseError!NodeIndex {
         const at_tok = self.current();
         const include_line_start = self.lineStartAtByte(at_tok.span.start);
@@ -3960,6 +4017,7 @@ pub const Parser = struct {
         self.skipWhitespaceAndComments();
         var args_extra: u32 = std.math.maxInt(u32);
         if (!self.isAtEnd() and self.current().tag == .lparen) {
+            const args_pos = self.pos;
             var depth: u32 = 0;
             // Guard against `(,)` / `(,a)` / `(a,,b)` at depth 1 -- the
             // Sass grammar requires every comma at the top level of an
@@ -4010,6 +4068,7 @@ pub const Parser = struct {
             // Sentinel marker (not u32.max) so evaluator-side include
             // decoding knows args were present and can re-derive the span.
             args_extra = try ast.appendExtraU32(0);
+            try self.noteArgumentWarnings(ast, args_pos);
         }
 
         self.skipWhitespaceAndComments();
@@ -6792,7 +6851,7 @@ pub const Parser = struct {
             sub.call_arg_depth = self.call_arg_depth;
             sub.is_indented_syntax = self.is_indented_syntax;
             sub.is_plain_css = self.is_plain_css;
-            sub.inheritSyntaxDepth(self);
+            sub.inheritFrom(self);
             defer sub.deinit();
 
             const node = try sub.parseExpression(ast);
@@ -8182,7 +8241,18 @@ pub const Parser = struct {
         const prev_interp_mode = self.in_interpolation_body;
         self.in_interpolation_body = true;
         defer self.in_interpolation_body = prev_interp_mode;
-        const inner = self.parseCommaListOrSingle(ast) catch |err| {
+        const inner = if (self.skip_interpolations) skipped: {
+            var depth: u32 = 0;
+            while (!self.isAtEnd()) : (self.advance()) switch (self.current().tag) {
+                .hash_lbrace => depth += 1,
+                .rbrace => {
+                    if (depth == 0) break;
+                    depth -= 1;
+                },
+                else => {},
+            };
+            break :skipped try self.skippedInterpolation(ast, open_tok.span.end, self.currentTokenSpan().start);
+        } else self.parseCommaListOrSingle(ast) catch |err| {
             if (at_opener) {
                 if (syntax_hint) |h| {
                     if (h.start == open_tok.span.end + syntax_hint_offset and std.mem.eql(u8, h.message, "Expected expression.")) {
@@ -8566,17 +8636,19 @@ pub const Parser = struct {
         sub.in_interpolation_body = true;
         // Reads `progid:a(b)` and other CSS forms as a value does.
         sub.in_declaration_value_context = true;
-        sub.inheritSyntaxDepth(self);
+        sub.inheritFrom(self);
         defer sub.deinit();
         const saved_offset = syntax_hint_offset;
         syntax_hint_offset += start;
         defer syntax_hint_offset = saved_offset;
-        const saved_nodes = ast.nodes.len;
-        const saved_warnings = ast.parse_warnings.items.len;
-        defer {
-            ast.nodes.shrinkRetainingCapacity(saved_nodes);
-            ast.parse_warnings.shrinkRetainingCapacity(saved_warnings);
-        }
+        // The nodes stay in the tree, unused, for what they are warned about.
+        ast.warning_offset += start;
+        defer ast.warning_offset -= start;
+        const nodes_before = ast.nodes.len;
+        defer for (ast.nodes.items(.span_start)[nodes_before..], ast.nodes.items(.span_end)[nodes_before..]) |*from, *to| {
+            from.* += start;
+            to.* += start;
+        };
         sub.skipWhitespaceAndComments();
         if (sub.isAtEnd()) return sub.failExpectingHard("Expected expression.");
         _ = sub.parseExpression(ast) catch |err| {
@@ -8606,6 +8678,7 @@ pub const Parser = struct {
         expr_source: []const u8,
         byte_offset: u32,
     ) ParseError!NodeIndex {
+        if (self.skip_interpolations) return self.skippedInterpolation(ast, byte_offset, byte_offset + @as(u32, @intCast(expr_source.len)));
         var lexer = lexer_mod.Lexer.init(self.allocator, expr_source);
         lexer.source_is_fragment = true;
         defer lexer.deinit();
@@ -8615,7 +8688,7 @@ pub const Parser = struct {
         sub.is_indented_syntax = self.is_indented_syntax;
         sub.is_plain_css = self.is_plain_css;
         sub.in_interpolation_body = true;
-        sub.inheritSyntaxDepth(self);
+        sub.inheritFrom(self);
         defer sub.deinit();
 
         const nodes_before = ast.nodes.len;
@@ -9594,6 +9667,7 @@ pub const Parser = struct {
         }
         var sub = self.createSubParser(self.tokens[open_pos..stop]);
         sub.in_declaration_value_context = false;
+        sub.skip_interpolations = true;
         var nodes: std.ArrayListUnmanaged(NodeIndex) = .empty;
         defer nodes.deinit(self.allocator);
         var names: std.ArrayListUnmanaged(InternId) = .empty;
@@ -9671,7 +9745,8 @@ pub const Parser = struct {
         var trial = Ast.init(self.allocator, contents, .none);
         defer trial.deinit();
         var sub = Parser.init(self.allocator, self.intern_pool, tokens, contents);
-        sub.inheritSyntaxDepth(self);
+        sub.inheritFrom(self);
+        sub.skip_interpolations = true;
         _ = sub.parseExpression(&trial) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return .prefixed_url,
@@ -14681,6 +14756,22 @@ test "parse: a CSS custom function keeps a comma with no value before it in `res
     }
 }
 
+test "parse: nested vendor-prefixed functions are read once at each level" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var pool = try InternPool.init(alloc);
+    var text: std.ArrayListUnmanaged(u8) = .empty;
+    try text.appendSlice(alloc, "a {b: ");
+    for (0..40) |_| try text.appendSlice(alloc, "-a-expression(#{-a-url(#{");
+    try text.append(alloc, '1');
+    for (0..40) |_| try text.appendSlice(alloc, "})})");
+    try text.append(alloc, '}');
+    const source = text.items;
+    const result = try parseFullSource(alloc, &pool, source);
+    try std.testing.expect(result.ast.nodes.len < source.len);
+}
+
 test "parse: deprecated syntax is noted where it is written" {
     // Verified with the official CLI.
     const cases = [_]struct { source: []const u8, kinds: []const ast_flat.ParseWarning.Kind, first: []const u8 }{
@@ -14693,6 +14784,10 @@ test "parse: deprecated syntax is noted where it is written" {
         .{ .source = "@function Url() {@return 1}", .kinds = &.{.function_declaration_name}, .first = "Url" },
         .{ .source = "@function -a-Element() {@return 1}", .kinds = &.{.function_declaration_name}, .first = "-a-Element" },
         .{ .source = "@function -a-Url() {@return 1}", .kinds = &.{}, .first = "" },
+        .{ .source = ".a#{f($l..., $b: 2)} {c: d}", .kinds = &.{.named_after_rest}, .first = "$b: 2" },
+        .{ .source = "a {b#{f($l..., 2)}: c}", .kinds = &.{.positional_after_rest}, .first = "2" },
+        .{ .source = "@include m(f($l..., 9));", .kinds = &.{.positional_after_rest}, .first = "9" },
+        .{ .source = "$x: -a-expression(1 + 1);\n.b#{    -a-expression(2 + 2)} {c: d}", .kinds = &.{ .prefixed_expression, .prefixed_expression }, .first = "-a-expression(1 + 1)" },
     };
     for (cases) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

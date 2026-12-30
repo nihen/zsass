@@ -640,6 +640,8 @@ pub const ResolvedProgram = struct {
         unset_ok: bool = false,
         /// Written with `!global`: warned about when it makes the variable.
         global_flag: enum { none, at_root, nested } = .none,
+        /// The variable as written there: `$a_b`, or `namespace.$a`.
+        written_name: InternId = .none,
     }) = .empty,
 
     mixins: std.ArrayListUnmanaged(ResolvedMixin) = .empty,
@@ -1184,6 +1186,9 @@ pub const ModuleRecord = struct {
     path: []const u8,
     prog: ResolvedProgram,
     exports: ModuleExports,
+    /// What resolving it, and what it loads, warned of: an entry that takes
+    /// the record from another one is warned of the same.
+    deprecations: []const deprecation_mod.RecordedDeprecation = &.{},
 };
 
 pub const PersistentResolveContext = struct {
