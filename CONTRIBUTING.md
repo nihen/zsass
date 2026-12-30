@@ -88,13 +88,18 @@ zig build realworld
 - The PR description should answer: *what* changed, *why*, and *how it
   was tested*.
 
+CI on a pull request only cross-compiles for macOS. The unit tests run on
+macOS after the merge and once a day (`.github/workflows/macos.yml`). For a
+change that may behave differently there, start that workflow on your branch:
+`gh workflow run macos.yml --ref <branch>`.
+
 ## Release pipeline notes
 
 Two pieces of release tooling intentionally cover different contexts:
 
 - `.github/workflows/release.yml` is the canonical pipeline. It runs on
-  hosted runners with a per-target matrix and produces the artifacts
-  attached to GitHub releases.
+  hosted Linux runners, cross-compiles each target of a matrix, and
+  produces the artifacts attached to GitHub releases.
 - `scripts/build-release.sh` is a **local-only** helper that builds all
   five targets in one shot for smoke-testing before tagging.
 
