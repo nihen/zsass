@@ -1111,17 +1111,20 @@ fn serializeModernConstructorFallback(ctx: *BuiltinContext, name: []const u8, ar
     return serializeConstructorListFallback(ctx, name, args, false);
 }
 
-/// The `function-units` deprecation for a hue that is no angle, or a
-/// saturation or lightness that is no percentage: Sass takes the number
-/// as it is today, and will not.
-fn warnHslChannelUnit(ctx: *BuiltinContext, comptime param: []const u8, v: Value, comptime is_hue: bool) BuiltinError!void {
+/// The unit a number is to have: an angle's or none for a hue, `%` or none
+/// for an alpha channel, `%` for a saturation, a lightness, or a weight.
+const ExpectedUnit = enum { angle, percent_or_none, percent };
+
+/// The `function-units` deprecation for a number with another unit than it
+/// is to have: Sass takes it as it is today, and will not.
+fn warnUnexpectedUnit(ctx: *BuiltinContext, comptime param: []const u8, v: Value, comptime expected: ExpectedUnit) BuiltinError!void {
     if (v.kind() != .number) return;
     const opts = ctx.deprecation_opts orelse return;
     const unit_id = v.unitId(ctx.number_pool);
     const unit: []const u8 = if (unit_id == .none) "" else ctx.intern_pool.get(unit_id);
-    if (is_hue) {
-        if (unit.len == 0 or isAngleUnit(unit)) return;
-    } else if (std.mem.eql(u8, unit, "%")) return;
+    if (std.mem.eql(u8, unit, "%")) {
+        if (expected != .angle) return;
+    } else if (expected != .percent and (unit.len == 0 or (expected == .angle and isAngleUnit(unit)))) return;
     const compound = if (unit.len != 0) (value_format.formatCompoundUnitNumber(ctx.allocator, v.asF64(ctx.number_pool), unit) catch return error.OutOfMemory) else null;
     const shown = compound orelse (value_format.formatNumberWithUnit(ctx.allocator, v.asF64(ctx.number_pool), if (unit.len == 0) null else unit) catch return error.OutOfMemory);
     defer ctx.allocator.free(shown);
@@ -1148,8 +1151,8 @@ fn warnHslChannelUnit(ctx: *BuiltinContext, comptime param: []const u8, v: Value
         while (it.next()) |f| try undo.print(ctx.allocator, " * 1{s}", .{f});
     }
     const more_info = "\n\nMore info: https://sass-lang.com/d/function-units";
-    const msg = if (is_hue)
-        try std.fmt.allocPrint(ctx.allocator, "$" ++ param ++ ": Passing a unit other than deg ({s}) is deprecated.\n\nTo preserve current behavior: calc($" ++ param ++ "{s})\n\nSee https://sass-lang.com/d/function-units", .{ shown, undo.items })
+    const msg = if (expected != .percent)
+        try std.fmt.allocPrint(ctx.allocator, "$" ++ param ++ ": Passing a unit other than " ++ (if (expected == .angle) "deg" else "%") ++ " ({s}) is deprecated.\n\nTo preserve current behavior: calc($" ++ param ++ "{s})\n\nSee https://sass-lang.com/d/function-units", .{ shown, undo.items })
     else if (unit.len == 0)
         try std.fmt.allocPrint(ctx.allocator, "$" ++ param ++ ": Passing a number without unit % ({s}) is deprecated.\n\nTo preserve current behavior: $" ++ param ++ " * 1%" ++ more_info, .{shown})
     else
@@ -1190,9 +1193,9 @@ fn color_hslImpl(
         if (shouldSerializeConstructorFallback(ctx, args)) return serializeLegacyConstructorFallback(ctx, fallback_name, args);
         return error.BuiltinType;
     };
-    try warnHslChannelUnit(ctx, "hue", bound.values[0].?, true);
-    try warnHslChannelUnit(ctx, "saturation", bound.values[1].?, false);
-    try warnHslChannelUnit(ctx, "lightness", bound.values[2].?, false);
+    try warnUnexpectedUnit(ctx, "hue", bound.values[0].?, .angle);
+    try warnUnexpectedUnit(ctx, "saturation", bound.values[1].?, .percent);
+    try warnUnexpectedUnit(ctx, "lightness", bound.values[2].?, .percent);
 
     var missing: ColorMissingMask = 0;
     if (h.missing) missing |= 0x1;
@@ -1366,6 +1369,8 @@ fn color_hwbImpl(ctx: *BuiltinContext, args: []const Value, arg_names: []const I
         if (shouldSerializeConstructorFallback(ctx, args)) return serializeConstructorListFallback(ctx, "hwb", args, false);
         return error.BuiltinType;
     };
+
+    try warnUnexpectedUnit(ctx, "hue", bound.values[0].?, .angle);
 
     var missing: ColorMissingMask = 0;
     if (h.missing) missing |= 0x1;
@@ -1679,6 +1684,7 @@ fn color_mixImpl(ctx: *BuiltinContext, args: []const Value, arg_names: []const I
         if (!colorLegacyCompatFlagFromValue(ctx, a)) return reportNeedsSpaceOrMethod(ctx, "color1", a, "color.mix", "$method");
         if (!colorLegacyCompatFlagFromValue(ctx, b)) return reportNeedsSpaceOrMethod(ctx, "color2", b, "color.mix", "$method");
     }
+    if (method == null) if (bound[2]) |wv| try warnUnexpectedUnit(ctx, "weight", wv, .percent);
     const weight = if (bound[2]) |wv| try expectNumber(ctx, wv) else 50.0;
     if (weight < 0.0 or weight > 100.0) return reportNotWithin(ctx, "weight", bound[2].?, "0", "100", true);
 
@@ -1798,6 +1804,51 @@ fn emitColorFunctionDeprecation(ctx: *BuiltinContext, default_name: []const u8, 
     defer ctx.allocator.free(scale_text);
     const msg = std.fmt.bufPrint(&buf, "{s}() is deprecated. Suggestions:\n\ncolor.scale($color, ${s}: {s})\ncolor.adjust($color, ${s}: {s})\n\n{s}", .{ name, channel, scale_text, channel, adjust_text, more_info }) catch return;
     return deprecation_mod.emitDeprecation(opts, .color_functions, msg, "", 0, 0);
+}
+
+/// The `color-functions` deprecation of red() and the like, which read a
+/// channel. The function of sass:color is shown with its module.
+fn emitColorChannelDeprecation(ctx: *BuiltinContext, comptime name: []const u8, comptime space: []const u8) BuiltinError!void {
+    const opts = ctx.deprecation_opts orelse return;
+    const message = name ++ "() is deprecated. Suggestion:\n\ncolor.channel($color, \"" ++ name ++ "\", $space: " ++ space ++ ")\n\nMore info: https://sass-lang.com/d/color-functions";
+    return deprecation_mod.emitDeprecation(opts, .color_functions, if (ctx.call_name.len != 0) message else "color." ++ message, "", 0, 0);
+}
+
+/// The `color-opacity` deprecation of alpha(), color.alpha(), and
+/// color.opacity().
+fn emitColorOpacityDeprecation(ctx: *BuiltinContext, mode: AlphaLikeMode) BuiltinError!void {
+    const opts = ctx.deprecation_opts orelse return;
+    const rest = "() is deprecated. Suggestion:\n\ncolor.channel($color, \"alpha\")\n\nMore info: https://sass-lang.com/d/color-opacity";
+    const message = switch (mode) {
+        // The `global-builtin` deprecation covers it.
+        .global_opacity => return,
+        .global_alpha => "alpha" ++ rest,
+        .module_alpha => "color.alpha" ++ rest,
+        .module_opacity => "color.opacity" ++ rest,
+    };
+    return deprecation_mod.emitDeprecation(opts, .color_opacity, message, "", 0, 0);
+}
+
+/// The `color-module-compat` deprecation of a CSS filter function called
+/// through sass:color with a number.
+fn emitCssFilterDeprecation(ctx: *BuiltinContext, comptime name: []const u8, amount: Value) BuiltinError!void {
+    const opts = ctx.deprecation_opts orelse return;
+    if (!deprecation_mod.mayReport(opts, .color_module_compat)) return;
+    const text = try shared.valueToInspectionString(ctx, amount);
+    defer ctx.allocator.free(text);
+    const msg = try ctx.allocator.print("Passing a number ({s}) to color." ++ name ++ "() is deprecated.\n\nRecommendation: " ++ name ++ "({s})", .{ text, text });
+    defer ctx.allocator.free(msg);
+    return deprecation_mod.emitDeprecation(opts, .color_module_compat, msg, "", 0, 0);
+}
+
+/// The same for Internet Explorer's `alpha(opacity=50)`, written as `css`.
+fn emitMicrosoftFilterDeprecation(ctx: *BuiltinContext, css: Value) BuiltinError!Value {
+    const opts = ctx.deprecation_opts orelse return css;
+    if (!deprecation_mod.mayReport(opts, .color_module_compat)) return css;
+    const msg = try ctx.allocator.print("Using color.alpha() for a Microsoft filter is deprecated.\n\nRecommendation: {s}", .{ctx.intern_pool.get(css.stringIntern())});
+    defer ctx.allocator.free(msg);
+    try deprecation_mod.emitDeprecation(opts, .color_module_compat, msg, "", 0, 0);
+    return css;
 }
 
 fn formatColorFunctionAmount(ctx: *BuiltinContext, value: f64, unit: ?[]const u8) BuiltinError![]const u8 {
@@ -1949,7 +2000,7 @@ pub fn color_adjust_hue(ctx: *BuiltinContext, args: []const Value) BuiltinError!
     if (parsed_delta.missing) return reportArgumentTypeMismatch(ctx, "degrees", args[1], "number");
     const delta = parsed_delta.value;
     try requireLegacyColor(ctx, c, "adjust-hue");
-    try warnHslChannelUnit(ctx, "degrees", args[1], true);
+    try warnUnexpectedUnit(ctx, "degrees", args[1], .angle);
     try emitColorFunctionDeprecation(ctx, "adjust-hue", .adjust_hue, c, delta);
     return hslAdjustedColor(ctx, c, .hue, delta);
 }
@@ -2400,11 +2451,12 @@ fn validateColorOpNumber(
             try shared.warnIgnoredUnit(ctx, "alpha", number);
             return raw;
         }
+        try warnUnexpectedUnit(ctx, "alpha", number, .percent_or_none);
         const percent = unit != null and std.mem.eql(u8, unit.?, "%");
         const alpha_value = if (percent) raw / 100.0 else raw;
         if (alpha_value < 0.0 or alpha_value > 1.0) {
             if (percent) return colorOpChannelError(ctx, key, number, "Expected {s} to be within 0% and 100%.");
-            return colorOpChannelError(ctx, key, number, "Expected {s} to be within 0 and 1.");
+            return reportNotWithin(ctx, "alpha", number, "0", "1", true);
         }
         return alpha_value;
     }
@@ -2424,7 +2476,7 @@ fn validateColorOpNumber(
             if (!isAngleUnit(u)) {
                 // A legacy space takes it as degrees, which is deprecated.
                 if (family == .lch) return colorOpChannelError(ctx, key, number, "Expected {s} to have an angle unit (deg, grad, rad, turn).");
-                try warnHslChannelUnit(ctx, "hue", number, true);
+                try warnUnexpectedUnit(ctx, "hue", number, .angle);
                 return raw;
             }
         }
@@ -2432,7 +2484,7 @@ fn validateColorOpNumber(
     }
 
     if (kind != .scale and family == .hsl and idx != 0) {
-        if (idx == 1) try warnHslChannelUnit(ctx, "saturation", number, false) else try warnHslChannelUnit(ctx, "lightness", number, false);
+        if (idx == 1) try warnUnexpectedUnit(ctx, "saturation", number, .percent) else try warnUnexpectedUnit(ctx, "lightness", number, .percent);
         return raw;
     }
 
@@ -3494,6 +3546,7 @@ pub fn color_red(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
     try expectArity(args, 1);
     const c = tryCoerceColorArg(ctx, args[0]) orelse return reportArgumentTypeMismatch(ctx, "color", args[0], "color");
     if (!colorLegacyFlagFromValue(ctx, c)) return reportLegacyColorGetterBuiltin(ctx, "red");
+    try emitColorChannelDeprecation(ctx, "red", "rgb");
     return getColorChannelImpl(ctx, c, "red", .srgb, true, true);
 }
 
@@ -3501,6 +3554,7 @@ pub fn color_green(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value
     try expectArity(args, 1);
     const c = tryCoerceColorArg(ctx, args[0]) orelse return reportArgumentTypeMismatch(ctx, "color", args[0], "color");
     if (!colorLegacyFlagFromValue(ctx, c)) return reportLegacyColorGetterBuiltin(ctx, "green");
+    try emitColorChannelDeprecation(ctx, "green", "rgb");
     return getColorChannelImpl(ctx, c, "green", .srgb, true, true);
 }
 
@@ -3508,6 +3562,7 @@ pub fn color_blue(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value 
     try expectArity(args, 1);
     const c = tryCoerceColorArg(ctx, args[0]) orelse return reportArgumentTypeMismatch(ctx, "color", args[0], "color");
     if (!colorLegacyFlagFromValue(ctx, c)) return reportLegacyColorGetterBuiltin(ctx, "blue");
+    try emitColorChannelDeprecation(ctx, "blue", "rgb");
     return getColorChannelImpl(ctx, c, "blue", .srgb, true, true);
 }
 
@@ -3515,6 +3570,7 @@ pub fn color_hue(ctx: *BuiltinContext, args: []const Value) BuiltinError!Value {
     try expectArity(args, 1);
     const c = tryCoerceColorArg(ctx, args[0]) orelse return reportArgumentTypeMismatch(ctx, "color", args[0], "color");
     if (!colorLegacyFlagFromValue(ctx, c)) return reportLegacyColorGetterBuiltin(ctx, "hue");
+    try emitColorChannelDeprecation(ctx, "hue", "hsl");
     return getColorChannel(ctx, c, "hue", .hsl, false);
 }
 
@@ -3522,6 +3578,7 @@ pub fn color_saturation(ctx: *BuiltinContext, args: []const Value) BuiltinError!
     try expectArity(args, 1);
     const c = tryCoerceColorArg(ctx, args[0]) orelse return reportArgumentTypeMismatch(ctx, "color", args[0], "color");
     if (!colorLegacyFlagFromValue(ctx, c)) return reportLegacyColorGetterBuiltin(ctx, "saturation");
+    try emitColorChannelDeprecation(ctx, "saturation", "hsl");
     return getColorChannel(ctx, c, "saturation", .hsl, false);
 }
 
@@ -3529,6 +3586,7 @@ pub fn color_lightness(ctx: *BuiltinContext, args: []const Value) BuiltinError!V
     try expectArity(args, 1);
     const c = tryCoerceColorArg(ctx, args[0]) orelse return reportArgumentTypeMismatch(ctx, "color", args[0], "color");
     if (!colorLegacyFlagFromValue(ctx, c)) return reportLegacyColorGetterBuiltin(ctx, "lightness");
+    try emitColorChannelDeprecation(ctx, "lightness", "hsl");
     return getColorChannel(ctx, c, "lightness", .hsl, false);
 }
 
@@ -3683,10 +3741,12 @@ fn serializeFilterFunction(ctx: *BuiltinContext, name: []const u8, value: Value,
 fn alphaLikeImpl(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId, mode: AlphaLikeMode) BuiltinError!Value {
     const fn_name = alphaLikeName(mode);
     if (std.mem.eql(u8, fn_name, "alpha") and isAlphaFilterNamedArgSet(ctx, args, arg_names)) {
-        return serializeAlphaFilterNamedArgs(ctx, args, arg_names);
+        const css = try serializeAlphaFilterNamedArgs(ctx, args, arg_names);
+        return if (mode == .module_alpha) emitMicrosoftFilterDeprecation(ctx, css) else css;
     }
     if (std.mem.eql(u8, fn_name, "alpha") and isAlphaFilterPositionalArgSet(ctx, args, arg_names)) {
-        return serializeAlphaFilterPositionalArgs(ctx, args);
+        const css = try serializeAlphaFilterPositionalArgs(ctx, args);
+        return if (mode == .module_alpha) emitMicrosoftFilterDeprecation(ctx, css) else css;
     }
     if (mode == .module_alpha and args.len != 1) {
         // color.alpha() takes its arguments as a list, so the official CLI
@@ -3697,17 +3757,21 @@ fn alphaLikeImpl(ctx: *BuiltinContext, args: []const Value, arg_names: []const I
     try expectArity(args, 1);
     if (tryCoerceColorArg(ctx, args[0])) |c| {
         if (!colorLegacyFlagFromValue(ctx, c)) return reportLegacyColorAlphaBuiltin(ctx);
+        try emitColorOpacityDeprecation(ctx, mode);
         return getColorChannel(ctx, c, "alpha", null, false);
     }
 
     const arg0 = args[0];
+    // What is no color is warned about before it is refused.
+    const microsoft_filter = !std.mem.eql(u8, fn_name, "opacity") and arg0.isString() and !arg0.stringQuoted(ctx.string_flags_pool.items) and
+        isLegacyAlphaFilterSyntax(std.mem.trim(u8, ctx.intern_pool.get(arg0.stringIntern()), " \t\n\r"));
+    if (microsoft_filter) {
+        const css = try serializeFilterFunction(ctx, "alpha", arg0, false);
+        return if (mode == .module_alpha) emitMicrosoftFilterDeprecation(ctx, css) else css;
+    }
+    if (!(mode == .module_opacity and arg0.isNumber())) try emitColorOpacityDeprecation(ctx, mode);
     if (arg0.isString()) {
         if (arg0.stringQuoted(ctx.string_flags_pool.items)) return reportArgumentTypeMismatch(ctx, "color", arg0, "color");
-
-        const raw = std.mem.trim(u8, ctx.intern_pool.get(arg0.stringIntern()), " \t\n\r");
-        if (std.mem.eql(u8, fn_name, "alpha") and isLegacyAlphaFilterSyntax(raw)) {
-            return serializeFilterFunction(ctx, "alpha", arg0, false);
-        }
 
         // Only a special function, such as var(), stands for CSS's amount.
         if (alphaLikeIsModule(mode) or !std.mem.eql(u8, fn_name, "opacity") or !color_diagnose.isSpecial(ctx, arg0)) return reportArgumentTypeMismatch(ctx, "color", arg0, "color");
@@ -3717,6 +3781,7 @@ fn alphaLikeImpl(ctx: *BuiltinContext, args: []const Value, arg_names: []const I
     const css_name = !std.mem.eql(u8, fn_name, "alpha");
     if (arg0.isNumber()) {
         if (mode == .module_alpha or !css_name) return reportArgumentTypeMismatch(ctx, "color", arg0, "color");
+        if (mode == .module_opacity) try emitCssFilterDeprecation(ctx, "opacity", arg0);
         return serializeFilterFunction(ctx, fn_name, arg0, false);
     }
     if (arg0.kind() == .calc_fragment or arg0.kind() == .interp_fragment) {
@@ -3751,6 +3816,7 @@ pub fn color_whiteness(ctx: *BuiltinContext, args: []const Value) BuiltinError!V
     try expectArity(args, 1);
     const c = try expectColorArg(ctx, args[0], "color");
     if (!colorLegacyFlagFromValue(ctx, c)) return reportLegacyColorGetterBuiltin(ctx, "whiteness");
+    try emitColorChannelDeprecation(ctx, "whiteness", "hwb");
     return hwbChannelPercent(ctx, c, 1);
 }
 
@@ -3758,6 +3824,7 @@ pub fn color_blackness(ctx: *BuiltinContext, args: []const Value) BuiltinError!V
     try expectArity(args, 1);
     const c = try expectColorArg(ctx, args[0], "color");
     if (!colorLegacyFlagFromValue(ctx, c)) return reportLegacyColorGetterBuiltin(ctx, "blackness");
+    try emitColorChannelDeprecation(ctx, "blackness", "hwb");
     return hwbChannelPercent(ctx, c, 2);
 }
 
@@ -3916,7 +3983,11 @@ fn color_invertImpl(ctx: *BuiltinContext, args: []const Value, arg_names: []cons
                 return error.BuiltinType;
             }
         }
+        // The function of sass:color takes a number only.
+        const in_module = ctx.call_name.len == 0;
+        if (in_module and !color_arg.isNumber()) return reportArgumentTypeMismatch(ctx, "color", color_arg, "color");
         if (color_arg.isNumber() or color_arg.kind() == .calc_fragment or color_arg.kind() == .interp_fragment) {
+            if (in_module) try emitCssFilterDeprecation(ctx, "invert", color_arg);
             const css = try valueToCssString(ctx, color_arg);
             defer ctx.allocator.free(css);
             const text = try ctx.allocator.print("invert({s})", .{css});
@@ -3965,6 +4036,7 @@ fn color_invertImpl(ctx: *BuiltinContext, args: []const Value, arg_names: []cons
 
     if (explicit_space == null and !source_legacy) return reportNeedsSpaceOrMethod(ctx, "color", c, "color.invert", "$space");
 
+    if (explicit_space == null) if (weight_arg) |w| try warnUnexpectedUnit(ctx, "weight", w, .percent);
     const weight_percent = if (weight_arg) |w| try expectNumber(ctx, w) else 100.0;
     if (weight_percent < 0.0 or weight_percent > 100.0) return reportNotWithin(ctx, "weight", weight_arg.?, "0", "100", true);
     const weight = weight_percent / 100.0;
@@ -4030,25 +4102,6 @@ fn color_invertImpl(ctx: *BuiltinContext, args: []const Value, arg_names: []cons
             (if ((projected_missing & 0x4) != 0) @as(ColorMissingMask, 0x2) else 0)
     else
         projected_missing;
-
-    if (explicit_space != null and source_legacy) {
-        switch (working_space) {
-            .hsl => {
-                const output_legacy = source_legacy and output_missing_working == 0;
-                return colorValueFromDeclaredColor(ctx, result_working, .hsl, output_missing_working, output_legacy);
-            },
-            .hwb => {
-                if (output_missing_working == 0 and @abs(result_working.channels[3] - 1.0) <= 1e-10) {
-                    const srgb_hex = normalizeChannelColor(color_mod.convert(result_working, .srgb));
-                    const out = try colorValueFromDeclaredColor(ctx, srgb_hex, .srgb, 0, true);
-                    maybePreferLongHexResult(ctx, out, true);
-                    return out;
-                }
-                return colorValueFromDeclaredColor(ctx, result_working, .hwb, output_missing_working, false);
-            },
-            else => {},
-        }
-    }
 
     var converted_back = if (working_space == source_declared_space)
         result_working
@@ -4131,7 +4184,10 @@ fn grayscaleImpl(ctx: *BuiltinContext, args: []const Value, mode: GrayscaleMode)
     }
 
     const arg0 = args[0];
-    if (arg0.isNumber()) return serializeFilterFunction(ctx, "grayscale", arg0, false);
+    if (arg0.isNumber()) {
+        if (mode == .module) try emitCssFilterDeprecation(ctx, "grayscale", arg0);
+        return serializeFilterFunction(ctx, "grayscale", arg0, false);
+    }
     if (arg0.kind() == .calc_fragment or arg0.kind() == .interp_fragment) {
         if (mode == .module) return reportArgumentTypeMismatch(ctx, "color", arg0, "color");
         return serializeFilterFunction(ctx, "grayscale", arg0, true);
@@ -5319,6 +5375,8 @@ test "color.invert accepts calculation-like non-color passthrough values" {
     var h = try ColorOpTestHarness.init(std.testing.allocator);
     defer h.deinit();
     var ctx = h.context();
+    // The global invert() is also CSS's filter function.
+    ctx.call_name = "invert";
 
     const calc_like = Value.string(try h.intern("calc(1 + 2)"), false);
     const args = [_]Value{calc_like};

@@ -364,7 +364,11 @@ pub fn unifyComplexes(allocator: Allocator, budget: ?*Budget, first: *const Comp
     const prefix2 = pieces2[0 .. pieces2.len - 1];
     const single = [_][]const Piece{if (prefix1.len != 0) prefix1 else prefix2};
     const prefixes: []const []const Piece = if (prefix1.len != 0 and prefix2.len != 0)
-        try weavePrefixes(a, budget, prefix1, prefix2)
+        // Either side's lone combinator binds to the other's parents.
+        if (prefix1[prefix1.len - 1] == .combinator and prefix1.len == 1)
+            try weavePrefixes(a, budget, prefix2, prefix1)
+        else
+            try weavePrefixes(a, budget, prefix1, prefix2)
     else
         &single;
 
@@ -1599,6 +1603,9 @@ fn weavePrefixes(a: Allocator, budget: ?*Budget, first: []const Piece, second: [
     try stack_guard.check();
     const one = try parseParents(a, first) orelse return &.{};
     const two = try parseParents(a, second) orelse return &.{};
+    // A combinator with no parent before it binds to the parents it is put
+    // after: `.a .b` extended by `> .c` gives `.a > .c`.
+    if (two.links.len == 0 and two.leading.len != 0 and one.links.len != 0) return oneChoice(a, first, second);
     if (one.leading.len != 0 and two.leading.len != 0 and !std.mem.eql(Combinator, one.leading, two.leading)) return &.{};
     const leading = if (one.leading.len != 0) one.leading else two.leading;
 
@@ -1824,6 +1831,12 @@ fn joinLinks(a: Allocator, x: []const Link, y: []const Link) Error![]const Link 
     const out = try a.alloc(Link, x.len + y.len);
     @memcpy(out[0..x.len], x);
     @memcpy(out[x.len..], y);
+    return out;
+}
+
+fn oneChoice(a: Allocator, x: []const Piece, y: []const Piece) Error![]const []const Piece {
+    const out = try a.alloc([]const Piece, 1);
+    out[0] = try concat(a, x, y);
     return out;
 }
 

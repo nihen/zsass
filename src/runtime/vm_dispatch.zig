@@ -3,6 +3,7 @@ const stack_guard = @import("stack_guard.zig");
 const deprecation_mod = @import("deprecation.zig");
 const css_utils = @import("css_utils.zig");
 const builtin_mod = @import("../builtin/mod.zig");
+const builtin_shared = @import("../builtin/shared.zig");
 const color_mod = @import("../color/color.zig");
 const error_format = @import("error_format.zig");
 const intern_pool_mod = @import("intern_pool.zig");
@@ -17,7 +18,7 @@ const InternId = intern_pool_mod.InternId;
 const Value = value_mod.Value;
 const ListSeparator = value_mod.ListSeparator;
 
-const meta_call_builtin_id: u32 = 77;
+pub const meta_call_builtin_id: u32 = 77;
 const meta_keywords_builtin_id: u32 = 132;
 const content_none_sentinel: u32 = std.math.maxInt(u32);
 const call_arg_splat_sentinel = resolver_mod.call_arg_splat_sentinel;
@@ -322,56 +323,6 @@ noinline fn reportBuiltinDispatchFailure(self: anytype, builtin_id: u32, e: buil
     return e;
 }
 
-fn shouldSerializeIndirectBuiltinAsRgb(name: []const u8) bool {
-    // Legacy rgb/rgba via meta.call/get-function performs value evaluation on the builtin side.
-    // Prefer rgb()/rgba() only for serialization (avoid shortening to hex).
-    return identifierEq(name, "rgb") or identifierEq(name, "rgba");
-}
-
-fn clampLegacyByte(v: f64) f64 {
-    if (!std.math.isFinite(v)) return 0.0;
-    const clamped = std.math.clamp(v, 0.0, 255.0);
-    const rounded = @round(clamped);
-    return if (@abs(clamped - rounded) <= 1e-10) rounded else clamped;
-}
-
-pub fn maybeSerializeIndirectBuiltinColor(self: anytype, call_name: []const u8, result: Value) !Value {
-    if (!shouldSerializeIndirectBuiltinAsRgb(call_name)) return result;
-    if (result.kind() != .color) return result;
-
-    const entry = result.colorEntry(self.color_pool);
-    const primitive = color_mod.Color.init(
-        entry.channels[0],
-        entry.channels[1],
-        entry.channels[2],
-        entry.channels[3],
-        entry.space,
-    );
-    const srgb = if (entry.space == .srgb) primitive else color_mod.convert(primitive, .srgb);
-
-    const r = clampLegacyByte(srgb.channels[0] * 255.0);
-    const g = clampLegacyByte(srgb.channels[1] * 255.0);
-    const b = clampLegacyByte(srgb.channels[2] * 255.0);
-    const a = std.math.clamp(srgb.channels[3], 0.0, 1.0);
-
-    const rs = try value_format.formatNumberCore(self.allocator, r);
-    defer self.allocator.free(rs);
-    const gs = try value_format.formatNumberCore(self.allocator, g);
-    defer self.allocator.free(gs);
-    const bs = try value_format.formatNumberCore(self.allocator, b);
-    defer self.allocator.free(bs);
-
-    const text = if (identifierEq(call_name, "rgba") or @abs(a - 1.0) > 1e-12) blk: {
-        const as = try value_format.formatNumberCore(self.allocator, a);
-        defer self.allocator.free(as);
-        break :blk try self.allocator.print("rgba({s}, {s}, {s}, {s})", .{ rs, gs, bs, as });
-    } else try self.allocator.print("rgb({s}, {s}, {s})", .{ rs, gs, bs });
-    defer self.allocator.free(text);
-
-    const id = self.intern_pool.intern(text) catch return error.OutOfMemory;
-    return Value.string(id, false);
-}
-
 fn resolveLegacyGlobalCached(self: anytype, name_id: InternId) !?builtin_mod.Id {
     const miss_sentinel = std.math.maxInt(u32);
     if (self.legacy_global_builtin_cache.get(name_id)) |cached| {
@@ -444,6 +395,29 @@ pub fn declaredCallable(self: anytype, kind: data_mod.CallableKind, name: []cons
     return self.mod_globals_bufs[self.current_module][slot];
 }
 
+/// The `call-string` deprecation of a function's name in place of the
+/// function.
+fn warnCallByName(self: anytype, name: Value) !void {
+    if (!deprecation_mod.mayReport(&self.deprecation_opts, .call_string)) return;
+    var ctx = builtinContext(self);
+    const text = try builtin_shared.valueToInspectionString(&ctx, name);
+    defer self.allocator.free(text);
+    const msg = try self.allocator.print("Passing a string to call() is deprecated and will be illegal in Dart Sass 2.0.0.\n\nRecommendation: call(get-function({s}))", .{text});
+    defer self.allocator.free(msg);
+    try self.emitDeprecationHere(.call_string, msg);
+}
+
+/// Run a built-in function that meta.call() was given, by its global name
+/// unless it is a module's.
+fn dispatchReferencedBuiltin(self: anytype, builtin_id: u32, global_name: ?[]const u8, args: []const Value, arg_names: []const InternId) !Value {
+    const row = if (global_name) |name| builtin_mod.globalBuiltinRow(name) else 0;
+    if (row != 0) try self.warnGlobalBuiltin(builtin_id, row, args, arg_names);
+    const saved_name = self.current_builtin_call_name;
+    self.current_builtin_call_name = if (row != 0) builtin_mod.globalBuiltinName(row) else "";
+    defer self.current_builtin_call_name = saved_name;
+    return dispatchBuiltinArgs(self, builtin_id, args, arg_names);
+}
+
 pub fn invokeCallable(
     self: anytype,
     expect_mixin: bool,
@@ -455,6 +429,7 @@ pub fn invokeCallable(
     try stack_guard.check();
     if (target_v.kind() == .string) {
         if (expect_mixin) return error.BuiltinType;
+        try warnCallByName(self, target_v);
         const name_id = target_v.stringIntern();
         const name = self.intern_pool.get(name_id);
         if (try declaredCallable(self, .function, name)) |target| {
@@ -465,12 +440,10 @@ pub fn invokeCallable(
             return null;
         }
         if (lookupIdentifierIdMap(&self.program.modules[self.current_module].star_builtin_fns, name)) |bid| {
-            const result = try dispatchBuiltinArgs(self, bid, args, arg_names);
-            return try maybeSerializeIndirectBuiltinColor(self, name, result);
+            return try dispatchReferencedBuiltin(self, bid, null, args, arg_names);
         }
         if (try resolveLegacyGlobalCached(self, name_id)) |bid| {
-            const result = try dispatchBuiltinArgs(self, bid, args, arg_names);
-            return try maybeSerializeIndirectBuiltinColor(self, name, result);
+            return try dispatchReferencedBuiltin(self, bid, name, args, arg_names);
         }
         return try self.buildCssCallableResult(target_v.stringIntern(), args, arg_names);
     }
@@ -510,12 +483,10 @@ pub fn invokeCallable(
                 return null;
             }
             if (lookupIdentifierIdMap(&self.program.modules[self.current_module].star_builtin_fns, name)) |bid| {
-                const result = try dispatchBuiltinArgs(self, bid, args, arg_names);
-                return try maybeSerializeIndirectBuiltinColor(self, name, result);
+                return try dispatchReferencedBuiltin(self, bid, null, args, arg_names);
             }
             if (try resolveLegacyGlobalCached(self, name_id)) |bid| {
-                const result = try dispatchBuiltinArgs(self, bid, args, arg_names);
-                return try maybeSerializeIndirectBuiltinColor(self, name, result);
+                return try dispatchReferencedBuiltin(self, bid, name, args, arg_names);
             }
         }
         return try self.buildCssCallableResult(name_id, args, arg_names);
@@ -576,12 +547,9 @@ pub fn invokeCallable(
             }
             return try invokeCallable(self, false, target, forwarded_args.items, if (arg_names.len != 0) forwarded_names.items else &.{}, rest_separator_override);
         }
-        const result = try dispatchBuiltinArgs(self, handle, args, arg_names);
-        if (target_v.callableNameIntern(&self.callable_payload_pool) != .none) {
-            const call_name = self.intern_pool.get(target_v.callableNameIntern(&self.callable_payload_pool));
-            return try maybeSerializeIndirectBuiltinColor(self, call_name, result);
-        }
-        return result;
+        const is_global = target_v.callableRawFlags(&self.callable_payload_pool) & value_mod.callable_flag_is_global != 0;
+        const global_name = if (is_global) self.intern_pool.get(target_v.callableNameIntern(&self.callable_payload_pool)) else null;
+        return try dispatchReferencedBuiltin(self, handle, global_name, args, arg_names);
     }
 
     const target_module: u32 = if (target_v.callableHasModule(&self.callable_payload_pool))

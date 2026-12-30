@@ -29,6 +29,7 @@ const error_format = @import("error_format.zig");
 const deprecation_mod = @import("deprecation.zig");
 const vm_module_load = @import("vm_module_load.zig");
 const vm_dispatch = @import("vm_dispatch.zig");
+const meta_escape = @import("meta_escape.zig");
 
 fn getVM(ctx: *BuiltinContext) *VM {
     return @ptrCast(@alignCast(ctx.vm));
@@ -241,6 +242,17 @@ fn callableWithPreboundFlag(ctx: *BuiltinContext, value: Value) BuiltinError!Val
         flags | value_mod.callable_flag_prebound,
         value.callableModuleId(ctx.callable_payload_pool),
         value.callableNameIntern(ctx.callable_payload_pool),
+        ctx.callable_payload_pool,
+        ctx.allocator,
+    );
+}
+
+fn makeGlobalFunctionCallable(ctx: *BuiltinContext, builtin_id: u32, name: []const u8) BuiltinError!Value {
+    return try Value.callableMake(
+        builtin_id,
+        value_mod.callable_flag_is_builtin | value_mod.callable_flag_is_global,
+        0,
+        try internDisplayIdentifier(ctx, name),
         ctx.callable_payload_pool,
         ctx.allocator,
     );
@@ -595,6 +607,68 @@ fn moduleRefTarget(ctx: *BuiltinContext, ref: Value) ModuleId {
         .user => |mid| .{ .user = mid },
         .not_found => .not_found,
     };
+}
+
+/// The `meta-escape` warning for a string given as a name.
+fn warnEscapedName(ctx: *BuiltinContext, comptime function: []const u8, use: meta_escape.Use, name_v: Value) BuiltinError!void {
+    if (name_v.kind() != .string) return;
+    const opts = ctx.deprecation_opts orelse return;
+    if (!deprecation_mod.mayReport(opts, .meta_escape)) return;
+    const quoted = name_v.stringQuoted(ctx.string_flags_pool.items);
+    const inspected = if (quoted) try valueToInspectCssString(ctx, name_v) else "";
+    defer if (quoted) ctx.allocator.free(inspected);
+    try meta_escape.warn(ctx.allocator, opts, function, use, .{
+        .text = ctx.intern_pool.get(name_v.stringIntern()),
+        .quoted = quoted,
+        .inspected = inspected,
+    });
+}
+
+/// The `meta-escape` warning for the name of an argument in a map, at the
+/// current span.
+pub fn warnEscapedArgumentName(vm: *VM, name_v: Value) BuiltinError!void {
+    var ctx = vm_dispatch.builtinContext(vm);
+    const saved_site = deprecation_mod.builtin_call_site;
+    deprecation_mod.builtin_call_site = vm_dispatch.builtinCallSiteOf(vm);
+    defer deprecation_mod.builtin_call_site = saved_site;
+    try warnEscapedName(&ctx, "", .argument, name_v);
+}
+
+/// The warnings for the name of a variable that `function` configures, a
+/// string: about its form and, for the first private one, that it is
+/// private. A name that no variable can have is an error.
+pub fn checkConfigurationKey(vm: *VM, comptime function: []const u8, key_v: Value, warned_private: *bool) BuiltinError!void {
+    var ctx = vm_dispatch.builtinContext(vm);
+    const saved_site = deprecation_mod.builtin_call_site;
+    deprecation_mod.builtin_call_site = vm_dispatch.builtinCallSiteOf(vm);
+    defer deprecation_mod.builtin_call_site = saved_site;
+    try warnEscapedName(&ctx, function, .configuration_key, key_v);
+    const name = ctx.intern_pool.get(key_v.stringIntern());
+    if (!try meta_escape.isCanonical(ctx.allocator, name, false)) {
+        const msg = try std.fmt.allocPrint(ctx.allocator, "${s} was not declared with !default in the @used module.", .{name});
+        defer ctx.allocator.free(msg);
+        error_format.setContextMessage(msg);
+        return error.SassError;
+    }
+    if (warned_private.* or (name[0] != '-' and name[0] != '_')) return;
+    warned_private.* = true;
+    if (!deprecation_mod.mayReport(&vm.deprecation_opts, .with_private)) return;
+    const msg = try std.fmt.allocPrint(ctx.allocator, "Configuring private variables (such as ${s}) is deprecated.\nThis will be an error in Dart Sass 2.0.0.", .{name});
+    defer ctx.allocator.free(msg);
+    try deprecation_mod.emitDeprecation(&vm.deprecation_opts, .with_private, msg, "", 0, 0);
+}
+
+/// The module the `$module` argument of `function` names.
+fn findModuleArg(ctx: *BuiltinContext, comptime function: []const u8, module_v: ?Value) BuiltinError!ModuleId {
+    if (module_v) |v| try warnEscapedName(ctx, function, .module, v);
+    return findModule(ctx, module_v);
+}
+
+/// The module that is the one argument of a function, or that
+/// meta.get-mixin() looks in.
+fn findOnlyModuleArg(ctx: *BuiltinContext, module_v: ?Value) BuiltinError!ModuleId {
+    if (module_v) |v| try warnEscapedName(ctx, "meta.get-module", .name, v);
+    return findModule(ctx, module_v);
 }
 
 fn findModule(ctx: *BuiltinContext, module_name_v: ?Value) BuiltinError!ModuleId {
@@ -1168,6 +1242,7 @@ fn meta_variable_exists(ctx: *BuiltinContext, args: []const Value, arg_names: []
     const b = try shared.bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &params, 1);
     const name_v = b[0] orelse return error.BuiltinArity;
     if (name_v.kind() != .string) return reportArgumentTypeMismatch(ctx, "name", name_v, "string");
+    try warnEscapedName(ctx, "meta.variable-exists", .name, name_v);
     const name = ctx.intern_pool.get(name_v.stringIntern());
     const vm = getVM(ctx);
 
@@ -1199,6 +1274,7 @@ fn meta_global_variable_exists(ctx: *BuiltinContext, args: []const Value, arg_na
     const b = try shared.bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &params, 1);
     const name_v = b[0] orelse return error.SassError;
     if (name_v.kind() != .string) return reportArgumentTypeMismatch(ctx, "name", name_v, "string");
+    try warnEscapedName(ctx, "meta.global-variable-exists", .name, name_v);
     const name = ctx.intern_pool.get(name_v.stringIntern());
 
     const vm = getVM(ctx);
@@ -1209,7 +1285,7 @@ fn meta_global_variable_exists(ctx: *BuiltinContext, args: []const Value, arg_na
     else
         false;
     if (has_module_arg) {
-        const module_info = try findModule(ctx, b[1]);
+        const module_info = try findModuleArg(ctx, "meta.global-variable-exists", b[1]);
         switch (module_info) {
             .current => {
                 return if (moduleDeclaredVarExists(vm, vm.current_module, name)) Value.true_v else Value.false_v;
@@ -1259,7 +1335,7 @@ fn resolveCurrentFunctionCallable(ctx: *BuiltinContext, name: []const u8) Builti
         // As a function value, the global min()/max() are the Sass
         // functions, not the CSS ones a plain call can stay as.
         const id = builtin_mod.sassFunctionForCssMathGlobal(builtin_id);
-        return try makeBuiltinFunctionCallable(ctx, id, name, false);
+        return try makeGlobalFunctionCallable(ctx, id, name);
     }
     return null;
 }
@@ -1364,17 +1440,17 @@ fn meta_get_function(ctx: *BuiltinContext, args: []const Value, arg_names: []con
     if (name_v.kind() != .string) return reportArgumentTypeMismatch(ctx, "name", name_v, "string");
     const name = ctx.intern_pool.get(name_v.stringIntern());
 
-    const css_mode = if (b[1]) |css_v| blk: {
-        if (css_v.kind() != .boolean) return reportArgumentTypeMismatch(ctx, "css", css_v, "bool");
-        break :blk css_v.p64Of() != 0;
-    } else false;
+    // Any value but `false` and `null` is true.
+    const css_mode = if (b[1]) |css_v| css_v.kind() != .nil and !(css_v.kind() == .boolean and css_v.p64Of() == 0) else false;
     const has_module_arg = b[2] != null and b[2].?.kind() != .nil;
+
+    const module_info = try findModuleArg(ctx, "meta.get-function", b[2]);
+    if (module_info == .not_found) return error.SassError;
+    try warnEscapedName(ctx, "meta.get-function", .name, name_v);
     if (css_mode and has_module_arg) {
         error_format.setContextMessage("$css and $module may not both be passed at once.");
         return error.SassError;
     }
-
-    const module_info = try findModule(ctx, b[2]);
     const module_name = if (b[2]) |module_v|
         if (module_v.kind() == .string) ctx.intern_pool.get(module_v.stringIntern()) else null
     else
@@ -1388,9 +1464,10 @@ fn meta_get_mixin(ctx: *BuiltinContext, args: []const Value, arg_names: []const 
     const b = try shared.bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &params, 1);
     const name_v = b[0] orelse return error.BuiltinArity;
     if (name_v.kind() != .string) return reportArgumentTypeMismatch(ctx, "name", name_v, "string");
+    try warnEscapedName(ctx, "meta.get-mixin", .name, name_v);
     const name = ctx.intern_pool.get(name_v.stringIntern());
 
-    const module_info = try findModule(ctx, b[1]);
+    const module_info = try findOnlyModuleArg(ctx, b[1]);
     const module_name = if (b[1]) |module_v|
         if (module_v.kind() == .string) ctx.intern_pool.get(module_v.stringIntern()) else null
     else
@@ -1416,9 +1493,10 @@ fn meta_function_exists(ctx: *BuiltinContext, args: []const Value, arg_names: []
     const b = try shared.bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &params, 1);
     const name_v = b[0] orelse return error.BuiltinArity;
     if (name_v.kind() != .string) return reportArgumentTypeMismatch(ctx, "name", name_v, "string");
+    try warnEscapedName(ctx, "meta.function-exists", .name, name_v);
     const name = ctx.intern_pool.get(name_v.stringIntern());
     const vm = getVM(ctx);
-    const exists = switch (try findModule(ctx, b[1])) {
+    const exists = switch (try findModuleArg(ctx, "meta.function-exists", b[1])) {
         .current => (try resolveCurrentFunctionCallable(ctx, name)) != null,
         .user => |mid| blk: {
             if (mid >= vm.program.modules.len) break :blk false;
@@ -1438,11 +1516,12 @@ fn meta_mixin_exists(ctx: *BuiltinContext, args: []const Value, arg_names: []con
     const b = try shared.bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &params, 1);
     const name_v = b[0] orelse return error.BuiltinArity;
     if (name_v.kind() != .string) return reportArgumentTypeMismatch(ctx, "name", name_v, "string");
+    try warnEscapedName(ctx, "meta.mixin-exists", .name, name_v);
     const name = ctx.intern_pool.get(name_v.stringIntern());
     const vm = getVM(ctx);
     const builtin_mod = @import("../builtin/mod.zig");
 
-    const exists = switch (try findModule(ctx, b[1])) {
+    const exists = switch (try findModuleArg(ctx, "meta.mixin-exists", b[1])) {
         .current => (try resolveCurrentMixinCallable(ctx, name)) != null,
         .user => |mid| blk: {
             if (mid >= vm.program.modules.len) break :blk false;
@@ -1460,7 +1539,7 @@ fn meta_module_variables(ctx: *BuiltinContext, args: []const Value, arg_names: [
     const params = [_][]const u8{"module"};
     const b = try shared.bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &params, 1);
     if (b[0]) |m| if (m.kind() == .nil) return reportModuleArgumentMismatch(ctx, m);
-    const module_info = try findModule(ctx, b[0] orelse return error.BuiltinArity);
+    const module_info = try findOnlyModuleArg(ctx, b[0] orelse return error.BuiltinArity);
     const vm = getVM(ctx);
     const builtin_mod = @import("../builtin/mod.zig");
 
@@ -1538,7 +1617,7 @@ fn meta_module_functions(ctx: *BuiltinContext, args: []const Value, arg_names: [
     const params = [_][]const u8{"module"};
     const b = try shared.bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &params, 1);
     if (b[0]) |m| if (m.kind() == .nil) return reportModuleArgumentMismatch(ctx, m);
-    const module_info = try findModule(ctx, b[0] orelse return error.BuiltinArity);
+    const module_info = try findOnlyModuleArg(ctx, b[0] orelse return error.BuiltinArity);
     const module_v = b[0] orelse return error.BuiltinArity;
     const module_name: ?[]const u8 = if (module_v.kind() == .string) ctx.intern_pool.get(module_v.stringIntern()) else null;
     const vm = getVM(ctx);
@@ -1624,7 +1703,7 @@ fn meta_module_functions(ctx: *BuiltinContext, args: []const Value, arg_names: [
 fn meta_module_mixins(ctx: *BuiltinContext, args: []const Value, arg_names: []const InternId) BuiltinError!Value {
     const params = [_][]const u8{"module"};
     const b = try shared.bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &params, 1);
-    const module_info = try findModule(ctx, b[0] orelse return error.BuiltinArity);
+    const module_info = try findOnlyModuleArg(ctx, b[0] orelse return error.BuiltinArity);
     const vm = getVM(ctx);
     const builtin_mod = @import("../builtin/mod.zig");
 
@@ -1698,6 +1777,7 @@ fn meta_get_module(ctx: *BuiltinContext, args: []const Value, arg_names: []const
     const module_v = b[0] orelse return error.BuiltinArity;
     if (module_v.kind() == .module) return module_v;
     if (module_v.kind() != .string) return reportModuleArgumentMismatch(ctx, module_v);
+    try warnEscapedName(ctx, "meta.get-module", .name, module_v);
     const namespace = ctx.intern_pool.get(module_v.stringIntern());
     const vm = getVM(ctx);
     const mod = &vm.program.modules[vm.current_module];

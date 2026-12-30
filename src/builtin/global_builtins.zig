@@ -13,7 +13,6 @@ pub const rows = [_]Row{
     .{ .name = "abs", .replacement = "math.abs" },
     .{ .name = "adjust-color", .replacement = "color.adjust" },
     .{ .name = "adjust-hue", .replacement = "color.adjust" },
-    .{ .name = "alpha", .replacement = "color.alpha" },
     .{ .name = "append", .replacement = "list.append" },
     .{ .name = "blue", .replacement = "color.blue" },
     .{ .name = "call", .replacement = "meta.call" },

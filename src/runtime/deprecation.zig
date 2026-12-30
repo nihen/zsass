@@ -23,6 +23,14 @@ pub const DeprecationKind = enum {
     feature_exists, // meta.feature-exists()
     bogus_combinators, // a selector with leading, trailing or repeated combinators
     adjacent_compounds, // compound selectors with no whitespace between them
+    elseif, // @elseif
+    with_private, // configuring a private variable
+    function_name, // a function named like a CSS special function
+    call_string, // meta.call() with a function's name
+    new_global, // !global that declares the variable
+    color_module_compat, // a CSS filter's arguments passed to sass:color
+    color_opacity, // color.alpha() and color.opacity()
+    meta_escape, // a string that is no plain identifier passed to sass:meta
 
     pub fn kindName(k: DeprecationKind) []const u8 {
         return switch (k) {
@@ -44,6 +52,14 @@ pub const DeprecationKind = enum {
             .feature_exists => "feature-exists",
             .bogus_combinators => "bogus-combinators",
             .adjacent_compounds => "adjacent-compounds",
+            .elseif => "elseif",
+            .with_private => "with-private",
+            .function_name => "function-name",
+            .call_string => "call-string",
+            .new_global => "new-global",
+            .color_module_compat => "color-module-compat",
+            .color_opacity => "color-opacity",
+            .meta_escape => "meta-escape",
         };
     }
 
@@ -67,7 +83,7 @@ const SassVersion = struct {
     patch: u16,
 
     /// Highest Sass version accepted by `--fatal-deprecation=<version>` (official Sass CLI parity).
-    pub const known_max: SassVersion = .{ .major = 1, .minor = 108, .patch = 2 };
+    pub const known_max: SassVersion = .{ .major = 1, .minor = 109, .patch = 0 };
 
     pub fn parse(raw: []const u8) ?SassVersion {
         var parts = std.mem.splitScalar(u8, raw, '.');
@@ -119,6 +135,7 @@ const known_deprecations = [_]KnownDeprecation{
     .{ .name = "color-4-api", .since = v(1, 79, 0), .dart_sass_2 = true },
     .{ .name = "color-functions", .since = v(1, 79, 0), .dart_sass_2 = true },
     .{ .name = "color-module-compat", .since = v(1, 23, 0) },
+    .{ .name = "color-opacity", .since = v(1, 109, 0) },
     .{ .name = "compile-string-relative-url", .since = v(1, 88, 0), .dart_sass_2 = true },
     .{ .name = "css-function-mixin", .since = v(1, 76, 0), .obsolete = true },
     .{ .name = "deprecation-version", .since = v(1, 107, 0) },
@@ -132,6 +149,7 @@ const known_deprecations = [_]KnownDeprecation{
     .{ .name = "if-function", .since = v(1, 95, 0) },
     .{ .name = "import", .since = v(1, 80, 0) },
     .{ .name = "legacy-js-api", .since = v(1, 79, 0), .dart_sass_2 = true },
+    .{ .name = "meta-escape", .since = v(1, 109, 0) },
     .{ .name = "misplaced-rest", .since = v(1, 91, 0), .dart_sass_2 = true },
     .{ .name = "mixed-decls", .since = v(1, 77, 7), .obsolete = true },
     .{ .name = "moz-document", .since = v(1, 7, 2), .dart_sass_2 = true },
@@ -837,6 +855,11 @@ fn warningKey(kind: DeprecationKind, msg: []const u8, path: []const u8, line: u3
     h.update(path);
     h.update(std.mem.asBytes(&line));
     h.update(std.mem.asBytes(&col));
+    // Each `@extend` of a rule has its own warning about the selector.
+    if (error_format.error_state.has_secondary) {
+        h.update(std.mem.asBytes(&error_format.error_state.secondary.line_no));
+        h.update(std.mem.asBytes(&error_format.error_state.secondary.col_no));
+    }
     return h.final() | 1;
 }
 

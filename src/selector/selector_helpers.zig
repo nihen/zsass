@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const stack_guard = @import("../runtime/stack_guard.zig");
+const selector_check = @import("selector_check.zig");
 const SelectorPart = struct {
     text: []const u8,
     separator_has_newline: bool = false,
@@ -464,37 +465,93 @@ fn trimSelectorPartPreservingEscapedWhitespace(part: []const u8) []const u8 {
     return part[start..end];
 }
 
-/// Scans from `inner_start` (first char after `(`) to the index of the matching `)` for depth opened at `inner_start - 1`.
-fn scanToClosingParenFromInner(sel: []const u8, inner_start: usize) usize {
-    var depth: u32 = 1;
-    var j = inner_start;
-    var s_str: u8 = 0;
-    while (j < sel.len) {
-        if (s_str != 0) {
-            if (sel[j] == '\\' and j + 1 < sel.len) {
-                j += 2;
-            } else if (sel[j] == s_str) {
-                s_str = 0;
-                j += 1;
-            } else {
+/// The complex selectors of a selector list, as written.
+const ComplexIterator = struct {
+    list: []const u8,
+    pos: usize = 0,
+
+    fn next(self: *ComplexIterator) ?[]const u8 {
+        if (self.pos > self.list.len) return null;
+        const start = self.pos;
+        var i = start;
+        while (i < self.list.len and self.list[i] != ',') i = skipSelectorToken(self.list, i);
+        i = @min(i, self.list.len);
+        self.pos = i + 1;
+        return self.list[start..i];
+    }
+};
+
+/// Where the compound selector at the start of `text` ends.
+pub fn compoundEnd(text: []const u8) usize {
+    var i: usize = 0;
+    while (i < text.len) {
+        switch (text[i]) {
+            ' ', '\t', '\n', '\r', '\x0c', ',', '>', '+', '~', '&', '/' => break,
+            else => i = skipSelectorToken(text, i),
+        }
+    }
+    return i;
+}
+
+/// The index after the escape, string, or bracketed text that starts at
+/// `i`, or after the one character there.
+fn skipSelectorToken(text: []const u8, i: usize) usize {
+    switch (text[i]) {
+        '\\' => return @min(i + 2, text.len),
+        '"', '\'' => |quote| {
+            var j = i + 1;
+            while (j < text.len and text[j] != quote) j += if (text[j] == '\\') 2 else 1;
+            return @min(j + 1, text.len);
+        },
+        '(', '[' => {
+            var depth: u32 = 0;
+            var j = i;
+            while (j < text.len) {
+                switch (text[j]) {
+                    '(', '[' => depth += 1,
+                    ')', ']' => {
+                        depth -= 1;
+                        if (depth == 0) return j + 1;
+                    },
+                    '"', '\'', '\\' => {
+                        j = skipSelectorToken(text, j);
+                        continue;
+                    },
+                    else => {},
+                }
                 j += 1;
             }
-            continue;
-        }
-        if (sel[j] == '"' or sel[j] == '\'') {
-            s_str = sel[j];
-            j += 1;
-            continue;
-        }
-        if (sel[j] == '(') {
-            depth += 1;
-        } else if (sel[j] == ')') {
-            depth -= 1;
-            if (depth == 0) break;
-        }
-        j += 1;
+            return text.len;
+        },
+        else => return i + 1,
     }
-    return j;
+}
+
+/// The selector list in the parentheses of a pseudo selector.
+const PseudoSelectorArgument = struct {
+    start: usize,
+    end: usize,
+    /// `:has()`, whose selectors may start with a combinator.
+    relative: bool,
+};
+
+/// The selector list in the parentheses that `text[open]` opens; null when
+/// they are not those of a pseudo selector that takes one.
+fn pseudoSelectorArgument(text: []const u8, open: usize) ?PseudoSelectorArgument {
+    if (text[open] != '(') return null;
+    var name_start = open;
+    while (name_start > 0 and (std.ascii.isAlphanumeric(text[name_start - 1]) or text[name_start - 1] == '-')) name_start -= 1;
+    if (name_start == 0 or text[name_start - 1] != ':') return null;
+    const element = name_start > 1 and text[name_start - 2] == ':';
+    const name = selector_check.unvendored(text[name_start..open]);
+    var end = skipSelectorToken(text, open);
+    if (text[end - 1] == ')' and end > open + 1) end -= 1;
+    const relative = !element and std.ascii.eqlIgnoreCase(name, "has");
+    if (relative or selector_check.selectorArgument(name, element)) return .{ .start = open + 1, .end = end, .relative = relative };
+    if (element or !(std.ascii.eqlIgnoreCase(name, "nth-child") or std.ascii.eqlIgnoreCase(name, "nth-last-child"))) return null;
+    // `2n + 1 of` comes before the selectors.
+    const of = std.mem.indexOf(u8, text[open + 1 .. end], " of ") orelse return null;
+    return .{ .start = open + 1 + of + " of ".len, .end = end, .relative = false };
 }
 
 /// How a complex selector misuses combinators, worst first.
@@ -511,38 +568,13 @@ pub fn bogusCombinatorReport(allocator: std.mem.Allocator, list: []const u8, fro
     var worst: BogusCombinators = .none;
     var first: usize = 0;
     var index: usize = 0;
-    var start: usize = 0;
-    var i: usize = 0;
-    var depth: u32 = 0;
-    var quote: u8 = 0;
-    while (i <= list.len) : (i += 1) {
-        if (i < list.len) {
-            const c = list[i];
-            if (quote != 0) {
-                if (c == '\\') i += 1 else if (c == quote) quote = 0;
-                continue;
-            }
-            switch (c) {
-                '\\' => {
-                    i += 1;
-                    continue;
-                },
-                '"', '\'' => quote = c,
-                '(', '[' => depth += 1,
-                ')', ']' => depth -|= 1,
-                else => {},
-            }
-            if (c != ',' or depth != 0) continue;
-        }
-        const complex = list[start..@min(i, list.len)];
-        const kind = complexBogusCombinators(complex);
-        if (kind != .none and worst == .none and index >= from) {
-            first = index;
-            worst = kind;
-            try appendSpacedCombinators(allocator, &out, complex);
-        }
-        index += 1;
-        start = i + 1;
+    var it: ComplexIterator = .{ .list = list };
+    while (it.next()) |complex| : (index += 1) {
+        if (worst != .none or index < from) continue;
+        worst = complexBogusCombinators(complex);
+        if (worst == .none) continue;
+        first = index;
+        try appendSpacedCombinators(allocator, &out, complex);
     }
     if (worst == .none) {
         out.deinit(allocator);
@@ -551,32 +583,32 @@ pub fn bogusCombinatorReport(allocator: std.mem.Allocator, list: []const u8, fro
     return .{ .kind = worst, .text = try out.toOwnedSlice(allocator), .index = first, .count = index };
 }
 
-/// Walks the combinators of a complex selector outside brackets,
-/// parentheses and strings.
+/// `list` with whitespace around its combinators when one of its complex
+/// selectors misuses them.
+pub fn bogusSelectorList(allocator: std.mem.Allocator, list: []const u8) !?[]u8 {
+    if (std.mem.indexOfAny(u8, list, ">+~") == null) return null;
+    var it: ComplexIterator = .{ .list = list };
+    while (it.next()) |complex| {
+        if (complexBogusCombinators(complex) != .none) break;
+    } else return null;
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try appendSpacedList(allocator, &out, list);
+    return try out.toOwnedSlice(allocator);
+}
+
+/// Misused ones in a pseudo selector's argument, where only `:has()` takes
+/// a leading one, are as bad as repeated ones.
 fn complexBogusCombinators(complex: []const u8) BogusCombinators {
+    // The nesting is refused elsewhere; the compilation fails.
+    stack_guard.check() catch return .none;
     var run: u32 = 0;
     var seen_compound = false;
     var repeated = false;
     var leading = false;
-    var depth: u32 = 0;
-    var quote: u8 = 0;
     var i: usize = 0;
-    while (i < complex.len) : (i += 1) {
+    while (i < complex.len) {
         const c = complex[i];
-        if (quote != 0) {
-            if (c == '\\') i += 1 else if (c == quote) quote = 0;
-            continue;
-        }
-        if (depth > 0) {
-            switch (c) {
-                '(', '[' => depth += 1,
-                ')', ']' => depth -= 1,
-                '"', '\'' => quote = c,
-                '\\' => i += 1,
-                else => {},
-            }
-            continue;
-        }
         switch (c) {
             ' ', '\t', '\n', '\r', '\x0c' => {},
             '>', '+', '~' => {
@@ -585,16 +617,19 @@ fn complexBogusCombinators(complex: []const u8) BogusCombinators {
                 if (!seen_compound) leading = true;
             },
             else => {
-                switch (c) {
-                    '(', '[' => depth += 1,
-                    '"', '\'' => quote = c,
-                    '\\' => i += 1,
-                    else => {},
-                }
                 run = 0;
                 seen_compound = true;
+                if (pseudoSelectorArgument(complex, i)) |argument| {
+                    var it: ComplexIterator = .{ .list = complex[argument.start..argument.end] };
+                    while (it.next()) |inner| switch (complexBogusCombinators(inner)) {
+                        .none => {},
+                        .leading => if (!argument.relative) return .repeated,
+                        .trailing, .repeated => return .repeated,
+                    };
+                }
             },
         }
+        i = skipSelectorToken(complex, i);
     }
     if (repeated) return .repeated;
     if (run > 0) return if (seen_compound) .trailing else .repeated;
@@ -602,50 +637,43 @@ fn complexBogusCombinators(complex: []const u8) BogusCombinators {
     return .none;
 }
 
-/// `complex` with one space around each combinator and between compounds.
-fn appendSpacedCombinators(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), complex: []const u8) !void {
+fn appendSpacedList(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), list: []const u8) error{OutOfMemory}!void {
+    var it: ComplexIterator = .{ .list = list };
+    var first = true;
+    while (it.next()) |complex| : (first = false) {
+        if (!first) try out.appendSlice(allocator, ", ");
+        try appendSpacedCombinators(allocator, out, complex);
+    }
+}
+
+/// `complex` with one space around each combinator and between compounds,
+/// also in the selectors that its pseudo selectors take.
+fn appendSpacedCombinators(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), complex: []const u8) error{OutOfMemory}!void {
+    try stack_guard.check();
     const begin = out.items.len;
-    var depth: u32 = 0;
-    var quote: u8 = 0;
     var space = false;
     var i: usize = 0;
-    while (i < complex.len) : (i += 1) {
+    while (i < complex.len) {
         const c = complex[i];
-        if (quote == 0 and depth == 0) {
-            switch (c) {
-                ' ', '\t', '\n', '\r', '\x0c' => {
-                    space = true;
-                    continue;
-                },
-                '>', '+', '~' => {
-                    if (out.items.len > begin) try out.append(allocator, ' ');
-                    try out.append(allocator, c);
-                    space = true;
-                    continue;
-                },
-                else => {},
-            }
-        }
-        if (space and out.items.len > begin) try out.append(allocator, ' ');
-        space = false;
-        try out.append(allocator, c);
-        if (quote != 0) {
-            if (c == '\\' and i + 1 < complex.len) {
-                i += 1;
-                try out.append(allocator, complex[i]);
-            } else if (c == quote) quote = 0;
-            continue;
-        }
+        const end = skipSelectorToken(complex, i);
         switch (c) {
-            '"', '\'' => quote = c,
-            '(', '[' => depth += 1,
-            ')', ']' => depth -|= 1,
-            '\\' => if (i + 1 < complex.len) {
-                i += 1;
-                try out.append(allocator, complex[i]);
+            ' ', '\t', '\n', '\r', '\x0c' => space = true,
+            '>', '+', '~' => {
+                if (out.items.len > begin) try out.append(allocator, ' ');
+                try out.append(allocator, c);
+                space = true;
             },
-            else => {},
+            else => {
+                if (space and out.items.len > begin) try out.append(allocator, ' ');
+                space = false;
+                if (pseudoSelectorArgument(complex, i)) |argument| {
+                    try out.appendSlice(allocator, complex[i..argument.start]);
+                    try appendSpacedList(allocator, out, complex[argument.start..argument.end]);
+                    try out.appendSlice(allocator, complex[argument.end..end]);
+                } else try out.appendSlice(allocator, complex[i..end]);
+            },
         }
+        i = end;
     }
 }
 
@@ -665,123 +693,30 @@ test "selector helpers: bogus combinator report" {
     defer a.free(r3.text);
     try std.testing.expectEqual(BogusCombinators.leading, r3.kind);
     try std.testing.expect((try bogusCombinatorReport(a, "a > b, [c=\">\"]", 0)) == null);
+    const r4 = (try bogusCombinatorReport(a, "a:is(b,c  >)", 0)).?;
+    defer a.free(r4.text);
+    try std.testing.expectEqual(BogusCombinators.repeated, r4.kind);
+    try std.testing.expectEqualStrings("a:is(b, c >)", r4.text);
 }
 
-/// Single leading combinator is OK (e.g., "> a" is valid CSS).
-pub fn hasBogusCombinatorsSimple(sel: []const u8) bool {
-    if (sel.len == 0) return false;
-
-    // We scan through the selector tracking combinators.
-    // A combinator is +, >, or ~.
-    // We need to handle:
-    //  - strings (skip)
-    //  - brackets (skip)
-    //  - parens (recurse for pseudo-class selectors)
-    var i: usize = 0;
-    var consecutive_combinators: u32 = 0;
-    var paren_depth: u32 = 0;
-    var bracket_depth: u32 = 0;
-    var in_string: u8 = 0;
-
-    while (i < sel.len) {
-        const c = sel[i];
-
-        // Handle strings
-        if (in_string != 0) {
-            if (c == '\\' and i + 1 < sel.len) {
-                i += 2;
-            } else if (c == in_string) {
-                in_string = 0;
-                i += 1;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if (c == '"' or c == '\'') {
-            in_string = c;
-            consecutive_combinators = 0;
-            i += 1;
-            continue;
-        }
-
-        // Handle brackets
-        if (c == '[') {
-            bracket_depth += 1;
-            consecutive_combinators = 0;
-            i += 1;
-            continue;
-        }
-        if (c == ']' and bracket_depth > 0) {
-            bracket_depth -= 1;
-            i += 1;
-            continue;
-        }
-        if (bracket_depth > 0) {
-            i += 1;
-            continue;
-        }
-
-        // Escaped punctuation is part of the current simple selector, not a
-        // combinator.  In particular `.language-c\+\+` must not be treated as
-        // ending in the adjacent-sibling combinator.
-        if (c == '\\' and i + 1 < sel.len) {
-            consecutive_combinators = 0;
-            i += 2;
-            continue;
-        }
-
-        // Handle parens (for pseudo-class selectors like :is(), :has(), :not())
-        if (c == '(') {
-            paren_depth += 1;
-            if (paren_depth == 1) {
-                const inner_start = i + 1;
-                const j = scanToClosingParenFromInner(sel, inner_start);
-                if (j <= sel.len) {
-                    const inner = sel[inner_start..j];
-                    if (isSelectorPseudo(sel, i)) {
-                        const is_has = isHasPseudo(sel, i);
-                        if (checkBogusCombinatorInPseudo(inner, is_has)) return true;
-                    }
-                }
-            }
-            consecutive_combinators = 0;
-            i += 1;
-            continue;
-        }
-        if (c == ')') {
-            if (paren_depth > 0) paren_depth -= 1;
-            i += 1;
-            continue;
-        }
-        if (paren_depth > 0) {
-            i += 1;
-            continue;
-        }
-
-        // Handle whitespace (skip)
-        if (c == ' ' or c == '\t' or c == '\n' or c == '\r') {
-            i += 1;
-            continue;
-        }
-
-        // Handle combinators
-        if (c == '+' or c == '>' or c == '~') {
-            consecutive_combinators += 1;
-            // Multiple consecutive combinators is bogus
-            if (consecutive_combinators >= 2) return true;
-            i += 1;
-            continue;
-        }
-
-        // Regular character
-        consecutive_combinators = 0;
-        i += 1;
+test "selector helpers: bogus combinators in a pseudo selector" {
+    for ([_][]const u8{ ":is(> a)", ":-webkit-any(> a)", ":host(> a)", "::slotted(> a)", ":nth-child(2n + 1 of > a)", ":is(:not(> a))", ":has(:is(> a))", ":has(> a, b +)", ":has(> > a)", "a, b >" }) |text| {
+        try std.testing.expect(hasBogusCombinatorsSimple(text));
     }
+    for ([_][]const u8{ "> a", ":has(> a)", ":is(:has(> a))", "::cue(> a)", ":foo(> a)", ":nth-child(2n + 1)", ":is([a='>'], b\\>)" }) |text| {
+        try std.testing.expect(!hasBogusCombinatorsSimple(text));
+    }
+}
 
-    // Trailing combinator is bogus
-    if (consecutive_combinators > 0) return true;
-
+/// Whether a complex selector of `list` misuses combinators so that it is
+/// left out of the CSS. A single leading combinator (`> a`) is kept.
+pub fn hasBogusCombinatorsSimple(list: []const u8) bool {
+    if (std.mem.indexOfAny(u8, list, ">+~") == null) return false;
+    var it: ComplexIterator = .{ .list = list };
+    while (it.next()) |complex| switch (complexBogusCombinators(complex)) {
+        .none, .leading => {},
+        .trailing, .repeated => return true,
+    };
     return false;
 }
 
@@ -789,7 +724,6 @@ test "selector helpers: escaped plus is not a bogus combinator" {
     try std.testing.expect(!hasBogusCombinatorsSimple(
         "body:is(:not(.css-settings-manager), .code-language) pre:is(.language-c\\+\\+, .language-cpp)",
     ));
-    try std.testing.expect(!checkBogusInPseudoPart(".language-c\\+\\+", false));
 }
 
 const SelectorArgumentPart = struct {
@@ -1633,23 +1567,6 @@ pub fn validateSelectorParentheses(selector: []const u8) anyerror!void {
     }
 }
 
-/// Check if the paren at position `paren_pos` is preceded by a selector pseudo-class
-/// like :is, :not, :where, :matches, :has
-fn isSelectorPseudo(sel: []const u8, paren_pos: usize) bool {
-    if (paren_pos == 0) return false;
-    // Look backwards for the pseudo-class name
-    const before = sel[0..paren_pos];
-    const pseudo_names = [_][]const u8{ ":is", ":not", ":where", ":matches", ":has" };
-    for (pseudo_names) |name| {
-        if (before.len >= name.len and
-            std.mem.eql(u8, before[before.len - name.len ..], name))
-        {
-            return true;
-        }
-    }
-    return false;
-}
-
 test "selector validation ignores Sass and CSS comments" {
     const with_line_comment =
         "button,\n" ++
@@ -1664,181 +1581,4 @@ test "selector validation ignores Sass and CSS comments" {
     try validateSelectorDelimiters(with_block_comment);
     try validateSelectorParentheses(with_block_comment);
     try validatePseudoClassArgs(with_block_comment);
-}
-
-/// Check if the paren at position `paren_pos` is preceded by :has
-fn isHasPseudo(sel: []const u8, paren_pos: usize) bool {
-    if (paren_pos < 4) return false;
-    return std.mem.eql(u8, sel[paren_pos - 4 .. paren_pos], ":has");
-}
-
-/// Check if any comma-separated selector part inside a pseudo-class has bogus combinators.
-/// For :has(), a single leading combinator is allowed.
-/// For other pseudo-classes (:is, :not, :where, :matches), leading/trailing/multiple combinators are bogus.
-fn checkBogusCombinatorInPseudo(inner: []const u8, is_has: bool) bool {
-    // Split by comma and check each part
-    var start: usize = 0;
-    var paren_d: u32 = 0;
-    var s: u8 = 0;
-    var i: usize = 0;
-    while (i <= inner.len) {
-        if (i < inner.len) {
-            if (s != 0) {
-                if (inner[i] == '\\' and i + 1 < inner.len) {
-                    i += 2;
-                    continue;
-                }
-                if (inner[i] == s) s = 0;
-                i += 1;
-                continue;
-            }
-            if (inner[i] == '"' or inner[i] == '\'') {
-                s = inner[i];
-                i += 1;
-                continue;
-            }
-            if (inner[i] == '(') {
-                paren_d += 1;
-                i += 1;
-                continue;
-            }
-            if (inner[i] == ')') {
-                if (paren_d > 0) paren_d -= 1;
-                i += 1;
-                continue;
-            }
-            if (inner[i] == ',' and paren_d == 0) {
-                const part = std.mem.trim(u8, inner[start..i], " \t\n\r");
-                if (checkBogusInPseudoPart(part, is_has)) return true;
-                start = i + 1;
-                i += 1;
-                continue;
-            }
-        }
-        if (i == inner.len) {
-            const part = std.mem.trim(u8, inner[start..i], " \t\n\r");
-            if (checkBogusInPseudoPart(part, is_has)) return true;
-            break;
-        }
-        i += 1;
-    }
-    return false;
-}
-
-fn bogusPartAdvanceInString(part: []const u8, i: *usize, in_str: *u8) void {
-    const c = part[i.*];
-    if (c == '\\' and i.* + 1 < part.len) {
-        i.* += 2;
-    } else if (c == in_str.*) {
-        in_str.* = 0;
-        i.* += 1;
-    } else {
-        i.* += 1;
-    }
-}
-
-const BogusPseudoComb = enum { not_combinator, combinator_ok, bogus };
-
-fn bogusPartClassifyCombinator(
-    c: u8,
-    is_has: bool,
-    seen_non_comb: bool,
-    consecutive: *u32,
-) BogusPseudoComb {
-    if (c != '+' and c != '>' and c != '~') return .not_combinator;
-    consecutive.* += 1;
-    if (!seen_non_comb and !is_has) return .bogus;
-    if (consecutive.* >= 2) return .bogus;
-    return .combinator_ok;
-}
-
-fn bogusPartSkipIfBracket(
-    c: u8,
-    bracket_d: *u32,
-    i: *usize,
-    seen_non_comb: *bool,
-    consecutive: *u32,
-) bool {
-    if (c == '[') {
-        bracket_d.* += 1;
-        seen_non_comb.* = true;
-        consecutive.* = 0;
-        i.* += 1;
-        return true;
-    }
-    if (c == ']' and bracket_d.* > 0) {
-        bracket_d.* -= 1;
-        i.* += 1;
-        return true;
-    }
-    if (bracket_d.* > 0) {
-        i.* += 1;
-        return true;
-    }
-    return false;
-}
-
-/// Returns true if bogus combinators were found.
-fn bogusPartScanOne(
-    part: []const u8,
-    i: *usize,
-    is_has: bool,
-    in_str: *u8,
-    bracket_d: *u32,
-    seen_non_comb: *bool,
-    consecutive: *u32,
-) bool {
-    const c = part[i.*];
-    if (in_str.* != 0) {
-        bogusPartAdvanceInString(part, i, in_str);
-        return false;
-    }
-    if (c == '"' or c == '\'') {
-        in_str.* = c;
-        seen_non_comb.* = true;
-        consecutive.* = 0;
-        i.* += 1;
-        return false;
-    }
-    if (bogusPartSkipIfBracket(c, bracket_d, i, seen_non_comb, consecutive)) return false;
-    if (c == '\\' and i.* + 1 < part.len) {
-        seen_non_comb.* = true;
-        consecutive.* = 0;
-        i.* += 2;
-        return false;
-    }
-    if (c == ' ' or c == '\t') {
-        i.* += 1;
-        return false;
-    }
-    switch (bogusPartClassifyCombinator(c, is_has, seen_non_comb.*, consecutive)) {
-        .not_combinator => {
-            seen_non_comb.* = true;
-            consecutive.* = 0;
-            i.* += 1;
-        },
-        .combinator_ok => i.* += 1,
-        .bogus => return true,
-    }
-    return false;
-}
-
-/// Check a single selector part inside a pseudo-class for bogus combinators.
-fn checkBogusInPseudoPart(part: []const u8, is_has: bool) bool {
-    if (part.len == 0) return false;
-
-    var i: usize = 0;
-    var consecutive: u32 = 0;
-    var seen_non_comb = false;
-    var in_str: u8 = 0;
-    var bracket_d: u32 = 0;
-
-    while (i < part.len) {
-        if (bogusPartScanOne(part, &i, is_has, &in_str, &bracket_d, &seen_non_comb, &consecutive)) return true;
-    }
-
-    // Trailing combinator
-    if (consecutive > 0) return true;
-
-    return false;
 }

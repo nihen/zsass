@@ -638,6 +638,8 @@ pub const ResolvedProgram = struct {
         configurable: bool = false,
         /// The value is that of a variable which may be unset.
         unset_ok: bool = false,
+        /// Written with `!global`: warned about when it makes the variable.
+        global_flag: enum { none, at_root, nested } = .none,
     }) = .empty,
 
     mixins: std.ArrayListUnmanaged(ResolvedMixin) = .empty,

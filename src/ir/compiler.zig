@@ -869,6 +869,7 @@ fn analyzeChunkGlobalBandUse(
             .load_local,
             .load_local_strict,
             .load_local_declared,
+            .warn_new_global,
             .store_local,
             .store_local_writeback,
             .clear_local,
@@ -958,6 +959,7 @@ fn callableLocalSlotUse(chunk: *const Chunk) LocalSlotUse {
             .load_local,
             .load_local_strict,
             .load_local_declared,
+            .warn_new_global,
             .store_local,
             .store_local_writeback,
             .clear_local,
@@ -2959,6 +2961,9 @@ fn compileExpr(ctx: CompileCtx, e: ExprIndex) CompileError!void {
                     try compileExpr(ctx, resolved.call_args.items[idx]);
                 }
                 const meta_idx = try addBuiltinCallMetaFromIndices(ctx, forwarded.items, std.math.maxInt(u32));
+                if (c.global_name != .none and !c.quiet_global) {
+                    ctx.cb.builtin_call_meta.items[meta_idx].global_replacement = builtin_mod.globalBuiltinRow(ctx.pool.get(c.global_name));
+                }
                 try ctx.cb.emit(.call_indirect, 0, meta_idx);
                 return;
             }
@@ -4218,6 +4223,7 @@ fn compileStmt(ctx: CompileCtx, si: StmtIndex) CompileError!void {
         .assign_var => {
             const a = resolved.assign_stmts.items[st.payload];
             const store_op: Opcode = if (a.global) .store_local_writeback else .store_local;
+            if (a.global_flag != .none) try ctx.cb.emit(.warn_new_global, @intFromBool(a.global_flag == .at_root), remapLocalSlot(ctx, a.slot));
             if (a.fresh) try ctx.cb.emit(.clear_local, 0, remapLocalSlot(ctx, a.slot));
             if (a.configurable) {
                 try ctx.cb.emit(.load_configured, 0, a.slot);
