@@ -2121,9 +2121,12 @@ pub const RuleIR = struct {
         relation_id: u32,
         module_group_start_order: ?u32,
     ) !void {
-        const extending_raw = std.mem.trim(u8, intern_pool.get(extending_selector), " \t\r\n");
-        if (extending_raw.len == 0) return;
-        if (try shouldSuppressExtendingSelector(allocator, extending_raw)) return;
+        const written = std.mem.trim(u8, intern_pool.get(extending_selector), " \t\r\n");
+        if (written.len == 0) return;
+        const kept = try withoutBogusExtenders(allocator, written);
+        defer if (kept) |text| allocator.free(text);
+        const extending_raw = kept orelse written;
+        if (extending_raw.len == 0 or try shouldSuppressExtendingSelector(allocator, extending_raw)) return;
         const normalized_target = try normalizeRuntimeExtendTargetText(intern_pool.get(target_selector));
 
         var target_parts: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -10993,14 +10996,11 @@ pub const RuleIR = struct {
                     );
                     continue;
                 }
-                // The no-extensions case must keep the slow path's bogus-
-                // combinator branch filtering (`.a > {}` is omitted from the
-                // generated CSS, sass-cli-observed); selectors that contain
-                // one keep using the apply path below.
+                // A selector that misuses combinators (`.a > {}`) is omitted
+                // from the generated CSS, which the apply path below does.
                 if (!selector_mod.hasParentReference(&selector_list) and
                     !selectorContainsPlaceholder(selector_text) and
-                    (local_matches_opt != null or
-                        !selector_helpers_mod.hasBogusCombinatorsSimple(selector_text)) and
+                    !selector_helpers_mod.hasBogusCombinatorsSimple(selector_text) and
                     (!extend_state.moduleHasPropagatedExtensions(rule_module_idx) or
                         !try extend_state.selectorHasAnyExtensionTarget(rule_module_idx, &selector_list)))
                 {
@@ -13379,6 +13379,23 @@ pub const RuleIR = struct {
         return cols;
     }
 
+    /// `extending` without the complex selectors that misuse combinators,
+    /// which extend nothing; null when it has none.
+    fn withoutBogusExtenders(allocator: std.mem.Allocator, extending: []const u8) !?[]u8 {
+        if (!selector_helpers_mod.hasBogusCombinatorsSimple(extending)) return null;
+        var parts: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer parts.deinit(allocator);
+        try splitSelectorList(allocator, extending, &parts);
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer out.deinit(allocator);
+        for (parts.items) |part| {
+            if (selector_helpers_mod.repeatsCombinators(part)) continue;
+            if (out.items.len > 0) try out.appendSlice(allocator, ", ");
+            try out.appendSlice(allocator, part);
+        }
+        return try out.toOwnedSlice(allocator);
+    }
+
     fn shouldSuppressExtendingSelector(allocator: std.mem.Allocator, extending_branch: []const u8) !bool {
         var parsed = selector_mod.parse(allocator, extending_branch) catch return true;
         defer parsed.deinit();
@@ -13413,8 +13430,6 @@ pub const RuleIR = struct {
         }
 
         if (compound_count == 0) return true;
-        const last = complex.components.items[complex.components.items.len - 1];
-        if (last == .combinator and last.combinator != .descendant) return true;
         return false;
     }
 
@@ -13640,6 +13655,11 @@ pub const RuleIR = struct {
             var i = start;
             while (i < selector_list.len) : (i += 1) {
                 switch (selector_list[i]) {
+                    '\\' => i += 1,
+                    '"', '\'' => |quote| {
+                        i += 1;
+                        while (i < selector_list.len and selector_list[i] != quote) i += if (selector_list[i] == '\\') 2 else 1;
+                    },
                     '(' => depth_paren += 1,
                     ')' => {
                         if (depth_paren > 0) depth_paren -= 1;

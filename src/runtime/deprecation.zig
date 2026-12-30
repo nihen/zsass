@@ -23,6 +23,14 @@ pub const DeprecationKind = enum {
     feature_exists, // meta.feature-exists()
     bogus_combinators, // a selector with leading, trailing or repeated combinators
     adjacent_compounds, // compound selectors with no whitespace between them
+    elseif, // @elseif
+    with_private, // configuring a private variable
+    function_name, // a function named like a CSS special function
+    call_string, // meta.call() with a function's name
+    new_global, // !global that declares the variable
+    color_module_compat, // a CSS filter's arguments passed to sass:color
+    color_opacity, // color.alpha() and color.opacity()
+    meta_escape, // a string that is no plain identifier passed to sass:meta
 
     pub fn kindName(k: DeprecationKind) []const u8 {
         return switch (k) {
@@ -44,6 +52,14 @@ pub const DeprecationKind = enum {
             .feature_exists => "feature-exists",
             .bogus_combinators => "bogus-combinators",
             .adjacent_compounds => "adjacent-compounds",
+            .elseif => "elseif",
+            .with_private => "with-private",
+            .function_name => "function-name",
+            .call_string => "call-string",
+            .new_global => "new-global",
+            .color_module_compat => "color-module-compat",
+            .color_opacity => "color-opacity",
+            .meta_escape => "meta-escape",
         };
     }
 
@@ -67,7 +83,7 @@ const SassVersion = struct {
     patch: u16,
 
     /// Highest Sass version accepted by `--fatal-deprecation=<version>` (official Sass CLI parity).
-    pub const known_max: SassVersion = .{ .major = 1, .minor = 108, .patch = 2 };
+    pub const known_max: SassVersion = .{ .major = 1, .minor = 109, .patch = 0 };
 
     pub fn parse(raw: []const u8) ?SassVersion {
         var parts = std.mem.splitScalar(u8, raw, '.');
@@ -119,6 +135,7 @@ const known_deprecations = [_]KnownDeprecation{
     .{ .name = "color-4-api", .since = v(1, 79, 0), .dart_sass_2 = true },
     .{ .name = "color-functions", .since = v(1, 79, 0), .dart_sass_2 = true },
     .{ .name = "color-module-compat", .since = v(1, 23, 0) },
+    .{ .name = "color-opacity", .since = v(1, 109, 0) },
     .{ .name = "compile-string-relative-url", .since = v(1, 88, 0), .dart_sass_2 = true },
     .{ .name = "css-function-mixin", .since = v(1, 76, 0), .obsolete = true },
     .{ .name = "deprecation-version", .since = v(1, 107, 0) },
@@ -132,6 +149,7 @@ const known_deprecations = [_]KnownDeprecation{
     .{ .name = "if-function", .since = v(1, 95, 0) },
     .{ .name = "import", .since = v(1, 80, 0) },
     .{ .name = "legacy-js-api", .since = v(1, 79, 0), .dart_sass_2 = true },
+    .{ .name = "meta-escape", .since = v(1, 109, 0) },
     .{ .name = "misplaced-rest", .since = v(1, 91, 0), .dart_sass_2 = true },
     .{ .name = "mixed-decls", .since = v(1, 77, 7), .obsolete = true },
     .{ .name = "moz-document", .since = v(1, 7, 2), .dart_sass_2 = true },
@@ -510,11 +528,17 @@ pub const RecordedDeprecation = struct {
     path: []const u8,
     line: u32,
     col: u32,
+    end_line: u32 = 0,
+    end_col: u32 = 0,
 };
 
 pub const DeprecationRecorder = struct {
     alloc: std.mem.Allocator,
     items: std.ArrayListUnmanaged(RecordedDeprecation) = .empty,
+    /// The recorder this one is nested in, which records the same.
+    outer: ?*DeprecationRecorder = null,
+    /// Set for a recorder that keeps each warning once, by `warningKey`.
+    once: ?std.AutoHashMapUnmanaged(u64, void) = null,
     /// Set on any allocation failure; the capture is then rejected instead of
     /// risking an incomplete replay.
     failed: bool = false,
@@ -525,19 +549,45 @@ pub const DeprecationRecorder = struct {
             self.alloc.free(item.path);
         }
         self.items.deinit(self.alloc);
+        if (self.once) |*keys| keys.deinit(self.alloc);
         self.* = undefined;
     }
 
-    fn record(self: *DeprecationRecorder, kind: DeprecationKind, msg: []const u8, path: []const u8, line: u32, col: u32) void {
-        if (self.failed) return;
+    /// Record what this entry was already warned of, in the recorders that
+    /// keep each warning once.
+    pub fn recordAgain(self: *DeprecationRecorder, items: []const RecordedDeprecation) void {
+        for (items) |d| {
+            var each: ?*DeprecationRecorder = self;
+            while (each) |recorder| : (each = recorder.outer) {
+                // A recorder has all that the ones nested in it have.
+                if (recorder.once == null or !recorder.append(d.kind, d.msg, d.path, d.line, d.col, d.end_line, d.end_col)) break;
+            }
+        }
+    }
+
+    fn record(self: *DeprecationRecorder, kind: DeprecationKind, msg: []const u8, path: []const u8, line: u32, col: u32, end_line: u32, end_col: u32) void {
+        if (self.outer) |outer| outer.record(kind, msg, path, line, col, end_line, end_col);
+        _ = self.append(kind, msg, path, line, col, end_line, end_col);
+    }
+
+    /// False if the recorder has it already, or has failed.
+    fn append(self: *DeprecationRecorder, kind: DeprecationKind, msg: []const u8, path: []const u8, line: u32, col: u32, end_line: u32, end_col: u32) bool {
+        if (self.failed) return false;
+        if (self.once) |*keys| {
+            const known = keys.getOrPut(self.alloc, warningKey(kind, msg, path, line, col)) catch {
+                self.failed = true;
+                return false;
+            };
+            if (known.found_existing) return false;
+        }
         const msg_copy = self.alloc.dupe(u8, msg) catch {
             self.failed = true;
-            return;
+            return false;
         };
         const path_copy = self.alloc.dupe(u8, path) catch {
             self.alloc.free(msg_copy);
             self.failed = true;
-            return;
+            return false;
         };
         self.items.append(self.alloc, .{
             .kind = kind,
@@ -545,15 +595,23 @@ pub const DeprecationRecorder = struct {
             .path = path_copy,
             .line = line,
             .col = col,
+            .end_line = end_line,
+            .end_col = end_col,
         }) catch {
             self.alloc.free(msg_copy);
             self.alloc.free(path_copy);
             self.failed = true;
+            return false;
         };
+        return true;
     }
 };
 
 threadlocal var active_recorder: ?*DeprecationRecorder = null;
+
+pub fn activeRecorder() ?*DeprecationRecorder {
+    return active_recorder;
+}
 
 /// Installs (or clears) the calling thread's deprecation recorder and returns
 /// the previous one so nested windows restore correctly.
@@ -711,7 +769,7 @@ pub fn emitDeprecationOnLine(
     line_text: []const u8,
 ) !void {
     if (opts.probe) return error.SassError;
-    if (active_recorder) |recorder| recorder.record(kind, msg, path, line, col);
+    if (active_recorder) |recorder| recorder.record(kind, msg, path, line, col, line, end_col);
     if (opts.fatal.contains(kind)) {
         var buf: [2048]u8 = undefined;
         const text = std.fmt.bufPrint(&buf, "{s}\n\nThis is only an error because you've set the {s} deprecation to be fatal.\nRemove this setting if you need to keep using this feature.", .{ msg, kind.kindName() }) catch msg;
@@ -720,6 +778,8 @@ pub fn emitDeprecationOnLine(
     }
     if (opts.quiet) return;
     if (opts.silenced.contains(kind)) return;
+    // Another compilation may write what this one keeps back.
+    error_format.diagnostics_written = true;
     if (opts.alreadyWarned(warningKey(kind, msg, path, line, col))) return;
     if (!opts.verbose) {
         const shown = opts.shown_counts.get(kind);
@@ -754,7 +814,7 @@ fn emitDeprecationAt(
     end_col: u32,
 ) !void {
     if (opts.probe) return error.SassError;
-    if (active_recorder) |recorder| recorder.record(kind, msg, path, line, col);
+    if (active_recorder) |recorder| recorder.record(kind, msg, path, line, col, end_line, end_col);
     // A fatal deprecation fails the compilation even when warnings are
     // quiet or this one is silenced, as in the official CLI.
     // The error is reported with the deprecation's message where it
@@ -767,6 +827,8 @@ fn emitDeprecationAt(
     }
     if (opts.quiet) return;
     if (opts.silenced.contains(kind)) return;
+    // Another compilation may write what this one keeps back.
+    error_format.diagnostics_written = true;
     if (opts.alreadyWarned(warningKey(kind, msg, path, line, col))) return;
     if (!opts.verbose) {
         const shown = opts.shown_counts.get(kind);
@@ -837,6 +899,11 @@ fn warningKey(kind: DeprecationKind, msg: []const u8, path: []const u8, line: u3
     h.update(path);
     h.update(std.mem.asBytes(&line));
     h.update(std.mem.asBytes(&col));
+    // Each `@extend` of a rule has its own warning about the selector.
+    if (error_format.error_state.has_secondary) {
+        h.update(std.mem.asBytes(&error_format.error_state.secondary.line_no));
+        h.update(std.mem.asBytes(&error_format.error_state.secondary.col_no));
+    }
     return h.final() | 1;
 }
 

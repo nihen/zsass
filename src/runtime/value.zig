@@ -182,6 +182,8 @@ pub const callable_flag_accepts_content: u16 = 1 << 4;
 pub const callable_flag_capture_callers_locals: u16 = 1 << 5;
 pub const callable_flag_css_late_sass_resolution: u16 = 1 << 6;
 pub const callable_flag_prebound: u16 = 1 << 7;
+/// A built-in function by its global name, not its module's.
+pub const callable_flag_is_global: u16 = 1 << 8;
 
 // NaN-box signature (high 16 bits). zig f64 operations usually use the 0x7FF8 / 0xFFF8 series.
 // Since only canonical NaN is generated, no collision with 0xFFFC is assumed.

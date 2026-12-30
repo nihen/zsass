@@ -4,6 +4,58 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+- The deprecations of Dart Sass 1.109.0 are known and reported: `color-opacity`
+  and `meta-escape`. `--fatal-deprecation=1.109.0` includes them.
+- More deprecated uses are warned about, as the official CLI does: `new-global`,
+  `duplicate-var-flags`, `elseif`, `with-private`, `function-name`,
+  `call-string` and `color-module-compat`; `color-functions` for
+  `color.red()` and the other channel functions; `misplaced-rest` for a
+  positional argument after a rest argument; `function-units` for the weight
+  of `color.mix()` and `color.invert()`, `$alpha` of `color.change()` and the
+  hue of `color.hwb()`; `slash-div` for a division given to a rest parameter
+  or in `with (...)`; `bogus-combinators` for the arguments of the
+  `sass:selector` functions, for a selector with `@extend`, and for a pseudo
+  selector such as `:is(> a)`; `global-builtin` for a function that
+  `meta.call()` calls, and for `call()` itself.
+- Expressions in the interpolations of selectors and property names and in the
+  arguments of `@include`, and global functions in `with (...)`, are warned
+  about like others.
+
+### Fixed
+- A positional argument written after a rest argument keeps its place among the
+  positional ones: `f(1, $list..., 9)` passes `1, 9` and then the list.
+- `rgb()` and `rgba()` called with a rest argument or through `meta.call()`
+  return a color, not text: `color.red(rgb(1 2 3...))` was an error.
+- `1/2` in a list given as a rest argument is a number for the function it is
+  given to: `rgb(1/2 3 4...)` was an error.
+- `:host(> a)`, `:nth-child(2n of > a)`, `:is(:not(> a))` and other pseudo
+  selectors with a misplaced combinator are omitted from the CSS.
+- A selector such as `a + ~ b` is omitted also in a stylesheet with `@extend`.
+- One selector of a list that misuses combinators does not keep the others of
+  the list from extending: `.a, .b + {@extend .c}`. One that ends with a
+  combinator extends what a selector follows: `.z >` with `@extend .c` gives
+  `.z > .d` for `.c .d`.
+- `.a .b` extended by `> .c` gives `.a > .c`, not `> .a .c`.
+- `selector.extend()` and `selector.replace()` refuse to extend a selector with
+  a combinator, such as `> .a`.
+- `selector.replace()` leaves a selector as it is when the replacement does not
+  fit there: `.c > .d` with `.z >` for `.c`.
+- `selector.simple-selectors()` accepts one compound selector only.
+- `color.invert()` with `$space: hsl` or `hwb` gives the color in the space it
+  was in.
+- `color.invert()` does not accept text such as `var(--c)`, which the global
+  `invert()` does.
+- `meta.get-function()` takes any value for `$css`, as true unless it is `false`
+  or `null`.
+- When several files are compiled at once, each is warned of the modules it
+  loads (deprecations and `@warn`), not only the first one to load them. The
+  CSS cache no longer keeps a result whose warnings were left out this way.
+- Errors for `@function` names that are not allowed point at the name, and the
+  range of `$alpha` is shown with the unit of the value.
+
 ## 0.5.10 (2026-12-30)
 
 ### Fixed

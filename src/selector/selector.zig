@@ -863,7 +863,9 @@ fn parseAttributeOp(input: []const u8, pos: *usize) ParseError!AttributeOp {
     return result;
 }
 
-fn cssEscapeSequenceLen(input: []const u8, start: usize) usize {
+/// The length of the CSS escape at `start`, with the whitespace that ends a
+/// hexadecimal one; 0 when there is none.
+pub fn cssEscapeSequenceLen(input: []const u8, start: usize) usize {
     if (start >= input.len or input[start] != '\\' or start + 1 >= input.len) return 0;
     const next = input[start + 1];
     if (next == '\n' or next == '\r') return 0;

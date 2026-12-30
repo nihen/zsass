@@ -374,13 +374,13 @@ fn isWhitespace(c: u8) bool {
 }
 
 /// A pseudo name without a vendor prefix such as `-moz-`.
-fn unvendored(name: []const u8) []const u8 {
+pub fn unvendored(name: []const u8) []const u8 {
     if (name.len < 2 or name[0] != '-' or name[1] == '-') return name;
     const dash = std.mem.indexOfScalarPos(u8, name, 1, '-') orelse return name;
     return name[dash + 1 ..];
 }
 
-fn selectorArgument(name: []const u8, element: bool) bool {
+pub fn selectorArgument(name: []const u8, element: bool) bool {
     if (element) return std.ascii.eqlIgnoreCase(name, "slotted");
     const names = [_][]const u8{ "not", "is", "matches", "where", "any", "current", "host", "host-context" };
     for (names) |n| {

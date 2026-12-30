@@ -5820,6 +5820,92 @@ test "api: selectors misusing combinators warn of bogus-combinators" {
     try expectDeprecationCodes("x { > a {b: c} }\n", "");
 }
 
+test "api: selectors misusing combinators warn in functions and as extenders" {
+    // Verified with the official CLI.
+    const use = "@use \"sass:selector\";\n";
+    try expectDeprecationCodes(use ++ "a {b: selector.unify(\"> .a\", \".b +\")}\n", "bogus-combinators,bogus-combinators");
+    try expectDeprecationCodes(use ++ "a {b: selector.extend(\".a\", \".a\", \"> .b\")}\n", "bogus-combinators");
+    try expectDeprecationCodes(use ++ "a {b: selector.replace(\".a\", \".a\", \".b:is(> .c)\")}\n", "bogus-combinators");
+    try expectDeprecationCodes(use ++ "a {b: selector.is-superselector(\"a:has(> b)\", \"> c\")}\n", "bogus-combinators");
+    try expectDeprecationCodes(use ++ "a {b: selector.nest(\"> .a\", \".b\"); c: selector.parse(\"> a\")}\n", "");
+    try expectDeprecationCodes(".a {b: c}\n.q, > .d, .r + {@extend .a}\n", "bogus-combinators,bogus-combinators");
+    // The same text twice is two warnings.
+    try expectDeprecationCodes("> a {b: c}\n> a {b: c}\n", "bogus-combinators,bogus-combinators");
+    try expectDeprecationCodes("%p, %q {b: c}\n> .d {@extend %p; @extend %q}\n", "bogus-combinators,bogus-combinators");
+    try expectDeprecationCodes(":nth-child(2n of > a) {b: c}\n", "bogus-combinators");
+    try expectDeprecationCodes(":has(> a), ::cue(> a) {b: c}\n", "");
+}
+
+test "api: selectors that misuse combinators extend nothing and are omitted" {
+    // Verified with the official CLI.
+    try expectCompilesTo(":host(> a), :is(:not(> a)), b {c: d}\n", "b {\n  c: d;\n}\n");
+    try expectCompilesTo(".a {b: c}\n.q, .r + {@extend .a}\n", ".a, .q {\n  b: c;\n}\n");
+    try expectCompilesTo(".a {b: c}\n.z {@extend .a}\n.k + ~ .l {m: n}\n", ".a, .z {\n  b: c;\n}\n");
+    try expectCompilesTo(".a .b {c: d}\n> .e {@extend .b}\n", ".a .b, .a > .e {\n  c: d;\n}\n");
+    try expectCompilesTo(".a > .b {c: d}\n> .e {@extend .b}\n", ".a > .b {\n  c: d;\n}\n");
+    const use = "@use \"sass:selector\";\n";
+    try expectCompilesTo(use ++ "a {b: selector.replace(\".a > .c .b\", \".b\", \"+ .d\")}\n", "a {\n  b: .a > .c + .d;\n}\n");
+    try expectCompilesTo(use ++ "a {b: selector.unify(\"> .a\", \".c .b\")}\n", "a {\n  b: .c > .a.b;\n}\n");
+    try expectCompileErrorMessage(use ++ "a {b: selector.replace(\".a\", \"> .a\", \".d\")}\n", "/tmp/in.scss", "Can't extend complex selector > .a.");
+    try expectCompileErrorMessage(use ++ "a {b: selector.simple-selectors(\"a b\")}\n", "/tmp/in.scss", "$selector: expected selector.");
+    try expectCompileErrorMessage(use ++ "a {b: selector.simple-selectors(\"> a\")}\n", "/tmp/in.scss", "$selector: Expected identifier.");
+    try expectCompileErrorMessage(use ++ "a {b: selector.simple-selectors(\"&\")}\n", "/tmp/in.scss", "$selector: Parent selectors aren't allowed here.");
+}
+
+test "api: !global assignments that make a variable warn of new-global" {
+    // Verified with the official CLI.
+    try expectDeprecationCodes("$a: 1 !global;\n$a: 2 !global;\n", "new-global");
+    try expectDeprecationCodes("a {$b: 1 !global; $b: 2 !global}\n", "new-global");
+    try expectDeprecationCodes("$b: null;\na {$b: 1 !global}\n", "");
+    try expectDeprecationCodes("@mixin m {$b: 1 !default !global}\n@include m;\n@include m;\n", "new-global");
+    try expectDeprecationCodes("@if false {$b: 1}\na {$b: 1 !global}\n", "new-global");
+}
+
+test "api: what a rest argument gives a function" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@function f($a...) {@return $a}\n$l: 1 2;\na {b: f(1, $l..., 9)}\n", "a {\n  b: 1 9 1 2;\n}\n");
+    try expectCompilesTo("a {b: rgb(1/2 3 4...)}\n", "a {\n  b: rgb(0.1960784314%, 1.1764705882%, 1.568627451%);\n}\n");
+    try expectCompilesTo("@use \"sass:color\";\na {b: color.red(rgb(1 2 3...))}\n", "a {\n  b: 1;\n}\n");
+    try expectDeprecationCodes("@use \"sass:list\";\n@function f($a...) {@return list.nth($a, 1)}\na {b: f(1/2)}\n", "slash-div");
+    try expectDeprecationCodes("@use \"sass:list\";\na {b: list.join(1/2 3/4...)}\n", "slash-div,slash-div");
+    try expectDeprecationCodes("@mixin m($a...) {@content}\n@include m((\"1a\": 1, \"\": 2, a: 3)...);\n", "meta-escape");
+}
+
+test "api: names that mean something else in Dart Sass 3.0.0 warn of meta-escape" {
+    // Verified with the official CLI.
+    const use = "@use \"sass:meta\";\n@use \"sass:string\";\n";
+    try expectDeprecationCodes(use ++ "a {b: meta.function-exists(\"1x\")}\n", "meta-escape");
+    try expectDeprecationCodes(use ++ "a {b: meta.variable-exists(\"\")}\n", "meta-escape");
+    try expectDeprecationCodes(use ++ "a {b: meta.mixin-exists(string.unquote(\"a b\"))}\n", "meta-escape");
+    try expectDeprecationCodes(use ++ "a {b: meta.global-variable-exists(\"1\", \"2\")}\n", "meta-escape,meta-escape");
+    // The module is looked for first.
+    try expectDeprecationCodes(use ++ "a {b: meta.get-function(\"1\", $module: \"2\")}\n", "meta-escape");
+    try expectDeprecationCodes(use ++ "a {b: meta.get-mixin(\"1\", \"2\")}\n", "meta-escape,meta-escape");
+    try expectDeprecationCodes(use ++ "a {b: meta.function-exists(\"a_b\") meta.function-exists(--a) meta.function-exists(a\\.b)}\n", "");
+    try expectDeprecationCodes("@use \"sass:meta\";\n@include meta.load-css(\"sass:math\", $with: (\"-a\": 1))\n", "with-private");
+    try expectDeprecationCodes("@use \"sass:meta\";\n@include meta.load-css(\"sass:math\", $with: (\"1a\": 1, \"-a\": 1))\n", "meta-escape");
+}
+
+test "api: functions called by reference warn as they do when called by name" {
+    // Verified with the official CLI.
+    const use = "@use \"sass:meta\";\n";
+    try expectDeprecationCodes(use ++ "a {b: meta.call(\"rgb\", 1, 2, 3)}\n", "call-string");
+    try expectDeprecationCodes("a {b: call(\"rgb\", 1, 2, 3)}\n", "global-builtin,call-string");
+}
+
+test "api: color functions warn of color-opacity, color-module-compat and function-units" {
+    // Verified with the official CLI.
+    const use = "@use \"sass:color\";\n";
+    try expectDeprecationCodes(use ++ "a {b: color.red(red)}\n", "color-functions");
+    try expectDeprecationCodes(use ++ "a {b: color.alpha(red)}\n", "color-opacity");
+    try expectDeprecationCodes(use ++ "a {b: color.alpha(a=b)}\n", "color-module-compat");
+    try expectDeprecationCodes("a {b: alpha(a=b)}\n", "");
+    try expectDeprecationCodes(use ++ "a {b: color.invert(0.5)}\n", "color-module-compat");
+    try expectDeprecationCodes(use ++ "a {b: color.mix(red, blue, 50)}\n", "function-units");
+    try expectCompilesTo(use ++ "a {b: color.invert(red, 50%, hsl)}\n", "a {\n  b: rgb(50%, 100%, 0%);\n}\n");
+    try expectCompileErrorMessage(use ++ "a {b: color.change(red, $alpha: 50px)}\n", "/tmp/in.scss", "$alpha: Expected 50px to be within 0px and 1px.");
+}
+
 test "api: adjacent compound selectors warn of adjacent-compounds" {
     // Verified with the official CLI.
     try expectDeprecationCodes("[a]b {c: d}\n", "adjacent-compounds");
@@ -6899,4 +6985,40 @@ test "api: an import in a rule after a long part of the file is put in the rule"
     try src.appendSlice(alloc, "}\nr {@import \"x\"}\n");
     try want.appendSlice(alloc, "}\n\n@media print {\n  r s {\n    d: e;\n  }\n}\n");
     try expectFilesCompileTo(&.{ .{ "_m.scss", "@media print {s {d: e}}\n" }, .{ "_x.scss", "@forward \"m\";\n" } }, src.items, want.items);
+}
+
+test "api: escapes in a list with a selector that misuses combinators stay" {
+    // Verified with the official CLI.
+    try expectCompilesTo(".base {x: y}\n.a\\,b, .bad + {@extend .base}\n", ".base, .a\\,b {\n  x: y;\n}\n");
+    try expectCompilesTo("@use \"sass:selector\";\na {b: selector.simple-selectors(\".\\\\31 a.b\")}\n", "a {\n  b: .\\31 a, .b;\n}\n");
+}
+
+test "api: a selector that ends with a combinator extends what a selector follows" {
+    // Verified with the official CLI.
+    try expectCompilesTo(".c .d {p: q}\n.z > {@extend .c}\n", ".c .d, .z > .d {\n  p: q;\n}\n");
+    try expectCompilesTo(".c > .d {p: q}\n.z > {@extend .c}\n", ".c > .d {\n  p: q;\n}\n");
+    try expectCompilesTo("a:is(.c) {p: q}\n.z ~ {@extend .c}\n", "");
+    try expectCompilesTo("@use \"sass:selector\";\na {b: selector.replace(\".c > .d\", \".c\", \".z >\")}\n", "a {\n  b: .c > .d;\n}\n");
+}
+
+test "api: warnings of references to call() and of imported files" {
+    // Verified with the official CLI.
+    try expectDeprecationCodes("@use \"sass:meta\";\n@function f() {@return 1}\na {b: meta.call(meta.get-function(\"call\"), meta.get-function(\"f\"))}\n", "global-builtin");
+
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    try td.dir.writeFile(std.testing.io, .{ .sub_path = "_n.scss", .data = "@mixin e {$new_one: 1 !global}\n" });
+    const root = try std.testing.allocator.print(".zig-cache/tmp/{s}", .{td.sub_path[0..]});
+    defer std.testing.allocator.free(root);
+    const path = try std.testing.allocator.print("{s}/in.scss", .{root});
+    defer std.testing.allocator.free(path);
+    var recorder: deprecation_mod.DeprecationRecorder = .{ .alloc = std.testing.allocator };
+    defer recorder.deinit();
+    const prev = deprecation_mod.swapActiveRecorder(&recorder);
+    defer _ = deprecation_mod.swapActiveRecorder(prev);
+    // An embedder is not asked for the source of the imported file.
+    const out = try compileSourceToCss(std.testing.allocator, "@import \"n\";\n@include e;\n", path, &.{root}, .{ .quiet = true });
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqual(1, recorder.items.items.len);
+    try std.testing.expect(std.mem.endsWith(u8, recorder.items.items[0].msg, "add `$new_one: null` at the stylesheet root."));
 }

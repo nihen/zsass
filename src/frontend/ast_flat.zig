@@ -292,6 +292,41 @@ pub const AstTag = enum(u8) {
 ///
 /// Lifetime: tied to a compile arena.  All allocations go through `self.arena`.
 /// `source` is a borrowed slice -- not owned by Ast.
+/// A deprecated construct the parser has seen, which the resolver reports.
+pub const ParseWarning = struct {
+    pub const Kind = enum {
+        /// An `@-moz-document` rule browsers no longer support.
+        moz_document,
+        /// A named or a positional argument after a rest argument, whose
+        /// span is in `other`.
+        named_after_rest,
+        positional_after_rest,
+        /// A second `!default` or `!global` of one variable.
+        repeated_default,
+        repeated_global,
+        /// `@elseif`.
+        elseif,
+        /// A private variable in the `with` clause of a `@use` or `@forward`.
+        private_configuration,
+        /// `@function URL()`: reserved in lower case only.
+        function_declaration_name,
+        /// A vendor-prefixed `expression()`, `url()` or `progid:...()` that
+        /// Sass would not read as the same text without its special
+        /// parsing; its text is in `node`. The arguments of an
+        /// `invalid_prefixed_expression` are no SassScript at all.
+        prefixed_expression,
+        invalid_prefixed_expression,
+        prefixed_url,
+        prefixed_progid,
+    };
+
+    kind: Kind,
+    start: u32,
+    end: u32,
+    other: [2]u32 = .{ 0, 0 },
+    node: NodeIndex = .none,
+};
+
 pub const Ast = struct {
     /// SoA storage for all nodes (tag, flags, payload, span_start, span_end columns).
     nodes: std.MultiArrayList(AstNode),
@@ -308,13 +343,11 @@ pub const Ast = struct {
     /// Allocator (compile arena or std.testing.allocator in tests).
     arena: std.mem.Allocator,
     is_indented_syntax: bool = false,
-    /// The `@-moz-document` rules Sass warns about when it parses them:
-    /// the start and end of each.
-    moz_document_rules: std.ArrayListUnmanaged([2]u32) = .empty,
-    /// A named argument after a rest argument, which Sass warns about when
-    /// it parses it: the named argument's start and end, then the rest
-    /// argument's.
-    misplaced_rest_args: std.ArrayListUnmanaged([4]u32) = .empty,
+    /// What Sass warns about when it parses it.
+    parse_warnings: std.ArrayListUnmanaged(ParseWarning) = .empty,
+    /// Where the text being parsed starts in the source, for the places of
+    /// `parse_warnings`: an interpolation is parsed on its own.
+    warning_offset: u32 = 0,
     /// Create an empty Ast backed by `arena`.  `source` is borrowed.
     pub fn init(arena: std.mem.Allocator, source: []const u8, source_path: InternId) Ast {
         return .{
@@ -333,8 +366,23 @@ pub const Ast = struct {
         self.nodes.deinit(self.arena);
         self.extra.deinit(self.arena);
         self.const_pool.deinit(self.arena);
-        self.moz_document_rules.deinit(self.arena);
-        self.misplaced_rest_args.deinit(self.arena);
+        self.parse_warnings.deinit(self.arena);
+    }
+
+    /// Note a warning, once for each place: the parser may read one twice.
+    pub fn addParseWarning(self: *Ast, warning: ParseWarning) !void {
+        var w = warning;
+        w.start += self.warning_offset;
+        w.end += self.warning_offset;
+        if (w.other[1] != 0) for (&w.other) |*at| {
+            at.* += self.warning_offset;
+        };
+        for (self.parse_warnings.items) |*seen| {
+            if (seen.kind != w.kind or seen.start != w.start) continue;
+            seen.* = w;
+            return;
+        }
+        try self.parse_warnings.append(self.arena, w);
     }
 
     // -- node pool ------------------------------------------------------------

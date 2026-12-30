@@ -31,6 +31,7 @@ const css_utils = @import("../runtime/css_utils.zig");
 const value_format = @import("../runtime/value_format.zig");
 const error_format = @import("../runtime/error_format.zig");
 const deprecation_mod = @import("../runtime/deprecation.zig");
+const meta_escape = @import("../runtime/meta_escape.zig");
 const selector_helpers = @import("../selector/selector_helpers.zig");
 const source_cache_mod = @import("source_cache.zig");
 const ast_cache_mod = @import("ast_cache.zig");
@@ -2339,7 +2340,7 @@ fn parseWithConfigEntries(ctx: *Ctx, config_extra: ExtraIndex) ResolveError![]Wi
         const flags = ctx.ast.getExtraU32(p + 2);
         p += 3;
 
-        const expr_idx = resolveExpr(ctx.ast, ctx, expr_node) catch |err| switch (err) {
+        const expr_idx = resolveBoundExpr(ctx.ast, ctx, expr_node) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.UnknownVar => return error.UnknownVar,
             else => return error.SassError,
@@ -4041,6 +4042,9 @@ fn tryFoldMetaBuiltinExists(
     const query = (try literalNameText(ctx, arg_exprs[0])) orelse return null;
     defer query.deinit(ctx.a);
     const query_name = query.text;
+    // The call warns about such a name.
+    const quoted = unpackLiteralStringPayload(ctx.prog.exprs.items[arg_exprs[0]].payload).quoted;
+    if (!try meta_escape.isCanonical(ctx.a, query_name, quoted)) return null;
 
     return switch (builtin_id) {
         meta_variable_exists_id => blk: {
@@ -4897,6 +4901,12 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
             const saved_allow_unknown_var = ctx.allow_unknown_var_literal;
             ctx.allow_unknown_var_literal = saved_allow_unknown_var or allow_unknown_var_for_calc_if;
             defer ctx.allow_unknown_var_literal = saved_allow_unknown_var;
+            const saved_slash_bound = ctx.slash_bound;
+            defer ctx.slash_bound = saved_slash_bound;
+            // With a rest argument the call is one of a Sass function, even
+            // of one that is also a calculation.
+            ctx.slash_bound = (args_bind_values or (ns_id == .none and globalBuiltinForCall(name_slice, false) != null)) and
+                ast.getNode(inner).tag == .expr_slash_expr;
             const resolved = resolveExpr(ast, ctx, inner) catch |err| {
                 if (unknown_var_is_text and err == error.UnknownVar) {
                     const canonical_name = try canonicalizeCssSpecialFunctionName(ctx.a, name_slice);
@@ -10280,6 +10290,11 @@ fn noteLegacyIfDeclaration() void {
     error_format.error_state.callee_label_len = 0;
 }
 
+/// The variable that an assignment written as `text` sets.
+fn writtenVariableName(text: []const u8) []const u8 {
+    return std.mem.trim(u8, text[0 .. std.mem.indexOfScalar(u8, text, ':') orelse text.len], " \t\r\n");
+}
+
 /// What Sass reports as it parses a file, before anything in it is
 /// evaluated: a misplaced `@import`, then in source order the deprecation
 /// of each `@import` of a Sass file and of each `@-moz-document` other than
@@ -10292,11 +10307,20 @@ fn warnOnParse(ctx: *Ctx) ResolveError!void {
     try checkImportPlacement(ctx);
     const loader = ctx.loader orelse return;
     const opts = loader.deprecation_opts orelse return;
-    const Warning = struct { start: u32, end: u32, kind: deprecation_mod.DeprecationKind, node: NodeIndex = .none, rest: [2]u32 = .{ 0, 0 } };
+    const Warning = struct { start: u32, end: u32, kind: deprecation_mod.DeprecationKind, node: NodeIndex = .none, parsed: ?ast_flat.ParseWarning = null };
     var warnings: std.ArrayListUnmanaged(Warning) = .empty;
     defer warnings.deinit(ctx.a);
-    for (ctx.ast.moz_document_rules.items) |rule| try warnings.append(ctx.a, .{ .start = rule[0], .end = rule[1], .kind = .moz_document });
-    for (ctx.ast.misplaced_rest_args.items) |args| try warnings.append(ctx.a, .{ .start = args[0], .end = args[1], .kind = .misplaced_rest, .rest = .{ args[2], args[3] } });
+    for (ctx.ast.parse_warnings.items) |w| {
+        const kind: deprecation_mod.DeprecationKind = switch (w.kind) {
+            .moz_document => .moz_document,
+            .named_after_rest, .positional_after_rest => .misplaced_rest,
+            .repeated_default, .repeated_global => .duplicate_var_flags,
+            .elseif => .elseif,
+            .private_configuration => .with_private,
+            .function_declaration_name, .prefixed_expression, .invalid_prefixed_expression, .prefixed_url, .prefixed_progid => .function_name,
+        };
+        try warnings.append(ctx.a, .{ .start = w.start, .end = w.end, .kind = kind, .parsed = w });
+    }
     if (!isPlainCssStylesheetPath(ctx.module_path)) {
         for (ctx.ast.nodes.items(.tag), 0..) |tag, idx| {
             if (tag != .stmt_import) continue;
@@ -10351,24 +10375,25 @@ fn warnOnParse(ctx: *Ctx) ResolveError!void {
         }
         const pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, w.start);
         const end_pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, w.end);
-        var unary_buf: std.Io.Writer.Allocating = .init(ctx.a);
-        defer unary_buf.deinit();
+        var msg_buf: std.Io.Writer.Allocating = .init(ctx.a);
+        defer msg_buf.deinit();
         if (w.kind == .misplaced_rest) {
-            // Beside the named argument, the rest argument it follows.
-            const rest_pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, w.rest[0]);
-            const rest_end = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, w.rest[1]);
+            // Beside the argument, the rest argument it follows.
+            const rest_pos = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, w.parsed.?.other[0]);
+            const rest_end = data_mod.spanStartLineColOneBased(file_source.len, ctx.warning_line_starts, w.parsed.?.other[1]);
             const line_start = ctx.warning_line_starts[rest_pos.line - 1];
             const line_end = error_format.lineTextEnd(file_source, line_start);
             error_format.fillTraceFrame(&error_format.error_state.secondary, ctx.module_path, "", rest_pos.line, rest_pos.col, rest_end.line, rest_end.col, file_source[line_start..line_end]);
             error_format.error_state.has_secondary = true;
-            error_format.setSpanLabelsSharedBox("named argument", "rest argument");
+            error_format.setSpanLabelsSharedBox(if (w.parsed.?.kind == .named_after_rest) "named argument" else "positional argument", "rest argument");
         }
-        const msg = switch (w.kind) {
-            .misplaced_rest => "Named arguments must come before rest arguments.\nThis will be an error in Dart Sass 2.0.0.",
-            .moz_document => "@-moz-document is deprecated and support will be removed in Dart Sass 2.0.0.\n\nFor details, see https://sass-lang.com/d/moz-document.",
+        const msg = if (w.parsed) |parsed| blk: {
+            writeParseWarningMessage(ctx, parsed, &msg_buf.writer) catch return error.OutOfMemory;
+            break :blk msg_buf.written();
+        } else switch (w.kind) {
             .strict_unary => blk: {
-                writeStrictUnaryMessage(ctx.ast, ctx.pool, w.node, &unary_buf.writer) catch return error.OutOfMemory;
-                break :blk unary_buf.written();
+                writeStrictUnaryMessage(ctx.ast, ctx.pool, w.node, &msg_buf.writer) catch return error.OutOfMemory;
+                break :blk msg_buf.written();
             },
             else => "Sass @import rules are deprecated and will be removed in Dart Sass 3.0.0.\n\nMore info and automated migrator: https://sass-lang.com/d/import",
         };
@@ -10380,6 +10405,105 @@ fn warnOnParse(ctx: *Ctx) ResolveError!void {
             else => return error.SassError,
         };
     }
+}
+
+fn writeParseWarningMessage(ctx: *Ctx, w: ast_flat.ParseWarning, out: *std.Io.Writer) std.Io.Writer.Error!void {
+    const error_in_2 = "\nThis will be an error in Dart Sass 2.0.0.";
+    switch (w.kind) {
+        .moz_document => try out.writeAll("@-moz-document is deprecated and support will be removed in Dart Sass 2.0.0.\n\nFor details, see https://sass-lang.com/d/moz-document."),
+        .named_after_rest => try out.writeAll("Named arguments must come before rest arguments." ++ error_in_2),
+        .positional_after_rest => try out.writeAll("Positional arguments must come before rest arguments." ++ error_in_2),
+        .repeated_default => try out.writeAll("!default should only be written once for each variable." ++ error_in_2),
+        .repeated_global => try out.writeAll("!global should only be written once for each variable." ++ error_in_2),
+        .elseif => try out.writeAll("@elseif is deprecated and will not be supported in future Sass versions.\n\nRecommendation: @else if"),
+        .private_configuration => try out.writeAll("Configuring private variables is deprecated." ++ error_in_2),
+        .function_declaration_name => try out.writeAll("Custom functions with this name are deprecated and will be removed in a future\nrelease. Please choose a different name.\nMore info: https://sass-lang.com/d/function-name"),
+        .prefixed_expression, .invalid_prefixed_expression, .prefixed_url => {
+            const is_url = w.kind == .prefixed_url;
+            try out.print("Vendor-prefixed {s}() functions will no longer have special parsing in a future release of Dart Sass. Once that happens, this argument will {s}. To preserve current behavior:\n\n", .{
+                if (is_url) "url" else "expression",
+                if (w.kind == .invalid_prefixed_expression) "no longer be valid syntax" else "be parsed as SassScript",
+            });
+            if (is_url) {
+                // Sass suggests this, though no such function exists.
+                try out.writeAll("null(#{");
+            } else {
+                const source = ctx.ast.source[@min(w.start, ctx.ast.source.len)..@min(w.end, ctx.ast.source.len)];
+                const name = css_utils.unescapeSassIdentifier(ctx.a, source[0 .. std.mem.indexOfScalar(u8, source, '(') orelse source.len]) catch return error.WriteFailed;
+                for (name) |c| try out.writeByte(std.ascii.toLower(c));
+                try out.writeAll("(#{");
+            }
+            try writeFunctionTextAsString(ctx, w.node, if (is_url) .url else .arguments, out);
+            try out.writeAll("})\n\nMore info: https://sass-lang.com/d/function-name");
+        },
+        .prefixed_progid => {
+            try out.writeAll("Vendor-prefixed progid:...() functions will no longer be supported in a future release of Dart Sass. To preserve current behavior:\n\n#{");
+            try writeFunctionTextAsString(ctx, w.node, .progid, out);
+            try out.writeAll("}\n\nMore info: https://sass-lang.com/d/function-name");
+        },
+    }
+}
+
+/// The text of an opaque function `node` as a Sass string: all of it, its
+/// arguments only, or `url(` before them. In single quotes when only double
+/// ones are in it, interpolation aside.
+fn writeFunctionTextAsString(ctx: *Ctx, node: NodeIndex, part: enum { progid, arguments, url }, out: *std.Io.Writer) std.Io.Writer.Error!void {
+    const n = ctx.ast.getNode(node);
+    const single = [_]u32{ 0, n.payload };
+    const slots: []const u32 = if (n.tag == .expr_text_template)
+        ctx.ast.extra.items[n.payload + 1 ..][0 .. ctx.ast.getExtraU32(n.payload) * 2]
+    else
+        &single;
+    var has_double = false;
+    var has_single = false;
+    var i: usize = 0;
+    while (i < slots.len) : (i += 2) {
+        if (slots[i] != 0) continue;
+        const text = ctx.pool.get(@fromBackingInt(@intCast(slots[i + 1])));
+        if (std.mem.indexOfScalar(u8, text, '"') != null) has_double = true;
+        if (std.mem.indexOfScalar(u8, text, '\'') != null) has_single = true;
+    }
+    const quote: u8 = if (has_double and !has_single) '\'' else '"';
+    try out.writeByte(quote);
+    if (part == .url) try out.writeAll("url(");
+    i = 0;
+    while (i < slots.len) : (i += 2) {
+        if (slots[i] != 0) {
+            try out.writeAll("#{");
+            try writeExprAsSass(ctx.ast, ctx.pool, @fromBackingInt(@intCast(slots[i + 1])), out);
+            try out.writeByte('}');
+            continue;
+        }
+        var text = ctx.pool.get(@fromBackingInt(@intCast(slots[i + 1])));
+        if (i == 0) {
+            const open = std.mem.indexOfScalar(u8, text, '(') orelse 0;
+            switch (part) {
+                .progid => for (text[0..open]) |c| {
+                    // The name after the colon keeps its case.
+                    if (c == ':') break;
+                    try out.writeByte(std.ascii.toLower(c));
+                },
+                .arguments, .url => {},
+            }
+            text = if (part == .progid) text[std.mem.indexOfScalar(u8, text, ':') orelse 0 ..] else text[@min(open + 1, text.len)..];
+            if (part == .url) text = std.mem.trimStart(u8, text, " \t\r\n\x0c");
+        }
+        if (i + 2 == slots.len and std.mem.endsWith(u8, text, ")")) {
+            if (part != .progid) text = text[0 .. text.len - 1];
+            if (part == .url) text = css_utils.trimUnquotedUrlContents(text);
+        }
+        for (text, 0..) |c, k| {
+            if (c == '\n') {
+                try out.writeAll("\\a");
+                if (k + 1 < text.len and (std.ascii.isHex(text[k + 1]) or std.ascii.isWhitespace(text[k + 1]))) try out.writeByte(' ');
+                continue;
+            }
+            if (c == quote or c == '\\') try out.writeByte('\\');
+            try out.writeByte(c);
+        }
+    }
+    if (part == .url) try out.writeByte(')');
+    try out.writeByte(quote);
 }
 
 /// The `+` or `-` of an operation written with whitespace before it and
@@ -10559,9 +10683,21 @@ fn writeExprAsSass(ast: *const ast_flat.Ast, pool: anytype, node: NodeIndex, w: 
             }
             if (parenthesized) try w.writeByte(')');
         },
+        .expr_interp => {
+            try w.writeAll("#{");
+            try writeExprAsSass(ast, pool, @fromBackingInt(@intCast(n.payload)), w);
+            try w.writeByte('}');
+        },
         else => {
             if (n.span_start > n.span_end or n.span_end > source.len) return;
-            try w.writeAll(std.mem.trim(u8, source[n.span_start..n.span_end], " \t\r\n"));
+            const text = std.mem.trim(u8, source[n.span_start..n.span_end], " \t\r\n");
+            // Sass writes a string in double quotes unless they are in it.
+            if (n.tag == .expr_string_literal and text.len >= 2 and text[0] == '\'' and
+                std.mem.indexOfAny(u8, text[1 .. text.len - 1], "\"\\") == null)
+            {
+                return w.print("\"{s}\"", .{text[1 .. text.len - 1]});
+            }
+            try w.writeAll(text);
         },
     }
 }
@@ -12598,6 +12734,8 @@ fn resolveVariableDeclStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtI
         .global = is_global or writes_outer or import_sets_global,
         .fresh = fresh,
         .configurable = configurable,
+        .global_flag = if (!is_global) .none else if (is_top_level_decl) .at_root else .nested,
+        .written_name = if (is_global) try ctx.pool.intern(writtenVariableName(ctx.ast.source[span.start..span.end])) else .none,
     });
     try ctx.prog.stmts.append(ctx.a, .{
         .kind = .assign_var,
@@ -13442,6 +13580,8 @@ fn resolveIncludeArgsFromSource(ctx: *Ctx, inner_src: []const u8) ResolveError!R
         const arg_node = sub_ast.getNode(arg_node_index);
         if (arg_node.tag == .expr_splat) {
             const inner_node: NodeIndex = @fromBackingInt(@intCast(arg_node.payload));
+            sub_ctx.slash_bound = sub_ast.getNode(inner_node).tag == .expr_slash_expr;
+            defer sub_ctx.slash_bound = false;
             try args.append(ctx.a, try resolveExprMaybeStaticLiteral(&sub_ast, &sub_ctx, inner_node));
             try arg_names.append(ctx.a, call_arg_splat_sentinel);
             continue;
@@ -14240,6 +14380,13 @@ fn resolveFunctionDecl(ctx: *Ctx, n: AstNode, span: Span) !StmtIndex {
     defer if (unescaped_name.ptr != raw_name.ptr) ctx.a.free(unescaped_name);
     if (isReservedFunctionName(unescaped_name)) {
         error_format.setContextMessage("Invalid function name.");
+        const source = ctx.ast.source;
+        if (span.end <= source.len and std.mem.startsWith(u8, source[span.start..span.end], "@function")) {
+            var start: usize = span.start + "@function".len;
+            while (start < span.end and std.ascii.isWhitespace(source[start])) start += 1;
+            const end = std.mem.indexOfAnyPos(u8, source[0..span.end], start, "( \t\r\n/") orelse span.end;
+            error_format.recordErrorSpan(@intCast(start), @intCast(end), 0);
+        }
         return error.Unsupported;
     }
     const name_str = unescaped_name;
@@ -15794,7 +15941,11 @@ fn resolveUserModule(self: *ModuleResolver, from_path: []const u8, url: []const 
 }
 
 fn resolveParsedModule(self: *ModuleResolver, ast: *const ast_flat.Ast, module_path: []const u8) ResolveError!u32 {
-    if (self.id_by_path_ptr.get(module_path)) |id| return id;
+    if (self.id_by_path_ptr.get(module_path)) |id| {
+        // Another entry loaded this one.
+        if (id < self.entry_records_baseline) try module_loader.repeatWarnings(self, module_path, "root stylesheet", self.records_ptr.items[id].deprecations);
+        return id;
+    }
     if (isVisiting(self, module_path)) return error.UsermoduleCircular;
     try self.visiting.append(self.meta, module_path);
     defer _ = self.visiting.pop();
@@ -15808,6 +15959,14 @@ fn resolveParsedModule(self: *ModuleResolver, ast: *const ast_flat.Ast, module_p
     const _label: []const u8 = if (error_format.error_state.error_stack_len == 0) "root stylesheet" else self.load_label;
     error_format.pushFrame(module_path, ast.source, _label);
     defer error_format.popFrame();
+
+    // Records that other entries take over keep what they warn of.
+    var recorder: deprecation_mod.DeprecationRecorder = .{ .alloc = self.records_alloc, .once = .empty };
+    const outer_recorder = deprecation_mod.swapActiveRecorder(null);
+    const records_warnings = self.config_unsafe != null and (if (self.deprecation_opts) |opts| !opts.quiet else false);
+    recorder.outer = outer_recorder;
+    _ = deprecation_mod.swapActiveRecorder(if (records_warnings) &recorder else outer_recorder);
+    defer _ = deprecation_mod.swapActiveRecorder(outer_recorder);
 
     const t_single = perf.timeBegin();
     var tmp = try resolveSingleAst(self.prog_arena_alloc, ast, self.pool, module_path, self, &self.static_eval_store, self.color_pool);
@@ -15844,6 +16003,7 @@ fn resolveParsedModule(self: *ModuleResolver, ast: *const ast_flat.Ast, module_p
         .path = key,
         .prog = tmp.prog,
         .exports = exports,
+        .deprecations = recorder.items.items,
     }) catch |err| {
         exports.deinit(self.records_alloc);
         tmp.prog.deinit();

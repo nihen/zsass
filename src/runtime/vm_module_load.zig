@@ -1,5 +1,6 @@
 //! First-class modules: module reference values, `meta.load()` and `meta.css()`.
 const deprecation_mod = @import("deprecation.zig");
+const vm_meta = @import("vm_meta.zig");
 const std = @import("std");
 const resource_budget = @import("resource_budget.zig");
 const value_mod = @import("value.zig");
@@ -205,10 +206,12 @@ fn parseLoadConfig(self: anytype, ctx: anytype, with_v: Value) builtin_shared.Bu
         for (out.items) |entry| alloc.free(entry.name);
         out.deinit(alloc);
     }
+    var warned_private = false;
     var i: usize = 0;
     while (i + 1 < items.len) : (i += 2) {
         const key = items[i];
         if (key.kind() != .string) return builtin_shared.reportArgumentTypeMismatch(ctx, "with key", key, "string");
+        try vm_meta.checkConfigurationKey(self, "meta.load", key, &warned_private);
         // A key is the name without `$`: `("$a": b)` names `$$a`.
         const raw = self.intern_pool.get(key.stringIntern());
         const name = try alloc.dupe(u8, raw);

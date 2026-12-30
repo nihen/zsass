@@ -16,6 +16,7 @@ const intern_pool_mod = @import("intern_pool.zig");
 const builtin_shared = @import("../builtin/shared.zig");
 const vm_dispatch = @import("vm_dispatch.zig");
 const vm_module_load = @import("vm_module_load.zig");
+const vm_meta = @import("vm_meta.zig");
 
 const Value = value_mod.Value;
 const InternId = intern_pool_mod.InternId;
@@ -290,14 +291,19 @@ pub fn runTopModuleWithSelectorPrefix(self: anytype, module_id: u32, selector_pr
         @memset(self.mod_global_declared_bufs[module_id], false);
         try self.reconfigureGlobals(module_id);
     }
+    // What the module warns of, each entry that loads it is warned of.
+    const wrote_before = error_format.diagnostics_written;
+    error_format.diagnostics_written = false;
     try self.runLoopTop();
+    const warned = error_format.diagnostics_written;
+    error_format.diagnostics_written = warned or wrote_before;
     if (restores) kept.restore(self);
     if (!rerun_each_call and module_id < self.executed_modules.len) {
         self.executed_modules[module_id] = true;
         // Snapshot pure-top dependency state right after its top ran, before
         // the entry root can mutate it (cross-assign / !global writes stay
         // per-entry, exactly as they would by re-running the top).
-        if (selector_prefix.len == 0 and self.load_css_module_tag_override == null) {
+        if (!warned and selector_prefix.len == 0 and self.load_css_module_tag_override == null) {
             self.saveModuleToCrossEntryStates(module_id);
         }
     }
@@ -397,11 +403,13 @@ fn parseLoadCssWithConfig(self: anytype, with_v: Value) !LoadCssConfig {
     }
     try out.ensureTotalCapacity(self.allocator, elems.len / 2);
 
+    var warned_private = false;
     var i: usize = 0;
     while (i + 1 < elems.len) : (i += 2) {
         const key_v = elems[i];
         if (key_v.kind() != .string) return reportLoadCssTypeMismatch(self, "with key", key_v);
         const key_name = self.intern_pool.get(key_v.stringIntern());
+        try vm_meta.checkConfigurationKey(self, "meta.load-css", key_v, &warned_private);
         const normalized = try cloneLoadCssConfigName(self, key_name);
         errdefer self.allocator.free(normalized);
         for (out.items) |entry| {
@@ -500,6 +508,13 @@ fn reportAlreadyLoaded(self: anytype, path: []const u8) void {
     } else |_| {}
 }
 
+fn reportUndeclaredDefault(name: []const u8) void {
+    var buf: [512]u8 = undefined;
+    if (std.fmt.bufPrint(&buf, "${s} was not declared with !default in the @used module.", .{name})) |msg| {
+        error_format.setContextMessage(msg);
+    } else |_| {}
+}
+
 pub fn buildLoadCssSeedBindings(self: anytype, child_vm: anytype, config: LoadCssConfig) ![]LoadCssSeedBinding {
     if (config.entries.len == 0) return try self.allocator.alloc(LoadCssSeedBinding, 0);
     const root_mod = &child_vm.program.modules[child_vm.program.root_index];
@@ -509,10 +524,7 @@ pub fn buildLoadCssSeedBindings(self: anytype, child_vm: anytype, config: LoadCs
     for (config.entries) |entry| {
         if (loadCssNameIsAmbiguous(&root_mod.ambiguous_export_default_vars, entry.name)) return error.SassError;
         const target = lookupLoadCssVarTarget(&root_mod.exported_default_vars, entry.name) orelse {
-            var buf: [512]u8 = undefined;
-            if (std.fmt.bufPrint(&buf, "${s} was not declared with !default in the @used module.", .{entry.name})) |msg| {
-                error_format.setContextMessage(msg);
-            } else |_| {}
+            reportUndeclaredDefault(entry.name);
             return error.SassError;
         };
         if (target.module_id >= child_vm.program.modules.len) return error.SassError;

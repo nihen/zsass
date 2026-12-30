@@ -506,6 +506,8 @@ fn evalBuiltinCall(env: anytype, prog: anytype, payload: u32) Error!Value {
     }
 
     var random_state: u64 = 0;
+    const global_row = if (call.global_name != .none) builtin_mod.globalBuiltinRow(env.pool().get(call.global_name)) else 0;
+    const global_name = if (global_row != 0) builtin_mod.globalBuiltinName(global_row) else "";
     var bctx = builtin_mod.BuiltinContext{
         .allocator = pool_alloc,
         .intern_pool = env.pool(),
@@ -518,6 +520,7 @@ fn evalBuiltinCall(env: anytype, prog: anytype, payload: u32) Error!Value {
         .random_state = &random_state,
         .global_call = call.global_name != .none and !call.sass_function,
         .sass_function = call.sass_function,
+        .call_name = global_name,
         .vm = @ptrFromInt(1), // dummy, never dereferenced
         .list_parent_sel_none_hook = null,
         .map_lookup_index_cache = null,
@@ -552,6 +555,15 @@ fn evalBuiltinCall(env: anytype, prog: anytype, payload: u32) Error!Value {
     // Arguments named for no parameter fail when the call runs.
     var unknown_buf: [256]u8 = undefined;
     if (builtin_mod.unknownKeywordMessage(env.pool(), call.builtin_id, arg_names, &unknown_buf) != null) return error.NonStaticExpr;
+    if (global_row != 0 and !call.quiet_global) if (bctx.deprecation_opts) |opts| {
+        var warning_buf: [256]u8 = undefined;
+        if (!opts.probe) if (builtin_mod.globalBuiltinWarning(&warning_buf, env.pool(), env.numberPool(), env.stringFlagsPool(), call.builtin_id, global_row, args, arg_names)) |msg| {
+            deprecation_mod.emitDeprecation(opts, .global_builtin, msg, "", 0, 0) catch {
+                if (call.span_start != std.math.maxInt(u32)) error_format.recordErrorSpan(call.span_start, call.span_end, 0);
+                return error.SassError;
+            };
+        };
+    };
     const result = builtin_mod.dispatch(&bctx, call.builtin_id, args, arg_names) catch |err| {
         // A deprecation made fatal is the compilation's error, at the call.
         if (err == error.FatalDeprecation and bctx.deprecation_opts != null) {

@@ -43,6 +43,7 @@ const vm_emit = @import("vm_emit.zig");
 const vm_cross_module = @import("vm_cross_module.zig");
 const vm_module_load = @import("vm_module_load.zig");
 const cross_entry_state_mod = @import("cross_entry_state.zig");
+const vm_meta = @import("vm_meta.zig");
 const vm_dispatch = @import("vm_dispatch.zig");
 const origin_mod = @import("origin.zig");
 const InternPool = intern_pool_mod.InternPool;
@@ -3304,6 +3305,7 @@ pub const VM = struct {
             .load_local => try self.opLoadLocal(inst),
             .load_local_strict => try self.opLoadLocalStrict(inst),
             .load_local_declared => try self.opLoadLocalDeclared(inst),
+            .warn_new_global => try self.warnNewGlobal(inst, chunk),
             .load_configured => try self.push(try self.configuredValue(self.current_module, inst.arg_b)),
             .set_evaluating_defaults => {
                 if (self.frame_stack.items.len == 0) return error.InternalError;
@@ -3617,16 +3619,41 @@ pub const VM = struct {
     }
 
     inline fn opLoadLocalDeclared(self: *VM, inst: Instruction) VMError!void {
-        const slot: usize = @intCast(inst.arg_b);
-        const fr = self.frame_stack.items[self.frame_stack.items.len - 1];
-        if (resolver_mod.decodeCrossAssignSlot(inst.arg_b)) |cross| {
-            const set = cross.module_id >= self.program.modules.len or self.isModuleGlobalDeclared(cross.module_id, cross.slot);
-            return self.push(if (set) Value.true_v else Value.false_v);
+        const set = try self.isSlotDeclared(inst.arg_b, inst.arg_a != 0);
+        try self.push(if (set) Value.true_v else Value.false_v);
+    }
+
+    fn isSlotDeclared(self: *const VM, encoded: u32, global: bool) VMError!bool {
+        if (resolver_mod.decodeCrossAssignSlot(encoded)) |cross| {
+            return cross.module_id >= self.program.modules.len or self.isModuleGlobalDeclared(cross.module_id, cross.slot);
         }
+        const fr = self.frame_stack.items[self.frame_stack.items.len - 1];
+        const slot: usize = @intCast(encoded);
         if (slot >= fr.declared.len) return error.BadJump;
         // A global may have been set outside this frame.
-        const set = fr.declared[slot] or (inst.arg_a != 0 and self.isModuleGlobalDeclared(self.current_module, inst.arg_b));
-        try self.push(if (set) Value.true_v else Value.false_v);
+        return fr.declared[slot] or (global and self.isModuleGlobalDeclared(self.current_module, encoded));
+    }
+
+    fn warnNewGlobal(self: *VM, inst: Instruction, chunk: *const Chunk) VMError!void {
+        if (!deprecation_mod.mayReport(&self.deprecation_opts, .new_global)) return;
+        if (try self.isSlotDeclared(inst.arg_b, true)) return;
+        const fid: usize = self.diagnosticModuleIndex();
+        if (fid >= self.program.modules.len) return;
+        const statement = self.current_source_span;
+        defer self.current_source_span = statement;
+        // An embedder may give no source of an imported file.
+        const source = self.spanSource(fid);
+        const span = &self.current_source_span;
+        if (span.end <= source.len) {
+            while (span.end > span.start and (source[span.end - 1] == ';' or std.ascii.isWhitespace(source[span.end - 1]))) span.end -= 1;
+        }
+        const heading = "As of Dart Sass 2.0.0, !global assignments won't be able to declare new variables.\n\n";
+        const msg = if (inst.arg_a == 0)
+            try self.allocator.dupe(u8, heading ++ "Since this assignment is at the root of the stylesheet, the !global flag is\nunnecessary and can safely be removed.")
+        else
+            try std.fmt.allocPrint(self.allocator, heading ++ "Recommendation: add `{s}: null` at the stylesheet root.", .{self.intern_pool.get(chunk.const_pool[inst.arg_a - 1].stringIntern())});
+        defer self.allocator.free(msg);
+        try self.emitDeprecationHere(.new_global, msg);
     }
 
     fn configuredValue(self: *VM, module_id: u32, slot: u32) std.mem.Allocator.Error!Value {
@@ -4786,7 +4813,7 @@ pub const VM = struct {
                     args[i] = try self.coerceSlashFreeValueForUserCallArg(raw);
                 }
                 const expanded = if (names_seen.splat)
-                    try self.expandCallArgsWithSplat(args, arg_names)
+                    try self.expandCallArgsWithSplat(args, arg_names, callArgSpans(chunk, names_start, names_end), true)
                 else
                     ExpandedCallArgs{ .args = args, .arg_names = @constCast(arg_names), .owned = false };
                 defer self.freeExpandedCallArgs(expanded);
@@ -4868,6 +4895,7 @@ pub const VM = struct {
                     self.fallbackCallableFromLocals(inst.arg_a != 0) orelse raw_target
                 else
                     raw_target;
+                if (meta.global_replacement != 0) try self.warnGlobalBuiltin(vm_dispatch.meta_call_builtin_id, meta.global_replacement, &.{target_v}, &.{.none});
                 const preserve_slash_free = target_v.kind() == .callable and target_v.callableIsCss(&self.callable_payload_pool);
                 if (!preserve_slash_free) {
                     for (args) |*slot| {
@@ -4881,7 +4909,8 @@ pub const VM = struct {
                         if (inst.arg_a == 0) try self.push(out);
                     }
                 } else {
-                    const expanded = try self.expandCallArgsWithSplat(args, arg_names);
+                    // CSS keeps the slashes it is given.
+                    const expanded = try self.expandCallArgsWithSplat(args, arg_names, callArgSpans(chunk, names_start, names_end), !preserve_slash_free);
                     defer self.freeExpandedCallArgs(expanded);
                     const saved_written = self.css_call_written_args;
                     self.css_call_written_args = .{ .expanded = expanded.args.ptr, .args = args, .arg_names = arg_names };
@@ -4974,12 +5003,10 @@ pub const VM = struct {
             const out = try self.dispatchBuiltinArgs(builtin_id, args, arg_names);
             try self.push(if (meta.calculation_call) self.markCalculationCall(out) else out);
         } else {
-            const expanded = try self.expandCallArgsWithSplat(args, arg_names);
+            const expanded = try self.expandCallArgsWithSplat(args, arg_names, callArgSpans(chunk, names_start, names_end), true);
             defer self.freeExpandedCallArgs(expanded);
             if (meta.global_replacement != 0 and !meta.quiet_global) try self.warnGlobalBuiltin(builtin_id, meta.global_replacement, expanded.args, expanded.arg_names);
-            const raw_out = try self.dispatchBuiltinArgs(builtin_id, expanded.args, expanded.arg_names);
-            const out = try self.maybeSerializeDirectBuiltinColorWithSplat(builtin_id, true, raw_out);
-            try self.push(out);
+            try self.push(try self.dispatchBuiltinArgs(builtin_id, expanded.args, expanded.arg_names));
         }
         return .continue_exec;
     }
@@ -5030,6 +5057,7 @@ pub const VM = struct {
                     @fromBackingInt(@intCast(inst.arg_b));
                 const target_raw = std.mem.trim(u8, self.intern_pool.get(target_selector), " \t\r\n");
                 try self.warnAdjacentCompoundsAt(target_raw, self.currentSourceSpan());
+                try self.warnBogusExtenders();
                 const is_placeholder = if ((inst.arg_a & 0x2) != 0)
                     true
                 else
@@ -5174,7 +5202,7 @@ pub const VM = struct {
                 try self.reopenRecentNestedRuleForDeclaration();
                 try self.ensureCurrentRuleOpenForDeclaration();
                 try self.ensureDeclarationInStyleRule();
-                if (self.bogus_rules.items.len > 0) try self.noteBogusRuleChild(self.current_source_span, false);
+                if (self.bogus_rules.items.len > 0) try self.noteBogusRuleChild(false);
                 const input_prop_name = self.intern_pool.get(@fromBackingInt(@intCast(prop)));
                 if (self.prop_namespace_stack.items.len > 0 and std.mem.startsWith(u8, input_prop_name, "--")) {
                     return error.SassError;
@@ -5219,7 +5247,7 @@ pub const VM = struct {
                 try self.reopenRecentNestedRuleForDeclaration();
                 try self.ensureCurrentRuleOpenForDeclaration();
                 try self.ensureDeclarationInStyleRule();
-                if (self.bogus_rules.items.len > 0) try self.noteBogusRuleChild(self.current_source_span, false);
+                if (self.bogus_rules.items.len > 0) try self.noteBogusRuleChild(false);
                 const input_prop_name = self.intern_pool.get(@fromBackingInt(@intCast(prop)));
                 if (self.prop_namespace_stack.items.len > 0 and std.mem.startsWith(u8, input_prop_name, "--")) {
                     return error.SassError;
@@ -5406,7 +5434,7 @@ pub const VM = struct {
                 try self.reopenRecentNestedRuleForDeclaration();
                 try self.ensureCurrentRuleOpenForDeclaration();
                 try self.ensureDeclarationInStyleRule();
-                if (self.bogus_rules.items.len > 0) try self.noteBogusRuleChild(self.current_source_span, false);
+                if (self.bogus_rules.items.len > 0) try self.noteBogusRuleChild(false);
                 const input_prop_name = self.intern_pool.get(@fromBackingInt(@intCast(prop)));
                 if (self.prop_namespace_stack.items.len > 0 and std.mem.startsWith(u8, input_prop_name, "--")) {
                     return error.SassError;
@@ -5781,7 +5809,7 @@ pub const VM = struct {
                 // col is always valid ast.source criteria (see rule_ir emitCommentNode).
                 const source_col: u32 = inst.arg_a & 0x7FFF;
                 const leading_same_line: bool = (inst.arg_a & 0x8000) != 0;
-                if (self.bogus_rules.items.len > 0 and self.selector_stack.items.len > 0) try self.noteBogusRuleChild(self.current_source_span, true);
+                if (self.bogus_rules.items.len > 0 and self.selector_stack.items.len > 0) try self.noteBogusRuleChild(true);
                 try self.emitCommentWithRuleWrap(text_id, source_col, leading_same_line);
             },
             .emit_comment_dynamic => {
@@ -5803,7 +5831,7 @@ pub const VM = struct {
                     );
                 const source_col: u32 = inst.arg_a & 0x7FFF;
                 const leading_same_line: bool = (inst.arg_a & 0x8000) != 0;
-                if (self.bogus_rules.items.len > 0 and self.selector_stack.items.len > 0) try self.noteBogusRuleChild(self.current_source_span, true);
+                if (self.bogus_rules.items.len > 0 and self.selector_stack.items.len > 0) try self.noteBogusRuleChild(true);
                 try self.emitCommentWithRuleWrap(text_id, source_col, leading_same_line);
             },
             .emit_error => {
@@ -5957,7 +5985,7 @@ pub const VM = struct {
                     val,
                 );
                 try self.ensureDeclarationInStyleRule();
-                if (self.bogus_rules.items.len > 0) try self.noteBogusRuleChild(self.current_source_span, false);
+                if (self.bogus_rules.items.len > 0) try self.noteBogusRuleChild(false);
                 const prop_id = try self.applyPropertyNamespace(@fromBackingInt(@intCast(prop)));
                 const raw_fragment = self.intern_pool.get(raw_id);
                 const unmarked_fragment = try calc_utils.stripCalcInterpolationPreserveMarkers(self.allocator, raw_fragment);
@@ -6573,8 +6601,17 @@ pub const VM = struct {
             .depth = depth,
             .selector = selector,
             .at_rules = self.open_at_rule_bubble_stack.items.len,
-            .span = self.current_source_span,
+            .place = self.currentPlace(),
         });
+    }
+
+    fn currentPlace(self: *const VM) Place {
+        return .{ .span = self.current_source_span, .origin = self.current_origin };
+    }
+
+    fn goToPlace(self: *VM, place: Place) void {
+        self.current_source_span = place.span;
+        self.current_origin = place.origin;
     }
 
     /// The current style rule ends: warned of when its selector misuses
@@ -6595,9 +6632,8 @@ pub const VM = struct {
         }
     }
 
-    /// Something other than a style rule, at `child`, is put in the
-    /// current style rule.
-    fn noteBogusRuleChild(self: *VM, child: Span, comment: bool) VMError!void {
+    /// Something other than a style rule is put in the current style rule.
+    fn noteBogusRuleChild(self: *VM, comment: bool) VMError!void {
         const last = &self.bogus_rules.items[self.bogus_rules.items.len - 1];
         const depth = self.selector_stack.items.len;
         if (last.depth != depth or self.selector_stack.items[depth - 1] != last.selector or
@@ -6605,11 +6641,16 @@ pub const VM = struct {
             !last.first_children) return;
         if (!comment) last.has_declaration = true;
         if (last.child != null) return;
-        last.child = child;
+        last.child = self.currentPlace();
         last.child_is_comment = comment;
     }
 
-    fn warnBogusRule(self: *VM, last: BogusRule, child: Span, comment: bool, report: selector_helpers_mod.BogusReport) VMError!void {
+    fn warnBogusRule(self: *VM, last: BogusRule, child: Place, comment: bool, report: selector_helpers_mod.BogusReport) VMError!void {
+        const saved_place = self.currentPlace();
+        defer self.goToPlace(saved_place);
+        self.goToPlace(last.place);
+        // A nested rule of plain CSS may begin with a combinator.
+        if (report.kind == .leading and self.spanIsPlainCss(last.place.span)) return;
         const msg = switch (report.kind) {
             .none => return,
             .leading => try std.fmt.allocPrint(self.allocator, "The selector \"{s}\" is invalid CSS.\nThis will be an error in Dart Sass 2.0.0.\n\nMore info: https://sass-lang.com/d/bogus-combinators", .{report.text}),
@@ -6617,9 +6658,54 @@ pub const VM = struct {
             .repeated => try std.fmt.allocPrint(self.allocator, "The selector \"{s}\" is invalid CSS. It will be omitted from the generated CSS.\nThis will be an error in Dart Sass 2.0.0.\n\nMore info: https://sass-lang.com/d/bogus-combinators", .{report.text}),
         };
         defer self.allocator.free(msg);
+        self.current_source_span = self.bogusSelectorSpan(last, report);
+        if (report.kind == .trailing) {
+            self.setSecondarySpan(child, "invalid selector", if (comment) "this is not a style rule\n(try converting to a //-style comment)" else "this is not a style rule");
+        }
+        defer error_format.error_state.has_secondary = false;
+        try self.emitDeprecationHere(.bogus_combinators, msg);
+    }
+
+    /// Whether `span` is in a plain CSS file.
+    fn spanIsPlainCss(self: *const VM, span: Span) bool {
+        const origin_index: usize = @backingInt(self.current_origin);
+        if (self.current_origin != .invalid and origin_index < self.program.origins.len and self.program.origins[origin_index].kind == .import_stylesheet) {
+            return std.ascii.endsWithIgnoreCase(self.program.origins[origin_index].source_path, ".css");
+        }
+        const fid: usize = @intCast(span.file_id);
+        return fid < self.program.modules.len and std.ascii.endsWithIgnoreCase(self.program.modules[fid].module_path, ".css");
+    }
+
+    /// Shows `child`, a statement in a style rule, with a warning about the
+    /// rule's selector.
+    fn setSecondarySpan(self: *VM, place: Place, label: []const u8, child_label: []const u8) void {
+        const saved_place = self.currentPlace();
+        defer self.goToPlace(saved_place);
+        self.goToPlace(place);
+        const child = place.span;
+        const fid: usize = @intCast(child.file_id);
+        if (fid >= self.program.modules.len) return;
+        const source = self.spanSource(fid);
+        var end: usize = @min(@as(usize, child.end), source.len);
+        while (end > child.start and (source[end - 1] == ';' or std.ascii.isWhitespace(source[end - 1]))) end -= 1;
+        const start: usize = @min(@as(usize, child.start), end);
+        const line_start = error_format.lineStartBefore(source, start);
+        const line_end = error_format.lineTextEnd(source, start);
+        const line_no: u32 = @intCast(error_format.lineNumberAt(source, line_start));
+        const end_pos = sourceLineCol(source, @intCast(end));
+        const module_path = self.program.modules[fid].module_path;
+        const path = if (self.importedOrigin(place.origin, module_path)) |origin| self.program.origins[origin].source_path else module_path;
+        error_format.fillTraceFrame(&error_format.error_state.secondary, path, "", line_no, @intCast(start - line_start + 1), end_pos.line, end_pos.col, source[line_start..line_end]);
+        error_format.error_state.has_secondary = true;
+        error_format.setSpanLabelsSharedBox(label, child_label);
+    }
+
+    /// Where the complex selector `report` is about is written: in the file
+    /// of the rule, which is the current one.
+    fn bogusSelectorSpan(self: *VM, rule: BogusRule, report: selector_helpers_mod.BogusReport) Span {
         // Shown at the selector of the rule, or at the one complex
         // selector of it that misuses combinators.
-        var at = last.span;
+        var at = rule.place.span;
         const fid: usize = @intCast(at.file_id);
         if (fid < self.program.modules.len) {
             const source = self.spanSource(fid);
@@ -6636,26 +6722,32 @@ pub const VM = struct {
                 }
             };
         }
-        const saved_span = self.current_source_span;
-        self.current_source_span = at;
-        defer self.current_source_span = saved_span;
-        if (report.kind == .trailing) {
-            if (fid < self.program.modules.len) {
-                const source = self.spanSource(@intCast(child.file_id));
-                var end: usize = @min(@as(usize, child.end), source.len);
-                while (end > child.start and (source[end - 1] == ';' or std.ascii.isWhitespace(source[end - 1]))) end -= 1;
-                const start: usize = @min(@as(usize, child.start), end);
-                const line_start = error_format.lineStartBefore(source, start);
-                const line_end = error_format.lineTextEnd(source, start);
-                const line_no: u32 = @intCast(error_format.lineNumberAt(source, line_start));
-                const end_pos = sourceLineCol(source, @intCast(end));
-                error_format.fillTraceFrame(&error_format.error_state.secondary, self.program.modules[@intCast(child.file_id)].module_path, "", line_no, @intCast(start - line_start + 1), end_pos.line, end_pos.col, source[line_start..line_end]);
-                error_format.error_state.has_secondary = true;
-                error_format.setSpanLabelsSharedBox("invalid selector", if (comment) "this is not a style rule\n(try converting to a //-style comment)" else "this is not a style rule");
-            }
+        return at;
+    }
+
+    /// An `@extend` in the current style rule: its selectors that misuse
+    /// combinators are no extenders.
+    fn warnBogusExtenders(self: *VM) VMError!void {
+        const last = self.bogus_rules.getLastOrNull() orelse return;
+        const depth = self.selector_stack.items.len;
+        if (last.depth != depth or self.selector_stack.items[depth - 1] != last.selector) return;
+        if (!deprecation_mod.mayReport(&self.deprecation_opts, .bogus_combinators)) return;
+        const extend_place = self.currentPlace();
+        defer self.goToPlace(extend_place);
+        self.goToPlace(last.place);
+        var from: usize = 0;
+        while (true) {
+            const report = (selector_helpers_mod.bogusCombinatorReport(self.allocator, self.intern_pool.get(last.selector), from) catch return error.OutOfMemory) orelse return;
+            defer self.allocator.free(report.text);
+            const verb = if (report.kind == .repeated) "can't" else "shouldn't";
+            const msg = try std.fmt.allocPrint(self.allocator, "The selector \"{s}\" is invalid CSS and {s} be an extender.\nThis will be an error in Dart Sass 2.0.0.\n\nMore info: https://sass-lang.com/d/bogus-combinators", .{ report.text, verb });
+            defer self.allocator.free(msg);
+            self.current_source_span = self.bogusSelectorSpan(last, report);
+            self.setSecondarySpan(extend_place, "invalid selector", "@extend rule");
+            defer error_format.error_state.has_secondary = false;
+            try self.emitDeprecationHere(.bogus_combinators, msg);
+            from = report.index + 1;
         }
-        defer error_format.error_state.has_secondary = false;
-        try deprecation_mod.emitDeprecation(&self.deprecation_opts, .bogus_combinators, msg, "", 0, 0);
     }
 
     /// Whether the rules written here are in the innermost at-rule around
@@ -8073,37 +8165,21 @@ pub const VM = struct {
     }
 
     /// The `global-builtin` deprecation for a call by a global name, once
-    /// its arguments are bound, as the official CLI warns: not when they do
-    /// not fit, nor for a CSS filter function (`grayscale(50%)`).
-    fn warnGlobalBuiltin(self: *VM, builtin_id: u32, row: u16, args: []const Value, arg_names: []const InternId) VMError!void {
+    /// its arguments are bound.
+    pub fn warnGlobalBuiltin(self: *VM, builtin_id: u32, row: u16, args: []const Value, arg_names: []const InternId) VMError!void {
         if (!deprecation_mod.mayReport(&self.deprecation_opts, .global_builtin)) return;
-        if (!builtin_mod.signatureFits(self.intern_pool, builtin_id, args.len, arg_names)) return;
-        const replacement = builtin_mod.globalBuiltinReplacement(row);
-        const filter_names = [_][]const u8{ "grayscale", "invert", "opacity" };
-        const name = builtin_mod.globalBuiltinName(row);
-        // A number or a special function such as var() makes it CSS's
-        // filter function, which is no Sass function to warn about.
-        for (filter_names) |filter| {
-            if (std.mem.eql(u8, name, filter) and (args.len == 0 or self.isCssFilterArgument(args[0]))) return;
-        }
-        // saturate() with one argument is CSS's, whatever the argument.
-        if (std.mem.eql(u8, name, "saturate") and args.len <= 1) return;
-        // alpha(opacity=50) is Internet Explorer's filter.
-        if (std.mem.eql(u8, name, "alpha") and (args.len == 0 or self.isLegacyAlphaFilter(args[0]))) return;
-        // abs() warns for a number only, and a percentage has its own
-        // deprecation instead.
-        if (std.mem.eql(u8, name, "abs")) {
-            if (args.len != 1 or args[0].kind() != .number) return;
-            const unit = args[0].unitId(&self.number_pool);
-            if (unit != .none and std.mem.eql(u8, self.intern_pool.get(unit), "%")) return;
-        }
         var buf: [256]u8 = undefined;
-        const msg = std.fmt.bufPrint(&buf, "Global built-in functions are deprecated and will be removed in Dart Sass 3.0.0.\nUse {s} instead.\n\nMore info and automated migrator: https://sass-lang.com/d/import", .{replacement}) catch return;
-        const site = vm_dispatch.builtinCallSiteOf(self) orelse return;
+        const msg = builtin_mod.globalBuiltinWarning(&buf, self.intern_pool, &self.number_pool, &self.string_flags_pool, builtin_id, row, args, arg_names) orelse return;
+        if (vm_dispatch.builtinCallSiteOf(self) == null) return;
+        try self.emitDeprecationHere(.global_builtin, msg);
+    }
+
+    /// A warning at the current span.
+    pub fn emitDeprecationHere(self: *VM, kind: deprecation_mod.DeprecationKind, msg: []const u8) VMError!void {
         const saved_site = deprecation_mod.builtin_call_site;
-        deprecation_mod.builtin_call_site = site;
+        deprecation_mod.builtin_call_site = vm_dispatch.builtinCallSiteOf(self);
         defer deprecation_mod.builtin_call_site = saved_site;
-        try deprecation_mod.emitDeprecation(&self.deprecation_opts, .global_builtin, msg, "", 0, 0);
+        try deprecation_mod.emitDeprecation(&self.deprecation_opts, kind, msg, "", 0, 0);
     }
 
     /// A declaration outside a style rule (at the top level, or in an at-rule
@@ -8184,17 +8260,6 @@ pub const VM = struct {
         if (span.end <= span.start) return;
         self.failure_span = span;
         error_format.recordErrorSpan(span.start, span.end, span.file_id);
-    }
-
-    fn isCssFilterArgument(self: *const VM, v: Value) bool {
-        if (v.isNumber() or v.kind() == .calc_fragment or v.kind() == .interp_fragment) return true;
-        if (!v.isString() or v.stringQuoted(self.string_flags_pool.items)) return false;
-        return color_diagnose.isSpecialText(self.intern_pool.get(v.stringIntern()));
-    }
-
-    fn isLegacyAlphaFilter(self: *const VM, v: Value) bool {
-        if (!v.isString() or v.stringQuoted(self.string_flags_pool.items)) return false;
-        return builtin_mod.isLegacyAlphaFilterSyntax(std.mem.trim(u8, self.intern_pool.get(v.stringIntern()), " \t\n\r"));
     }
 
     fn isColorArgument(self: *const VM, v: Value) bool {
@@ -8399,6 +8464,10 @@ pub const VM = struct {
     /// The text spans in module `fid` are offsets into.
     fn spanSource(self: *VM, fid: usize) []const u8 {
         const m = &self.program.modules[fid];
+        // Code an `@import` brought in is spanned in the imported file.
+        if (self.importedOrigin(self.current_origin, m.module_path)) |origin| {
+            return self.diagnosticSource(null, self.program.origins[origin].source_path) orelse "";
+        }
         return self.diagnosticSource(@intCast(fid), m.module_path) orelse m.source;
     }
 
@@ -8809,7 +8878,36 @@ pub const VM = struct {
         gop.value_ptr.* = keyword_list_handle;
     }
 
-    fn expandCallArgsWithSplat(self: *VM, args: []const Value, arg_names: []const InternId) VMError!ExpandedCallArgs {
+    /// Where the arguments of a call are written.
+    fn callArgSpans(chunk: *const Chunk, start: usize, end: usize) []const [2]u32 {
+        return if (end <= chunk.builtin_call_arg_spans.len) chunk.builtin_call_arg_spans[start..end] else &.{};
+    }
+
+    /// The warnings for a rest argument, or one of keywords, at the current
+    /// span: numbers written with a slash between them that it binds, and
+    /// names that are not in canonical form.
+    fn warnRestArgument(self: *VM, arg: Value, binds_values: bool) VMError!void {
+        const items = try self.listItemsAt(arg.listHandle());
+        const saved_span = self.current_source_span;
+        defer self.current_source_span = saved_span;
+        if (arg.listIsMap(self.list_meta_pool.items)) {
+            if (!deprecation_mod.mayReport(&self.deprecation_opts, .meta_escape)) return;
+            var i: usize = 0;
+            while (i + 1 < items.len) : (i += 2) {
+                if (items[i].kind() == .string) try vm_meta.warnEscapedArgumentName(self, items[i]);
+            }
+            return;
+        }
+        if (!binds_values) return;
+        if (self.list_written_spans.get(arg.listHandle())) |written| {
+            if (written.file_id == saved_span.file_id) self.current_source_span = written;
+        }
+        for (items) |item| {
+            if (self.isWrittenDivision(item)) try self.warnBoundDivision(item);
+        }
+    }
+
+    fn expandCallArgsWithSplat(self: *VM, args: []const Value, arg_names: []const InternId, arg_spans: []const [2]u32, binds_values: bool) VMError!ExpandedCallArgs {
         if (arg_names.len != args.len) return error.InternalError;
 
         var has_splat = false;
@@ -8834,34 +8932,32 @@ pub const VM = struct {
         errdefer out_names.deinit(self.allocator);
         var last_spread_separator: ?ListSeparator = null;
 
-        var saw_rest = false;
+        // Every positional argument comes before the rest's, also one written
+        // after it.
         for (args, arg_names) |arg, name_id| {
-            if (name_id == call_arg_splat_sentinel) {
-                saw_rest = true;
-                continue;
-            }
-            if (!saw_rest or name_id != .none) continue;
+            if (name_id != .none) continue;
             try out_args.append(self.allocator, arg);
             try out_names.append(self.allocator, .none);
         }
 
-        saw_rest = false;
-        for (args, arg_names) |arg, name_id| {
+        for (args, arg_names, 0..) |arg, name_id, index| {
+            if (name_id == .none) continue;
             if (name_id != call_arg_splat_sentinel) {
-                if (saw_rest) {
-                    if (name_id != .none) {
-                        try out_args.append(self.allocator, arg);
-                        try out_names.append(self.allocator, name_id);
-                    }
-                    continue;
-                }
                 try out_args.append(self.allocator, arg);
                 try out_names.append(self.allocator, name_id);
                 continue;
             }
 
-            saw_rest = true;
             if (arg.kind() == .list) {
+                {
+                    const saved_span = self.current_source_span;
+                    defer self.current_source_span = saved_span;
+                    if (index < arg_spans.len and arg_spans[index][1] > arg_spans[index][0]) {
+                        self.current_source_span.start = arg_spans[index][0];
+                        self.current_source_span.end = arg_spans[index][1];
+                    }
+                    try self.warnRestArgument(arg, binds_values);
+                }
                 last_spread_separator = arg.listSeparator(self.list_meta_pool.items);
                 const list_handle = arg.listHandle();
                 const items = try self.listItemsAt(list_handle);
@@ -8880,7 +8976,7 @@ pub const VM = struct {
                     try out_args.ensureUnusedCapacity(self.allocator, items.len);
                     try out_names.ensureUnusedCapacity(self.allocator, items.len);
                     for (items) |item| {
-                        out_args.appendAssumeCapacity(item);
+                        out_args.appendAssumeCapacity(if (binds_values and self.isWrittenDivision(item)) try self.coerceSlashFreeValue(item) else item);
                         out_names.appendAssumeCapacity(.none);
                     }
                 }
@@ -8896,16 +8992,6 @@ pub const VM = struct {
             .last_spread_separator = last_spread_separator,
             .owned = true,
         };
-    }
-
-    fn maybeSerializeIndirectBuiltinColor(self: *VM, call_name: []const u8, result: Value) VMError!Value {
-        return vm_dispatch.maybeSerializeIndirectBuiltinColor(self, call_name, result);
-    }
-
-    fn maybeSerializeDirectBuiltinColorWithSplat(self: *VM, builtin_id: u32, had_splat: bool, result: Value) VMError!Value {
-        if (!had_splat) return result;
-        const call_name = builtin_mod.debugNameById(builtin_id) orelse return result;
-        return try self.maybeSerializeIndirectBuiltinColor(call_name, result);
     }
 
     pub fn expandMetaApplyImplicitSplatArgs(self: *VM, args: []const Value, arg_names: []const InternId) VMError!ExpandedCallArgs {
@@ -14397,17 +14483,20 @@ fn ampersandWithSuffixRange(selector: []const u8) ?[2]usize {
     return null;
 }
 
+/// Where a statement is written: `span` is in the file of `origin`.
+const Place = struct { span: Span, origin: OriginId };
+
 const BogusRule = struct {
     /// The length of the selector stack with the rule in it.
     depth: usize,
     selector: InternId,
     /// The at-rules open where the rule is.
     at_rules: usize,
-    span: Span,
+    place: Place,
     /// No style rule has been put in it yet.
     first_children: bool = true,
     /// The first thing other than a style rule put in it then.
-    child: ?Span = null,
+    child: ?Place = null,
     child_is_comment: bool = false,
     /// A declaration has been put in it then.
     has_declaration: bool = false,
@@ -21105,6 +21194,35 @@ test "vm: cross-entry seed preserves load-css configured-load guard" {
     vm.cross_entry_states = &cross_entry_states;
     defer vm.deinit();
     try std.testing.expectError(error.SassError, vm.runTop());
+}
+
+test "vm: cross-entry keeps no state of a module that warned" {
+    const allocator = std.testing.allocator;
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    const root = try allocator.print(".zig-cache/tmp/{s}", .{td.sub_path[0..]});
+    defer allocator.free(root);
+    const entry_path = try allocator.print("{s}/entry.scss", .{root});
+    defer allocator.free(entry_path);
+    const dep_path = try allocator.print("{s}/_dep.scss", .{root});
+    defer allocator.free(dep_path);
+
+    for ([_][]const u8{ "$a: 1;\n", "$a: 1 !global;\n" }, [_]usize{ 1, 0 }) |dep, kept| {
+        try writeFileAll(dep_path, dep);
+        var pool = try InternPool.init(allocator);
+        defer pool.deinit(allocator);
+        var states = cross_entry_state_mod.CrossEntryModuleStates.init(allocator);
+        defer states.deinit();
+        var report: std.Io.Writer.Allocating = .init(allocator);
+        defer report.deinit();
+        const saved_capture = error_format.stderr_capture;
+        error_format.stderr_capture = &report;
+        defer error_format.stderr_capture = saved_capture;
+        const css = try compileWithSharedPoolCrossEntryToCss(allocator, &pool, &states, "@use \"dep\";\na {b: dep.$a}\n", entry_path, &.{root});
+        defer allocator.free(css);
+        try std.testing.expectEqualStrings("a {\n  b: 1;\n}\n", css);
+        try std.testing.expectEqual(kept, states.map.count());
+    }
 }
 
 test "vm: cross-entry does not replay stateful builtin globals" {
