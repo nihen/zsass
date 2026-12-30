@@ -185,6 +185,9 @@ test "persistent resolver: each entry is warned of the modules it loads" {
     defer td.cleanup();
     try td.dir.writeFile(std.testing.io, .{ .sub_path = "_inner.scss", .data = "$x: 1 !default !default;\n" });
     try td.dir.writeFile(std.testing.io, .{ .sub_path = "_outer.scss", .data = "@use \"inner\";\n" });
+    // The first entry loads `inner` before `outer`, which alone the second
+    // loads; the third is a file the others loaded.
+    const sources = [_][]const u8{ "@use \"inner\";\n@use \"outer\";\n", "@use \"outer\";\n", "$x: 1 !default !default;\n" };
     const root = try a.print(".zig-cache/tmp/{s}", .{td.sub_path[0..]});
     const entry_path = try a.print("{s}/in.scss", .{root});
 
@@ -195,7 +198,7 @@ test "persistent resolver: each entry is warned of the modules it loads" {
     defer ast_cache.deinit();
     var state = PersistentResolverState.init(alloc, &pool, &source_cache, &ast_cache);
     defer state.deinit();
-    for (0..2) |entry| {
+    for (sources, 0..) |source, entry| {
         var report: std.Io.Writer.Allocating = .init(alloc);
         defer report.deinit();
         const saved_capture = error_format.stderr_capture;
@@ -203,8 +206,8 @@ test "persistent resolver: each entry is warned of the modules it loads" {
         defer error_format.stderr_capture = saved_capture;
         var opts: deprecation_mod.DeprecationOpts = .{};
         // Another path for each entry, which is recorded too.
-        const path = try a.print("{s}{d}", .{ entry_path, entry });
-        var result = try compiler_mod.parseResolveCompileWithPoolPhaseTimerCachesAndPersistent(a, "@use \"outer\";\n", path, &.{root}, null, &pool, &source_cache, &ast_cache, state.compileContext(), &opts, null, null);
+        const path = if (entry == 2) try a.print("{s}/_inner.scss", .{root}) else try a.print("{s}{d}", .{ entry_path, entry });
+        var result = try compiler_mod.parseResolveCompileWithPoolPhaseTimerCachesAndPersistent(a, source, path, &.{root}, null, &pool, &source_cache, &ast_cache, state.compileContext(), &opts, null, null);
         defer {
             result.color_pool.deinit(a);
             result.resolved.deinit();

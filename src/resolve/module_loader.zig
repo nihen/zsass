@@ -127,7 +127,7 @@ fn lineColOf(source: []const u8, offset: u32) struct { line: u32, col: u32 } {
 
 /// Warns of what another entry was warned of as it resolved the module at
 /// `path`.
-fn repeatWarnings(self: *ModuleResolver, path: []const u8, label: []const u8, deprecations: []const deprecation_mod.RecordedDeprecation) ResolveError!void {
+pub fn repeatWarnings(self: *ModuleResolver, path: []const u8, label: []const u8, deprecations: []const deprecation_mod.RecordedDeprecation) ResolveError!void {
     const opts = self.deprecation_opts orelse return;
     if (deprecations.len == 0) return;
     error_format.pushFrame(path, "", label);
@@ -171,7 +171,12 @@ pub fn resolveUserModule(self: *ModuleResolver, from_path: []const u8, url: []co
             self.config_unsafe.?.* = true;
             return error.UsermoduleIoFailure;
         }
-        if (id < self.entry_records_baseline) try repeatWarnings(self, resolved, label, self.records_ptr.items[id].deprecations);
+        const deprecations = self.records_ptr.items[id].deprecations;
+        if (id < self.entry_records_baseline) {
+            try repeatWarnings(self, resolved, label, deprecations);
+        } else if (deprecation_mod.activeRecorder()) |recorder| {
+            recorder.recordAgain(deprecations);
+        }
         return id;
     }
     perf.note(.resolve_record_miss);

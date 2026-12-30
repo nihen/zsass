@@ -537,6 +537,8 @@ pub const DeprecationRecorder = struct {
     items: std.ArrayListUnmanaged(RecordedDeprecation) = .empty,
     /// The recorder this one is nested in, which records the same.
     outer: ?*DeprecationRecorder = null,
+    /// Set for a recorder that keeps each warning once, by `warningKey`.
+    once: ?std.AutoHashMapUnmanaged(u64, void) = null,
     /// Set on any allocation failure; the capture is then rejected instead of
     /// risking an incomplete replay.
     failed: bool = false,
@@ -547,20 +549,45 @@ pub const DeprecationRecorder = struct {
             self.alloc.free(item.path);
         }
         self.items.deinit(self.alloc);
+        if (self.once) |*keys| keys.deinit(self.alloc);
         self.* = undefined;
+    }
+
+    /// Record what this entry was already warned of, in the recorders that
+    /// keep each warning once.
+    pub fn recordAgain(self: *DeprecationRecorder, items: []const RecordedDeprecation) void {
+        for (items) |d| {
+            var each: ?*DeprecationRecorder = self;
+            while (each) |recorder| : (each = recorder.outer) {
+                // A recorder has all that the ones nested in it have.
+                if (recorder.once == null or !recorder.append(d.kind, d.msg, d.path, d.line, d.col, d.end_line, d.end_col)) break;
+            }
+        }
     }
 
     fn record(self: *DeprecationRecorder, kind: DeprecationKind, msg: []const u8, path: []const u8, line: u32, col: u32, end_line: u32, end_col: u32) void {
         if (self.outer) |outer| outer.record(kind, msg, path, line, col, end_line, end_col);
-        if (self.failed) return;
+        _ = self.append(kind, msg, path, line, col, end_line, end_col);
+    }
+
+    /// False if the recorder has it already, or has failed.
+    fn append(self: *DeprecationRecorder, kind: DeprecationKind, msg: []const u8, path: []const u8, line: u32, col: u32, end_line: u32, end_col: u32) bool {
+        if (self.failed) return false;
+        if (self.once) |*keys| {
+            const known = keys.getOrPut(self.alloc, warningKey(kind, msg, path, line, col)) catch {
+                self.failed = true;
+                return false;
+            };
+            if (known.found_existing) return false;
+        }
         const msg_copy = self.alloc.dupe(u8, msg) catch {
             self.failed = true;
-            return;
+            return false;
         };
         const path_copy = self.alloc.dupe(u8, path) catch {
             self.alloc.free(msg_copy);
             self.failed = true;
-            return;
+            return false;
         };
         self.items.append(self.alloc, .{
             .kind = kind,
@@ -574,11 +601,17 @@ pub const DeprecationRecorder = struct {
             self.alloc.free(msg_copy);
             self.alloc.free(path_copy);
             self.failed = true;
+            return false;
         };
+        return true;
     }
 };
 
 threadlocal var active_recorder: ?*DeprecationRecorder = null;
+
+pub fn activeRecorder() ?*DeprecationRecorder {
+    return active_recorder;
+}
 
 /// Installs (or clears) the calling thread's deprecation recorder and returns
 /// the previous one so nested windows restore correctly.

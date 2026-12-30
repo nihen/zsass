@@ -15941,7 +15941,11 @@ fn resolveUserModule(self: *ModuleResolver, from_path: []const u8, url: []const 
 }
 
 fn resolveParsedModule(self: *ModuleResolver, ast: *const ast_flat.Ast, module_path: []const u8) ResolveError!u32 {
-    if (self.id_by_path_ptr.get(module_path)) |id| return id;
+    if (self.id_by_path_ptr.get(module_path)) |id| {
+        // Another entry loaded this one.
+        if (id < self.entry_records_baseline) try module_loader.repeatWarnings(self, module_path, "root stylesheet", self.records_ptr.items[id].deprecations);
+        return id;
+    }
     if (isVisiting(self, module_path)) return error.UsermoduleCircular;
     try self.visiting.append(self.meta, module_path);
     defer _ = self.visiting.pop();
@@ -15957,7 +15961,7 @@ fn resolveParsedModule(self: *ModuleResolver, ast: *const ast_flat.Ast, module_p
     defer error_format.popFrame();
 
     // Records that other entries take over keep what they warn of.
-    var recorder: deprecation_mod.DeprecationRecorder = .{ .alloc = self.records_alloc };
+    var recorder: deprecation_mod.DeprecationRecorder = .{ .alloc = self.records_alloc, .once = .empty };
     const outer_recorder = deprecation_mod.swapActiveRecorder(null);
     const records_warnings = self.config_unsafe != null and (if (self.deprecation_opts) |opts| !opts.quiet else false);
     recorder.outer = outer_recorder;
