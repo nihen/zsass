@@ -431,17 +431,15 @@ pub fn invokeCallableFromBuiltinSync(
 }
 
 /// The function or mixin of that name whose declaration in the current
-/// module's global scope ran last.
+/// module's global scope ran last. One that an `@import` brings from
+/// another module may not be noted.
 pub fn declaredCallable(self: anytype, kind: data_mod.CallableKind, name: []const u8) !?Value {
     const mod = &self.program.modules[self.current_module];
-    const names = switch (kind) {
-        .function => &mod.function_names,
-        .mixin => &mod.mixin_names,
-    };
-    if (lookupIdentifierIdMap(names, name) == null) return null;
+    if (mod.global_slots.count() == 0) return null;
     const variable = try data_mod.declaredCallableVariable(self.allocator, kind, name);
     defer self.allocator.free(variable);
-    const slot = lookupIdentifierIdMap(&mod.global_slots, variable) orelse return null;
+    std.mem.replaceScalar(u8, variable, '_', '-');
+    const slot = mod.global_slots.get(variable) orelse return null;
     if (!self.isModuleGlobalDeclared(self.current_module, slot)) return null;
     return self.mod_globals_bufs[self.current_module][slot];
 }

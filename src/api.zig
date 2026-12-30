@@ -6800,3 +6800,47 @@ test "api: a mixin or function in a block sees the variables a file imported aft
     try expectFilesCompileTo(&.{ .{ "_u.scss", "$z: 1;\n" }, .{ "_x.scss", "@use \"u\"; $a: 24;\n" } }, "$a: 9; r {@mixin k {q: $a} @import \"x\"; @include k; p: $a} s {p: $a}\n", "r {\n  q: 24;\n  p: 24;\n}\n\ns {\n  p: 24;\n}\n");
     try expectFilesCompileTo(&.{.{ "_y.scss", "$a: 24;\n" }}, "@use \"sass:meta\"; r {@function k() {@return meta.variable-exists(\"a\")} p: k(); @import \"y\"; p: k()}\n", "r {\n  p: false;\n  p: true;\n}\n");
 }
+
+test "api: a mixin or function that an import forwards replaces the one declared in its scope" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "@mixin g {p: 2}\n@function h() {@return 2}\n" }, .{ "_x.scss", "@forward \"a\";\n" } }, "r {@mixin g {p: 1} @function h() {@return 1} @import \"x\"; @include g; q: h()}\n", "r {\n  p: 2;\n  q: 2;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "@mixin g {p: 2}\n@function h() {@return 2}\n" }, .{ "_x.scss", "@forward \"a\";\n" } }, "r {@mixin g {p: 1} @function h() {@return 1} s {@import \"x\"; @include g; q: h()} q: h()}\n", "r s {\n  p: 1;\n  q: 1;\n}\nr {\n  q: 1;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "@mixin g {p: 2}\n@function h() {@return 2}\n" }, .{ "_x.scss", "@forward \"a\";\n" } }, "@function h() {@return 1} r {@import \"x\"; q: h()} s {q: h()}\n", "r {\n  q: 1;\n}\n\ns {\n  q: 1;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "@mixin g {p: 2}\n@function h() {@return 2}\n" }, .{ "_x.scss", "@forward \"a\";\n" } }, "@function h() {@return 1} @function k() {@return h()} @function f($x: h()) {@return $x} @import \"x\"; r {q: k() h() f()} @function h() {@return 4} s {q: k() h()}\n", "r {\n  q: 2 2 2;\n}\n\ns {\n  q: 4 4;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "@mixin g {p: 2}\n@function h() {@return 2}\n" }, .{ "_x.scss", "@forward \"a\";\n" }, .{ "_b.scss", "@mixin g {p: 7}\n@function h() {@return 7}\n" }, .{ "_x2.scss", "@forward \"b\";\n" } }, "@mixin k {@include g} @import \"x\"; r {@include k} @import \"x2\"; s {@include k}\n", "r {\n  p: 2;\n}\n\ns {\n  p: 7;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "@mixin g {p: 2}\n@function h() {@return 2}\n" }, .{ "_x.scss", "@forward \"a\";\n" } }, "@use \"sass:meta\"; @function h() {@return 1} @function k($n) {@return meta.call(meta.get-function($n))} @import \"x\"; r {q: k(\"h\")} @function h() {@return 5} s {q: k(\"h\")}\n", "r {\n  q: 2;\n}\n\ns {\n  q: 5;\n}\n");
+}
+
+test "api: a default of a mixin or function in a block that fails does so when it is used" {
+    // Verified with the official CLI.
+    try expectCompilesTo("@use \"sass:math\"; r {@mixin m($p: math.$foo) {p: $p} @include m(1)}\n", "r {\n  p: 1;\n}\n");
+    try expectCompileErrorMessage("@use \"sass:math\"; r {@mixin m($p: math.$foo) {p: $p} @include m}\n", "/tmp/in.scss", "Undefined variable.");
+    try expectCompilesTo("r {@function m($p: nope.$x) {@return $p} p: m(1)}\n", "r {\n  p: 1;\n}\n");
+    try expectCompilesTo("r {@function f($x: $missing, $y: 2) {@return $x $y} p: f(1, 9)}\n", "r {\n  p: 1 9;\n}\n");
+}
+
+test "api: a file that a content block imports may declare mixins and functions" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{.{ "_c.scss", "@mixin c {p: 1}\n$v: 3;\n" }}, "@mixin w {@content} r {@include w {@import \"c\"; @include c; q: $v}}\n", "r {\n  p: 1;\n  q: 3;\n}\n");
+}
+
+test "api: a mixin or function that a block imports sees the variables set there after it" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_y.scss", "@mixin m {p: $a}\n" }, .{ "_w.scss", "$a: 25;\n" } }, "$a: 1; r {@import \"y\"; @include m; $a: 24; @include m} s {p: $a}\n", "r {\n  p: 1;\n  p: 24;\n}\n\ns {\n  p: 1;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_y.scss", "@mixin m {p: $a}\n" }, .{ "_w.scss", "$a: 25;\n" } }, "r {@import \"y\"; @import \"w\"; @include m}\n", "r {\n  p: 25;\n}\n");
+}
+
+test "api: a lookup in a mixin or function finds a later declaration in every form" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{.{ "_me.scss", "@forward \"sass:meta\";\n" }}, "@use \"me\"; @function g() {@return 1} @function f() {@return me.call(me.get-function(\"g\"))} @function g() {@return 2} r {p: f()}\n", "r {\n  p: 2;\n}\n");
+    try expectCompilesTo("r {@function f() {@return pow(3)} @function pow($x) {@return $x * $x} p: f()}\n", "r {\n  p: 9;\n}\n");
+    try expectCompileErrorMessage("@use \"sass:meta\"; @function f() {@return meta.function-exists(\"g\", $typo: null)} @function g() {@return 1} r {p: f()}\n", "/tmp/in.scss", "No parameter named $typo.");
+    try expectCompileErrorMessage("@use \"sass:meta\"; @function f() {@return meta.mixin-exists(\"g\", false)} @mixin g {a: b} r {p: f()}\n", "/tmp/in.scss", "$module: false is neither a string nor a module reference.");
+}
+
+test "api: the mixins and functions a content block imports see its variables" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{.{ "_lib.scss", "@mixin m {p: $a}\n@mixin set($v) {$a: $v}\n@function f() {@return g()}\n@function g() {@return 1}\n" }}, "@mixin w {@content} $a: 1; r {@include w {@import \"lib\"; @include m; $a: 24; @include m; q: f()} p: $a}\n", "r {\n  p: 1;\n  p: 24;\n  q: 1;\n  p: 1;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_lib.scss", "@mixin m {p: $a}\n@mixin set($v) {$a: $v}\n@function f() {@return g()}\n@function g() {@return 1}\n" }}, "@mixin w {@content} r {$a: 24; @include w {@import \"lib\"; @include m; @include set(3); @include m} p: $a}\n", "r {\n  p: 24;\n  p: 3;\n  p: 3;\n}\n");
+    try expectFilesCompileTo(&.{.{ "_lib.scss", "@mixin m {p: $a}\n@mixin set($v) {$a: $v}\n@function f() {@return g()}\n@function g() {@return 1}\n" }}, "@mixin w {@each $i in 1 2 {@content($i)}} r {@include w using ($a) {@import \"lib\"; @include m}}\n", "r {\n  p: 1;\n  p: 2;\n}\n");
+}

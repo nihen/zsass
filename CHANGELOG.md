@@ -18,6 +18,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A variable that a content block sets is seen by the mixins and functions of
   the rule it is in: `r {$a: 24; @mixin m {@content; p: $a} @include m {$a:
   25}}` used 24.
+- A mixin or function that `@import` brings from a module replaces the one
+  declared in the same scope for the calls in earlier mixins and functions
+  too, and does not hide one declared outside the block it is imported in.
+- The mixins and functions of a file imported in a block or a content block
+  see the variables set there after the `@import`.
+- A default argument that fails, such as `$p: math.$foo`, has the message of
+  what failed instead of "Missing argument".
 - `@mixin` and `@function` in a content block are errors, and so are those in
   an `@if` or `@else` branch that does not run.
 - `calc(100% - calc(var(--v) * 1px))` is no longer an error: a nested

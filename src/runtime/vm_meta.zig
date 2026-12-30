@@ -1242,10 +1242,9 @@ fn resolveCurrentFunctionCallable(ctx: *BuiltinContext, name: []const u8) Builti
     const mod = &vm.program.modules[vm.current_module];
     const builtin_mod = @import("../builtin/mod.zig");
 
-    if (lookupIdentifierId(&mod.function_names, name)) |entry| {
-        if (try vm_dispatch.declaredCallable(vm, .function, name)) |callable| {
-            return try makeUserFunctionCallable(ctx, vm.current_module, callable.callableHandle(&vm.callable_payload_pool), entry.key);
-        }
+    if (try vm_dispatch.declaredCallable(vm, .function, name)) |callable| {
+        const shown = if (lookupIdentifierId(&mod.function_names, name)) |entry| entry.key else name;
+        return try makeUserFunctionCallable(ctx, callable.callableModuleId(&vm.callable_payload_pool), callable.callableHandle(&vm.callable_payload_pool), shown);
     }
     if (voidMapContainsIdentifier(&mod.ambiguous_star_functions, name)) {
         return reportAmbiguousGlobal("function");
@@ -1308,11 +1307,11 @@ fn mixinAcceptsContent(vm: *VM, module_id: u32, mixin_id: u32) bool {
 fn resolveCurrentMixinCallable(ctx: *BuiltinContext, name: []const u8) BuiltinError!?Value {
     const vm = getVM(ctx);
     const mod = &vm.program.modules[vm.current_module];
-    if (lookupIdentifierId(&mod.mixin_names, name)) |entry| {
-        if (try vm_dispatch.declaredCallable(vm, .mixin, name)) |callable| {
-            const id = callable.callableHandle(&vm.callable_payload_pool);
-            return try makeUserMixinCallable(ctx, vm.current_module, id, entry.key, mixinAcceptsContent(vm, vm.current_module, id));
-        }
+    if (try vm_dispatch.declaredCallable(vm, .mixin, name)) |callable| {
+        const module_id = callable.callableModuleId(&vm.callable_payload_pool);
+        const id = callable.callableHandle(&vm.callable_payload_pool);
+        const shown = if (lookupIdentifierId(&mod.mixin_names, name)) |entry| entry.key else name;
+        return try makeUserMixinCallable(ctx, module_id, id, shown, mixinAcceptsContent(vm, module_id, id));
     }
     if (voidMapContainsIdentifier(&mod.ambiguous_star_mixins, name)) {
         return reportAmbiguousGlobal("mixin");

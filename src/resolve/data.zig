@@ -163,6 +163,13 @@ pub const ResolvedExpr = struct {
 
 pub const CallableKind = enum { function, mixin };
 
+/// `name` is unescaped, with `-` for `_`.
+pub const CallableKey = struct { kind: CallableKind, name: InternId };
+
+/// Ends the entries of one key, each of which has the index of the one
+/// before it.
+pub const no_prev: u32 = std.math.maxInt(u32);
+
 /// No expression: see `late_callee`.
 pub const no_expr: ExprIndex = std.math.maxInt(ExprIndex);
 
@@ -172,10 +179,9 @@ pub const no_callable_id: u32 = std.math.maxInt(u32);
 /// A name looked up in a callable, which may run after a declaration that
 /// is resolved after it.
 pub const LateLookup = struct {
-    kind: CallableKind,
+    key: CallableKey,
+    prev: u32 = no_prev,
     use: Use,
-    /// Unescaped, with `-` for `_`.
-    name: InternId = .none,
     /// The expression that looks a function up, or the `@include`.
     node: u32,
     name_id: InternId = .none,
@@ -200,7 +206,8 @@ pub fn declaredCallableVariable(alloc: std.mem.Allocator, kind: CallableKind, na
     return std.fmt.allocPrint(alloc, "-\x00declared-{s}-{s}", .{ @tagName(kind), name });
 }
 
-pub const GlobalCallable = struct { kind: CallableKind, name: InternId, id: u32 };
+/// `id` is `no_callable_id` for one that an `@import` brings from a module.
+pub const GlobalCallable = struct { id: u32, prev: u32 };
 
 pub const StmtKind = enum(u8) {
     rule,
@@ -599,6 +606,11 @@ pub const ResolvedProgram = struct {
         content_block: u32,
     }) = .empty,
     late_lookups: std.ArrayListUnmanaged(LateLookup) = .empty,
+    /// The last entry of each in `late_lookups`, `global_callables` and the
+    /// resolver's `block_callables`.
+    last_late_lookup: std.AutoHashMapUnmanaged(CallableKey, u32) = .empty,
+    last_global_callable: std.AutoHashMapUnmanaged(CallableKey, u32) = .empty,
+    last_block_callable: std.AutoHashMapUnmanaged(CallableKey, u32) = .empty,
     /// The declarations in the global scope, in order.
     global_callables: std.ArrayListUnmanaged(GlobalCallable) = .empty,
     content_stmts: std.ArrayListUnmanaged(struct { arg_start: u32, arg_count: u32 }) = .empty,
@@ -748,6 +760,9 @@ pub const ResolvedProgram = struct {
         self.each_slots.deinit(alloc);
         self.include_stmts.deinit(alloc);
         self.late_lookups.deinit(alloc);
+        self.last_late_lookup.deinit(alloc);
+        self.last_global_callable.deinit(alloc);
+        self.last_block_callable.deinit(alloc);
         self.global_callables.deinit(alloc);
         self.content_stmts.deinit(alloc);
         self.extend_stmts.deinit(alloc);

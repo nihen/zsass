@@ -21473,7 +21473,7 @@ test "vm: unresolved parameter defaults are not evaluated until omitted" {
     );
 
     try std.testing.expectError(
-        error.BuiltinArity,
+        error.SassError,
         expectVmCss(
             \\@mixin maybe($color: missing.$color) {
             \\  color: $color;
