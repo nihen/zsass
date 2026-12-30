@@ -8,6 +8,7 @@ const intern_pool_mod = @import("../runtime/intern_pool.zig");
 const data = @import("data.zig");
 const names = @import("names.zig");
 const name_lookup = @import("name_lookup.zig");
+const stack_guard = @import("../runtime/stack_guard.zig");
 
 const CallableTarget = data.CallableTarget;
 const ForwardRuleResolved = data.ForwardRuleResolved;
@@ -209,6 +210,8 @@ const ForwardedMembers = struct {
             },
             .builtin_module => |module| {
                 self.owns_builtins = true;
+                // The names are put in a map for each comparison.
+                if (!stack_guard.chargeWork(256)) return error.OutOfMemory;
                 errdefer self.builtins.deinit(alloc);
                 switch (kind) {
                     .variable => if (std.mem.eql(u8, module, "math")) {
@@ -290,6 +293,7 @@ const ForwardedMembers = struct {
         first: *?[]const u8,
         first_id: *u32,
     ) ResolveError!void {
+        if (!stack_guard.chargeWork(4 * @as(u64, map.count()))) return error.OutOfMemory;
         var it = map.iterator();
         while (it.next()) |e| {
             const key = e.key_ptr.*;
@@ -309,6 +313,14 @@ const ForwardedMembers = struct {
     }
 };
 
+/// Whether a name can begin with both prefixes.
+fn prefixesMeet(a: ?[]const u8, b: ?[]const u8) bool {
+    const x = a orelse return true;
+    const y = b orelse return true;
+    const len = @min(x.len, y.len);
+    return name_lookup.identifierEq(x[0..len], y[0..len]);
+}
+
 /// A member both `old` and `new` forward that is not the same in each.
 pub fn forwardConflict(
     alloc: std.mem.Allocator,
@@ -317,6 +329,9 @@ pub fn forwardConflict(
     old: ForwardRuleResolved,
     new: ForwardRuleResolved,
 ) ResolveError!?ForwardConflict {
+    // Each `@forward` is compared with all before it.
+    if (!stack_guard.chargeWork(1)) return error.OutOfMemory;
+    if (!prefixesMeet(old.prefix, new.prefix)) return null;
     for ([_]MemberKind{ .variable, .function, .mixin }) |kind| {
         var a = try ForwardedMembers.init(alloc, loader, old, kind);
         defer a.deinit(alloc);
@@ -328,6 +343,20 @@ pub fn forwardConflict(
     }
     return null;
 }
+
+/// The built-in functions or mixins a module forwards, which are found by
+/// their names with `_` as `-`.
+const ForwardedBuiltins = struct {
+    out: *std.StringHashMapUnmanaged(u32),
+    ids: std.StringHashMapUnmanaged(u32) = .empty,
+
+    fn put(self: *ForwardedBuiltins, alloc: std.mem.Allocator, name: []const u8, id: u32, from_import: bool) !void {
+        const known = try self.ids.getOrPut(alloc, try name_lookup.canonicalAliasKeyAlloc(alloc, name));
+        if (known.found_existing and (known.value_ptr.* == id or !from_import)) return;
+        known.value_ptr.* = id;
+        try self.out.put(alloc, name, id);
+    }
+};
 
 fn mergeForwardVarExport(
     alloc: std.mem.Allocator,
@@ -558,6 +587,8 @@ pub fn buildModuleExports(
         if (!out.placeholders.contains(name)) try out.placeholders.put(meta_alloc, name, {});
     }
 
+    var forwarded_functions: ForwardedBuiltins = .{ .out = &out.builtin_functions };
+    var forwarded_mixins: ForwardedBuiltins = .{ .out = &out.builtin_mixins };
     for (forward_rules) |fr| {
         switch (fr.target) {
             .builtin_module => |module_name| {
@@ -576,20 +607,14 @@ pub fn buildModuleExports(
                     if (builtin_mod.memberOrder(module_name, name) >= 1000) continue;
                     const out_name = try withForwardPrefix(prog, fr.prefix, name);
                     if (!forwardAllowsPlain(out_name, fr.show, fr.hide)) continue;
-                    if (lookupIdentifierIdInsensitive(&out.builtin_functions, out_name)) |existing| {
-                        if (existing == e.value_ptr.* or !fr.from_import) continue;
-                    }
-                    try out.builtin_functions.put(meta_alloc, out_name, e.value_ptr.*);
+                    try forwarded_functions.put(meta_alloc, out_name, e.value_ptr.*, fr.from_import);
                 }
                 var mbit = builtin_mixins.iterator();
                 while (mbit.next()) |e| {
                     const name = e.key_ptr.*;
                     const out_name = try withForwardPrefix(prog, fr.prefix, name);
                     if (!forwardAllowsPlain(out_name, fr.show, fr.hide)) continue;
-                    if (lookupIdentifierIdInsensitive(&out.builtin_mixins, out_name)) |existing| {
-                        if (existing == e.value_ptr.* or !fr.from_import) continue;
-                    }
-                    try out.builtin_mixins.put(meta_alloc, out_name, e.value_ptr.*);
+                    try forwarded_mixins.put(meta_alloc, out_name, e.value_ptr.*, fr.from_import);
                 }
                 if (std.mem.eql(u8, module_name, "math")) {
                     for (builtin_mod.math_variable_names, 0..) |name, index| {
@@ -707,10 +732,7 @@ pub fn buildModuleExports(
                     const name = e.key_ptr.*;
                     const out_name = try withForwardPrefix(prog, fr.prefix, name);
                     if (!forwardAllowsPlain(out_name, fr.show, fr.hide)) continue;
-                    if (lookupIdentifierIdInsensitive(&out.builtin_functions, out_name)) |existing| {
-                        if (existing == e.value_ptr.* or !fr.from_import) continue;
-                    }
-                    try out.builtin_functions.put(meta_alloc, out_name, e.value_ptr.*);
+                    try forwarded_functions.put(meta_alloc, out_name, e.value_ptr.*, fr.from_import);
                 }
                 var bvit = dep.builtin_vars.iterator();
                 while (bvit.next()) |e| {
@@ -723,10 +745,7 @@ pub fn buildModuleExports(
                     const name = e.key_ptr.*;
                     const out_name = try withForwardPrefix(prog, fr.prefix, name);
                     if (!forwardAllowsPlain(out_name, fr.show, fr.hide)) continue;
-                    if (lookupIdentifierIdInsensitive(&out.builtin_mixins, out_name)) |existing| {
-                        if (existing == e.value_ptr.* or !fr.from_import) continue;
-                    }
-                    try out.builtin_mixins.put(meta_alloc, out_name, e.value_ptr.*);
+                    try forwarded_mixins.put(meta_alloc, out_name, e.value_ptr.*, fr.from_import);
                 }
                 var fpit = dep.placeholders.iterator();
                 while (fpit.next()) |e| {
@@ -746,12 +765,16 @@ pub fn buildModuleExports(
         .{ .own = &prog.function_names, .fwd = &out.builtin_functions },
         .{ .own = &prog.mixin_names, .fwd = &out.builtin_mixins },
     }) |pair| {
-        var fwd_it = pair.fwd.iterator();
-        while (fwd_it.next()) |e| {
-            if (lookupIdentifierIdInsensitive(pair.own, e.key_ptr.*) == null) continue;
-            pair.fwd.removeByPtr(e.key_ptr);
-            fwd_it = pair.fwd.iterator();
+        if (pair.own.count() == 0 or pair.fwd.count() == 0) continue;
+        var own: std.StringHashMapUnmanaged(void) = .empty;
+        var own_it = pair.own.keyIterator();
+        while (own_it.next()) |name| try own.put(meta_alloc, try name_lookup.canonicalAliasKeyAlloc(meta_alloc, name.*), {});
+        var shadowed: std.ArrayListUnmanaged([]const u8) = .empty;
+        var fwd_it = pair.fwd.keyIterator();
+        while (fwd_it.next()) |name| {
+            if (own.contains(try name_lookup.canonicalAliasKeyAlloc(meta_alloc, name.*))) try shadowed.append(meta_alloc, name.*);
         }
+        for (shadowed.items) |name| _ = pair.fwd.remove(name);
     }
 
     return out;

@@ -338,6 +338,15 @@ pub const ChunkRef = union(enum) {
 const LoadCssConfig = vm_cross_module.LoadCssConfig;
 const LoadCssSeedBinding = vm_cross_module.LoadCssSeedBinding;
 
+/// The items and numbers in the pools of saved values: all of them, and those
+/// in use when they were last counted.
+const SavedValueUsage = struct { held: usize = 0, live: usize = 0 };
+
+/// A value that means something only in the run that made it.
+fn isBoundToRun(value: Value) bool {
+    return value.kind() == .callable or value.kind() == .calc_fragment or value.kind() == .interp_fragment;
+}
+
 const LoadCssSavedState = struct {
     values: []Value,
     declared: []bool,
@@ -538,6 +547,9 @@ pub const VM = struct {
     flow_scope_stack: std.ArrayListUnmanaged(FlowScope) = .empty,
     flow_saved_slots: std.ArrayListUnmanaged(FlowSavedSlot) = .empty,
     list_pool: std.ArrayListUnmanaged([]Value) = .empty,
+    /// Holds the lists in `list_pool` that are copies of saved values. The
+    /// other lists there may be the program's, and are not freed.
+    copied_lists: ?std.heap.ArenaAllocator = null,
     list_source_shapes: std.AutoHashMapUnmanaged(u32, ListSourceShape) = .empty,
     /// Where a list holding a division as written was written, by its
     /// handle: what taking that division out warns at.
@@ -852,11 +864,15 @@ pub const VM = struct {
     load_css_state_list_pool_ptr: ?*std.ArrayListUnmanaged([]Value) = null,
     load_css_state_number_pool_owner: value_mod.NumberPool = .empty,
     load_css_state_number_pool_ptr: ?*value_mod.NumberPool = null,
+    load_css_state_usage_owner: SavedValueUsage = .{},
+    load_css_state_usage_ptr: ?*SavedValueUsage = null,
     /// The values modules were configured with, for when one runs again.
     /// They refer to the pools of the saved states.
     load_css_configs_owner: std.ArrayListUnmanaged(SavedConfig) = .empty,
     /// What `configure_global` gave the variables of this program's modules.
     run_configured: std.ArrayListUnmanaged(RunConfigured) = .empty,
+    /// What `configuredCopy` made.
+    configured_copies: std.ArrayListUnmanaged(RunConfigured) = .empty,
     /// The modules that a `with` clause of this program configures although
     /// the one that loads it with `meta.load-css()` has loaded them.
     config_conflicts: std.ArrayListUnmanaged(u32) = .empty,
@@ -1040,6 +1056,7 @@ pub const VM = struct {
         self.flow_scope_stack.deinit(self.allocator);
         self.flow_saved_slots.deinit(self.allocator);
         self.list_pool.deinit(self.allocator);
+        if (self.copied_lists) |lists| lists.deinit();
         self.number_pool.deinit(self.allocator);
         self.callable_payload_pool.deinit(self.allocator);
         self.list_meta_pool.deinit(self.allocator);
@@ -1116,6 +1133,7 @@ pub const VM = struct {
         self.load_css_state_number_pool_owner.deinit(self.allocator);
         self.load_css_configs_owner.deinit(self.allocator);
         self.run_configured.deinit(self.allocator);
+        self.configured_copies.deinit(self.allocator);
         self.config_conflicts.deinit(self.allocator);
         if (self.load_css_visible_modules_ptr == &self.load_css_visible_modules_owner) {
             self.load_css_visible_modules_owner.deinit(self.allocator);
@@ -1529,8 +1547,10 @@ pub const VM = struct {
         }
         self.load_css_state_list_pool_owner.clearRetainingCapacity();
         self.load_css_state_number_pool_owner.clearRetainingCapacity();
+        self.load_css_state_usage_owner = .{};
         self.load_css_configs_owner.clearRetainingCapacity();
         self.run_configured.clearRetainingCapacity();
+        self.configured_copies.clearRetainingCapacity();
         self.load_css_seeds_noted = false;
     }
 
@@ -1560,11 +1580,12 @@ pub const VM = struct {
         if (self.load_css_state_number_pool_ptr == null) {
             self.load_css_state_number_pool_ptr = &self.load_css_state_number_pool_owner;
         }
-        return .{ .lists = self.ensureLoadCssStateListPool(), .numbers = self.load_css_state_number_pool_ptr.? };
+        return .{ .items = self.allocator, .lists = self.ensureLoadCssStateListPool(), .numbers = self.load_css_state_number_pool_ptr.?, .usage = self.load_css_state_usage_ptr orelse &self.load_css_state_usage_owner };
     }
 
     fn valuePools(self: *VM) ValuePools {
-        return .{ .lists = &self.list_pool, .numbers = &self.number_pool };
+        if (self.copied_lists == null) self.copied_lists = .init(self.allocator);
+        return .{ .lists = &self.list_pool, .numbers = &self.number_pool, .items = self.copied_lists.?.allocator() };
     }
 
     fn ensureLoadCssVisibleModules(self: *VM) *std.ArrayListUnmanaged(VisibleLoadCssModule) {
@@ -1662,6 +1683,7 @@ pub const VM = struct {
         tag: u32,
     ) VMError!void {
         const list = self.ensureLoadCssVisibleModules();
+        if (!stack_guard.chargeWork(list.items.len / 8 + self.rule_ir.extend_edges.items.len / 4)) return error.OutOfMemory;
         for (list.items) |entry| {
             if (entry.owner_module == owner_module and entry.tag == tag) return;
         }
@@ -1701,18 +1723,11 @@ pub const VM = struct {
         }
     }
 
+    /// Whether the value can be saved: no function or calculation is in it.
     fn persistableLoadCssValue(src_list_pool: []const []Value, value: Value) bool {
-        if (stack_guard.overflowed()) return false;
-        if (value.kind() == .list) {
-            const handle: usize = @intCast(value.listHandle());
-            if (handle >= src_list_pool.len) return false;
-            for (src_list_pool[handle]) |item| {
-                if (!persistableLoadCssValue(src_list_pool, item)) return false;
-            }
-            return true;
-        }
-        if (value.kind() == .callable or value.kind() == .calc_fragment or value.kind() == .interp_fragment) return false;
-        return true;
+        var walk: ListWalk = .{};
+        defer walk.deinit();
+        return walk.find(src_list_pool, value, isBoundToRun) == null;
     }
 
     const SavedConfig = struct { path: InternId, slot: u32, value: Value };
@@ -1721,24 +1736,45 @@ pub const VM = struct {
     const ValuePools = struct {
         lists: *std.ArrayListUnmanaged([]Value),
         numbers: *value_mod.NumberPool,
+        /// What the items of its lists are allocated with.
+        items: std.mem.Allocator,
+        /// For the pools of saved values.
+        usage: ?*SavedValueUsage = null,
     };
 
+    /// A copy of `value` in the pools `dst`; null when it cannot be saved.
     fn clonePersistableLoadCssValue(self: *VM, dst: ValuePools, src: ValuePools, value: Value) std.mem.Allocator.Error!?Value {
+        var lists: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        defer lists.deinit(self.allocator);
+        return self.cloneSavedValue(dst, src, value, &lists);
+    }
+
+    /// `lists` has the copies of the lists of `src` copied so far: a list in
+    /// several places of a value stays one.
+    fn cloneSavedValue(self: *VM, dst: ValuePools, src: ValuePools, value: Value, lists: *std.AutoHashMapUnmanaged(u32, u32)) std.mem.Allocator.Error!?Value {
         try stack_guard.check();
         if (value.kind() == .list) {
-            const handle: usize = @intCast(value.listHandle());
-            if (handle >= src.lists.items.len) return null;
-            const src_items = src.lists.items[handle];
-            const dst_items = try self.allocator.alloc(Value, src_items.len);
-            errdefer self.allocator.free(dst_items);
-            for (src_items, 0..) |item, i| {
-                dst_items[i] = (try self.clonePersistableLoadCssValue(dst, src, item)) orelse {
-                    self.allocator.free(dst_items);
-                    return null;
-                };
-            }
-            const dst_handle: u32 = @intCast(dst.lists.items.len);
-            try dst.lists.append(self.allocator, dst_items);
+            const src_handle: u32 = @intCast(value.listHandle());
+            if (src_handle >= src.lists.items.len) return null;
+            const dst_handle: u32 = lists.get(src_handle) orelse copy: {
+                const src_items = src.lists.items[src_handle];
+                if (!stack_guard.chargeWork(1 + src_items.len)) return error.OutOfMemory;
+                const dst_items = try dst.items.alloc(Value, src_items.len);
+                errdefer dst.items.free(dst_items);
+                for (src_items, dst_items) |item, *copy| {
+                    copy.* = (try self.cloneSavedValue(dst, src, item, lists)) orelse {
+                        dst.items.free(dst_items);
+                        return null;
+                    };
+                }
+                // Nothing fails once the pool has the items.
+                try lists.ensureUnusedCapacity(self.allocator, 1);
+                const handle: u32 = @intCast(dst.lists.items.len);
+                try dst.lists.append(self.allocator, dst_items);
+                if (dst.usage) |usage| usage.held += 1 + dst_items.len;
+                lists.putAssumeCapacity(src_handle, handle);
+                break :copy handle;
+            };
             return Value.listWithMetaEx(
                 dst_handle,
                 value.listSeparator(self.list_meta_pool.items),
@@ -1747,11 +1783,99 @@ pub const VM = struct {
                 value.listCoerceSlash(self.list_meta_pool.items),
             );
         }
-        if (value.kind() == .callable or value.kind() == .calc_fragment or value.kind() == .interp_fragment) return null;
+        if (isBoundToRun(value)) return null;
         if (value.kind() == .number) {
+            if (dst.usage) |usage| usage.held += 1;
             return try Value.number(value.asF64(src.numbers), value.unitId(src.numbers), dst.numbers, self.allocator);
         }
         return value;
+    }
+
+    /// Whether `old`, of the pools `dst`, is what a copy of `value` would be.
+    fn sameSavedValue(self: *VM, dst: ValuePools, src: ValuePools, old: Value, value: Value) std.mem.Allocator.Error!bool {
+        if (old.kind() != value.kind()) return false;
+        var lists: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        defer lists.deinit(self.allocator);
+        return self.sameValueAs(dst, src, old, value, &lists);
+    }
+
+    /// `lists` has the lists of `src` compared so far with those of `dst`
+    /// they are the same as.
+    fn sameValueAs(self: *VM, dst: ValuePools, src: ValuePools, old: Value, value: Value, lists: *std.AutoHashMapUnmanaged(u32, u32)) std.mem.Allocator.Error!bool {
+        try stack_guard.check();
+        if (old.kind() != value.kind()) return false;
+        switch (value.kind()) {
+            .number => return old.unitId(dst.numbers) == value.unitId(src.numbers) and
+                @as(u64, @bitCast(old.asF64(dst.numbers))) == @as(u64, @bitCast(value.asF64(src.numbers))),
+            .list => {
+                const metas = self.list_meta_pool.items;
+                if (old.listSeparator(metas) != value.listSeparator(metas) or
+                    old.listBracketed(metas) != value.listBracketed(metas) or
+                    old.listIsMap(metas) != value.listIsMap(metas) or
+                    old.listCoerceSlash(metas) != value.listCoerceSlash(metas)) return false;
+                const old_handle: u32 = @intCast(old.listHandle());
+                const handle: u32 = @intCast(value.listHandle());
+                if (old_handle >= dst.lists.items.len or handle >= src.lists.items.len) return false;
+                // What is known of a list by its handle is not in the copy.
+                if (dst.lists == &self.list_pool and (self.arglist_keyword_lists.contains(old_handle) or
+                    self.slash_list_preserve.contains(old_handle) or self.list_source_shapes.contains(old_handle))) return false;
+                if (lists.get(handle)) |known| return known == old_handle;
+                const old_items = dst.lists.items[old_handle];
+                const items = src.lists.items[handle];
+                if (old_items.len != items.len) return false;
+                if (!stack_guard.chargeWork(1 + items.len / 4)) return error.OutOfMemory;
+                for (old_items, items) |old_item, item| {
+                    if (!try self.sameValueAs(dst, src, old_item, item, lists)) return false;
+                }
+                try lists.put(self.allocator, handle, old_handle);
+                return true;
+            },
+            else => return std.meta.eql(old, value),
+        }
+    }
+
+    /// Frees the lists and numbers of saved values that others have taken
+    /// the place of, once they may be the greater part.
+    fn compactSavedValues(self: *VM) std.mem.Allocator.Error!void {
+        const old = self.loadCssStatePools();
+        const usage = old.usage.?;
+        if (usage.held < 4096 or usage.held / 2 < usage.live) return;
+        var lists: std.ArrayListUnmanaged([]Value) = .empty;
+        var numbers: value_mod.NumberPool = .empty;
+        var new_usage: SavedValueUsage = .{};
+        errdefer {
+            for (lists.items) |items| self.allocator.free(items);
+            lists.deinit(self.allocator);
+            numbers.deinit(self.allocator);
+        }
+        const new: ValuePools = .{ .items = self.allocator, .lists = &lists, .numbers = &numbers, .usage = &new_usage };
+        // The copies are put in place once all of them are made.
+        var copies: std.ArrayListUnmanaged(Value) = .empty;
+        defer copies.deinit(self.allocator);
+        const map = self.ensureLoadCssStateMap();
+        var states = map.valueIterator();
+        while (states.next()) |state| for (state.values) |value| {
+            try copies.append(self.allocator, (try self.clonePersistableLoadCssValue(new, old, value)) orelse Value.nil_v);
+        };
+        for (self.loadCssConfigs().items) |saved| {
+            try copies.append(self.allocator, (try self.clonePersistableLoadCssValue(new, old, saved.value)) orelse Value.nil_v);
+        }
+        var next: usize = 0;
+        states = map.valueIterator();
+        while (states.next()) |state| for (state.values) |*value| {
+            value.* = copies.items[next];
+            next += 1;
+        };
+        for (self.loadCssConfigs().items) |*saved| {
+            saved.value = copies.items[next];
+            next += 1;
+        }
+        for (old.lists.items) |items| self.allocator.free(items);
+        old.lists.deinit(self.allocator);
+        old.numbers.deinit(self.allocator);
+        old.lists.* = lists;
+        old.numbers.* = numbers;
+        usage.* = .{ .held = new_usage.held, .live = new_usage.held };
     }
 
     fn copyPersistableLoadCssState(
@@ -1764,9 +1888,14 @@ pub const VM = struct {
         src: ValuePools,
     ) VMError!void {
         const n = @min(@min(dst_values.len, dst_declared.len), @min(src_values.len, src_declared.len));
+        if (!stack_guard.chargeWork(n)) return error.OutOfMemory;
         var i: usize = 0;
         while (i < n) : (i += 1) {
             if (!persistableLoadCssValue(src.lists.items, src_values[i])) continue;
+            if (try self.sameSavedValue(dst, src, dst_values[i], src_values[i])) {
+                dst_declared[i] = src_declared[i];
+                continue;
+            }
             dst_values[i] = (try self.clonePersistableLoadCssValue(dst, src, src_values[i])) orelse continue;
             dst_declared[i] = src_declared[i];
         }
@@ -1790,6 +1919,7 @@ pub const VM = struct {
     pub fn flushLoadCssStates(self: *VM) VMError!void {
         _ = self.ensureLoadCssStateMap();
         for (self.load_css_saved_modules.items) |module_id| try self.snapshotModuleLoadCssState(module_id);
+        try self.compactSavedValues();
     }
 
     fn snapshotModuleLoadCssState(self: *VM, module_id: u32) VMError!void {
@@ -1801,6 +1931,16 @@ pub const VM = struct {
 
         const values_src = self.mod_globals_bufs[module_id];
         const declared_src = self.mod_global_declared_bufs[module_id];
+        const map = self.ensureLoadCssStateMap();
+        if (map.get(path)) |saved| if (saved.values.len == values_src.len and saved.declared.len == declared_src.len) {
+            // What has not changed since keeps its copy.
+            for (saved.values, saved.declared, values_src) |*value, *is_declared, current| {
+                if (persistableLoadCssValue(self.list_pool.items, current)) continue;
+                value.* = Value.nil_v;
+                is_declared.* = false;
+            }
+            return self.copyPersistableLoadCssState(saved.values, saved.declared, self.loadCssStatePools(), values_src, declared_src, self.valuePools());
+        };
         const values = try self.allocator.alloc(Value, values_src.len);
         errdefer self.allocator.free(values);
         @memset(values, Value.nil_v);
@@ -1817,17 +1957,15 @@ pub const VM = struct {
             self.valuePools(),
         );
 
-        const map = self.ensureLoadCssStateMap();
-        const gop = try map.getOrPut(self.allocator, path);
-        if (!gop.found_existing) {
-            gop.key_ptr.* = try self.allocator.dupe(u8, path);
-            gop.value_ptr.* = .{ .values = values, .declared = declared };
+        if (map.getPtr(path)) |saved| {
+            self.allocator.free(saved.values);
+            self.allocator.free(saved.declared);
+            saved.* = .{ .values = values, .declared = declared };
             return;
         }
-
-        self.allocator.free(gop.value_ptr.*.values);
-        self.allocator.free(gop.value_ptr.*.declared);
-        gop.value_ptr.* = .{ .values = values, .declared = declared };
+        const key = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(key);
+        try map.put(self.allocator, key, .{ .values = values, .declared = declared });
     }
 
     fn seedModulesFromLoadCssState(self: *VM) VMError!void {
@@ -1885,7 +2023,7 @@ pub const VM = struct {
     /// kinds we can re-materialize by value, with no sidecar state keyed by
     /// this VM's list handles (slash-preserve, arglist keywords, source
     /// shapes). A false here disqualifies the whole module snapshot.
-    fn crossEntryValueMovable(self: *const VM, value: Value) bool {
+    fn crossEntryValueMovable(self: *const VM, value: Value, walk: *ListWalk) bool {
         if (stack_guard.overflowed()) return false;
         switch (value.kind()) {
             .nil, .boolean, .string, .number, .color => return true,
@@ -1896,8 +2034,8 @@ pub const VM = struct {
                 if (self.slash_list_preserve.contains(handle)) return false;
                 if (self.arglist_keyword_lists.contains(handle)) return false;
                 if (self.list_source_shapes.contains(handle)) return false;
-                for (self.list_pool.items[hidx]) |item| {
-                    if (!self.crossEntryValueMovable(item)) return false;
+                for (walk.enter(self.list_pool.items, value) orelse return true) |item| {
+                    if (!self.crossEntryValueMovable(item, walk)) return false;
                 }
                 return true;
             },
@@ -1909,6 +2047,7 @@ pub const VM = struct {
         self: *const VM,
         cache: *cross_entry_state_mod.CrossEntryModuleStates,
         value: Value,
+        lists: *std.AutoHashMapUnmanaged(u32, u32),
     ) std.mem.Allocator.Error!Value {
         try stack_guard.check();
         switch (value.kind()) {
@@ -1923,14 +2062,21 @@ pub const VM = struct {
                 return Value.colorWithHandle(handle);
             },
             .list => {
-                const src_items = self.list_pool.items[@intCast(value.listHandle())];
-                const dst_items = try cache.allocator.alloc(Value, src_items.len);
-                errdefer cache.allocator.free(dst_items);
-                for (src_items, 0..) |item, i| {
-                    dst_items[i] = try self.cloneValueIntoCrossEntryCache(cache, item);
-                }
-                const dst_handle: u32 = std.math.cast(u32, cache.list_pool.items.len) orelse return error.OutOfMemory;
-                try cache.list_pool.append(cache.allocator, dst_items);
+                const src_handle: u32 = @intCast(value.listHandle());
+                const dst_handle: u32 = lists.get(src_handle) orelse copy: {
+                    const src_items = self.list_pool.items[src_handle];
+                    if (!stack_guard.chargeWork(1 + src_items.len)) return error.OutOfMemory;
+                    const dst_items = try cache.allocator.alloc(Value, src_items.len);
+                    errdefer cache.allocator.free(dst_items);
+                    for (src_items, 0..) |item, i| {
+                        dst_items[i] = try self.cloneValueIntoCrossEntryCache(cache, item, lists);
+                    }
+                    try lists.ensureUnusedCapacity(self.allocator, 1);
+                    const handle: u32 = std.math.cast(u32, cache.list_pool.items.len) orelse return error.OutOfMemory;
+                    try cache.list_pool.append(cache.allocator, dst_items);
+                    lists.putAssumeCapacity(src_handle, handle);
+                    break :copy handle;
+                };
                 return Value.listWithMetaEx(
                     dst_handle,
                     value.listSeparator(self.list_meta_pool.items),
@@ -1947,6 +2093,7 @@ pub const VM = struct {
         self: *VM,
         cache: *const cross_entry_state_mod.CrossEntryModuleStates,
         value: Value,
+        lists: *std.AutoHashMapUnmanaged(u32, u32),
     ) std.mem.Allocator.Error!Value {
         try stack_guard.check();
         switch (value.kind()) {
@@ -1961,14 +2108,21 @@ pub const VM = struct {
                 return Value.colorWithHandle(handle);
             },
             .list => {
-                const src_items = cache.list_pool.items[@intCast(value.listHandle())];
-                const dst_items = try self.allocator.alloc(Value, src_items.len);
-                errdefer self.allocator.free(dst_items);
-                for (src_items, 0..) |item, i| {
-                    dst_items[i] = try self.materializeValueFromCrossEntryCache(cache, item);
-                }
-                const dst_handle: u32 = std.math.cast(u32, self.list_pool.items.len) orelse return error.OutOfMemory;
-                try self.list_pool.append(self.allocator, dst_items);
+                const src_handle: u32 = @intCast(value.listHandle());
+                const dst_handle: u32 = lists.get(src_handle) orelse copy: {
+                    const src_items = cache.list_pool.items[src_handle];
+                    if (!stack_guard.chargeWork(1 + src_items.len)) return error.OutOfMemory;
+                    const dst_items = try self.allocator.alloc(Value, src_items.len);
+                    errdefer self.allocator.free(dst_items);
+                    for (src_items, 0..) |item, i| {
+                        dst_items[i] = try self.materializeValueFromCrossEntryCache(cache, item, lists);
+                    }
+                    try lists.ensureUnusedCapacity(self.allocator, 1);
+                    const handle: u32 = std.math.cast(u32, self.list_pool.items.len) orelse return error.OutOfMemory;
+                    try self.list_pool.append(self.allocator, dst_items);
+                    lists.putAssumeCapacity(src_handle, handle);
+                    break :copy handle;
+                };
                 return Value.listWithMetaEx(
                     dst_handle,
                     value.listSeparator(value_mod.empty_list_meta_pool),
@@ -2134,8 +2288,10 @@ pub const VM = struct {
             const saved = cache.map.get(mod.module_path) orelse continue;
             const dst_values = self.mod_globals_bufs[mid];
             const dst_declared = self.mod_global_declared_bufs[mid];
+            var lists: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+            defer lists.deinit(self.allocator);
             for (saved.values, 0..) |sv, i| {
-                dst_values[i] = try self.materializeValueFromCrossEntryCache(cache, sv);
+                dst_values[i] = try self.materializeValueFromCrossEntryCache(cache, sv, &lists);
             }
             @memcpy(dst_declared, saved.declared);
             self.executed_modules[mid] = true;
@@ -2163,18 +2319,24 @@ pub const VM = struct {
 
         const src_values = self.mod_globals_bufs[mid];
         const src_declared = self.mod_global_declared_bufs[mid];
+        var walk: ListWalk = .{};
+        defer walk.deinit();
         for (src_values) |v| {
-            if (!self.crossEntryValueMovable(v)) {
+            if (!self.crossEntryValueMovable(v, &walk)) {
                 perf.note(.cross_entry_save_rejected);
                 return;
             }
         }
+        // The search ends early at a limit: what it did not see is not known.
+        if (stack_guard.limitReached()) return;
         perf.note(.cross_entry_save);
 
+        var lists: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        defer lists.deinit(self.allocator);
         const values = cache.allocator.alloc(Value, src_values.len) catch return;
         var cloned: usize = 0;
         for (src_values, 0..) |v, i| {
-            values[i] = self.cloneValueIntoCrossEntryCache(cache, v) catch {
+            values[i] = self.cloneValueIntoCrossEntryCache(cache, v, &lists) catch {
                 cache.allocator.free(values);
                 return;
             };
@@ -2268,6 +2430,7 @@ pub const VM = struct {
     /// Only the first load of a module configures it.
     pub fn noteConfiguredGlobal(self: *VM, module_id: u32, slot: u32, value: Value) std.mem.Allocator.Error!void {
         const path = try self.intern_pool.intern(self.program.modules[module_id].module_path);
+        if (!stack_guard.chargeWork(self.loadCssConfigs().items.len / 4)) return error.OutOfMemory;
         for (self.loadCssConfigs().items) |saved| if (saved.path == path and saved.slot == slot) return;
         const saved = (try self.clonePersistableLoadCssValue(self.loadCssStatePools(), self.valuePools(), value)) orelse return;
         try self.loadCssConfigs().append(self.allocator, .{ .path = path, .slot = slot, .value = saved });
@@ -2313,6 +2476,7 @@ pub const VM = struct {
             break;
         }
         try self.noteConfiguredGlobal(module_id, slot, value);
+        try self.compactSavedValues();
         if (!self.track_value_origins or self.pc == 0) return;
         const note = findValueOrigin(self.getChunk(self.current_module, self.current_chunk), @intCast(self.pc - 1), 0);
         self.setVarOrigin(module_id, slot, if (note) |n| self.resolveValueOrigin(n) else null);
@@ -2320,6 +2484,7 @@ pub const VM = struct {
 
     /// What `opConfigureGlobal` gave the variable, if it did.
     fn runConfigured(self: *VM, module_id: u32, slot: u32) ?*RunConfigured {
+        _ = stack_guard.chargeWork(self.run_configured.items.len / 8);
         for (self.run_configured.items) |*entry| if (entry.module_id == module_id and entry.slot == slot) return entry;
         return null;
     }
@@ -2345,12 +2510,34 @@ pub const VM = struct {
         const path = try self.intern_pool.intern(self.program.modules[module_id].module_path);
         for (self.loadCssConfigs().items) |saved| {
             if (saved.path != path or saved.slot >= row.len) continue;
-            row[saved.slot] = (try self.clonePersistableLoadCssValue(self.valuePools(), self.loadCssStatePools(), saved.value)) orelse continue;
+            if (self.runConfigured(module_id, saved.slot) != null) continue;
+            row[saved.slot] = (try self.configuredCopy(module_id, saved, row[saved.slot])) orelse continue;
         }
-        // Those that cannot be saved for another program, such as a function.
+        // What this program gave needs no copy, and may be a value that cannot
+        // be saved for another one, such as a function.
         for (self.run_configured.items) |entry| {
             if (entry.module_id == module_id) row[entry.slot] = entry.value;
         }
+    }
+
+    /// The value of `saved` in this run: `current` or the copy made before
+    /// when it is the same, as a copy stays for the rest of the run.
+    fn configuredCopy(self: *VM, module_id: u32, saved: SavedConfig, current: ?Value) std.mem.Allocator.Error!?Value {
+        const own = self.valuePools();
+        const pools = self.loadCssStatePools();
+        if (current) |value| if (try self.sameSavedValue(pools, own, saved.value, value)) return value;
+        if (!stack_guard.chargeWork(self.configured_copies.items.len / 8)) return error.OutOfMemory;
+        const known: ?*RunConfigured = for (self.configured_copies.items) |*entry| {
+            if (entry.module_id == module_id and entry.slot == saved.slot) break entry;
+        } else null;
+        if (known) |entry| if (try self.sameSavedValue(pools, own, saved.value, entry.value)) return entry.value;
+        const copy = (try self.clonePersistableLoadCssValue(own, pools, saved.value)) orelse return null;
+        if (known) |entry| {
+            entry.value = copy;
+        } else {
+            try self.configured_copies.append(self.allocator, .{ .module_id = module_id, .slot = saved.slot, .value = copy });
+        }
+        return copy;
     }
 
     /// Gives the variables of `only`, or of every module, the values that
@@ -3474,6 +3661,7 @@ pub const VM = struct {
             .local_inc_const => try self.opLocalIncConst(inst, chunk),
             .for_step => try self.opForStep(inst, chunk),
             .jmp_if_true => try self.opJmpIfTrue(inst),
+            .jmp_if_no_callee => try self.opJmpIfNoCallee(inst),
             .push_flow_scope => try self.pushFlowScope(),
             .pop_flow_scope => self.popFlowScope(),
 
@@ -3657,10 +3845,12 @@ pub const VM = struct {
     }
 
     fn configuredValue(self: *VM, module_id: u32, slot: u32) std.mem.Allocator.Error!Value {
+        if (self.runConfigured(module_id, slot)) |known| return known.value;
         const path = try self.intern_pool.intern(self.program.modules[module_id].module_path);
+        if (!stack_guard.chargeWork(self.loadCssConfigs().items.len / 8)) return error.OutOfMemory;
         for (self.loadCssConfigs().items) |saved| {
             if (saved.path != path or saved.slot != slot) continue;
-            return (try self.clonePersistableLoadCssValue(self.valuePools(), self.loadCssStatePools(), saved.value)) orelse Value.nil_v;
+            return (try self.configuredCopy(module_id, saved, null)) orelse Value.nil_v;
         }
         for (self.load_css_seed_bindings) |seed| {
             if (seed.module_id == module_id and seed.slot == slot and seed.value.kind() != .nil) return seed.value;
@@ -4042,6 +4232,20 @@ pub const VM = struct {
             const off: i32 = @bitCast(inst.arg_b);
             self.pc = @intCast(@as(i64, @intCast(self.pc)) + @as(i64, off));
         }
+    }
+
+    fn opJmpIfNoCallee(self: *VM, inst: Instruction) VMError!void {
+        const argc: usize = inst.arg_a;
+        if (self.stack.items.len < argc + 1) return error.StackUnderflow;
+        const at = self.stack.items.len - argc - 1;
+        if (self.stack.items[at].isTruthy()) return;
+        _ = self.stack.orderedRemove(at);
+        if (self.track_stack_source_spans) {
+            if (self.stack_source_spans.items.len < argc + 1) return error.InternalError;
+            _ = self.stack_source_spans.orderedRemove(self.stack_source_spans.items.len - argc - 1);
+        }
+        const off: i32 = @bitCast(inst.arg_b);
+        self.pc = @intCast(@as(i64, @intCast(self.pc)) + @as(i64, off));
     }
 
     inline fn opJmpIfTrue(self: *VM, inst: Instruction) VMError!void {
@@ -6593,10 +6797,7 @@ pub const VM = struct {
             const parent = &self.bogus_rules.items[self.bogus_rules.items.len - 1];
             if (parent.depth + 1 == depth) parent.first_children = false;
         }
-        const text = self.intern_pool.get(selector);
-        if (std.mem.indexOfAny(u8, text, ">+~") == null) return;
-        const report = (selector_helpers_mod.bogusCombinatorReport(self.allocator, text, 0) catch return error.OutOfMemory) orelse return;
-        self.allocator.free(report.text);
+        if (!selector_helpers_mod.misusesCombinators(self.intern_pool.get(selector))) return;
         try self.bogus_rules.append(self.allocator, .{
             .depth = depth,
             .selector = selector,
@@ -6622,13 +6823,24 @@ pub const VM = struct {
         if (last.depth != depth or self.selector_stack.items[depth - 1] != last.selector) return;
         _ = self.bogus_rules.pop();
         const child = last.child orelse return;
+        if (!deprecation_mod.mayReport(&self.deprecation_opts, .bogus_combinators)) return;
         // One warning for each complex selector that misuses combinators.
-        var from: usize = 0;
-        while (true) {
-            const report = (selector_helpers_mod.bogusCombinatorReport(self.allocator, self.intern_pool.get(last.selector), from) catch return error.OutOfMemory) orelse return;
+        const written = self.bogusSelectorWritten(last);
+        const comment = last.child_is_comment and !last.has_declaration;
+        const child_label = if (comment) "this is not a style rule\n(try converting to a //-style comment)" else "this is not a style rule";
+        self.setSecondarySpan(child, "invalid selector", child_label);
+        const has_child_span = error_format.error_state.has_secondary;
+        defer error_format.clearSecondarySpan();
+        var reports: selector_helpers_mod.BogusReports = .init(self.intern_pool.get(last.selector));
+        while (try reports.next(self.allocator)) |report| {
             defer self.allocator.free(report.text);
-            try self.warnBogusRule(last, child, last.child_is_comment and !last.has_declaration, report);
-            from = report.index + 1;
+            // Shown again: writing a warning puts its labels away.
+            error_format.clearSecondarySpan();
+            if (has_child_span and report.kind == .trailing) {
+                error_format.error_state.has_secondary = true;
+                error_format.setSpanLabelsSharedBox("invalid selector", child_label);
+            }
+            try self.warnBogusRule(last, written, report);
         }
     }
 
@@ -6645,7 +6857,7 @@ pub const VM = struct {
         last.child_is_comment = comment;
     }
 
-    fn warnBogusRule(self: *VM, last: BogusRule, child: Place, comment: bool, report: selector_helpers_mod.BogusReport) VMError!void {
+    fn warnBogusRule(self: *VM, last: BogusRule, written: WrittenSelector, report: selector_helpers_mod.BogusReport) VMError!void {
         const saved_place = self.currentPlace();
         defer self.goToPlace(saved_place);
         self.goToPlace(last.place);
@@ -6658,11 +6870,7 @@ pub const VM = struct {
             .repeated => try std.fmt.allocPrint(self.allocator, "The selector \"{s}\" is invalid CSS. It will be omitted from the generated CSS.\nThis will be an error in Dart Sass 2.0.0.\n\nMore info: https://sass-lang.com/d/bogus-combinators", .{report.text}),
         };
         defer self.allocator.free(msg);
-        self.current_source_span = self.bogusSelectorSpan(last, report);
-        if (report.kind == .trailing) {
-            self.setSecondarySpan(child, "invalid selector", if (comment) "this is not a style rule\n(try converting to a //-style comment)" else "this is not a style rule");
-        }
-        defer error_format.error_state.has_secondary = false;
+        self.current_source_span = written.spanOf(report);
         try self.emitDeprecationHere(.bogus_combinators, msg);
     }
 
@@ -6700,29 +6908,24 @@ pub const VM = struct {
         error_format.setSpanLabelsSharedBox(label, child_label);
     }
 
-    /// Where the complex selector `report` is about is written: in the file
-    /// of the rule, which is the current one.
-    fn bogusSelectorSpan(self: *VM, rule: BogusRule, report: selector_helpers_mod.BogusReport) Span {
-        // Shown at the selector of the rule, or at the one complex
-        // selector of it that misuses combinators.
+    /// Where the selector of `rule` is written, in the current file.
+    fn bogusSelectorWritten(self: *VM, rule: BogusRule) WrittenSelector {
         var at = rule.place.span;
+        const saved_place = self.currentPlace();
+        defer self.goToPlace(saved_place);
+        self.goToPlace(rule.place);
         const fid: usize = @intCast(at.file_id);
-        if (fid < self.program.modules.len) {
-            const source = self.spanSource(fid);
-            if (at.end <= source.len and std.mem.startsWith(u8, source[at.start..at.end], "@at-root")) {
-                at.start += "@at-root".len;
-                while (at.start < at.end and std.ascii.isWhitespace(source[at.start])) at.start += 1;
-            }
-            if (at.end <= source.len and at.start < at.end) if (ruleSelectorWritten(source, at.start, at.end)) |written| {
-                const sel = std.mem.trimEnd(u8, written, " \t\r\n");
-                at.end = at.start + @as(u32, @intCast(sel.len));
-                if (selectorComplexRange(sel, report.index, report.count)) |r| {
-                    at.end = at.start + @as(u32, @intCast(r[1]));
-                    at.start += @intCast(r[0]);
-                }
-            };
+        if (fid >= self.program.modules.len) return .{ .span = at };
+        const source = self.spanSource(fid);
+        if (at.end <= source.len and std.mem.startsWith(u8, source[at.start..at.end], "@at-root")) {
+            at.start += "@at-root".len;
+            while (at.start < at.end and std.ascii.isWhitespace(source[at.start])) at.start += 1;
         }
-        return at;
+        if (at.end > source.len or at.start >= at.end) return .{ .span = at };
+        const written = ruleSelectorWritten(source, at.start, at.end) orelse return .{ .span = at };
+        const text = std.mem.trimEnd(u8, written, " \t\r\n");
+        at.end = at.start + @as(u32, @intCast(text.len));
+        return .{ .span = at, .text = text };
     }
 
     /// An `@extend` in the current style rule: its selectors that misuse
@@ -6735,18 +6938,20 @@ pub const VM = struct {
         const extend_place = self.currentPlace();
         defer self.goToPlace(extend_place);
         self.goToPlace(last.place);
-        var from: usize = 0;
-        while (true) {
-            const report = (selector_helpers_mod.bogusCombinatorReport(self.allocator, self.intern_pool.get(last.selector), from) catch return error.OutOfMemory) orelse return;
+        self.setSecondarySpan(extend_place, "invalid selector", "@extend rule");
+        defer error_format.clearSecondarySpan();
+        const has_extend_span = error_format.error_state.has_secondary;
+        const written = self.bogusSelectorWritten(last);
+        var reports: selector_helpers_mod.BogusReports = .init(self.intern_pool.get(last.selector));
+        while (try reports.next(self.allocator)) |report| {
             defer self.allocator.free(report.text);
+            error_format.error_state.has_secondary = has_extend_span;
+            if (has_extend_span) error_format.setSpanLabelsSharedBox("invalid selector", "@extend rule");
             const verb = if (report.kind == .repeated) "can't" else "shouldn't";
             const msg = try std.fmt.allocPrint(self.allocator, "The selector \"{s}\" is invalid CSS and {s} be an extender.\nThis will be an error in Dart Sass 2.0.0.\n\nMore info: https://sass-lang.com/d/bogus-combinators", .{ report.text, verb });
             defer self.allocator.free(msg);
-            self.current_source_span = self.bogusSelectorSpan(last, report);
-            self.setSecondarySpan(extend_place, "invalid selector", "@extend rule");
-            defer error_format.error_state.has_secondary = false;
+            self.current_source_span = written.spanOf(report);
             try self.emitDeprecationHere(.bogus_combinators, msg);
-            from = report.index + 1;
         }
     }
 
@@ -10746,6 +10951,8 @@ pub const VM = struct {
         if (open_idx >= text.len or text[open_idx] != '(') return null;
         var depth: i32 = 1;
         var i = open_idx + 1;
+        if (!stack_guard.chargeWork(1)) return null;
+        defer _ = stack_guard.chargeWork((i -| open_idx) / 4);
         while (i < text.len) : (i += 1) {
             if (text[i] == '(') depth += 1;
             if (text[i] == ')') {
@@ -11067,6 +11274,7 @@ pub const VM = struct {
         child_vm.rerun_paths = self.rerun_paths;
         child_vm.load_css_state_list_pool_ptr = state_pools.lists;
         child_vm.load_css_state_number_pool_ptr = state_pools.numbers;
+        child_vm.load_css_state_usage_ptr = state_pools.usage;
         child_vm.load_css_visible_modules_ptr = self.load_css_visible_modules_ptr;
         child_vm.load_css_next_tag_ptr = self.load_css_next_tag_ptr;
         child_vm.load_css_module_tag_override = self.load_css_next_tag_ptr.?.* - 1;
@@ -14486,6 +14694,24 @@ fn ampersandWithSuffixRange(selector: []const u8) ?[2]usize {
 /// Where a statement is written: `span` is in the file of `origin`.
 const Place = struct { span: Span, origin: OriginId };
 
+/// The selector of a style rule in its source; empty when it is not found.
+const WrittenSelector = struct {
+    span: Span,
+    text: []const u8 = "",
+
+    /// Where the complex selector `report` is about is written: at the
+    /// selector of the rule, or at the one complex selector of it.
+    fn spanOf(self: WrittenSelector, report: selector_helpers_mod.BogusReport) Span {
+        var at = self.span;
+        if (self.text.len == 0) return at;
+        if (selectorComplexRange(self.text, report.index, report.count)) |r| {
+            at.end = at.start + @as(u32, @intCast(r[1]));
+            at.start += @intCast(r[0]);
+        }
+        return at;
+    }
+};
+
 const BogusRule = struct {
     /// The length of the selector stack with the rule in it.
     depth: usize,
@@ -14534,6 +14760,8 @@ fn selectorComplexRange(written: []const u8, index: usize, count: usize) ?[2]usi
     commas = .initBuffer(&buf);
     var depth: u32 = 0;
     var i: usize = 0;
+    if (!stack_guard.chargeWork(1)) return null;
+    defer _ = stack_guard.chargeWork(i / 4);
     while (i < written.len) : (i += 1) {
         const c = written[i];
         if (c == '#' and i + 1 < written.len and written[i + 1] == '{') {
@@ -14797,36 +15025,77 @@ const ListSerializeMode = enum {
     map_value,
 };
 
-fn listValueContainsMapRecursive(list_pool: *const std.ArrayListUnmanaged([]Value), value: Value) bool {
-    if (stack_guard.overflowed()) return false;
-    if (value.kind() != .list) return false;
-    if (value.listIsMap(value_mod.empty_list_meta_pool)) return true;
-    const handle: usize = @intCast(value.listHandle());
-    if (handle >= list_pool.items.len) return false;
-    const items = list_pool.items[handle];
-    for (items) |item| {
-        if (listValueContainsMapRecursive(list_pool, item)) return true;
+/// The lists that a search through a value has been in. One list can be in
+/// many places of a value, which then has far more places than lists.
+const ListWalk = struct {
+    entered: u32 = 0,
+    seen: std.AutoHashMapUnmanaged(u64, void) = .empty,
+
+    /// Lists a search enters before it notes which ones: few values have more.
+    const unnoted = 64;
+
+    fn deinit(self: *ListWalk) void {
+        self.seen.deinit(std.heap.page_allocator);
     }
-    return false;
+
+    /// The items of the list, or null when there is nothing in it to find
+    /// that has not been looked for.
+    fn enter(self: *ListWalk, list_pool: []const []Value, list: Value) ?[]const Value {
+        const handle: usize = @intCast(list.listHandle());
+        if (handle >= list_pool.len or stack_guard.overflowed()) return null;
+        const items = list_pool[handle];
+        self.entered +|= 1;
+        if (self.entered > unnoted) {
+            if (!stack_guard.chargeWork(1)) return null;
+            const known = self.seen.getOrPut(std.heap.page_allocator, handle) catch return items;
+            if (known.found_existing or !stack_guard.chargeWork(items.len)) return null;
+        }
+        return items;
+    }
+
+    /// The first value in `value`, itself included, that `matches`, in the
+    /// order written; what is in a value that does not is looked through.
+    fn find(self: *ListWalk, list_pool: []const []Value, value: Value, comptime matches: fn (Value) bool) ?Value {
+        if (matches(value)) return value;
+        if (value.kind() != .list) return null;
+        for (self.enter(list_pool, value) orelse return null) |item| {
+            if (item.kind() != .list) {
+                if (matches(item)) return item;
+            } else if (self.find(list_pool, item, matches)) |found| return found;
+        }
+        return null;
+    }
+};
+
+fn findInValue(list_pool: *const std.ArrayListUnmanaged([]Value), value: Value, comptime matches: fn (Value) bool) ?Value {
+    var walk: ListWalk = .{};
+    defer walk.deinit();
+    return walk.find(list_pool.items, value, matches);
+}
+
+fn isMapValue(value: Value) bool {
+    return value.kind() == .list and value.listIsMap(value_mod.empty_list_meta_pool);
+}
+
+fn isNonCssValue(value: Value) bool {
+    return value.kind() == .callable or isMapValue(value);
+}
+
+fn isQuotedString(value: Value) bool {
+    return value.kind() == .string and value.stringQuoted(value_mod.empty_string_flags_pool);
+}
+
+fn listValueContainsMapRecursive(list_pool: *const std.ArrayListUnmanaged([]Value), value: Value) bool {
+    return findInValue(list_pool, value, isMapValue) != null;
 }
 
 fn listValueContainsQuotedStringRecursive(list_pool: *const std.ArrayListUnmanaged([]Value), value: Value) bool {
-    if (stack_guard.overflowed()) return false;
-    if (value.kind() != .list) return false;
-    const handle: usize = @intCast(value.listHandle());
-    if (handle >= list_pool.items.len) return false;
-    const items = list_pool.items[handle];
-    for (items) |item| {
-        if (item.kind() == .string and item.stringQuoted(value_mod.empty_string_flags_pool)) return true;
-        if (listValueContainsQuotedStringRecursive(list_pool, item)) return true;
-    }
-    return false;
+    return value.kind() == .list and findInValue(list_pool, value, isQuotedString) != null;
 }
 
 fn declarationValueNeedsCssError(list_pool: *const std.ArrayListUnmanaged([]Value), value: Value) bool {
     if (value.kind() == .module) return true;
-    if (firstCallableInValue(list_pool, value) != null) return true;
-    if (listValueContainsMapRecursive(list_pool, value)) return true;
+    if (firstNonCssInValue(list_pool, value) != null) return true;
     if (value.kind() != .list) return false;
     if (value.listBracketed(value_mod.empty_list_meta_pool)) return false;
     const handle: usize = @intCast(value.listHandle());
@@ -14836,38 +15105,7 @@ fn declarationValueNeedsCssError(list_pool: *const std.ArrayListUnmanaged([]Valu
 
 /// The first map, function or mixin value in `value`, in the order written.
 fn firstNonCssInValue(list_pool: *const std.ArrayListUnmanaged([]Value), value: Value) ?Value {
-    if (value.kind() == .callable) return value;
-    if (value.kind() != .list) return null;
-    if (value.listIsMap(value_mod.empty_list_meta_pool)) return value;
-    const handle: usize = @intCast(value.listHandle());
-    if (handle >= list_pool.items.len) return null;
-    for (list_pool.items[handle]) |item| {
-        if (firstNonCssInValue(list_pool, item)) |found| return found;
-    }
-    return null;
-}
-
-/// The first function or mixin value in `value`, which is no CSS.
-fn firstCallableInValue(list_pool: *const std.ArrayListUnmanaged([]Value), value: Value) ?Value {
-    if (value.kind() == .callable) return value;
-    if (value.kind() != .list or value.listIsMap(value_mod.empty_list_meta_pool)) return null;
-    const handle: usize = @intCast(value.listHandle());
-    if (handle >= list_pool.items.len) return null;
-    for (list_pool.items[handle]) |item| {
-        if (firstCallableInValue(list_pool, item)) |found| return found;
-    }
-    return null;
-}
-
-fn firstMapInValue(list_pool: *const std.ArrayListUnmanaged([]Value), value: Value) ?Value {
-    if (value.kind() != .list) return null;
-    if (value.listIsMap(value_mod.empty_list_meta_pool)) return value;
-    const handle: usize = @intCast(value.listHandle());
-    if (handle >= list_pool.items.len) return null;
-    for (list_pool.items[handle]) |item| {
-        if (firstMapInValue(list_pool, item)) |found| return found;
-    }
-    return null;
+    return findInValue(list_pool, value, isNonCssValue);
 }
 
 fn shouldRenderImplicitMapList(v: Value, items: []const Value, mode: ListSerializeMode) bool {
@@ -14937,6 +15175,7 @@ fn valueToInternIdRawWithMode(
     }
     if (v.kind() == .list) {
         const items = list_pool.items[v.listHandle()];
+        if (!stack_guard.chargeWork(1 + items.len)) return error.OutOfMemory;
         var acc: std.ArrayListUnmanaged(u8) = .empty;
         defer acc.deinit(alloc);
         const render_as_map = (v.listIsMap(value_mod.empty_list_meta_pool) or shouldRenderImplicitMapList(v, items, mode)) and (items.len % 2 == 0);
@@ -15066,6 +15305,8 @@ fn findMatchingParenInDeclText(text: []const u8, open_idx: usize) ?usize {
     var depth: i32 = 0;
     var in_string: u8 = 0;
     var i: usize = open_idx;
+    if (!stack_guard.chargeWork(1)) return null;
+    defer _ = stack_guard.chargeWork((i -| open_idx) / 4);
     while (i < text.len) : (i += 1) {
         const c = text[i];
         if (in_string != 0) {
@@ -15476,6 +15717,7 @@ fn valueToInternIdInterpolated(
 
     if (value.kind() == .list) {
         const items = list_pool.items[value.listHandle()];
+        if (!stack_guard.chargeWork(1 + items.len)) return error.OutOfMemory;
         var acc: std.ArrayListUnmanaged(u8) = .empty;
         defer acc.deinit(alloc);
         const sep: []const u8 = switch (value.listSeparator(value_mod.empty_list_meta_pool)) {
@@ -15620,6 +15862,7 @@ fn valueToInternIdDeclWithMode(
 
     if (v.kind() == .list) {
         const items = list_pool.items[v.listHandle()];
+        if (!stack_guard.chargeWork(1 + items.len)) return error.OutOfMemory;
         var acc: std.ArrayListUnmanaged(u8) = .empty;
         defer acc.deinit(alloc);
         const render_as_map = (v.listIsMap(value_mod.empty_list_meta_pool) or shouldRenderImplicitMapList(v, items, mode)) and (items.len % 2 == 0);

@@ -1,5 +1,6 @@
 /// Pure evaluator helpers for interpolation detection and at-rule prelude handling.
 const std = @import("std");
+const stack_guard = @import("../runtime/stack_guard.zig");
 const css_utils = @import("../runtime/css_utils.zig");
 const expr_scan = @import("../runtime/expr_scan.zig");
 const string_scan = @import("../frontend/string_scan.zig");
@@ -11,6 +12,8 @@ fn findMatchingParen(text: []const u8, start: usize) ?usize {
     var in_string: u8 = 0;
     var interpolation_depth: u32 = 0;
     var i = start;
+    if (!stack_guard.chargeWork(1)) return null;
+    defer _ = stack_guard.chargeWork((i -| start) / 4);
     while (i < text.len) : (i += 1) {
         const ch = text[i];
         if (in_string != 0) {

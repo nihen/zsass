@@ -1364,3 +1364,286 @@ test "limits: color mix diagnostic does not expand a shared exponential list" {
         try std.testing.expect(err != error.OutOfMemory and err != error.MemoryLimit);
     }
 }
+
+// ---------------------------------------------------------------------
+// Work that grows faster than its input
+// ---------------------------------------------------------------------
+
+const few_steps = withLimits(.{ .max_vm_steps = 2_000_000 });
+
+test "limits: looking ahead in text counts as execution" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "\";@supports #{$s} {a{b:c}}", ")\";@supports #{$s} {a{b:c}}" }, [_][]const u8{ "$s:\"", "$s:\"(a:" }) |end, start| {
+        const few = try repeat(a, &.{ start, "url(\\#{", end }, &.{ 1, 10, 1 });
+        if (compile(a, few, "", &.{}, few_steps)) |_| {} else |err| try std.testing.expect(err != error.ExecutionLimit);
+        const many = try repeat(a, &.{ start, "url(\\#{", end }, &.{ 1, 8000, 1 });
+        try std.testing.expectError(error.ExecutionLimit, compile(a, many, "", &.{}, few_steps));
+    }
+}
+
+test "limits: a list in many places of a value is searched once" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Written out, the list has 2^40 parts.
+    const list = "$l:(1,2);@for $i from 1 through 40 {$l:($l,$l);}";
+    try std.testing.expectError(error.SassError, compile(a, list ++ "a{b:((k:1),$l)}", "", &.{}, few_steps));
+    try std.testing.expectError(error.SassError, compile(a, list ++ "a{b:($l,(k:1))}", "", &.{}, few_steps));
+    try std.testing.expectError(error.ExecutionLimit, compile(a, list ++ "a{b:$l}", "", &.{}, few_steps));
+    const css = try compile(a, "$l:(1,2);@for $i from 1 through 7 {$l:($l,$l);}a{b:$l}", "", &.{}, few_steps);
+    try std.testing.expectEqual(@as(usize, 255), std.mem.countScalar(u8, css, ','));
+}
+
+test "limits: values saved for modules that run again are not kept forever" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpPath(a, &tmp);
+    const many = try repeat(a, &.{"1,"}, &.{5000});
+    try writeFile(tmp.dir, "_m.scss", try a.print("@use 'sass:list'; $l: ({s}); $n: 0; $s: ((1px, 2.5em), a); $t: ($s, $s);@mixin next {{$n: $n + 1.5px !global}}", .{many}));
+    try writeFile(tmp.dir, "_e.scss", "@use 'm'; c {n: m.$n; t: m.$t; l: length(m.$l)}");
+    const css = try compile(a,
+        \\@use "sass:meta"; @use "m";
+        \\@for $i from 1 through 600 {@include m.next; @include meta.load-css("e");}
+    , "", &.{root}, withLimits(.{ .max_memory_bytes = 24 << 20 }));
+    try std.testing.expect(std.mem.startsWith(u8, css, "c {\n  n: 1.5px;\n"));
+    try std.testing.expectEqual(@as(usize, 600), std.mem.count(u8, css, "  t: 1px, 2.5em, a, 1px, 2.5em, a;\n  l: 5000;\n}"));
+
+    // The same in a batch, and for a value known before the run.
+    try writeFile(tmp.dir, "a.scss",
+        \\@use "sass:meta"; @use "m";
+        \\@for $i from 1 through 600 {@include m.next; @include meta.load-css("e");}
+    );
+    try writeFile(tmp.dir, "_l.scss", "$l: () !default;");
+    try writeFile(tmp.dir, "_i.scss", try a.print("@use 'sass:list'; @use 'l' with ($l: ({s})); .r {{n: list.length(l.$l)}}", .{many}));
+    try writeFile(tmp.dir, "b.scss",
+        \\@use "sass:meta"; @include meta.load-css("e");
+        \\@mixin c {@for $i from 1 through 1200 {@content}} .a {@include c {@import "i";}}
+    );
+    const paths = [_][]const u8{ try std.fs.path.join(a, &.{ root, "a.scss" }), try std.fs.path.join(a, &.{ root, "b.scss" }) };
+    const results = try api.compileFiles(a, &paths, .{ .quiet = true, .jobs = 1, .limits = .{ .max_memory_bytes = 24 << 20 } });
+    try std.testing.expectEqualStrings(css, results[0].css orelse return error.TestUnexpectedResult);
+    const configured = results[1].css orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 1200), std.mem.count(u8, configured, "n: 5000;"));
+}
+
+test "limits: values a loop configures a module with are not kept forever" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpPath(a, &tmp);
+    const many = try repeat(a, &.{"1,"}, &.{5000});
+    try writeFile(tmp.dir, "_m.scss", "$l: null !default;");
+    try writeFile(tmp.dir, "_n.scss", try a.print("$z: 0; $big: ({s}); @function g() {{$z: $z + 1 !global; @return ($z, $big)}}", .{many}));
+    try writeFile(tmp.dir, "_i.scss", "@use 'sass:list'; @use 'n'; @use 'm' with ($l: n.g()); .r {z: list.nth(m.$l, 1); n: list.length(list.nth(m.$l, 2))}");
+    // The run itself makes a list of 40 kB each time, and one more copy of
+    // each would not fit.
+    const css = try compile(a, "@mixin c {@for $i from 1 through 400 {@content}} .a {@include c {@import 'i';}}", "", &.{root}, withLimits(.{ .max_memory_bytes = 64 << 20 }));
+    try std.testing.expect(std.mem.startsWith(u8, css, ".a .r {\n  z: 1;\n  n: 5000;\n}"));
+}
+
+test "limits: a list saved for a module is copied once however often it is in the value" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpPath(a, &tmp);
+    try writeFile(tmp.dir, "_m.scss", "@use 'sass:list'; $l: (1, 2); @for $i from 1 through 40 {$l: ($l, $l) !global} @function first() {$x: $l; @for $i from 1 through 41 {$x: list.nth($x, 2)} @return $x}");
+    try writeFile(tmp.dir, "_e.scss", "@use 'm'; c {d: m.first()}");
+    const css = try compile(a, "@use 'sass:meta'; @use 'm'; @include meta.load-css('e');", "", &.{root}, few_steps);
+    try std.testing.expectEqualStrings("c {\n  d: 2;\n}", std.mem.trimEnd(u8, css, "\n"));
+}
+
+test "@forward: a member takes the place of the built-in one, however its name is spelled" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpPath(a, &tmp);
+    try writeFile(tmp.dir, "_f.scss", "@forward 'sass:string' as s-*; @forward 'sass:math' as m-*; @function s_to_upper_case($x) {@return own}");
+    const css = try compile(a, "@use 'f'; a {b: f.s-to-upper-case(x); c: f.s-to-lower-case(X); d: f.m_round(1.6)}", "", &.{root}, quiet);
+    try std.testing.expectEqualStrings("a {\n  b: own;\n  c: x;\n  d: 2;\n}", std.mem.trimEnd(u8, css, "\n"));
+}
+
+test "functions: one a block declares is found however its name is spelled" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const css = try compile(arena.allocator(), "a {@function my_f($x) {@return own $x} b: my-f(1); c {d: my_f(round(1.6))}}", "", &.{}, quiet);
+    try std.testing.expectEqualStrings("a {\n  b: own 1;\n}\na c {\n  d: own 2;\n}", std.mem.trimEnd(u8, css, "\n"));
+}
+
+test "limits: the arguments of calls that wait for a later function are compiled once" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const limits = withLimits(.{ .max_vm_steps = 2_000_000, .max_memory_bytes = 32 << 20 });
+    const nested = try repeat(a, &.{ "length(", "$x", ")" }, &.{ 60, 1, 60 });
+    const css = try compile(a, try a.print("@mixin m($x) {{a {{b: {s}}}}}@include m(1 2);" ++
+        ".o {{@function length($l) {{@return $l}} @include m(3)}}@function length($l) {{@return $l}}@include m(4);", .{nested}), "", &.{}, limits);
+    try std.testing.expectEqualStrings("a {\n  b: 1;\n}\n\n.o a {\n  b: 1;\n}\n\na {\n  b: 4;\n}\n", css);
+    // Of the Sass `if()` only one argument is evaluated: they are not shared.
+    const lazy = try repeat(a, &.{ "if(true, ", "$x", ", 1)" }, &.{ 8, 1, 8 });
+    const either = try compile(a, try a.print("@mixin m($x) {{a {{b: {s}}}}}@function if($a, $b, $c) {{@return $b}}@include m(3);", .{lazy}), "", &.{}, limits);
+    try std.testing.expectEqualStrings("a {\n  b: 3;\n}\n", either);
+}
+
+test "limits: each pair of @forward and the text of nested functions count as execution" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var src: std.ArrayListUnmanaged(u8) = .empty;
+    for (0..3000) |i| try src.print(a, "@forward \"sass:math\" as p{d}-*;", .{i});
+    try std.testing.expectError(error.ExecutionLimit, compile(a, src.items, "", &.{}, few_steps));
+    const text = try repeat(a, &.{ "a{b:", "-a-expression(", "\"", "x", "\"", ")", "}" }, &.{ 1, 50, 1, 100_000, 1, 50, 1 });
+    try std.testing.expectError(error.ExecutionLimit, compile(a, text, "", &.{}, few_steps));
+}
+
+test "limits: a list that was searched costs little to meet again" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const items = try repeat(a, &.{"1,"}, &.{2048});
+    const same = try repeat(a, &.{"$i,"}, &.{2048});
+    try writeFile(tmp.dir, "_m.scss", try a.print("$i: ({s}); $l: ({s});", .{ items, same }));
+    try writeFile(tmp.dir, "_e.scss", "@use 'm'; c {n: length(m.$l)}");
+    const css = try compile(a, "@use 'sass:meta'; @use 'm'; @include meta.load-css('e');", "", &.{try tmpPath(a, &tmp)}, few_steps);
+    try std.testing.expectEqualStrings("c {\n  n: 2048;\n}\n", css);
+}
+
+test "limits: what a file over the limit made of a module is not used for the next" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpPath(a, &tmp);
+    var lib: std.ArrayListUnmanaged(u8) = .empty;
+    for (0..400) |i| try lib.print(a, "@function f_{d}-x() {{@return {d}}}", .{ i, i });
+    try writeFile(tmp.dir, "_f.scss", lib.items);
+    var module: std.ArrayListUnmanaged(u8) = .empty;
+    try module.appendSlice(a, "@use 'f' as *;@mixin m {a {");
+    for (0..60) |i| try module.print(a, "p{d}: f-{d}_x();", .{ i, i });
+    try module.appendSlice(a, "}}");
+    try writeFile(tmp.dir, "_m.scss", module.items);
+    try writeFile(tmp.dir, "a.scss", "@use 'm'; @include m.m; @for $i from 1 through 3000 {$x: $i + 1;}");
+    try writeFile(tmp.dir, "b.scss", "@use 'm'; @include m.m;");
+    const paths = [_][]const u8{ try std.fs.path.join(a, &.{ root, "a.scss" }), try std.fs.path.join(a, &.{ root, "b.scss" }) };
+    const alone = try api.compileFiles(a, paths[1..], .{ .quiet = true, .jobs = 1 });
+    const expected = alone[0].css orelse return error.TestUnexpectedResult;
+    var steps: u64 = 100;
+    while (steps < 40_000) : (steps += steps / 6) {
+        const results = try api.compileFiles(a, &paths, .{ .quiet = true, .jobs = 1, .limits = .{ .max_vm_steps = steps } });
+        if (results[1].css) |css| {
+            try std.testing.expectEqualStrings(expected, css);
+        } else {
+            try std.testing.expectEqual(error.ExecutionLimit, results[1].err.?);
+        }
+    }
+}
+
+test "calculation functions take what a function gives for a modulo" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const css = try compile(a, "a {b: round(length(7 % 3) + 1.5); c: calc-size(auto, length(7 % 3))}", "", &.{}, quiet);
+    try std.testing.expectEqualStrings("a {\n  b: 3;\n  c: calc-size(auto, 1);\n}\n", css);
+    try std.testing.expectError(error.BuiltinArity, compile(a, "a {b: round(7 % 3, 1)}", "", &.{}, quiet));
+    try std.testing.expectError(error.SassError, compile(a, "a {b: calc-size(auto, 7 % 3)}", "", &.{}, quiet));
+}
+
+test "limits: running out of memory at any point is an error" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpPath(a, &tmp);
+    const parts = try repeat(a, &.{"(1px, (2px, 3px)),"}, &.{300});
+    try writeFile(tmp.dir, "_m.scss", try a.print("$l: ({s}); $n: 0;@mixin next {{$n: $n + 1px !global; $l: ($n, $l) !global}}", .{parts}));
+    try writeFile(tmp.dir, "_e.scss", "@use 'm'; c {n: m.$n; l: length(m.$l)}");
+    const src = "@use 'sass:meta'; @use 'm'; @for $i from 1 through 20 {@include m.next; @include meta.load-css('e');}";
+    const expected = try compile(a, src, "", &.{root}, quiet);
+    var kept: usize = 0;
+    var bytes: u64 = 64 << 10;
+    while (bytes < 16 << 20) : (bytes += bytes / 200 + 512) {
+        var one = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer one.deinit();
+        if (compile(one.allocator(), src, "", &.{root}, withLimits(.{ .max_memory_bytes = bytes }))) |css| {
+            try std.testing.expectEqualStrings(expected, css);
+            kept += 1;
+            if (kept == 3) break;
+        } else |err| try std.testing.expectEqual(error.MemoryLimit, err);
+    }
+    try std.testing.expect(kept == 3);
+}
+
+test "a calculation in a callable fails as one until a later function has its name" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const later = "@function sqrt($x) {@return $x}@function pow($x, $y) {@return $x}@function calc-size($x, $y) {@return $y}";
+    for ([_][]const u8{ "sqrt(7 % 3)", "pow(7 % 3, 2)", "calc-size(auto, 7 % 3)" }) |call| {
+        const src = try a.print("@mixin m {{a {{b: {s}}}}}", .{call});
+        try std.testing.expectError(error.SassError, compile(a, try a.print("{s}@include m;{s}", .{ src, later }), "", &.{}, quiet));
+        try std.testing.expectEqualStrings("a {\n  b: 1;\n}\n", try compile(a, try a.print("{s}{s}@include m;", .{ src, later }), "", &.{}, quiet));
+        try std.testing.expectError(error.SassError, compile(a, try a.print("c {{@mixin m {{b: {s}}}@include m;{s}}}", .{ call, later }), "", &.{}, quiet));
+        try std.testing.expectEqualStrings("c {\n  b: 1;\n}\n", try compile(a, try a.print("c {{@mixin m {{b: {s}}}{s}@include m;}}", .{ call, later }), "", &.{}, quiet));
+    }
+    try std.testing.expectError(error.BuiltinArity, compile(a, "@mixin m {a {b: round(7 % 3, 1)}}@include m;@function round($x, $y) {@return $x}", "", &.{}, quiet));
+}
+
+test "meta.load-css(): an argument list that a list takes the place of is one no more" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "_m.scss", "$l: null;@mixin set($a...) {$l: $a !global}@mixin plain {$l: (1, 2) !global}");
+    try writeFile(tmp.dir, "_e.scss", "@use 'm'; @include m.plain;");
+    const css = try compile(a, "@use 'sass:meta'; @use 'm'; @include m.set(1, 2); @include meta.load-css('e'); a {b: meta.type-of(m.$l)}", "", &.{try tmpPath(a, &tmp)}, quiet);
+    try std.testing.expectEqualStrings("a {\n  b: list;\n}\n", css);
+}
+
+test "limits: modules loaded again and lists known before the run count as execution" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "_big.scss", try repeat(a, &.{"@mixin m {a: b}"}, &.{2000}));
+    try writeFile(tmp.dir, "_e.scss", "@use 'big';");
+    try std.testing.expectError(error.ExecutionLimit, compile(a, "@use 'sass:meta'; @for $i from 1 through 100 {@include meta.load-css('e')}", "", &.{try tmpPath(a, &tmp)}, few_steps));
+    var src: std.ArrayListUnmanaged(u8) = .empty;
+    try src.appendSlice(a, "@use 'sass:list';");
+    for (0..8000) |i| try src.print(a, "$a{d}: list.length(1 2);", .{i});
+    try std.testing.expectError(error.ExecutionLimit, compile(a, src.items, "", &.{}, few_steps));
+}
+
+test "api: the labels of an earlier error are not those of the next one" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    error_format.setSpanLabels("one", "other");
+    error_format.error_state.has_secondary = true;
+    _ = try compile(arena.allocator(), "a {b: c}", "", &.{}, quiet);
+    try std.testing.expect(!error_format.error_state.has_secondary);
+    try std.testing.expect(!error_format.error_state.custom_labels);
+}

@@ -418,6 +418,7 @@ pub fn clearErrorContext() void {
     error_state.reported = false;
     error_state.has_text_frame = false;
     error_state.text_frame_is_location = false;
+    clearSecondarySpan();
 }
 
 /// CLI-FIX-E Step 2c+: dart compatible multi-level stack trace (`{inner} {l}:{c} @use\n {entry} {l}:{c} root stylesheet`)
@@ -576,6 +577,16 @@ pub fn setSpanLabels(primary: []const u8, secondary: []const u8) void {
     st.secondary_label_len = @min(secondary.len, st.secondary_label_buf.len);
     @memcpy(st.secondary_label_buf[0..st.secondary_label_len], secondary[0..st.secondary_label_len]);
     st.custom_labels = true;
+    st.shared_box = false;
+}
+
+/// Puts away the second span and the labels of both.
+pub fn clearSecondarySpan() void {
+    const st = &error_state;
+    st.has_secondary = false;
+    st.primary_label_len = 0;
+    st.secondary_label_len = 0;
+    st.custom_labels = false;
     st.shared_box = false;
 }
 
@@ -1181,12 +1192,8 @@ pub fn writeTraceFrames(allocator: std.mem.Allocator, frames: []const ErrorTrace
     }
     const labeled = with_snippet and error_state.has_secondary;
     defer if (labeled) {
-        error_state.has_secondary = false;
+        clearSecondarySpan();
         error_state.callee_label_len = 0;
-        error_state.primary_label_len = 0;
-        error_state.secondary_label_len = 0;
-        error_state.custom_labels = false;
-        error_state.shared_box = false;
     };
     if (with_snippet) {
         const from_end = if (error_state.snippet_frame_from_end < slen) error_state.snippet_frame_from_end else 0;

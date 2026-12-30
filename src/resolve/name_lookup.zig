@@ -1,6 +1,7 @@
 const std = @import("std");
 const data = @import("data.zig");
 const perf = @import("../runtime/perf.zig");
+const stack_guard = @import("../runtime/stack_guard.zig");
 
 const CallableTarget = data.CallableTarget;
 const UseBinding = data.UseBinding;
@@ -201,6 +202,7 @@ fn lookupStringMapIdentifierInsensitiveEx(
     const t = perf.timeBegin();
     defer perf.timeEnd(.name_lookup_linear_scan_ns, t);
     perf.bump(.name_lookup_linear_scan, map.count());
+    if (!stack_guard.chargeWork(map.count() / 8)) return null;
     var it = map.iterator();
     while (it.next()) |entry| {
         if (identifierEq(entry.key_ptr.*, name)) return entry.value_ptr.*;
@@ -226,6 +228,7 @@ fn containsStringMapIdentifierInsensitive(
     }
     if (!hasMultipleIdentifierAliasChars(name)) return false;
 
+    if (!stack_guard.chargeWork(map.count() / 8)) return false;
     var it = map.iterator();
     while (it.next()) |entry| {
         if (identifierEq(entry.key_ptr.*, name)) return true;
@@ -279,6 +282,7 @@ pub fn lookupIdentifierIdKeyInsensitive(
     name: []const u8,
 ) ?[]const u8 {
     if (map.getEntry(name)) |entry| return entry.key_ptr.*;
+    if (!stack_guard.chargeWork(map.count() / 8)) return null;
     var it = map.iterator();
     while (it.next()) |entry| {
         if (identifierEq(entry.key_ptr.*, name)) return entry.key_ptr.*;

@@ -19,6 +19,7 @@ const vm_mod = @import("runtime/vm.zig");
 const zsass_io = @import("runtime/io.zig");
 const perf_mod = @import("runtime/perf.zig");
 const embed_batch_mod = @import("runtime/embed_batch.zig");
+const RecyclingAllocator = @import("runtime/recycling_allocator.zig").RecyclingAllocator;
 const resource_budget = @import("runtime/resource_budget.zig");
 const stack_guard = @import("runtime/stack_guard.zig");
 const file_access_mod = @import("resolve/file_access.zig");
@@ -245,14 +246,16 @@ pub fn compileSourceToCss(
     opts: CompileOptions,
 ) anyerror![]u8 {
     // The compiler keeps what it allocates for the whole compile and gives
-    // it back in one go, as the CLI does. Values made along the way, such
+    // it back in one go, as the CLI does; what it frees is used again. Values made along the way, such
     // as the lists built-in functions return, have no other owner.
     // A guess an earlier compile on this thread left explains nothing here.
     error_format_mod.setFallbackMessage(null);
+    error_format_mod.clearSecondarySpan();
     var budget = resource_budget.ResourceBudget.init(opts.limits, opts.cancellation_check, opts.cancellation_ctx);
     var limited_alloc = resource_budget.LimitedAllocator.init(&budget, alloc);
     var arena = std.heap.ArenaAllocator.init(limited_alloc.allocator());
     defer arena.deinit();
+    var recycling: RecyclingAllocator = .init(arena.allocator());
     var file_access = file_access_mod.FileAccess.init(arena.allocator(), opts.file_import_policy) catch |caught| {
         const err = budget.mapError(caught);
         reportFinalErrorDiagnostic(err, file_path, opts);
@@ -263,7 +266,7 @@ pub fn compileSourceToCss(
     defer guard.end();
     // Declared after the arena so it runs first: the message may point into
     // memory the compile allocated. It also covers the copy below.
-    const css = compileSourceToCssInArena(arena.allocator(), source, file_path, load_paths, opts, &budget) catch |caught| {
+    const css = compileSourceToCssInArena(recycling.allocator(), source, file_path, load_paths, opts, &budget) catch |caught| {
         const err = budget.mapError(stack_guard.mapError(caught));
         reportFinalErrorDiagnostic(err, file_path, opts);
         return err;
@@ -340,10 +343,12 @@ pub fn compileSourceToCssWithSourceMap(
 ) anyerror!CompileCssWithSourceMapResult {
     // A guess an earlier compile on this thread left explains nothing here.
     error_format_mod.setFallbackMessage(null);
+    error_format_mod.clearSecondarySpan();
     var budget = resource_budget.ResourceBudget.init(opts.limits, opts.cancellation_check, opts.cancellation_ctx);
     var limited_alloc = resource_budget.LimitedAllocator.init(&budget, alloc);
     var arena = std.heap.ArenaAllocator.init(limited_alloc.allocator());
     defer arena.deinit();
+    var recycling: RecyclingAllocator = .init(arena.allocator());
     var file_access = file_access_mod.FileAccess.init(arena.allocator(), opts.file_import_policy) catch |caught| {
         const err = budget.mapError(caught);
         reportFinalErrorDiagnostic(err, file_path, opts);
@@ -352,7 +357,7 @@ pub fn compileSourceToCssWithSourceMap(
     budget.file_access = &file_access;
     const guard = stack_guard.begin(opts.limits.stack_bytes, opts.limits.max_syntax_depth, &budget);
     defer guard.end();
-    const result = compileSourceToCssWithSourceMapInArena(arena.allocator(), source, file_path, load_paths, source_map_output_css_path, opts, &budget) catch |caught| {
+    const result = compileSourceToCssWithSourceMapInArena(recycling.allocator(), source, file_path, load_paths, source_map_output_css_path, opts, &budget) catch |caught| {
         const err = budget.mapError(stack_guard.mapError(caught));
         reportFinalErrorDiagnostic(err, file_path, opts);
         return err;

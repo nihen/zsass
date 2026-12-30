@@ -24,6 +24,7 @@ const value_origin_resolver = @import("../resolve/resolver.zig");
 const syntax_override_mod = @import("syntax_override.zig");
 const resource_budget = @import("resource_budget.zig");
 const stack_guard = @import("stack_guard.zig");
+const RecyclingAllocator = @import("recycling_allocator.zig").RecyclingAllocator;
 const batch_reuse = @import("batch_reuse.zig");
 
 const zsass_io_mod = @import("io.zig");
@@ -2750,7 +2751,8 @@ fn runEnd2EndWithPool(
         resource_budget.LimitedAllocator.initOverArena(&budget, allocator)
     else
         resource_budget.LimitedAllocator.init(&budget, allocator);
-    runEnd2EndWithBudget(limited_alloc.allocator(), input_path, output_path, opts, shared_pool, source_cache, ast_cache, phase_aggregator, persistent_state, cross_entry_states, &budget) catch |err| {
+    var recycling: RecyclingAllocator = .init(limited_alloc.allocator());
+    runEnd2EndWithBudget(if (shared_pool != null) recycling.allocator() else limited_alloc.allocator(), input_path, output_path, opts, shared_pool, source_cache, ast_cache, phase_aggregator, persistent_state, cross_entry_states, &budget) catch |err| {
         return budget.mapError(stack_guard.mapError(err));
     };
     if (stack_guard.tripped()) return error.NestingLimit;

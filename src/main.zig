@@ -31,6 +31,7 @@ test {
     _ = @import("runtime/value_format.zig");
     _ = @import("selector/extend_tests.zig");
     _ = @import("runtime/resource_budget.zig");
+    _ = @import("runtime/recycling_allocator.zig");
     _ = @import("runtime/stack_guard.zig");
     _ = @import("resolve/file_access.zig");
     _ = @import("api_limits_test.zig");

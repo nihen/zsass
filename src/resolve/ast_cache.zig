@@ -24,6 +24,7 @@
 //! side does not receive **Ast by value copy, but eliminates race by borrowing `*const Ast`**.
 const std = @import("std");
 const ast_flat = @import("../frontend/ast_flat.zig");
+const stack_guard = @import("../runtime/stack_guard.zig");
 const lexer_mod = @import("../frontend/lexer.zig");
 const parser_mod = @import("../frontend/parser.zig");
 const intern_pool_mod = @import("../runtime/intern_pool.zig");
@@ -114,6 +115,7 @@ pub const ParsedAstCache = struct {
         // parser/lexer's defer deinit frees internal alloc on arena, but
         // ast's own nodes / extra / const_pool remain in arena (deinit is not called).
 
+        if (stack_guard.limitReached()) return error.OutOfMemory;
         const entry = try self.alloc.create(Entry);
         errdefer self.alloc.destroy(entry);
         entry.* = .{ .arena = arena, .ast = ast };

@@ -28,6 +28,7 @@ const syntax_override_mod = @import("syntax_override.zig");
 const zsass_io = @import("io.zig");
 const error_format = @import("error_format.zig");
 const resource_budget = @import("resource_budget.zig");
+const RecyclingAllocator = @import("recycling_allocator.zig").RecyclingAllocator;
 const stack_guard = @import("stack_guard.zig");
 const batch_reuse = @import("batch_reuse.zig");
 const bump_arena_mod = @import("bump_arena.zig");
@@ -381,7 +382,8 @@ fn compileOnePath(
     defer guard.end();
     // `work_alloc` is an arena that keeps what is freed until the entry ends.
     var limited_alloc = resource_budget.LimitedAllocator.initOverArena(&budget, work_alloc);
-    compileOnePathFallible(out_alloc, limited_alloc.allocator(), work_alloc, input_path, opts, shared_pool, source_cache, ast_cache, persistent_state, out, &budget) catch |caught| {
+    var recycling: RecyclingAllocator = .init(limited_alloc.allocator());
+    compileOnePathFallible(out_alloc, recycling.allocator(), work_alloc, input_path, opts, shared_pool, source_cache, ast_cache, persistent_state, out, &budget) catch |caught| {
         const err = shared_limiter.mapError(budget.mapError(stack_guard.mapError(caught)));
         if (out.css) |b| {
             out_alloc.free(b);

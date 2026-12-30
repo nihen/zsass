@@ -86,6 +86,9 @@ pub const Opcode = enum(u8) {
     jmp,
     jmp_if_false,
     jmp_if_true,
+    /// argA: argument count, argB: relative jump offset. The callee is below
+    /// the arguments on the stack; a falsey one is taken away, and jumped for.
+    jmp_if_no_callee,
     push_flow_scope,
     pop_flow_scope,
     // @each / @for is initially expanded with jmp + compare, dedicated opcode is added later

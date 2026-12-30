@@ -753,6 +753,8 @@ fn findMatchingParenInDeclValue(text: []const u8, open_idx: usize) ?usize {
     var depth: i32 = 0;
     var in_string: u8 = 0;
     var i: usize = open_idx;
+    if (!stack_guard.chargeWork(1)) return null;
+    defer _ = stack_guard.chargeWork((i -| open_idx) / 4);
     while (i < text.len) : (i += 1) {
         const c = text[i];
         if (in_string != 0) {
@@ -7150,6 +7152,8 @@ pub const RuleIR = struct {
                 var in_string: u8 = 0;
                 var interpolation_depth: u32 = 0;
                 var i = start;
+                if (!stack_guard.chargeWork(1)) return null;
+                defer _ = stack_guard.chargeWork((i -| start) / 4);
                 while (i < text.len) : (i += 1) {
                     const ch = text[i];
                     if (in_string != 0) {
@@ -7496,6 +7500,7 @@ pub const RuleIR = struct {
                                     }
                                     pk += 1;
                                 }
+                                if (!stack_guard.chargeWork((pk - i) / 4)) return error.OutOfMemory;
                                 const starts_with_not = blk_not: {
                                     const after_ws = std.mem.trimStart(u8, text[j..], " \t\n\r");
                                     break :blk_not after_ws.len >= 4 and after_ws[0] == 'n' and after_ws[1] == 'o' and after_ws[2] == 't' and isWs(after_ws[3]);
@@ -13611,6 +13616,16 @@ pub const RuleIR = struct {
 
     fn selectorListHasExactDuplicateBranches(sel: []const u8) bool {
         var cursor: usize = 0;
+        // Few enough to compare each with the others.
+        if (std.mem.countScalar(u8, sel, ',') > 16) {
+            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            defer seen.deinit(std.heap.page_allocator);
+            while (nextSelectorListPart(sel, &cursor)) |part| {
+                const known = seen.getOrPut(std.heap.page_allocator, part) catch break;
+                if (known.found_existing) return true;
+            } else return false;
+            cursor = 0;
+        }
         while (nextSelectorListPart(sel, &cursor)) |part| {
             var inner_cursor = cursor;
             while (nextSelectorListPart(sel, &inner_cursor)) |other| {

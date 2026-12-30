@@ -46,6 +46,15 @@ pub fn chargeWork(n: u64) bool {
     return true;
 }
 
+/// Whether the compilation on this thread is over a limit. It fails, but goes
+/// on for a while with the fallbacks of what stopped: nothing made since is
+/// to be kept for another compilation.
+pub fn limitReached() bool {
+    if (tripped_flag) return true;
+    const b = work_budget orelse return false;
+    return b.exceeded != null;
+}
+
 /// The syntax depth the outermost scope allows, for nesting found in text
 /// that is parsed at run time, such as a selector.
 pub fn nestingLimit() u32 {
@@ -138,4 +147,16 @@ test "a nested scope keeps the outer floor" {
     inner.end();
     outer.end();
     try std.testing.expectEqual(@as(usize, 0), floor);
+}
+
+test "a compilation over a limit is known to be" {
+    var budget = resource_budget.ResourceBudget.init(.{ .max_vm_steps = 10 }, null, null);
+    try std.testing.expect(!limitReached());
+    const scope = begin(64 * 1024, 512, &budget);
+    try std.testing.expect(chargeWork(5));
+    try std.testing.expect(!limitReached());
+    try std.testing.expect(!chargeWork(100));
+    try std.testing.expect(limitReached());
+    scope.end();
+    try std.testing.expect(!limitReached());
 }

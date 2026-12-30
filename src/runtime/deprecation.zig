@@ -825,6 +825,8 @@ fn emitDeprecationAt(
         error_format.setContextMessage(text);
         return error.FatalDeprecation;
     }
+    // The second span is this warning's, also when it is not written.
+    defer error_format.clearSecondarySpan();
     if (opts.quiet) return;
     if (opts.silenced.contains(kind)) return;
     // Another compilation may write what this one keeps back.
@@ -1100,4 +1102,21 @@ test "warning locations use saved source lines without reopening the path" {
     const pos = callSiteLineCol(.{ .path = "/does-not-exist.scss", .line_starts = &starts, .offset = 23 });
     try std.testing.expectEqual(@as(u32, 3), pos.line);
     try std.testing.expectEqual(@as(u32, 4), pos.col);
+}
+
+test "a warning that is not written leaves no labels for an error after it" {
+    const kind: DeprecationKind = .bogus_combinators;
+    var quiet: DeprecationOpts = .{ .quiet = true };
+    var silenced: DeprecationOpts = .{};
+    silenced.silenced.insert(kind);
+    var omitted: DeprecationOpts = .{};
+    omitted.shown_counts.set(kind, max_repeated_warnings);
+    for ([_]*DeprecationOpts{ &quiet, &silenced, &omitted }) |opts| {
+        error_format.setSpanLabels("one", "other");
+        error_format.error_state.has_secondary = true;
+        try emitDeprecationAt(opts, kind, "message", "in.scss", 1, 1, 1, 2);
+        try std.testing.expect(!error_format.error_state.has_secondary);
+        try std.testing.expect(!error_format.error_state.custom_labels);
+    }
+    try std.testing.expectEqual(1, omitted.omitted);
 }

@@ -1,5 +1,6 @@
 const std = @import("std");
 const data_mod = @import("data.zig");
+const stack_guard = @import("../runtime/stack_guard.zig");
 const units = @import("../runtime/units.zig");
 
 fn fuzzyNumberOrder(a: f64, b: f64) std.math.Order {
@@ -481,10 +482,8 @@ fn evalBuiltinCall(env: anytype, prog: anytype, payload: u32) Error!Value {
     // Build a temporary list pool seeded from the static eval store's lists.
     // BuiltinContext needs `[][]Value`, but the static store hands out
     // `[][]const Value` (the static lists are immutable for everyone else).
-    // Duplicate each entry into `pool_alloc`-owned mutable storage so the
-    // builtin call can write into its `list_pool` view without violating the
-    // static store's const contract. The defer below frees every entry --
-    // including these duplicates -- in one pass.
+    // A builtin only appends lists and never writes to one that is there, so
+    // it is lent them; the defer below frees those it appended.
     const static_lists = env.getStaticListPool();
     const base_count = static_lists.len;
     // The ArrayList's backing storage and its entries must share an
@@ -495,15 +494,14 @@ fn evalBuiltinCall(env: anytype, prog: anytype, payload: u32) Error!Value {
     // free at deinit time.
     var tmp_list_pool: std.ArrayListUnmanaged([]Value) = .empty;
     defer {
-        for (tmp_list_pool.items) |slice| pool_alloc.free(slice);
+        if (tmp_list_pool.items.len > base_count) {
+            for (tmp_list_pool.items[base_count..]) |slice| pool_alloc.free(slice);
+        }
         tmp_list_pool.deinit(pool_alloc);
     }
+    if (!stack_guard.chargeWork(base_count / 8)) return error.OutOfMemory;
     tmp_list_pool.ensureTotalCapacity(pool_alloc, base_count + 4) catch return error.OutOfMemory;
-    for (static_lists) |const_slice| {
-        const owned = pool_alloc.alloc(Value, const_slice.len) catch return error.OutOfMemory;
-        @memcpy(owned, const_slice);
-        tmp_list_pool.appendAssumeCapacity(owned);
-    }
+    for (static_lists) |list| tmp_list_pool.appendAssumeCapacity(@constCast(list));
 
     var random_state: u64 = 0;
     const global_row = if (call.global_name != .none) builtin_mod.globalBuiltinRow(env.pool().get(call.global_name)) else 0;
