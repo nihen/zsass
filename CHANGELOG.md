@@ -25,6 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   see the variables set there after the `@import`.
 - A default argument that fails, such as `$p: math.$foo`, has the message of
   what failed instead of "Missing argument".
+- `@import` of a file with `@forward` in an `@at-root` in a rule is no longer an
+  internal error, and one that writes no CSS does not split the rule it is in.
+- `meta.get-function` and `meta.get-mixin` find what such an `@import` brings
+  into the block they are in.
+- `@import`, `@at-root`, `@extend`, `@mixin` and `@function` in a nested
+  property (`p: {...}`) are errors.
 - `@mixin` and `@function` in a content block are errors, and so are those in
   an `@if` or `@else` branch that does not run.
 - `calc(100% - calc(var(--v) * 1px))` is no longer an error: a nested

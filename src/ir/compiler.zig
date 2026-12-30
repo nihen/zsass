@@ -5247,9 +5247,10 @@ fn analyzeStmtShape(
             };
         },
         .content_call => return content_analysis,
+        // The VM closes the rule around it if it writes anything.
         .module_dep => return .{
             .may_emit_decl = false,
-            .needs_mid_close = true,
+            .needs_mid_close = false,
         },
         .include => {
             if (st.payload >= resolved.include_stmts.items.len) return conservativeMixinAnalysis();

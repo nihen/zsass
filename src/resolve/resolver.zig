@@ -3094,7 +3094,14 @@ fn tryResolvePreboundMetaCallable(
             if (css) return out;
         }
         // One declared further on is found when the call runs, if it has by then.
-        const fid = (try declaredCallable(ctx, .function, name) orelse return out).id;
+        const fid = (try declaredCallable(ctx, .function, name) orelse {
+            const target = importedInBlock(ctx, .function, name) orelse return out;
+            out.kind = .function;
+            out.module_id = target.module_id;
+            out.id = target.id;
+            out.name = name_info.id;
+            return out;
+        }).id;
         out.kind = .function;
         out.id = fid;
         out.captures_callers_locals = functionCapturesCallersLocalsById(ctx, fid);
@@ -3102,13 +3109,30 @@ fn tryResolvePreboundMetaCallable(
         return out;
     }
 
-    const mid = (try declaredCallable(ctx, .mixin, name) orelse return out).id;
+    const mid = (try declaredCallable(ctx, .mixin, name) orelse {
+        const target = importedInBlock(ctx, .mixin, name) orelse return out;
+        out.kind = .mixin;
+        out.module_id = target.module_id;
+        out.id = target.id;
+        out.name = name_info.id;
+        return out;
+    }).id;
     out.kind = .mixin;
     out.id = mid;
     out.accepts_content = mixinAcceptsContentById(ctx, mid);
     out.captures_callers_locals = mixinCapturesCallersLocalsById(ctx, mid);
     out.name = name_info.id;
     return out;
+}
+
+/// The function or mixin that an `@import` in a block has brought from a
+/// module: the maps the module has at runtime are without it.
+fn importedInBlock(ctx: *Ctx, kind: CallableDeclKind, name: []const u8) ?CallableTarget {
+    if (ctx.scopes.items.len == 0 or ctx.in_callable) return null;
+    return switch (kind) {
+        .function => if (lookupVoidFlagInsensitive(&ctx.ambiguous_star_functions, name)) null else lookupStarFunctionMapInsensitive(ctx, name),
+        .mixin => if (lookupVoidFlagInsensitive(&ctx.ambiguous_star_mixins, name)) null else lookupStarMixinMapInsensitive(ctx, name),
+    };
 }
 
 fn findVariableExistsNameArgExpr(ctx: *Ctx, arg_start: u32, arg_count: u32) ?ExprIndex {
@@ -3623,7 +3647,8 @@ fn importCallable(ctx: *Ctx, kind: CallableDeclKind, name: []const u8, target: C
             .id = data_mod.no_callable_id,
             .level = level,
             .slot = replaced.slot,
-            .late_lookups_end = @intCast(ctx.prog.late_lookups.items.len),
+            // Those after it are not given a variable here.
+            .late_lookups_end = replaced.late_lookups_end,
         });
         return;
     }
@@ -10859,7 +10884,7 @@ fn appendCallableDeclaredStmt(ctx: *Ctx, kind: CallableDeclKind, module_id: u32,
         .prebound_kind = if (kind == .function) .function else .mixin,
         .prebound_module = module_id,
         .prebound_id = id,
-        .prebound_accepts_content = kind == .mixin and (module_id != local_module_id_sentinel or mixinAcceptsContentById(ctx, id)),
+        .prebound_accepts_content = kind == .mixin and module_id == local_module_id_sentinel and mixinAcceptsContentById(ctx, id),
         .prebound_capture_callers_locals = if (module_id != local_module_id_sentinel) false else if (kind == .function) functionCapturesCallersLocalsById(ctx, id) else mixinCapturesCallersLocalsById(ctx, id),
         .prebound_name = name_id,
     });
@@ -12938,6 +12963,13 @@ fn appendErrorForRuntime(ctx: *Ctx, err: ResolveError, span: Span) ResolveError!
 
 fn resolveStmtRecorded(ctx: *Ctx, n: ast_flat.AstNode, span: Span) ResolveError!StmtIndex {
     const in_plain_css_module = isPlainCssStylesheetPath(ctx.module_path);
+    if (ctx.property_namespace_depth > 0) switch (n.tag) {
+        .stmt_import, .stmt_at_root, .stmt_extend, .stmt_mixin_decl, .stmt_function_decl => {
+            error_format.setContextMessage(not_allowed_here_message);
+            return error.SassError;
+        },
+        else => {},
+    };
     const is_top_level_stmt = ctx.scopes.items.len == 0 and ctx.nested_stmt_depth == 0;
     if (is_top_level_stmt) {
         const keeps_module_directive_open = module_directive.topLevelStmtKeepsModuleDirectiveOpen(ctx.ast, ctx.pool, n);

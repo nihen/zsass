@@ -6844,3 +6844,29 @@ test "api: the mixins and functions a content block imports see its variables" {
     try expectFilesCompileTo(&.{.{ "_lib.scss", "@mixin m {p: $a}\n@mixin set($v) {$a: $v}\n@function f() {@return g()}\n@function g() {@return 1}\n" }}, "@mixin w {@content} r {$a: 24; @include w {@import \"lib\"; @include m; @include set(3); @include m} p: $a}\n", "r {\n  p: 24;\n  p: 3;\n  p: 3;\n}\n");
     try expectFilesCompileTo(&.{.{ "_lib.scss", "@mixin m {p: $a}\n@mixin set($v) {$a: $v}\n@function f() {@return g()}\n@function g() {@return 1}\n" }}, "@mixin w {@each $i in 1 2 {@content($i)}} r {@include w using ($a) {@import \"lib\"; @include m}}\n", "r {\n  p: 1;\n  p: 2;\n}\n");
 }
+
+test "api: a rule stays open around an import that writes nothing" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "@mixin g {p: 2}\n@function h() {@return 2}\n" }, .{ "_x.scss", "@forward \"a\";\n" } }, "r {p: 1; @import \"x\"; q: 2}\n", "r {\n  p: 1;\n  q: 2;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "@mixin g {p: 2}\n@function h() {@return 2}\n" }, .{ "_x.scss", "@forward \"a\";\n" } }, "@mixin w {@content} r {p: 0; @include w {p: 1; @import \"x\"} q: 3}\n", "r {\n  p: 0;\n  p: 1;\n  q: 3;\n}\n");
+}
+
+test "api: an import in @at-root leaves the rule around it" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "@mixin g {p: 2}\n@function h() {@return 2}\n" }, .{ "_x.scss", "@forward \"a\";\n" } }, "r {@at-root t {@import \"x\"} q: 2}\n", "r {\n  q: 2;\n}\n");
+}
+
+test "api: a nested property may not have an import or a declaration of a mixin" {
+    // Verified with the official CLI.
+    try expectFilesCompileError(&.{.{ "_w.scss", "$a: 25;\n" }}, "r {p: {a: 1; @import \"w\"}}\n", "This at-rule is not allowed here.");
+    try expectCompileErrorMessage("r {p: {@import url(x)}}\n", "/tmp/in.scss", "This at-rule is not allowed here.");
+    try expectCompileErrorMessage("r {p: {@at-root {a: b}}}\n", "/tmp/in.scss", "This at-rule is not allowed here.");
+    try expectCompileErrorMessage("r {p: {@mixin x {}}}\n", "/tmp/in.scss", "This at-rule is not allowed here.");
+}
+
+test "api: a mixin or function that an import forwards is found by name in its block" {
+    // Verified with the official CLI.
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "@mixin g {p: 2}\n@function h() {@return 2}\n" }, .{ "_x.scss", "@forward \"a\";\n" } }, "@use \"sass:meta\"; r {@import \"x\"; q: meta.call(meta.get-function(\"h\")) meta.accepts-content(meta.get-mixin(\"g\"))}\n", "r {\n  q: 2 false;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "@mixin g {p: 2}\n@function h() {@return 2}\n" }, .{ "_x.scss", "@forward \"a\";\n" } }, "@use \"sass:meta\"; @function k() {@return meta.accepts-content(meta.get-mixin(\"g\"))} @import \"x\"; r {q: k()}\n", "r {\n  q: false;\n}\n");
+    try expectFilesCompileTo(&.{ .{ "_a.scss", "@mixin g {p: 2}\n@function h() {@return 2}\n" }, .{ "_x.scss", "@forward \"a\";\n" } }, "r {@function h() {@return 1} @function k() {@return h()} @import \"x\"; @function h() {@return 4} q: k()}\n", "r {\n  q: 4;\n}\n");
+}

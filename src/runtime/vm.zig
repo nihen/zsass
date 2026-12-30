@@ -931,6 +931,8 @@ pub const VM = struct {
             open_at_rule_bubble_stack: std.ArrayListUnmanaged(OpenAtRuleBubbleFrame),
             keyframe_nested_at_rule_stack: std.ArrayListUnmanaged(KeyframeNestedAtRuleFrame),
             at_root_bubble_stack: std.ArrayListUnmanaged(AtRootBubbleFrame),
+            at_root_query_stack: std.ArrayListUnmanaged(AtRootQueryFrame),
+            at_root_saved_selector_frames: std.ArrayListUnmanaged(SavedAtRootSelectorFrame),
             maybe_current_rule_stack: std.ArrayListUnmanaged(MaybeCurrentRuleState),
             prop_namespace_stack: std.ArrayListUnmanaged(InternId),
         };
@@ -2655,6 +2657,7 @@ pub const VM = struct {
     }
 
     pub fn restoreState(self: *VM, saved: *const SavedVMState) void {
+        self.clearSavedAtRootSelectorFrames();
         inline for (@typeInfo(SavedVMState.Stacks).@"struct".field_names) |field_name| @field(self, field_name).deinit(self.allocator);
         copyFields(SavedVMState.Stacks, self, &saved.stacks);
         copyFields(SavedVMState.Scalars, self, &saved.scalars);
@@ -6286,12 +6289,16 @@ pub const VM = struct {
         if (top.* == .open) top.* = .closed_elsewhere;
     }
 
-    fn finishRuleBlockClose(self: *VM) VMError!void {
+    fn noteRuleBlockClosed(self: *VM) void {
         if (self.open_rule_depth > 0) self.open_rule_depth -= 1;
         if (self.open_rule_selector_depth_stack.items.len > 0) {
             _ = self.open_rule_selector_depth_stack.pop();
         }
         if (self.open_block_depth > 0) self.open_block_depth -= 1;
+    }
+
+    fn finishRuleBlockClose(self: *VM) VMError!void {
+        self.noteRuleBlockClosed();
         try self.rule_ir.appendRuleEnd(self.allocator, self.currentSourceSpan());
         try self.maybeFlushStreamChunks();
     }
@@ -6317,10 +6324,18 @@ pub const VM = struct {
         }
     }
 
-    pub fn closeRuleBlockIfOpen(self: *VM) VMError!void {
+    fn closeRuleBlockIfOpen(self: *VM) VMError!void {
         if (self.open_rule_depth == 0) return;
         self.noteMaybeCurrentRuleClosedByExplicitEnd();
         try self.finishRuleBlockClose();
+    }
+
+    /// The end of the innermost rule was written for what may follow it, whose
+    /// nodes come from `start` on. When nothing did, the rule stays open.
+    pub fn keepRuleOpenIfNothingFollows(self: *VM, start: usize) void {
+        if (self.rule_ir.reopenLastRule(start)) return;
+        self.noteMaybeCurrentRuleClosedByExplicitEnd();
+        self.noteRuleBlockClosed();
     }
 
     fn closeOpenMaybeCurrentRuleBeforeBoundary(self: *VM) VMError!void {

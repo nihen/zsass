@@ -1060,7 +1060,12 @@ fn meta_accepts_content(ctx: *BuiltinContext, args: []const Value, arg_names: []
     const b = try shared.bindNamedOrPositionalArgsStrict(ctx, args, arg_names, &params, 1);
     const mixinv = b[0] orelse return error.BuiltinArity;
     if (mixinv.kind() != .callable or !mixinv.callableIsMixin(ctx.callable_payload_pool)) return reportArgumentTypeMismatch(ctx, "mixin", mixinv, "mixin reference");
-    return if (mixinv.callableAcceptsContent(ctx.callable_payload_pool)) Value.true_v else Value.false_v;
+    const pool = ctx.callable_payload_pool;
+    const accepts = if (mixinv.callableHasModule(pool) and !mixinv.callableIsBuiltin(pool))
+        mixinAcceptsContent(getVM(ctx), mixinv.callableModuleId(pool), mixinv.callableHandle(pool))
+    else
+        mixinv.callableAcceptsContent(pool);
+    return if (accepts) Value.true_v else Value.false_v;
 }
 
 /// A member two `@use ... as *` modules both provide.
