@@ -409,8 +409,8 @@ const PendingCallableDefault = struct {
     /// Where `expr_text` starts in the module's source.
     expr_offset: u32 = 0,
     use_bindings: []const PendingUseBinding,
-    /// Declared in the file itself, not in one it imports.
-    in_file: bool = false,
+    /// How many global callables were declared before the one it is of.
+    global_count: u32,
 };
 
 const CallableDeclContext = enum(u2) {
@@ -424,7 +424,22 @@ const ScopeFlags = struct {
     /// Its variables last through every pass of the loop.
     is_loop: bool = false,
     is_callable_boundary: bool = false,
+    /// That of a content block's body.
+    is_content_boundary: bool = false,
     needs_scope_restore: bool = false,
+    /// `late_lookups.items.len` where the scope starts.
+    late_lookups_start: u32 = 0,
+};
+
+/// A function or mixin declared in a scope other than the global one.
+const BlockCallable = struct {
+    kind: CallableDeclKind,
+    name: InternId,
+    id: u32,
+    /// `scopes.items.len` where it is declared.
+    level: u32,
+    /// Set by the declaration for the callables before it that name it.
+    slot: ?SlotId,
 };
 
 const calc_arg_marker = "\x01zsass-calc-arg:";
@@ -497,11 +512,15 @@ const Ctx = struct {
     legacy_if_warned_on_parse: bool = false,
     flow_control_depth: u32 = 0,
     callable_decl_context: CallableDeclContext = .none,
+    /// `global_slot_base` of the mixin being resolved.
+    mixin_global_slot_base: SlotId = 0,
     seen_mixin_decls: std.StringHashMapUnmanaged(void) = .empty,
     seen_function_decls: std.StringHashMapUnmanaged(void) = .empty,
-    /// bare `@include` in callable body becomes "next top-level mixin declaration"
-    /// Reserved id for cases where you need to forward-bind.
-    pending_next_mixin_bindings: std.StringHashMapUnmanaged(MixinId) = .empty,
+    /// Those of the scopes being resolved, in order.
+    block_callables: std.ArrayListUnmanaged(BlockCallable) = .empty,
+    /// While a deferred default is resolved: how many global callables were
+    /// declared before the one it belongs to.
+    callable_default_global_count: ?u32 = null,
 
     mixin_accepts_content: bool = false,
 
@@ -578,9 +597,6 @@ const Ctx = struct {
     sub_source_delta: i64 = 0,
     /// The AST of the file a sub-expression was parsed from.
     file_ast: ?*const ast_flat.Ast = null,
-    /// A default resolved after the file, of a callable the file itself
-    /// declares: what it refers to is checked against where it is written.
-    deferred_default_in_file: bool = false,
     /// The source of the file being resolved: the module's, or that of a
     /// file an @import brought in, which the module's line table is not for.
     file_source: []const u8 = "",
@@ -646,7 +662,7 @@ const Ctx = struct {
         self.undo_layers.deinit(alloc);
         self.seen_mixin_decls.deinit(alloc);
         self.seen_function_decls.deinit(alloc);
-        self.pending_next_mixin_bindings.deinit(alloc);
+        self.block_callables.deinit(alloc);
         self.visiting_imports.deinit(alloc);
         self.pending_extra_top.deinit(alloc);
         self.import_config.deinit(alloc);
@@ -679,7 +695,7 @@ const Ctx = struct {
         }
         try self.scopes.append(alloc, .{});
         errdefer _ = self.scopes.pop();
-        try self.scope_flags.append(alloc, .{});
+        try self.scope_flags.append(alloc, .{ .late_lookups_start = @intCast(self.prog.late_lookups.items.len) });
     }
 
     /// Scope for callable body. 9 star map only revert when pop, 4 extra map (prog.mixin_names
@@ -701,7 +717,7 @@ const Ctx = struct {
     fn pushTransientExprScope(self: *Ctx, alloc: std.mem.Allocator) !void {
         try self.scopes.append(alloc, .{});
         errdefer _ = self.scopes.pop();
-        try self.scope_flags.append(alloc, .{});
+        try self.scope_flags.append(alloc, .{ .late_lookups_start = @intCast(self.prog.late_lookups.items.len) });
     }
 
     pub fn popScope(self: *Ctx, alloc: std.mem.Allocator) void {
@@ -709,6 +725,10 @@ const Ctx = struct {
         self.removeStaticValuesForScope(&m);
         m.deinit(alloc);
         const flags = self.scope_flags.pop().?;
+        while (self.block_callables.getLastOrNull()) |last| {
+            if (last.level <= self.scopes.items.len) break;
+            _ = self.block_callables.pop();
+        }
         // Reproduction of old popScope semantics:
         //- needs_scope_restore == false  ->  don't rewind anything (entries discard, forward_rules truncate only)
         //- in_callable or is_callable_boundary  ->  9 star map only revert, 4 extra map propagate to parent
@@ -908,7 +928,8 @@ const Ctx = struct {
     }
 
     /// The innermost scope that has the name is outside the callable being
-    /// resolved.
+    /// resolved, or the content block when that is in none: what is resolved
+    /// runs in a frame of its own.
     fn scopedSlotIsOutsideCallable(self: *Ctx, name_id: InternId) bool {
         const name = self.pool.get(name_id);
         var i: usize = self.scopes.items.len;
@@ -916,7 +937,8 @@ const Ctx = struct {
         while (i > 0) {
             i -= 1;
             if (lookupSlotInsensitive(&self.scopes.items[i], name) != null) return crossed;
-            if (self.scope_flags.items[i].is_callable_boundary) crossed = true;
+            const flags = self.scope_flags.items[i];
+            if (flags.is_callable_boundary or (flags.is_content_boundary and !self.in_callable)) crossed = true;
         }
         return false;
     }
@@ -949,8 +971,17 @@ const Ctx = struct {
     fn importSetsGlobal(self: *Ctx, name_id: InternId) bool {
         if (self.import_global_scopes == null or self.flow_control_depth > 0 or !self.setsExistingGlobals()) return false;
         const name = self.pool.get(name_id);
-        if (self.lookupScopedSlot(name_id) != null or self.lookupImportStarVar(name) != null) return false;
+        if (self.lookupImportStarVar(name) != null) return false;
         const slot = lookupGlobalSlot(self.prog, name) orelse return false;
+        if (self.lookupScopedSlot(name_id)) |scoped| {
+            // One that is not set yet stands for the variable outside it.
+            var current = scoped;
+            while (self.prog.local_fallbacks.get(current)) |fallback| {
+                if (!fallback.may_be_unset) break;
+                current = fallback.outer;
+            }
+            if (current != slot) return false;
+        }
         return hasResolvedAssignToSlot(self.prog, slot);
     }
 
@@ -1052,20 +1083,23 @@ const Ctx = struct {
         if (self.in_callable) return;
         var arena = std.heap.ArenaAllocator.init(self.a);
         defer arena.deinit();
-        // The words of the mixins and functions so far, and the variables set.
-        var named: std.StringHashMapUnmanaged(void) = .empty;
+        // The words of the mixins and functions, and the variables set. One
+        // further on names what an earlier one may call it to read.
+        var named: std.StringHashMapUnmanaged(bool) = .empty;
         var set: std.StringHashMapUnmanaged(void) = .empty;
         const first_callable = for (children, 0..) |child, i| {
             const tag = self.ast.getNode(@fromBackingInt(@intCast(child))).tag;
             if (tag == .stmt_mixin_decl or tag == .stmt_function_decl) break i;
         } else return;
+        for (children[first_callable..]) |child| {
+            const n = self.ast.getNode(@fromBackingInt(@intCast(child)));
+            if (n.tag != .stmt_mixin_decl and n.tag != .stmt_function_decl) continue;
+            if (n.span_start > n.span_end or n.span_end > self.ast.source.len) continue;
+            try collectWords(arena.allocator(), self.ast.source[n.span_start..n.span_end], &named);
+        }
         for (children, 0..) |child, i| {
             const n = self.ast.getNode(@fromBackingInt(@intCast(child)));
             switch (n.tag) {
-                .stmt_mixin_decl, .stmt_function_decl => {
-                    if (n.span_start > n.span_end or n.span_end > self.ast.source.len) continue;
-                    try collectWords(arena.allocator(), self.ast.source[n.span_start..n.span_end], &named);
-                },
                 .stmt_variable_decl => {
                     const flags = self.ast.getExtraU32(n.payload + 2);
                     if ((flags & 2) != 0) continue;
@@ -1075,16 +1109,33 @@ const Ctx = struct {
                     if ((try set.getOrPut(arena.allocator(), key)).found_existing) continue;
                     if (i < first_callable or !named.contains(key)) continue;
                     if (lookupSlotInsensitive(self.currentScope(), name) != null or self.importSetsGlobal(name_id)) continue;
-                    // It may be read before it is set, as in flow control.
-                    self.flow_control_depth += 1;
-                    defer self.flow_control_depth -= 1;
-                    const target = try localAssignTarget(self, name_id, (flags & 1) != 0, true);
-                    const outer = target.outer orelse continue;
-                    _ = try self.declareLocalOver(name_id, outer, target.assigns_outer);
+                    try self.declareVariableAhead(name_id, (flags & 1) != 0);
+                },
+                .stmt_import => {
+                    // It may set any of them.
+                    if (i < first_callable or importStmtIsCssOnly(self, n)) continue;
+                    const by_text = named.contains("variable-exists");
+                    var it = named.iterator();
+                    while (it.next()) |entry| {
+                        if (!entry.value_ptr.* and !by_text) continue;
+                        const name_id = try self.pool.intern(entry.key_ptr.*);
+                        if (lookupSlotInsensitive(self.currentScope(), entry.key_ptr.*) != null) continue;
+                        try self.declareVariableAhead(name_id, false);
+                    }
                 },
                 else => {},
             }
         }
+    }
+
+    /// Declares a variable that may be read before it is set, as in flow
+    /// control.
+    fn declareVariableAhead(self: *Ctx, name_id: InternId, is_default: bool) ResolveError!void {
+        self.flow_control_depth += 1;
+        defer self.flow_control_depth -= 1;
+        const target = try localAssignTarget(self, name_id, is_default, true);
+        const outer = target.outer orelse return;
+        _ = try self.declareLocalOver(name_id, outer, target.assigns_outer);
     }
 
     /// Declares a local variable that stands for the one at `outer` while it
@@ -1123,78 +1174,6 @@ const Ctx = struct {
         return slot;
     }
 };
-
-fn hasFutureTopLevelMixinDecl(ctx: *Ctx, name_slice: []const u8, after_span_start: u32) ResolveError!bool {
-    return hasFutureTopLevelCallableDecl(ctx, .stmt_mixin_decl, name_slice, after_span_start);
-}
-
-/// Whether a callable may run before the top-level declaration of `name`
-/// further on in the file being resolved, outside any `@import`.
-fn callableRefersAhead(ctx: *Ctx, kind: CallableDeclKind, name_slice: []const u8, at: u32) ResolveError!bool {
-    if (!ctx.in_callable or ctx.visiting_imports.items.len != 0) return false;
-    if (ctx.resolving_callable_default) {
-        // Resolved after the whole file: only where it is written tells.
-        if (!ctx.deferred_default_in_file) return false;
-    } else {
-        const seen = switch (kind) {
-            .function => &ctx.seen_function_decls,
-            .mixin => &ctx.seen_mixin_decls,
-        };
-        if (lookupVoidFlagInsensitive(seen, name_slice)) return false;
-    }
-    return switch (kind) {
-        .function => try hasFutureTopLevelCallableDecl(ctx, .stmt_function_decl, name_slice, at),
-        .mixin => try hasFutureTopLevelCallableDecl(ctx, .stmt_mixin_decl, name_slice, at),
-    };
-}
-
-fn hasFutureTopLevelCallableDecl(ctx: *Ctx, comptime tag: anytype, name_slice: []const u8, after_span_start: u32) ResolveError!bool {
-    // A sub-expression is parsed into an AST of its own, with no root.
-    const ast = ctx.file_ast orelse ctx.ast;
-    const at: u32 = @intCast(@max(0, @as(i64, after_span_start) + ctx.sub_source_delta));
-    const root = ast.root;
-    if (@backingInt(root) >= ast.nodes.len) return false;
-    const root_node = ast.getNode(root);
-    if (root_node.tag != .stylesheet_root) return false;
-    const root_children = readChildList(ast, root_node.payload);
-    for (root_children) |u| {
-        const child_idx: NodeIndex = @fromBackingInt(@intCast(u));
-        const child = ast.getNode(child_idx);
-        if (child.tag != tag) continue;
-        if (child.span_start <= at) continue;
-        const child_name_id: InternId = @fromBackingInt(@intCast(ast.getExtraU32(child.payload)));
-        const raw_child_name = ctx.pool.get(child_name_id);
-        const unescaped_child_name = try css_utils.unescapeSassIdentifier(ctx.a, raw_child_name);
-        defer if (unescaped_child_name.ptr != raw_child_name.ptr) ctx.a.free(unescaped_child_name);
-        if (identifierEqSass(unescaped_child_name, name_slice)) return true;
-    }
-    return false;
-}
-
-fn reserveNextCallableMixinBinding(ctx: *Ctx, name_slice: []const u8) ResolveError!MixinId {
-    if (lookupIdentifierIdInsensitive(&ctx.pending_next_mixin_bindings, name_slice)) |existing| {
-        return existing;
-    }
-    const gop = try ctx.pending_next_mixin_bindings.getOrPut(ctx.a, name_slice);
-    if (!gop.found_existing) {
-        gop.key_ptr.* = try ctx.a.dupe(u8, name_slice);
-        gop.value_ptr.* = ctx.next_mixin_id;
-        ctx.next_mixin_id += 1;
-    }
-    return gop.value_ptr.*;
-}
-
-fn popPendingNextMixinBinding(ctx: *Ctx, name_slice: []const u8) ?MixinId {
-    var it = ctx.pending_next_mixin_bindings.iterator();
-    while (it.next()) |entry| {
-        if (!identifierEqSass(entry.key_ptr.*, name_slice)) continue;
-        const key = entry.key_ptr.*;
-        const id = entry.value_ptr.*;
-        _ = ctx.pending_next_mixin_bindings.remove(key);
-        return id;
-    }
-    return null;
-}
 
 fn lookupStaticSlotValue(prog: *const ResolvedProgram, slot: SlotId) ?value_mod.Value {
     for (prog.static_slot_values.items) |entry| {
@@ -2939,7 +2918,7 @@ fn tryResolvePreboundMetaCallable(
     builtin_id: u32,
     arg_start: u32,
     arg_count: u32,
-) PreboundMetaCallable {
+) ResolveError!PreboundMetaCallable {
     var out: PreboundMetaCallable = .{
         .kind = PreboundCallableKind.none,
         .module_id = local_module_id_sentinel,
@@ -3031,9 +3010,8 @@ fn tryResolvePreboundMetaCallable(
             const css = literalBoolValue(ctx, ce) orelse return out;
             if (css) return out;
         }
-        const fid = lookupIdentifierIdInsensitive(&ctx.prog.function_names, name) orelse return out;
         // One declared further on is found when the call runs, if it has by then.
-        if (!lookupVoidFlagInsensitive(&ctx.seen_function_decls, name)) return out;
+        const fid = (try declaredCallable(ctx, .function, name) orelse return out).id;
         out.kind = .function;
         out.id = fid;
         out.captures_callers_locals = functionCapturesCallersLocalsById(ctx, fid);
@@ -3041,8 +3019,7 @@ fn tryResolvePreboundMetaCallable(
         return out;
     }
 
-    const mid = lookupIdentifierIdInsensitive(&ctx.prog.mixin_names, name) orelse return out;
-    if (!lookupVoidFlagInsensitive(&ctx.seen_mixin_decls, name)) return out;
+    const mid = (try declaredCallable(ctx, .mixin, name) orelse return out).id;
     out.kind = .mixin;
     out.id = mid;
     out.accepts_content = mixinAcceptsContentById(ctx, mid);
@@ -3880,6 +3857,9 @@ fn appendBoolLiteralExpr(ctx: *Ctx, value: bool, span: Span) ResolveError!ExprIn
     });
 }
 
+const meta_function_exists_id: u32 = 129;
+const meta_mixin_exists_id: u32 = 130;
+
 fn tryFoldMetaBuiltinExists(
     ctx: *Ctx,
     builtin_id: u32,
@@ -3888,8 +3868,6 @@ fn tryFoldMetaBuiltinExists(
     span: Span,
 ) ResolveError!?ExprIndex {
     const meta_variable_exists_id: u32 = 127;
-    const meta_function_exists_id: u32 = 129;
-    const meta_mixin_exists_id: u32 = 130;
 
     if (builtin_id != meta_variable_exists_id and builtin_id != meta_function_exists_id and builtin_id != meta_mixin_exists_id) {
         return null;
@@ -3938,15 +3916,10 @@ fn tryFoldMetaBuiltinExists(
             // One declared further on exists only once that runs: not yet
             // in top-level code, which runs in order. A built-in or imported
             // member of that name may still exist meanwhile.
-            if (lookupIdentifierIdInsensitive(&ctx.prog.function_names, query_name) != null) {
-                if (lookupVoidFlagInsensitive(&ctx.seen_function_decls, query_name)) {
-                    break :blk try appendBoolLiteralExpr(ctx, true, span);
-                }
-                if (ctx.in_callable) {
-                    if (try callableRefersAhead(ctx, .function, query_name, span.start)) _ = try callableDeclaredSlot(ctx, .function, query_name);
-                    return null;
-                }
+            if (try declaredCallable(ctx, .function, query_name) != null) {
+                break :blk try appendBoolLiteralExpr(ctx, true, span);
             }
+            if (ctx.in_callable) return null;
             if (lookupVoidFlagInsensitive(&ctx.ambiguous_star_functions, query_name)) {
                 error_format.setContextMessage(ambiguous_star_function_message);
                 return error.SassError;
@@ -3963,15 +3936,10 @@ fn tryFoldMetaBuiltinExists(
             // One declared further on exists only once that runs: not yet
             // in top-level code, which runs in order. A built-in or imported
             // member of that name may still exist meanwhile.
-            if (lookupIdentifierIdInsensitive(&ctx.prog.mixin_names, query_name) != null) {
-                if (lookupVoidFlagInsensitive(&ctx.seen_mixin_decls, query_name)) {
-                    break :blk try appendBoolLiteralExpr(ctx, true, span);
-                }
-                if (ctx.in_callable) {
-                    if (try callableRefersAhead(ctx, .mixin, query_name, span.start)) _ = try callableDeclaredSlot(ctx, .mixin, query_name);
-                    return null;
-                }
+            if (try declaredCallable(ctx, .mixin, query_name) != null) {
+                break :blk try appendBoolLiteralExpr(ctx, true, span);
             }
+            if (ctx.in_callable) return null;
             if (lookupVoidFlagInsensitive(&ctx.ambiguous_star_mixins, query_name)) {
                 error_format.setContextMessage(ambiguous_star_mixin_message);
                 return error.SassError;
@@ -4928,7 +4896,7 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
                     return folded;
                 }
                 const astart = try appendCallArgsWithNames(ctx.prog, ctx.a, arg_buf.items, arg_name_buf.items);
-                const prebound = tryResolvePreboundMetaCallable(ctx, bid, astart, @intCast(arg_buf.items.len));
+                const prebound = try tryResolvePreboundMetaCallable(ctx, bid, astart, @intCast(arg_buf.items.len));
                 const bidx: u32 = @intCast(ctx.prog.builtin_calls.items.len);
                 try ctx.prog.builtin_calls.append(ctx.a, .{
                     .builtin_id = bid,
@@ -4944,7 +4912,9 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
                     .prebound_capture_callers_locals = prebound.captures_callers_locals,
                     .prebound_name = prebound.name,
                 });
-                return try appendExpr(ctx.prog, ctx.a, .{ .kind = .builtin_call, .payload = bidx, .span = span });
+                const expr = try appendExpr(ctx.prog, ctx.a, .{ .kind = .builtin_call, .payload = bidx, .span = span });
+                try noteLateMetaLookup(ctx, expr, bid, arg_buf.items, arg_name_buf.items);
+                return expr;
             },
             .user_module => |mid| {
                 const user_fn_cache_key = packUserFunctionLookupCacheKey(mid, name_id);
@@ -4969,7 +4939,7 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
                         return folded;
                     }
                     const astart = try appendCallArgsWithNames(ctx.prog, ctx.a, arg_buf.items, arg_name_buf.items);
-                    const prebound = tryResolvePreboundMetaCallable(ctx, bid, astart, @intCast(arg_buf.items.len));
+                    const prebound = try tryResolvePreboundMetaCallable(ctx, bid, astart, @intCast(arg_buf.items.len));
                     const bidx: u32 = @intCast(ctx.prog.builtin_calls.items.len);
                     try ctx.prog.builtin_calls.append(ctx.a, .{
                         .builtin_id = bid,
@@ -5019,38 +4989,25 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
             return try appendExpr(ctx.prog, ctx.a, .{ .kind = .sass_error, .payload = @backingInt(msg_id), .span = span });
         };
     }
-    var local_fid = lookupIdentifierIdInsensitive(&ctx.prog.function_names, lookup_name);
+    // Code runs in order: until a declaration runs, the call is to whatever
+    // else has that name, or plain CSS.
+    const declared = try declaredCallable(ctx, .function, lookup_name);
     // A global a local declaration further on replaces does not warn.
-    var gated_top_level = false;
-    // Top-level code runs in order: until a local declaration runs, the
-    // call is to whatever else has that name, or plain CSS.
-    if (local_fid != null and !ctx.in_callable and
-        !lookupVoidFlagInsensitive(&ctx.seen_function_decls, lookup_name))
-    {
-        gated_top_level = true;
-        local_fid = null;
-    }
-    // A callable may run before a top-level declaration further on: the
-    // local function is called only once that has run.
-    var gated_fid: ?FunctionId = null;
-    if (local_fid != null and try callableRefersAhead(ctx, .function, lookup_name, span.start)) {
-        gated_fid = local_fid;
-        local_fid = null;
-    }
+    const replaced_later = declared == null and lookupIdentifierIdInsensitive(&ctx.prog.function_names, lookup_name) != null;
     const astart = try appendCallArgsWithNames(ctx.prog, ctx.a, arg_buf.items, arg_name_buf.items);
-    if (local_fid) |fid| {
-        const cidx: u32 = @intCast(ctx.prog.call_exprs.items.len);
-        try ctx.prog.call_exprs.append(ctx.a, .{
-            .callee_module = local_module_id_sentinel,
-            .callee_id = fid,
-            .callee_name = name_id,
-            .callee_capture_callers_locals = functionCapturesCallersLocalsById(ctx, fid),
-            .arg_start = astart,
-            .arg_count = @intCast(arg_buf.items.len),
-        });
-        return try appendExpr(ctx.prog, ctx.a, .{ .kind = .call, .payload = cidx, .span = span });
-    }
-    const fallback_expr: ExprIndex = fb: {
+    const call_expr: ExprIndex = fb: {
+        if (declared) |target| {
+            const cidx: u32 = @intCast(ctx.prog.call_exprs.items.len);
+            try ctx.prog.call_exprs.append(ctx.a, .{
+                .callee_module = local_module_id_sentinel,
+                .callee_id = target.id,
+                .callee_name = name_id,
+                .callee_capture_callers_locals = functionCapturesCallersLocalsById(ctx, target.id),
+                .arg_start = astart,
+                .arg_count = @intCast(arg_buf.items.len),
+            });
+            break :fb try appendExpr(ctx.prog, ctx.a, .{ .kind = .call, .payload = cidx, .span = span });
+        }
         if (lookupVoidFlagInsensitive(&ctx.ambiguous_star_functions, lookup_name)) {
             error_format.setContextMessage(ambiguous_star_function_message);
             return error.SassError;
@@ -5067,7 +5024,7 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
         }
         if (lookupIdentifierIdInsensitive(&ctx.star_builtin_fns, lookup_name)) |bid| {
             const bidx: u32 = @intCast(ctx.prog.builtin_calls.items.len);
-            const prebound = tryResolvePreboundMetaCallable(ctx, bid, astart, @intCast(arg_buf.items.len));
+            const prebound = try tryResolvePreboundMetaCallable(ctx, bid, astart, @intCast(arg_buf.items.len));
             try ctx.prog.builtin_calls.append(ctx.a, .{
                 .builtin_id = bid,
                 .arg_start = astart,
@@ -5082,11 +5039,13 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
                 .prebound_capture_callers_locals = prebound.captures_callers_locals,
                 .prebound_name = prebound.name,
             });
-            break :fb try appendExpr(ctx.prog, ctx.a, .{
+            const expr = try appendExpr(ctx.prog, ctx.a, .{
                 .kind = .builtin_call,
                 .payload = bidx,
                 .span = span,
             });
+            try noteLateMetaLookup(ctx, expr, bid, arg_buf.items, arg_name_buf.items);
+            break :fb expr;
         } else {
             // min(), max(), round(), and abs() are the Sass functions when their
             // arguments are no calculation; they warn as such.
@@ -5112,7 +5071,7 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
                 }
                 try noteMetaLoadTarget(ctx, bid, arg_buf.items, arg_name_buf.items);
                 const bidx: u32 = @intCast(ctx.prog.builtin_calls.items.len);
-                const prebound = tryResolvePreboundMetaCallable(ctx, bid, astart, @intCast(arg_buf.items.len));
+                const prebound = try tryResolvePreboundMetaCallable(ctx, bid, astart, @intCast(arg_buf.items.len));
                 try ctx.prog.builtin_calls.append(ctx.a, .{
                     .builtin_id = bid,
                     .arg_start = astart,
@@ -5130,16 +5089,18 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
                     // is given is not passed on as CSS. A global that a local
                     // declaration further on replaces does not warn.
                     .global_name = try ctx.pool.intern(name_slice),
-                    .quiet_global = gated_fid != null or gated_top_level,
+                    .quiet_global = replaced_later,
                     .calculation = is_calculation_call and isCssCalculationFunctionName(name_slice) and
                         !isStrictCalculationFunctionName(name_slice) and !sass_fallback,
                     .sass_function = sass_fallback,
                 });
-                break :fb try appendExpr(ctx.prog, ctx.a, .{
+                const expr = try appendExpr(ctx.prog, ctx.a, .{
                     .kind = .builtin_call,
                     .payload = bidx,
                     .span = span,
                 });
+                try noteLateMetaLookup(ctx, expr, bid, arg_buf.items, arg_name_buf.items);
+                break :fb expr;
             }
             // A plain CSS call prints its name with every escape decoded.
             const printed_name = try css_utils.decodeSassIdentifierOutsideInterpolation(ctx.a, raw_name_for_if);
@@ -5152,7 +5113,7 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
                 .callee_id = 0,
                 .callee_name = css_name_id,
                 .callee_is_css = true,
-                .callee_css_late_sass_resolution = ctx.in_callable and !ctx.resolving_callable_default and gated_fid == null,
+                .callee_css_late_sass_resolution = ctx.in_callable,
                 .arg_start = astart,
                 .arg_count = @intCast(arg_buf.items.len),
             });
@@ -5163,21 +5124,16 @@ fn resolveExprFuncCall(ast: *const ast_flat.Ast, ctx: *Ctx, n: AstNode, span: Sp
             });
         }
     };
-    if (gated_fid) |fid| {
-        const cidx: u32 = @intCast(ctx.prog.call_exprs.items.len);
-        try ctx.prog.call_exprs.append(ctx.a, .{
-            .callee_module = local_module_id_sentinel,
-            .callee_id = fid,
-            .callee_name = name_id,
-            .callee_capture_callers_locals = functionCapturesCallersLocalsById(ctx, fid),
-            .arg_start = astart,
-            .arg_count = @intCast(arg_buf.items.len),
-        });
-        const local_call = try appendExpr(ctx.prog, ctx.a, .{ .kind = .call, .payload = cidx, .span = span });
-        const declared = try appendExpr(ctx.prog, ctx.a, .{ .kind = .var_ref, .payload = try callableDeclaredSlot(ctx, .function, lookup_name), .span = span });
-        return try appendIfBuiltinExpr(ctx, declared, local_call, fallback_expr, span);
-    }
-    return fallback_expr;
+    try noteLateLookup(ctx, .{
+        .kind = .function,
+        .use = .call,
+        .node = call_expr,
+        .name_id = name_id,
+        .arg_start = astart,
+        .arg_count = @intCast(arg_buf.items.len),
+        .level = if (declared) |target| target.level else 0,
+    }, lookup_name);
+    return call_expr;
 }
 
 fn resolveExpr(ast: *const ast_flat.Ast, ctx: *Ctx, node: NodeIndex) ResolveError!ExprIndex {
@@ -7000,8 +6956,9 @@ fn parseSubExprAt(ctx: *Ctx, inner: []const u8, outer_span: Span, base: ?u32) Re
         .sub_source_delta = subSourceDelta(ctx, inner, 0, base),
         .file_source = ctx.file_source,
         .file_ast = ctx.file_ast orelse ctx.ast,
-        .deferred_default_in_file = ctx.deferred_default_in_file,
-        // Read only: what has been declared, for a callable that refers ahead.
+        // Read only: what has been declared.
+        .block_callables = ctx.block_callables,
+        .callable_default_global_count = ctx.callable_default_global_count,
         .seen_function_decls = ctx.seen_function_decls,
         .seen_mixin_decls = ctx.seen_mixin_decls,
         .visiting_imports = ctx.visiting_imports,
@@ -10535,33 +10492,244 @@ fn warnLegacyIfFunction(ast: *const ast_flat.Ast, ctx: *Ctx, call_extra: ExtraIn
     };
 }
 
-const CallableDeclKind = enum { function, mixin };
+const CallableDeclKind = data_mod.CallableKind;
 
-fn callableDeclaredSlotName(ctx: *Ctx, kind: CallableDeclKind, name: []const u8) ResolveError!InternId {
-    // A private name with a NUL in it, which no Sass code can write.
-    const hidden = try std.fmt.allocPrint(ctx.a, "-\x00declared-{s}-{s}", .{ @tagName(kind), name });
-    defer ctx.a.free(hidden);
-    return try ctx.pool.intern(hidden);
+/// The spelling names of functions and mixins are compared in.
+fn callableNameKey(ctx: *Ctx, name: []const u8) ResolveError!InternId {
+    return try internIdentifierDashCanonical(ctx.pool, ctx.a, try ctx.pool.intern(name));
 }
 
-/// The hidden global that becomes true when the top-level declaration of
-/// a function or mixin runs, for a callable that refers to it before.
-fn callableDeclaredSlot(ctx: *Ctx, kind: CallableDeclKind, name: []const u8) ResolveError!SlotId {
-    return try ctx.declareGlobal(try callableDeclaredSlotName(ctx, kind, name));
+const DeclaredCallable = struct {
+    id: u32,
+    /// `scopes.items.len` where it is declared.
+    level: u32,
+};
+
+/// The function or mixin `name` is where the code being resolved is written:
+/// the last one declared before it in the innermost scope that has one.
+fn declaredCallable(ctx: *Ctx, kind: CallableDeclKind, name: []const u8) ResolveError!?DeclaredCallable {
+    if (ctx.block_callables.items.len != 0) {
+        const key = try callableNameKey(ctx, name);
+        var i = ctx.block_callables.items.len;
+        while (i > 0) {
+            i -= 1;
+            const entry = ctx.block_callables.items[i];
+            if (entry.kind == kind and entry.name == key) return .{ .id = entry.id, .level = entry.level };
+        }
+    }
+    const seen, const ids = switch (kind) {
+        .function => .{ &ctx.seen_function_decls, &ctx.prog.function_names },
+        .mixin => .{ &ctx.seen_mixin_decls, &ctx.prog.mixin_names },
+    };
+    if (!lookupVoidFlagInsensitive(seen, name)) return null;
+    if (ctx.callable_default_global_count) |count| {
+        const key = try callableNameKey(ctx, name);
+        var i: usize = count;
+        while (i > 0) {
+            i -= 1;
+            const entry = ctx.prog.global_callables.items[i];
+            if (entry.kind == kind and entry.name == key) return .{ .id = entry.id, .level = 0 };
+        }
+        return null;
+    }
+    return .{ .id = lookupIdentifierIdInsensitive(ids, name) orelse return null, .level = 0 };
 }
 
-/// A top-level declaration runs where it is written: it sets its hidden
-/// global there, for what looks it up before.
-fn appendCallableDeclaredStmt(ctx: *Ctx, kind: CallableDeclKind, n: AstNode, span: Span) ResolveError!StmtIndex {
-    // One an `@import` at the top level brings in is declared there too.
-    if (!isFileRootStmt(ctx) or (ctx.visiting_imports.items.len != 0 and ctx.style_rule_depth != 0)) return try appendNoop(ctx, span);
-    const raw_name = ctx.pool.get(@fromBackingInt(@intCast(ctx.ast.getExtraU32(n.payload))));
-    const name = try css_utils.unescapeSassIdentifier(ctx.a, raw_name);
-    const slot = try callableDeclaredSlot(ctx, kind, name);
-    const value_expr = try appendBoolLiteralExpr(ctx, true, span);
+/// Notes a lookup of `name` that a declaration resolved later may change:
+/// one in a callable, which may run after that.
+fn noteLateLookup(ctx: *Ctx, lookup: data_mod.LateLookup, name: []const u8) ResolveError!void {
+    if (!ctx.in_callable) return;
+    var noted = lookup;
+    noted.name = try callableNameKey(ctx, name);
+    noted.global_count = ctx.callable_default_global_count orelse @intCast(ctx.prog.global_callables.items.len);
+    try ctx.prog.late_lookups.append(ctx.a, noted);
+}
+
+/// The same for the callable that a `meta` function is asked for by a name
+/// that is known here.
+fn noteLateMetaLookup(ctx: *Ctx, node: ExprIndex, builtin_id: u32, args: []const ExprIndex, arg_names: []const InternId) ResolveError!void {
+    if (!ctx.in_callable) return;
+    const kind: CallableDeclKind, const use: data_mod.LateLookup.Use = switch (builtin_id) {
+        meta_function_exists_id => .{ .function, .exists },
+        meta_mixin_exists_id => .{ .mixin, .exists },
+        builtin_mod.meta_get_function_id => .{ .function, .get },
+        builtin_mod.meta_get_mixin_id => .{ .mixin, .get },
+        else => return,
+    };
+    var name_expr: ?ExprIndex = null;
+    for (args, arg_names, 0..) |arg, arg_name, i| {
+        if (arg_name == call_arg_splat_sentinel) return;
+        if (if (arg_name == .none) i == 0 else argNameEq(ctx, arg_name, "name")) {
+            name_expr = arg;
+        } else if (!isLiteralNull(ctx, arg) and (literalBoolValue(ctx, arg) orelse true)) {
+            // A module's, or a plain CSS function.
+            return;
+        }
+    }
+    const text = (try literalNameText(ctx, name_expr orelse return)) orelse return;
+    defer text.deinit(ctx.a);
+    const declared = try declaredCallable(ctx, kind, text.text);
+    try noteLateLookup(ctx, .{
+        .kind = kind,
+        .use = use,
+        .node = node,
+        .level = if (declared) |target| target.level else 0,
+    }, text.text);
+}
+
+/// Makes a lookup find what the variable `slot` holds once a declaration
+/// has set it.
+fn bindLateLookup(ctx: *Ctx, lookup: *data_mod.LateLookup, slot: SlotId) ResolveError!void {
+    if (lookup.slot == slot) return;
+    lookup.slot = slot;
+    const prog = ctx.prog;
+    const node = lookup.node;
+    const is_include = lookup.kind == .mixin and lookup.use == .call;
+    const span = if (is_include) prog.stmts.items[node].span else prog.exprs.items[node].span;
+    // Read from the module, not from the frame that runs: the variable is
+    // younger than the callable.
+    const cidx: u32 = @intCast(prog.cross_var_refs.items.len);
+    try prog.cross_var_refs.append(ctx.a, .{ .module_id = local_module_id_sentinel, .slot = slot });
+    const holder = try appendExpr(prog, ctx.a, .{ .kind = .cross_var_ref, .payload = cidx, .span = span });
+    if (is_include) {
+        const stmt = prog.stmts.items[node];
+        if (stmt.kind == .include) {
+            const include = &prog.include_stmts.items[stmt.payload];
+            const is_builtin = include.mixin_id == load_css_mixin_sentinel or include.mixin_id == css_mixin_sentinel or include.mixin_id == apply_mixin_sentinel;
+            if (!is_builtin) {
+                include.late_callee = try appendLateCallee(ctx, include.late_callee, holder, span);
+                return;
+            }
+        }
+        const branch: StmtIndex = @intCast(prog.stmts.items.len);
+        const iidx: u32 = @intCast(prog.include_stmts.items.len);
+        try prog.include_stmts.append(ctx.a, .{
+            .callee_module = local_module_id_sentinel,
+            .mixin_id = data_mod.no_callable_id,
+            .callee_name = lookup.name_id,
+            .late_callee = holder,
+            .arg_start = lookup.arg_start,
+            .arg_count = lookup.arg_count,
+            .content_block = lookup.content_block,
+        });
+        try prog.stmts.append(ctx.a, .{ .kind = .include, .payload = iidx, .span = span, .origin_id = stmt.origin_id });
+        try prog.stmts.append(ctx.a, stmt);
+        lookup.node = branch + 1;
+        const bstart: u32 = @intCast(prog.if_branches.items.len);
+        try prog.if_branches.append(ctx.a, .{ .cond_expr = holder, .body_start = branch, .body_len = 1 });
+        try prog.if_branches.append(ctx.a, .{ .cond_expr = null, .body_start = branch + 1, .body_len = 1 });
+        const if_idx: u32 = @intCast(prog.if_stmts.items.len);
+        try prog.if_stmts.append(ctx.a, .{ .branches_start = bstart, .branches_count = 2 });
+        prog.stmts.items[node] = .{ .kind = .if_chain, .payload = if_idx, .span = span, .origin_id = stmt.origin_id };
+        return;
+    }
+    const expr = prog.exprs.items[node];
+    if (lookup.use == .call and expr.kind == .call) {
+        const call = &prog.call_exprs.items[expr.payload];
+        call.late_callee = try appendLateCallee(ctx, call.late_callee, holder, span);
+        return;
+    }
+    const other = try appendExpr(prog, ctx.a, expr);
+    lookup.node = other;
+    const replacement = switch (lookup.use) {
+        .call => blk: {
+            const call_idx: u32 = @intCast(prog.call_exprs.items.len);
+            try prog.call_exprs.append(ctx.a, .{
+                .callee_module = local_module_id_sentinel,
+                .callee_id = data_mod.no_callable_id,
+                .callee_name = lookup.name_id,
+                .late_callee = holder,
+                .arg_start = lookup.arg_start,
+                .arg_count = lookup.arg_count,
+            });
+            const call = try appendExpr(prog, ctx.a, .{ .kind = .call, .payload = call_idx, .span = span });
+            break :blk try appendIfBuiltinExpr(ctx, holder, call, other, span);
+        },
+        .exists => try appendIfBuiltinExpr(ctx, holder, try appendBoolLiteralExpr(ctx, true, span), other, span),
+        .get => try appendIfBuiltinExpr(ctx, holder, holder, other, span),
+    };
+    prog.exprs.items[node] = prog.exprs.items[replacement];
+}
+
+/// `first`, or `second` when that is no callable.
+fn appendLateCallee(ctx: *Ctx, first: ExprIndex, second: ExprIndex, span: Span) ResolveError!ExprIndex {
+    if (first == data_mod.no_expr) return second;
+    return try appendBinaryResolvedExpr(ctx, first, second, .or_op, span);
+}
+
+/// Notes the declaration of a function or mixin, which is about to be
+/// resolved, and gives the lookups before it that may find it the variable
+/// it sets. Returns that variable, if there is one.
+fn declareCallable(ctx: *Ctx, kind: CallableDeclKind, name: []const u8, id: u32) ResolveError!?SlotId {
+    const key = try callableNameKey(ctx, name);
+    const level: u32 = @intCast(ctx.scopes.items.len);
+    if (level == 0) {
+        // Lookups are given it once the whole module is resolved.
+        try ctx.prog.global_callables.append(ctx.a, .{ .kind = kind, .name = key, .id = id });
+        return try declareCallableVariable(ctx, kind, ctx.pool.get(key));
+    }
+    var slot: ?SlotId = null;
+    for (ctx.block_callables.items) |entry| {
+        if (entry.level == level and entry.kind == kind and entry.name == key) slot = entry.slot orelse slot;
+    }
+    for (ctx.prog.late_lookups.items[ctx.scope_flags.items[level - 1].late_lookups_start..]) |*lookup| {
+        if (lookup.kind != kind or lookup.name != key or lookup.level > level) continue;
+        const variable = slot orelse blk: {
+            const unique = try std.fmt.allocPrint(ctx.a, "#{d}", .{ctx.prog.cross_var_refs.items.len});
+            defer ctx.a.free(unique);
+            break :blk try declareCallableVariable(ctx, kind, unique);
+        };
+        slot = variable;
+        try bindLateLookup(ctx, lookup, variable);
+    }
+    try ctx.block_callables.append(ctx.a, .{ .kind = kind, .name = key, .id = id, .level = level, .slot = slot });
+    return slot;
+}
+
+fn declareCallableVariable(ctx: *Ctx, kind: CallableDeclKind, name: []const u8) ResolveError!SlotId {
+    const variable = try data_mod.declaredCallableVariable(ctx.a, kind, name);
+    defer ctx.a.free(variable);
+    const id = try ctx.pool.intern(variable);
+    return try ctx.declareGlobal(id);
+}
+
+/// Gives the lookups in callables the global declarations resolved after
+/// them.
+fn bindGlobalLateLookups(ctx: *Ctx) ResolveError!void {
+    const Key = struct { kind: CallableDeclKind, name: InternId };
+    var last: std.AutoHashMapUnmanaged(Key, usize) = .empty;
+    defer last.deinit(ctx.a);
+    for (ctx.prog.global_callables.items, 0..) |entry, i| {
+        try last.put(ctx.a, .{ .kind = entry.kind, .name = entry.name }, i);
+    }
+    for (ctx.prog.late_lookups.items) |*lookup| {
+        if (lookup.level != 0) continue;
+        const index = last.get(.{ .kind = lookup.kind, .name = lookup.name }) orelse continue;
+        if (index < lookup.global_count) continue;
+        try bindLateLookup(ctx, lookup, try declareCallableVariable(ctx, lookup.kind, ctx.pool.get(lookup.name)));
+    }
+    ctx.prog.late_lookups.clearRetainingCapacity();
+}
+
+/// A declaration runs where it is written: it sets its variable there.
+fn appendCallableDeclaredStmt(ctx: *Ctx, kind: CallableDeclKind, id: u32, name_id: InternId, slot: ?SlotId, span: Span) ResolveError!StmtIndex {
+    const variable = slot orelse return try appendNoop(ctx, span);
+    const bidx: u32 = @intCast(ctx.prog.builtin_calls.items.len);
+    try ctx.prog.builtin_calls.append(ctx.a, .{
+        .builtin_id = if (kind == .function) builtin_mod.meta_get_function_id else builtin_mod.meta_get_mixin_id,
+        .arg_start = 0,
+        .arg_count = 0,
+        .prebound_kind = if (kind == .function) .function else .mixin,
+        .prebound_module = local_module_id_sentinel,
+        .prebound_id = id,
+        .prebound_accepts_content = if (kind == .function) false else mixinAcceptsContentById(ctx, id),
+        .prebound_capture_callers_locals = if (kind == .function) functionCapturesCallersLocalsById(ctx, id) else mixinCapturesCallersLocalsById(ctx, id),
+        .prebound_name = name_id,
+    });
+    const value_expr = try appendExpr(ctx.prog, ctx.a, .{ .kind = .builtin_call, .payload = bidx, .span = span });
     const idx: StmtIndex = @intCast(ctx.prog.stmts.items.len);
     const aidx: u32 = @intCast(ctx.prog.assign_stmts.items.len);
-    try ctx.prog.assign_stmts.append(ctx.a, .{ .slot = slot, .value_expr = value_expr, .default = false, .global = true });
+    try ctx.prog.assign_stmts.append(ctx.a, .{ .slot = variable, .value_expr = value_expr, .default = false, .global = true });
     try ctx.prog.stmts.append(ctx.a, .{ .kind = .assign_var, .payload = aidx, .span = span, .origin_id = ctx.currentOrigin() });
     return idx;
 }
@@ -11997,7 +12165,9 @@ const LocalAssignTarget = struct {
 fn localAssignTarget(ctx: *Ctx, name_id: InternId, is_default: bool, reads_unset: bool) ResolveError!LocalAssignTarget {
     const name = ctx.pool.get(name_id);
     if (ctx.lookupScopedSlot(name_id)) |slot| {
-        const outside = ctx.in_callable and ctx.scopedSlotIsOutsideCallable(name_id);
+        // Out of a content block, only what a callable reads has to be set
+        // in every frame: the block's own sets the others when it ends.
+        const outside = (ctx.in_callable or slot < ctx.prog.next_global_slot) and ctx.scopedSlotIsOutsideCallable(name_id);
         if (lookupSlotInsensitive(ctx.currentScope(), name) == null) {
             if (ctx.prog.local_fallbacks.get(slot)) |fallback| {
                 if (fallback.may_be_unset) return .{ .outer = slot, .assigns_outer = true, .outside_callable = outside };
@@ -12057,8 +12227,9 @@ fn declareLoopVariables(ctx: *Ctx, body_extra: u32, from: u32) ResolveError!Fres
     return .{ .start = start, .count = @intCast(ctx.prog.each_slots.items.len - start) };
 }
 
-/// Adds each identifier in `text`, spelled as `canonicalAliasKeyAlloc` does.
-fn collectWords(arena: std.mem.Allocator, text: []const u8, out: *std.StringHashMapUnmanaged(void)) !void {
+/// Adds each identifier in `text`, spelled as `canonicalAliasKeyAlloc` does,
+/// and whether a `$` comes before it.
+fn collectWords(arena: std.mem.Allocator, text: []const u8, out: *std.StringHashMapUnmanaged(bool)) !void {
     var i: usize = 0;
     while (i < text.len) {
         const start = i;
@@ -12067,7 +12238,8 @@ fn collectWords(arena: std.mem.Allocator, text: []const u8, out: *std.StringHash
             i += 1;
             continue;
         }
-        try out.put(arena, try name_lookup.canonicalAliasKeyAlloc(arena, text[start..i]), {});
+        const entry = try out.getOrPutValue(arena, try name_lookup.canonicalAliasKeyAlloc(arena, text[start..i]), false);
+        if (start > 0 and text[start - 1] == '$') entry.value_ptr.* = true;
     }
 }
 
@@ -12323,6 +12495,7 @@ fn resolveIfStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
                         .body_len = then_res.len,
                     });
                 } else {
+                    try checkSkippedBranch(ctx, then_body);
                     if (stmtListContainsContentCall(ctx.ast, then_body)) ctx.mixin_accepts_content = true;
                     // The condition still runs for the warning it gives.
                     if (conditionReadsKnownValue(ctx, cond_e)) try own_branches.append(ctx.a, .{ .cond_expr = cond_e, .body_start = 0, .body_len = 0 });
@@ -12357,6 +12530,7 @@ fn resolveIfStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
     var ei: u32 = 0;
     while (ei < elseif_count) : (ei += 1) {
         if (short_circuit_taken) {
+            try checkSkippedBranch(ctx, ctx.ast.getExtraU32(q + 1));
             q += 2;
             continue;
         }
@@ -12368,6 +12542,7 @@ fn resolveIfStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
         if (allow_static_pruning and !saw_dynamic_branch) {
             if (literalBoolValueForFlowControl(ctx, ec_e)) |cond| {
                 if (!cond) {
+                    try checkSkippedBranch(ctx, eb);
                     if (stmtListContainsContentCall(ctx.ast, eb)) ctx.mixin_accepts_content = true;
                     if (conditionReadsKnownValue(ctx, ec_e)) try own_branches.append(ctx.a, .{ .cond_expr = ec_e, .body_start = 0, .body_len = 0 });
                     continue;
@@ -12398,8 +12573,9 @@ fn resolveIfStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex {
             .body_start = er.start,
             .body_len = er.len,
         });
-    } else if (else_extra != std.math.maxInt(u32) and stmtListContainsContentCall(ctx.ast, else_extra)) {
-        ctx.mixin_accepts_content = true;
+    } else {
+        try checkSkippedBranch(ctx, else_extra);
+        if (else_extra != std.math.maxInt(u32) and stmtListContainsContentCall(ctx.ast, else_extra)) ctx.mixin_accepts_content = true;
     }
     if (own_branches.items.len == 0) return try appendNoop(ctx, span);
     const bstart: u32 = @intCast(ctx.prog.if_branches.items.len);
@@ -12674,14 +12850,8 @@ fn resolveStmtRecorded(ctx: *Ctx, n: ast_flat.AstNode, span: Span) ResolveError!
         .stmt_error => return try resolveErrorStmt(ctx, n, span),
         .stmt_debug => return try resolveDebugStmt(ctx, n, span),
         .stmt_warn => return try resolveWarnStmt(ctx, n, span),
-        .stmt_mixin_decl => {
-            try resolveMixinDecl(ctx, n, span);
-            return try appendCallableDeclaredStmt(ctx, .mixin, n, span);
-        },
-        .stmt_function_decl => {
-            try resolveFunctionDecl(ctx, n, span);
-            return try appendCallableDeclaredStmt(ctx, .function, n, span);
-        },
+        .stmt_mixin_decl => return try resolveMixinDecl(ctx, n, span),
+        .stmt_function_decl => return try resolveFunctionDecl(ctx, n, span),
         .stmt_use => return try module_stmt.resolveUseStmt(ctx, n, span, is_top_level_stmt, isFileRootStmt(ctx), ModuleStmtDeps),
         .stmt_forward => return try module_stmt.resolveForwardStmt(ctx, n, span, is_top_level_stmt, isFileRootStmt(ctx), ModuleStmtDeps),
         .stmt_at_root => return try resolveAtRootStmt(ctx, n, span),
@@ -13128,7 +13298,7 @@ fn resolveIncludeStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex 
     var callee_module = local_module_id_sentinel;
     // SAFETY: initialized before first read in this scope.
     var mid: MixinId = undefined;
-    var gated_mid: ?MixinId = null;
+    var declared: ?DeclaredCallable = null;
     if (namespace_id != .none) {
         const ns = ctx.pool.get(namespace_id);
         const binding = lookupUseBindingInContext(ctx, ns) orelse {
@@ -13170,34 +13340,11 @@ fn resolveIncludeStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex 
             },
         }
     } else {
-        // Top-level code runs in order: until a local declaration runs, a
-        // star-imported mixin of that name is the one included.
-        // Top-level code runs in order: until a local declaration runs,
-        // the include is of whatever else has that name, or fails.
-        const local_shadowed_by_star = !ctx.in_callable and
-            !lookupVoidFlagInsensitive(&ctx.seen_mixin_decls, name_slice) and
-            lookupIdentifierIdInsensitive(&ctx.prog.mixin_names, name_slice) != null;
-        // A callable may run before a top-level declaration further on: the
-        // local mixin is included only once that has run.
-        if (try callableRefersAhead(ctx, .mixin, name_slice, span.start)) {
-            if (lookupIdentifierIdInsensitive(&ctx.prog.mixin_names, name_slice)) |local_mid| {
-                const local_idx: usize = @intCast(local_mid);
-                if (local_idx >= ctx.prog.mixins.items.len or ctx.prog.mixins.items[local_idx].name == .none) gated_mid = local_mid;
-            }
-        }
-        if (if (local_shadowed_by_star or gated_mid != null) null else lookupIdentifierIdInsensitive(&ctx.prog.mixin_names, name_slice)) |local_mid| {
-            if (ctx.in_callable) {
-                const local_idx: usize = @intCast(local_mid);
-                const local_is_resolved = local_idx < ctx.prog.mixins.items.len and
-                    ctx.prog.mixins.items[local_idx].name != .none;
-                if (local_is_resolved and try hasFutureTopLevelMixinDecl(ctx, name_slice, span.start)) {
-                    mid = try reserveNextCallableMixinBinding(ctx, name_slice);
-                } else {
-                    mid = local_mid;
-                }
-            } else {
-                mid = local_mid;
-            }
+        // Code runs in order: until a declaration runs, the include is of
+        // whatever else has that name, or fails.
+        declared = try declaredCallable(ctx, .mixin, name_slice);
+        if (declared) |target| {
+            mid = target.id;
             callee_module = local_module_id_sentinel;
         } else if (lookupVoidFlagInsensitive(&ctx.ambiguous_star_mixins, name_slice)) {
             error_format.setContextMessage(ambiguous_star_mixin_message);
@@ -13208,36 +13355,10 @@ fn resolveIncludeStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex 
         } else if (builtin_mod.resolveLegacyGlobalMixin(name_slice)) |bid| {
             mid = builtinMixinIdToSentinel(ctx, bid) orelse return error.UnknownMixin;
             callee_module = local_module_id_sentinel;
-        } else if (gated_mid != null or local_shadowed_by_star) {
-            // Nothing else of that name: an error if it runs before.
-            mid = std.math.maxInt(MixinId);
-            callee_module = local_module_id_sentinel;
-        } else if (ctx.in_callable or ctx.flow_control_depth > 0) {
-            // The include may be skipped at runtime when it lives in flow
-            // control (for example `@each { @if $flag { @include missing; } }`).
-            // official Sass CLI reports an unknown mixin only if the branch executes, so
-            // keep a provisional local id and let the compiler emit a runtime
-            // error at the include site instead of failing resolution eagerly.
-            // Callable bodies need the same late binding because later imports
-            // or declarations can still provide the mixin before invocation.
-            // record only for new insertion (state change); no-op for existing entry.
-            const found_before = ctx.prog.mixin_names.contains(name_slice);
-            const gop = try ctx.prog.mixin_names.getOrPut(ctx.a, name_slice);
-            if (!gop.found_existing) {
-                gop.key_ptr.* = try ctx.a.dupe(u8, name_slice);
-                gop.value_ptr.* = ctx.next_mixin_id;
-                ctx.next_mixin_id += 1;
-                if (!found_before and ctx.undo_layers.items.len > 0) {
-                    const top = &ctx.undo_layers.items[ctx.undo_layers.items.len - 1];
-                    try top.entries.append(ctx.a, .{
-                        .map_id = .prog_mixin_names,
-                        .was_present = false,
-                        .key = gop.key_ptr.*,
-                        .prev = .{ .void_v = {} },
-                    });
-                }
-            }
-            mid = gop.value_ptr.*;
+        } else if (ctx.in_callable or ctx.flow_control_depth > 0 or lookupIdentifierIdInsensitive(&ctx.prog.mixin_names, name_slice) != null) {
+            // An error if it runs before a declaration, or if it runs: it
+            // may be in a branch that does not.
+            mid = data_mod.no_callable_id;
             callee_module = local_module_id_sentinel;
         } else {
             return error.UnknownMixin;
@@ -13271,24 +13392,21 @@ fn resolveIncludeStmt(ctx: *Ctx, n: AstNode, span: Span) ResolveError!StmtIndex 
         return err;
     };
 
-    if (gated_mid) |local_mid| {
-        const local_idx = try appendIncludeStmt(ctx, local_module_id_sentinel, local_mid, name_id, arg_start, arg_count, content_block, span);
-        const fallback_idx = if (mid == std.math.maxInt(MixinId))
-            try appendUndefinedMixinStmt(ctx, span)
-        else
-            try appendIncludeStmt(ctx, callee_module, mid, name_id, arg_start, arg_count, content_block, span);
-        const declared = try appendExpr(ctx.prog, ctx.a, .{ .kind = .var_ref, .payload = try callableDeclaredSlot(ctx, .mixin, name_slice), .span = span });
-        const bstart: u32 = @intCast(ctx.prog.if_branches.items.len);
-        try ctx.prog.if_branches.append(ctx.a, .{ .cond_expr = declared, .body_start = local_idx, .body_len = 1 });
-        try ctx.prog.if_branches.append(ctx.a, .{ .cond_expr = null, .body_start = fallback_idx, .body_len = 1 });
-        const idx: StmtIndex = @intCast(ctx.prog.stmts.items.len);
-        const if_idx: u32 = @intCast(ctx.prog.if_stmts.items.len);
-        try ctx.prog.if_stmts.append(ctx.a, .{ .branches_start = bstart, .branches_count = 2 });
-        try ctx.prog.stmts.append(ctx.a, .{ .kind = .if_chain, .payload = if_idx, .span = span, .origin_id = ctx.currentOrigin() });
-        return idx;
-    }
-    if (mid == std.math.maxInt(MixinId)) return try appendUndefinedMixinStmt(ctx, span);
-    return try appendIncludeStmt(ctx, callee_module, mid, name_id, arg_start, arg_count, content_block, span);
+    const stmt = if (mid == data_mod.no_callable_id)
+        try appendUndefinedMixinStmt(ctx, span)
+    else
+        try appendIncludeStmt(ctx, callee_module, mid, name_id, arg_start, arg_count, content_block, span);
+    if (namespace_id == .none) try noteLateLookup(ctx, .{
+        .kind = .mixin,
+        .use = .call,
+        .node = stmt,
+        .name_id = name_id,
+        .arg_start = arg_start,
+        .arg_count = arg_count,
+        .content_block = content_block,
+        .level = if (declared) |target| target.level else 0,
+    }, name_slice);
+    return stmt;
 }
 
 /// `Undefined mixin.` when the include runs: it may be in a branch that
@@ -13493,8 +13611,8 @@ fn resolveCallableParams(
             try out_default_nodes.append(ctx.a, null);
         } else {
             const default_node: NodeIndex = @fromBackingInt(@intCast(def_or_max));
-            if (had_outer_scope and try defaultReadsEnclosingLocal(ctx, default_node)) {
-                // A variable of the rule the callable is declared in is
+            if (had_outer_scope) {
+                // What the rule the callable is declared in declares is
                 // only in scope here; the default is resolved now, with
                 // the parameters before it.
                 const saved_in_callable = ctx.in_callable;
@@ -13520,31 +13638,6 @@ fn resolveCallableParams(
     }
 }
 
-/// Whether the default at `node` names a variable that a scope around the
-/// callable declares, other than the callable's own.
-fn defaultReadsEnclosingLocal(ctx: *Ctx, node: NodeIndex) !bool {
-    const n = ctx.ast.getNode(node);
-    if (n.span_start > n.span_end or n.span_end > ctx.ast.source.len) return false;
-    const text = ctx.ast.source[n.span_start..n.span_end];
-    if (ctx.scopes.items.len < 2) return false;
-    const outer = ctx.scopes.items[0 .. ctx.scopes.items.len - 1];
-    var cursor: usize = 0;
-    while (std.mem.indexOfScalarPos(u8, text, cursor, '$')) |dollar| {
-        var end = dollar + 1;
-        while (end < text.len and (std.ascii.isAlphanumeric(text[end]) or text[end] == '_' or text[end] == '-' or text[end] >= 0x80)) : (end += 1) {}
-        cursor = end;
-        if (end == dollar + 1) continue;
-        // A name after a dot belongs to a module.
-        if (dollar > 0 and text[dollar - 1] == '.') continue;
-        const raw_id = try ctx.pool.intern(text[dollar + 1 .. end]);
-        const name = ctx.pool.get(try internIdentifierDashCanonical(ctx.pool, ctx.a, raw_id));
-        for (outer) |*scope| {
-            if (lookupSlotInsensitive(scope, name) != null) return true;
-        }
-    }
-    return false;
-}
-
 fn dupExprNodeTextTrimmed(ctx: *Ctx, node_idx: NodeIndex) ![]const u8 {
     const n = ctx.ast.getNode(node_idx);
     const start: usize = @min(ctx.ast.source.len, @as(usize, n.span_start));
@@ -13558,6 +13651,7 @@ fn queueCallableDefaultNodes(
     ctx: *Ctx,
     kind: PendingCallableDefaultKind,
     callable_id: u32,
+    global_count: u32,
     default_nodes: []const ?NodeIndex,
 ) !void {
     var captured_use_bindings: ?[]const PendingUseBinding = null;
@@ -13581,7 +13675,7 @@ fn queueCallableDefaultNodes(
             .expr_text = text,
             .expr_offset = @intCast(@as(i64, node_start) + @as(i64, @intCast(leading)) + ctx.sub_source_delta),
             .use_bindings = use_bindings,
-            .in_file = ctx.visiting_imports.items.len == 0,
+            .global_count = global_count,
         });
     }
 }
@@ -13631,10 +13725,9 @@ fn resolveDeferredCallableDefaultExpr(
 }
 
 fn resolvePendingCallableDefaults(ctx: *Ctx) ResolveError!void {
-    const saved_in_file = ctx.deferred_default_in_file;
-    defer ctx.deferred_default_in_file = saved_in_file;
+    defer ctx.callable_default_global_count = null;
     for (ctx.pending_callable_defaults.items) |pending| {
-        ctx.deferred_default_in_file = pending.in_file;
+        ctx.callable_default_global_count = pending.global_count;
         const param_idx: usize = @intCast(pending.param_index);
         switch (pending.kind) {
             .mixin => {
@@ -13760,7 +13853,9 @@ const not_allowed_here_message = "This at-rule is not allowed here.";
 /// The official CLI's error for a mixin or function declared where it may
 /// not be: in a function, in a mixin, or in a control directive.
 fn misplacedCallableDecl(ctx: *const Ctx, span: Span, comptime plural: []const u8, comptime kind: []const u8) ResolveError {
-    const msg = switch (ctx.callable_decl_context) {
+    // A content block is as the body of a mixin.
+    const context: CallableDeclContext = if (ctx.content_block_depth > 0) .mixin else ctx.callable_decl_context;
+    const msg = switch (context) {
         .function => not_allowed_here_message,
         .mixin => "Mixins may not contain " ++ kind ++ " declarations.",
         else => if (ctx.in_callable) not_allowed_here_message else plural ++ " may not be declared in control directives.",
@@ -13817,8 +13912,14 @@ fn callableDeclSpan(source: []const u8, span: Span) Span {
     return .{ .start = @intCast(name_start), .end = @intCast(end) };
 }
 
-fn resolveMixinDecl(ctx: *Ctx, n: AstNode, span: Span) !void {
-    if (ctx.flow_control_depth > 0 or ctx.in_callable) return misplacedCallableDecl(ctx, span, "Mixins", "mixin");
+/// The spelling `name` has in the map already, with `-` or `_`, or `name`.
+fn callableMapKey(map: *const std.StringHashMapUnmanaged(u32), name: []const u8) []const u8 {
+    if (map.contains(name) or lookupIdentifierIdInsensitive(map, name) == null) return name;
+    return lookupIdentifierIdKeyInsensitive(map, name) orelse name;
+}
+
+fn resolveMixinDecl(ctx: *Ctx, n: AstNode, span: Span) !StmtIndex {
+    if (ctx.flow_control_depth > 0 or ctx.in_callable or ctx.content_block_depth > 0) return misplacedCallableDecl(ctx, span, "Mixins", "mixin");
     const off: ExtraIndex = n.payload;
     const name_id: InternId = @fromBackingInt(@intCast(ctx.ast.getExtraU32(off)));
     const params_ex = ctx.ast.getExtraU32(off + 1);
@@ -13834,34 +13935,21 @@ fn resolveMixinDecl(ctx: *Ctx, n: AstNode, span: Span) !void {
     const name_str = unescaped_name;
     ctx.markScopeRestoreDirty();
     // Record prev state just before mutation (was_present + old value or absent).
-    try ctx.recordMapMut(ctx.a, .seen_mixin_decls, name_str);
-    const seen_gop = try ctx.seen_mixin_decls.getOrPut(ctx.a, name_str);
-    if (!seen_gop.found_existing) seen_gop.key_ptr.* = try ctx.a.dupe(u8, name_str);
-    const pending_next_mid = popPendingNextMixinBinding(ctx, name_str);
-    const mid: MixinId = blk: {
-        if (pending_next_mid) |pending_mid| {
-            try ctx.recordMapMut(ctx.a, .prog_mixin_names, name_str);
-            const map_gop = try ctx.prog.mixin_names.getOrPut(ctx.a, name_str);
-            if (!map_gop.found_existing) map_gop.key_ptr.* = try ctx.a.dupe(u8, name_str);
-            map_gop.value_ptr.* = pending_mid;
-            break :blk pending_mid;
-        }
-        try ctx.recordMapMut(ctx.a, .prog_mixin_names, name_str);
-        const map_gop = try ctx.prog.mixin_names.getOrPut(ctx.a, name_str);
-        if (seen_gop.found_existing) {
-            const new_id = ctx.next_mixin_id;
-            ctx.next_mixin_id += 1;
-            if (!map_gop.found_existing) map_gop.key_ptr.* = try ctx.a.dupe(u8, name_str);
-            map_gop.value_ptr.* = new_id;
-            break :blk new_id;
-        }
-        if (!map_gop.found_existing) {
-            map_gop.key_ptr.* = try ctx.a.dupe(u8, name_str);
-            map_gop.value_ptr.* = ctx.next_mixin_id;
-            ctx.next_mixin_id += 1;
-        }
-        break :blk map_gop.value_ptr.*;
-    };
+    const map_key = callableMapKey(&ctx.prog.mixin_names, name_str);
+    try ctx.recordMapMut(ctx.a, .seen_mixin_decls, map_key);
+    const seen_gop = try ctx.seen_mixin_decls.getOrPut(ctx.a, map_key);
+    if (!seen_gop.found_existing) seen_gop.key_ptr.* = try ctx.a.dupe(u8, map_key);
+    try ctx.recordMapMut(ctx.a, .prog_mixin_names, map_key);
+    const map_gop = try ctx.prog.mixin_names.getOrPut(ctx.a, map_key);
+    if (!map_gop.found_existing) map_gop.key_ptr.* = try ctx.a.dupe(u8, map_key);
+    // The first in the global scope has the id its name was given ahead.
+    if (!map_gop.found_existing or seen_gop.found_existing or ctx.scopes.items.len != 0) {
+        map_gop.value_ptr.* = ctx.next_mixin_id;
+        ctx.next_mixin_id += 1;
+    }
+    const mid: MixinId = map_gop.value_ptr.*;
+    const global_count: u32 = @intCast(ctx.prog.global_callables.items.len);
+    const declared_slot = try declareCallable(ctx, .mixin, name_str, mid);
     const saved_next_local_slot = ctx.next_local_slot;
     defer ctx.next_local_slot = saved_next_local_slot;
 
@@ -13886,6 +13974,8 @@ fn resolveMixinDecl(ctx: *Ctx, n: AstNode, span: Span) !void {
     const saved_callable_decl_context = ctx.callable_decl_context;
     const saved_mixin_accepts_content = ctx.mixin_accepts_content;
     ctx.mixin_accepts_content = false;
+    ctx.mixin_global_slot_base = global_slot_base;
+    defer ctx.mixin_global_slot_base = 0;
     if (params_ex != std.math.maxInt(u32)) {
         try resolveCallableParams(ctx, params_ex, &param_names, &param_slots, &defaults, &default_nodes, &has_rest);
     } else {
@@ -13938,11 +14028,12 @@ fn resolveMixinDecl(ctx: *Ctx, n: AstNode, span: Span) !void {
     try ensureMixinsLen(ctx, @as(usize, @intCast(mid)) + 1);
     ctx.prog.mixins.items[mid] = resolved;
     reserveGlobalSlotPrefix(ctx, local_count);
-    try queueCallableDefaultNodes(ctx, .mixin, mid, default_nodes.items);
+    try queueCallableDefaultNodes(ctx, .mixin, mid, global_count, default_nodes.items);
+    return try appendCallableDeclaredStmt(ctx, .mixin, mid, name_id, declared_slot, span);
 }
 
-fn resolveFunctionDecl(ctx: *Ctx, n: AstNode, span: Span) !void {
-    if (ctx.flow_control_depth > 0 or ctx.in_callable) return misplacedCallableDecl(ctx, span, "Functions", "function");
+fn resolveFunctionDecl(ctx: *Ctx, n: AstNode, span: Span) !StmtIndex {
+    if (ctx.flow_control_depth > 0 or ctx.in_callable or ctx.content_block_depth > 0) return misplacedCallableDecl(ctx, span, "Functions", "function");
     const off: ExtraIndex = n.payload;
     const name_id: InternId = @fromBackingInt(@intCast(ctx.ast.getExtraU32(off)));
     const params_ex = ctx.ast.getExtraU32(off + 1);
@@ -13957,26 +14048,21 @@ fn resolveFunctionDecl(ctx: *Ctx, n: AstNode, span: Span) !void {
     }
     const name_str = unescaped_name;
     ctx.markScopeRestoreDirty();
-    try ctx.recordMapMut(ctx.a, .seen_function_decls, name_str);
-    const seen_gop = try ctx.seen_function_decls.getOrPut(ctx.a, name_str);
-    if (!seen_gop.found_existing) seen_gop.key_ptr.* = try ctx.a.dupe(u8, name_str);
-    const fid: FunctionId = blk: {
-        try ctx.recordMapMut(ctx.a, .prog_function_names, name_str);
-        const map_gop = try ctx.prog.function_names.getOrPut(ctx.a, name_str);
-        if (seen_gop.found_existing) {
-            const new_id = ctx.next_function_id;
-            ctx.next_function_id += 1;
-            if (!map_gop.found_existing) map_gop.key_ptr.* = try ctx.a.dupe(u8, name_str);
-            map_gop.value_ptr.* = new_id;
-            break :blk new_id;
-        }
-        if (!map_gop.found_existing) {
-            map_gop.key_ptr.* = try ctx.a.dupe(u8, name_str);
-            map_gop.value_ptr.* = ctx.next_function_id;
-            ctx.next_function_id += 1;
-        }
-        break :blk map_gop.value_ptr.*;
-    };
+    const map_key = callableMapKey(&ctx.prog.function_names, name_str);
+    try ctx.recordMapMut(ctx.a, .seen_function_decls, map_key);
+    const seen_gop = try ctx.seen_function_decls.getOrPut(ctx.a, map_key);
+    if (!seen_gop.found_existing) seen_gop.key_ptr.* = try ctx.a.dupe(u8, map_key);
+    try ctx.recordMapMut(ctx.a, .prog_function_names, map_key);
+    const map_gop = try ctx.prog.function_names.getOrPut(ctx.a, map_key);
+    if (!map_gop.found_existing) map_gop.key_ptr.* = try ctx.a.dupe(u8, map_key);
+    // The first in the global scope has the id its name was given ahead.
+    if (!map_gop.found_existing or seen_gop.found_existing or ctx.scopes.items.len != 0) {
+        map_gop.value_ptr.* = ctx.next_function_id;
+        ctx.next_function_id += 1;
+    }
+    const fid: FunctionId = map_gop.value_ptr.*;
+    const global_count: u32 = @intCast(ctx.prog.global_callables.items.len);
+    const declared_slot = try declareCallable(ctx, .function, name_str, fid);
     const saved_next_local_slot = ctx.next_local_slot;
     defer ctx.next_local_slot = saved_next_local_slot;
 
@@ -14033,7 +14119,8 @@ fn resolveFunctionDecl(ctx: *Ctx, n: AstNode, span: Span) !void {
     try ensureFunctionsLen(ctx, @as(usize, @intCast(fid)) + 1);
     ctx.prog.functions.items[fid] = resolved;
     reserveGlobalSlotPrefix(ctx, local_count);
-    try queueCallableDefaultNodes(ctx, .function, fid, default_nodes.items);
+    try queueCallableDefaultNodes(ctx, .function, fid, global_count, default_nodes.items);
+    return try appendCallableDeclaredStmt(ctx, .function, fid, name_id, declared_slot, span);
 }
 
 const ResolvedModuleTemp = struct {
@@ -14059,7 +14146,7 @@ fn predeclareTopLevelCallables(ctx: *Ctx, raw_children: []const u32) !void {
                     unescaped_name;
                 var keep_name = false;
                 defer if (!keep_name and name.ptr != raw_name.ptr) ctx.a.free(name);
-                if (ctx.prog.mixin_names.get(name)) |existing| {
+                if (lookupIdentifierIdInsensitive(&ctx.prog.mixin_names, name)) |existing| {
                     if (existing >= ctx.next_mixin_id) ctx.next_mixin_id = existing + 1;
                 } else {
                     const id: MixinId = ctx.next_mixin_id;
@@ -14080,7 +14167,7 @@ fn predeclareTopLevelCallables(ctx: *Ctx, raw_children: []const u32) !void {
                     unescaped_name;
                 var keep_name = false;
                 defer if (!keep_name and name.ptr != raw_name.ptr) ctx.a.free(name);
-                if (ctx.prog.function_names.get(name)) |existing| {
+                if (lookupIdentifierIdInsensitive(&ctx.prog.function_names, name)) |existing| {
                     if (existing >= ctx.next_function_id) ctx.next_function_id = existing + 1;
                 } else {
                     const id: FunctionId = ctx.next_function_id;
@@ -14192,10 +14279,19 @@ fn isParseTimeError() bool {
         std.mem.endsWith(u8, msg, " may not be declared in control directives.");
 }
 
-/// The error of the first of `rest` that Sass would report as it parses
-/// the file, with the error state left as that error's; null, with the
-/// state as it was, when there is none. Rules that load other files are
-/// passed over.
+/// Where the statement ends: the span of an `@include` has no content block.
+fn stmtEnd(ast: *const ast_flat.Ast, n: AstNode) u32 {
+    var last = n;
+    while (last.tag == .stmt_include_rule) {
+        const body_extra = ast.getExtraU32(last.payload + 4);
+        if (body_extra == std.math.maxInt(u32)) break;
+        const children = readChildList(ast, body_extra);
+        if (children.len == 0) break;
+        last = ast.getNode(@fromBackingInt(@intCast(children[children.len - 1])));
+    }
+    return last.span_end;
+}
+
 /// The first rule from `start` to `end` that is where it may not be, which
 /// Sass reports as it parses the file: a mixin or function declared in
 /// another callable or a control directive, or what a function's body may
@@ -14207,10 +14303,10 @@ fn structuralParseTimeError(ctx: *Ctx, start: u32, end: u32) ?ResolveError {
     var containers: std.ArrayListUnmanaged(NodeIndex) = .empty;
     defer containers.deinit(ctx.a);
     for (tags, 0..) |tag, idx| switch (tag) {
-        .stmt_mixin_decl, .stmt_function_decl, .stmt_if, .stmt_for, .stmt_each, .stmt_while => {
+        .stmt_mixin_decl, .stmt_function_decl, .stmt_include_rule, .stmt_if, .stmt_for, .stmt_each, .stmt_while => {
             const node: NodeIndex = @fromBackingInt(@intCast(idx));
             const n = ast.getNode(node);
-            if (n.span_end <= start or n.span_start >= end) continue;
+            if (stmtEnd(ast, n) <= start or n.span_start >= end) continue;
             containers.append(ctx.a, node) catch return error.OutOfMemory;
         },
         else => {},
@@ -14236,10 +14332,12 @@ fn structuralParseTimeError(ctx: *Ctx, start: u32, end: u32) ?ResolveError {
         for (containers.items) |c| {
             if (c == node) continue;
             const cn = ast.getNode(c);
-            if (!(cn.span_start <= n.span_start and n.span_end <= cn.span_end) or (cn.span_start == n.span_start and cn.span_end == n.span_end)) continue;
+            const container_end = stmtEnd(ast, cn);
+            if (!(cn.span_start <= n.span_start and n.span_end <= container_end) or (cn.span_start == n.span_start and container_end == n.span_end)) continue;
             switch (cn.tag) {
-                .stmt_mixin_decl, .stmt_function_decl => if (callable == .none or cn.span_start >= callable_start) {
-                    callable = if (cn.tag == .stmt_mixin_decl) .mixin else .function;
+                // A content block is as the body of a mixin.
+                .stmt_mixin_decl, .stmt_function_decl, .stmt_include_rule => if (callable == .none or cn.span_start >= callable_start) {
+                    callable = if (cn.tag == .stmt_function_decl) .function else .mixin;
                     callable_start = cn.span_start;
                 },
                 else => in_control = true,
@@ -14284,6 +14382,28 @@ fn structuralParseTimeError(ctx: *Ctx, start: u32, end: u32) ?ResolveError {
     };
 }
 
+/// Reports a mixin or function declared in a branch that is not resolved,
+/// as it never runs.
+fn checkSkippedBranch(ctx: *Ctx, body_extra: u32) ResolveError!void {
+    if (body_extra == std.math.maxInt(u32)) return;
+    const children = readChildList(ctx.ast, body_extra);
+    if (children.len == 0) return;
+    const start = ctx.ast.getNode(@fromBackingInt(@intCast(children[0]))).span_start;
+    const end = stmtEnd(ctx.ast, ctx.ast.getNode(@fromBackingInt(@intCast(children[children.len - 1]))));
+    if (start > end or end > ctx.ast.source.len) return;
+    const text = ctx.ast.source[start..end];
+    // `=` declares a mixin in the indented syntax.
+    if (std.mem.find(u8, text, "mixin") == null and std.mem.find(u8, text, "function") == null and
+        !(std.mem.endsWith(u8, ctx.module_path, ".sass") and std.mem.findScalar(u8, text, '=') != null)) return;
+    const saved_state = error_format.error_state;
+    if (structuralParseTimeError(ctx, start, end)) |err| return err;
+    error_format.error_state = saved_state;
+}
+
+/// The error of the first of `rest` that Sass would report as it parses
+/// the file, with the error state left as that error's; null, with the
+/// state as it was, when there is none. Rules that load other files are
+/// passed over.
 fn laterParseTimeError(ctx: *Ctx, rest: []const u32) ?ResolveError {
     if (rest.len == 0) return null;
     const saved_state = error_format.error_state;
@@ -14460,6 +14580,8 @@ const preamble_prog_pod_lists = [_][]const u8{
     "while_stmts",
     "each_slots",
     "include_stmts",
+    "late_lookups",
+    "global_callables",
     "content_stmts",
     "extend_stmts",
     "return_stmts",
@@ -14545,8 +14667,11 @@ const preamble_ctx_default_only = [_][]const u8{
     "legacy_if_warned_on_parse",
     "flow_control_depth",
     "callable_decl_context",
+    "mixin_global_slot_base",
     "nested_stmt_depth",
     "file_root_scopes",
+    "block_callables",
+    "callable_default_global_count",
     "import_global_scopes",
     "file_forward_start",
     "file_root_nested_depth",
@@ -14563,7 +14688,6 @@ const preamble_ctx_default_only = [_][]const u8{
     "strict_calculation_sums",
     "sub_source_delta",
     "file_ast",
-    "deferred_default_in_file",
     "file_source",
     "warning_source",
     "warning_line_starts",
@@ -14596,7 +14720,6 @@ const preamble_ctx_string_maps = .{
     .{ "import_star_vars", ImportStarVar },
     .{ "seen_mixin_decls", void },
     .{ "seen_function_decls", void },
-    .{ "pending_next_mixin_bindings", MixinId },
 };
 
 /// Pure resolve-time caches with POD keys/values; cloned so a fork resolves
@@ -15358,6 +15481,7 @@ fn resolveSingleAst(
     try resolveRootStmtSequence(&ctx, rest, &top_list);
     widenCallableLocalCounts(&ctx);
     try resolvePendingCallableDefaults(&ctx);
+    try bindGlobalLateLookups(&ctx);
     try finalizeResolvedMixins(&ctx);
     prog.top_stmts = try top_list.toOwnedSlice(a2);
     if (ctx.loader) |ld| prog.loads_css = prog.loads_css or ld.loads_css;
@@ -15412,6 +15536,9 @@ fn patchLocalModuleRefs(prog: *ResolvedProgram, module_id: u32) void {
     }
     for (prog.include_stmts.items) |*inc| {
         if (inc.callee_module == local_module_id_sentinel) inc.callee_module = module_id;
+    }
+    for (prog.cross_var_refs.items) |*ref| {
+        if (ref.module_id == local_module_id_sentinel) ref.module_id = module_id;
     }
 }
 
@@ -16613,7 +16740,8 @@ test "resolver: css special function call is emitted as literal css call" {
     const ex = pr.exprs.items[decl.value_expr];
     try std.testing.expectEqual(ExprKind.literal_string, ex.kind);
     try std.testing.expectEqual(@as(usize, 0), pr.call_exprs.items.len);
-    try std.testing.expectEqual(@as(usize, 0), pr.builtin_calls.items.len);
+    // The one that gives the function its declaration sets.
+    try std.testing.expectEqual(@as(usize, 1), pr.builtin_calls.items.len);
 }
 
 test "resolver: vendor-prefixed css special call with unknown var compiles as literal" {

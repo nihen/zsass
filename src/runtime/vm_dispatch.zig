@@ -8,6 +8,7 @@ const error_format = @import("error_format.zig");
 const intern_pool_mod = @import("intern_pool.zig");
 const perf = @import("perf.zig");
 const resolver_mod = @import("../resolve/resolver.zig");
+const data_mod = @import("../resolve/data.zig");
 const name_lookup_mod = @import("../resolve/name_lookup.zig");
 const value_format = @import("value_format.zig");
 const value_mod = @import("value.zig");
@@ -429,6 +430,22 @@ pub fn invokeCallableFromBuiltinSync(
     return try self.pop();
 }
 
+/// The function or mixin of that name whose declaration in the current
+/// module's global scope ran last.
+pub fn declaredCallable(self: anytype, kind: data_mod.CallableKind, name: []const u8) !?Value {
+    const mod = &self.program.modules[self.current_module];
+    const names = switch (kind) {
+        .function => &mod.function_names,
+        .mixin => &mod.mixin_names,
+    };
+    if (lookupIdentifierIdMap(names, name) == null) return null;
+    const variable = try data_mod.declaredCallableVariable(self.allocator, kind, name);
+    defer self.allocator.free(variable);
+    const slot = lookupIdentifierIdMap(&mod.global_slots, variable) orelse return null;
+    if (!self.isModuleGlobalDeclared(self.current_module, slot)) return null;
+    return self.mod_globals_bufs[self.current_module][slot];
+}
+
 pub fn invokeCallable(
     self: anytype,
     expect_mixin: bool,
@@ -442,10 +459,8 @@ pub fn invokeCallable(
         if (expect_mixin) return error.BuiltinType;
         const name_id = target_v.stringIntern();
         const name = self.intern_pool.get(name_id);
-        if (lookupIdentifierIdMap(&self.program.modules[self.current_module].function_names, name)) |fid| {
-            const module_id: u32 = self.current_module;
-            try self.doCallPrepared(module_id, .{ .function = fid }, args, arg_names, rest_separator_override, false);
-            return null;
+        if (try declaredCallable(self, .function, name)) |target| {
+            return try invokeCallable(self, false, target, args, arg_names, rest_separator_override);
         }
         if (lookupIdentifierCallableMap(&self.program.modules[self.current_module].star_functions, name)) |target| {
             try self.doCallPrepared(target.module_id, .{ .function = target.id }, args, arg_names, rest_separator_override, false);
@@ -492,11 +507,6 @@ pub fn invokeCallable(
             // are registered under the canonical escaped spelling.
             const name = try css_utils.canonicalizeDecodedIdentifier(self.allocator, printed_name);
             defer if (name.ptr != printed_name.ptr) self.allocator.free(name);
-            if (lookupIdentifierIdMap(&self.program.modules[self.current_module].function_names, name)) |fid| {
-                const module_id: u32 = self.current_module;
-                try self.doCallPrepared(module_id, .{ .function = fid }, args, arg_names, rest_separator_override, false);
-                return null;
-            }
             if (lookupIdentifierCallableMap(&self.program.modules[self.current_module].star_functions, name)) |target| {
                 try self.doCallPrepared(target.module_id, .{ .function = target.id }, args, arg_names, rest_separator_override, false);
                 return null;
@@ -574,58 +584,6 @@ pub fn invokeCallable(
             return try maybeSerializeIndirectBuiltinColor(self, call_name, result);
         }
         return result;
-    }
-
-    const callable_has_module = target_v.callableHasModule(&self.callable_payload_pool);
-    const callable_module_matches_current = !callable_has_module or
-        target_v.callableModuleId(&self.callable_payload_pool) == self.current_module;
-    // Most unqualified calls are resolved at include/call time. Values returned by
-    // meta.get-function()/meta.get-mixin() are explicit snapshots and must keep
-    // their pre-bound handle even if the same name is redefined later.
-    if (!expect_mixin and
-        callable_module_matches_current and
-        !target_v.callableCapturesCallersLocals(&self.callable_payload_pool) and
-        !target_v.callablePrebound(&self.callable_payload_pool))
-    {
-        const name = blk: {
-            const name_id = target_v.callableNameIntern(&self.callable_payload_pool);
-            if (name_id != .none) break :blk self.intern_pool.get(name_id);
-            const handle = target_v.callableHandle(&self.callable_payload_pool);
-            if (expect_mixin) {
-                if (handle >= self.program.modules[self.current_module].mixins.len) break :blk "";
-                break :blk self.program.modules[self.current_module].mixins[handle].name;
-            } else {
-                if (handle >= self.program.modules[self.current_module].functions.len) break :blk "";
-                break :blk self.program.modules[self.current_module].functions[handle].name;
-            }
-        };
-        if (name.len == 0) {
-            // Fall through to the pre-bound handle below.
-        } else if (expect_mixin) {
-            if (lookupIdentifierIdMap(&self.program.modules[self.current_module].mixin_names, name)) |mid| {
-                try self.doCallPrepared(
-                    self.current_module,
-                    .{ .mixin = mid },
-                    args,
-                    arg_names,
-                    rest_separator_override,
-                    false,
-                );
-                return null;
-            }
-        } else {
-            if (lookupIdentifierIdMap(&self.program.modules[self.current_module].function_names, name)) |fid| {
-                try self.doCallPrepared(
-                    self.current_module,
-                    .{ .function = fid },
-                    args,
-                    arg_names,
-                    rest_separator_override,
-                    false,
-                );
-                return null;
-            }
-        }
     }
 
     const target_module: u32 = if (target_v.callableHasModule(&self.callable_payload_pool))

@@ -1,4 +1,5 @@
 const std = @import("std");
+const data_mod = @import("data.zig");
 const units = @import("../runtime/units.zig");
 
 fn fuzzyNumberOrder(a: f64, b: f64) std.math.Order {
@@ -400,7 +401,7 @@ fn evalIfBuiltin(env: anytype, prog: anytype, payload: u32) Error!Value {
 
 fn evalCssCall(env: anytype, prog: anytype, payload: u32) Error!Value {
     const call = prog.call_exprs.items[payload];
-    if (!call.callee_is_css) return error.NonStaticExpr;
+    if (!call.callee_is_css or call.callee_css_late_sass_resolution or call.late_callee != data_mod.no_expr) return error.NonStaticExpr;
     if (call.callee_name == .none) return error.NonStaticExpr;
 
     const arg_exprs = prog.call_args.items[call.arg_start .. call.arg_start + call.arg_count];

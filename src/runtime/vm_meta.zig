@@ -28,6 +28,7 @@ const VM = vm_mod.VM;
 const error_format = @import("error_format.zig");
 const deprecation_mod = @import("deprecation.zig");
 const vm_module_load = @import("vm_module_load.zig");
+const vm_dispatch = @import("vm_dispatch.zig");
 
 fn getVM(ctx: *BuiltinContext) *VM {
     return @ptrCast(@alignCast(ctx.vm));
@@ -151,17 +152,6 @@ fn moduleDeclaredVarExists(vm: *VM, module_id: u32, name: []const u8) bool {
     const mod = &vm.program.modules[module_id];
     const local = lookupIdentifierId(&mod.global_slots, name) orelse return false;
     return vm.isModuleGlobalDeclared(module_id, local.value);
-}
-
-/// Whether the top-level declaration of a function or mixin named `name`
-/// has not run yet, for one a callable refers to before it.
-fn callableDeclarationPending(ctx: *BuiltinContext, kind: []const u8, name: []const u8) BuiltinError!bool {
-    const vm = getVM(ctx);
-    const mod = &vm.program.modules[vm.current_module];
-    const hidden = try std.fmt.allocPrint(ctx.allocator, "-\x00declared-{s}-{s}", .{ kind, name });
-    defer ctx.allocator.free(hidden);
-    const slot = lookupIdentifierId(&mod.global_slots, hidden) orelse return false;
-    return !vm.isModuleGlobalDeclared(vm.current_module, slot.value);
 }
 
 fn internDisplayIdentifier(ctx: *BuiltinContext, raw: []const u8) BuiltinError!InternId {
@@ -1253,8 +1243,8 @@ fn resolveCurrentFunctionCallable(ctx: *BuiltinContext, name: []const u8) Builti
     const builtin_mod = @import("../builtin/mod.zig");
 
     if (lookupIdentifierId(&mod.function_names, name)) |entry| {
-        if (!try callableDeclarationPending(ctx, "function", name)) {
-            return try makeUserFunctionCallable(ctx, vm.current_module, entry.value, entry.key);
+        if (try vm_dispatch.declaredCallable(vm, .function, name)) |callable| {
+            return try makeUserFunctionCallable(ctx, vm.current_module, callable.callableHandle(&vm.callable_payload_pool), entry.key);
         }
     }
     if (voidMapContainsIdentifier(&mod.ambiguous_star_functions, name)) {
@@ -1319,8 +1309,9 @@ fn resolveCurrentMixinCallable(ctx: *BuiltinContext, name: []const u8) BuiltinEr
     const vm = getVM(ctx);
     const mod = &vm.program.modules[vm.current_module];
     if (lookupIdentifierId(&mod.mixin_names, name)) |entry| {
-        if (!try callableDeclarationPending(ctx, "mixin", name)) {
-            return try makeUserMixinCallable(ctx, vm.current_module, entry.value, entry.key, mixinAcceptsContent(vm, vm.current_module, entry.value));
+        if (try vm_dispatch.declaredCallable(vm, .mixin, name)) |callable| {
+            const id = callable.callableHandle(&vm.callable_payload_pool);
+            return try makeUserMixinCallable(ctx, vm.current_module, id, entry.key, mixinAcceptsContent(vm, vm.current_module, id));
         }
     }
     if (voidMapContainsIdentifier(&mod.ambiguous_star_mixins, name)) {

@@ -60,10 +60,13 @@ pub fn resolveContentBlock(ctx: anytype, using_extra: u32, body_extra: u32, comp
     var defaults: std.ArrayListUnmanaged(?ExprIndex) = .empty;
     defer defaults.deinit(ctx.a);
     var has_rest = false;
-    const global_slot_base = ctx.prog.next_global_slot;
+    // As the mixin it is in: the locals of the rule that is declared in are
+    // no locals of its own.
+    const global_slot_base = @max(ctx.prog.next_global_slot, ctx.mixin_global_slot_base);
 
     try ctx.pushScope(ctx.a);
     errdefer ctx.popScope(ctx.a);
+    ctx.scope_flags.items[ctx.scope_flags.items.len - 1].is_content_boundary = true;
     // Caller scope captures are allowed; keep the running local allocator, but
     // never let content-block locals alias the reserved global slot prefix.
     //
