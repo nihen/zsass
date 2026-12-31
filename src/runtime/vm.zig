@@ -12186,6 +12186,7 @@ fn chargeTextWork(text: []const u8) bool {
 /// `suffix` after it.
 fn appendToString(pool: *InternPool, alloc: std.mem.Allocator, lhs: InternId, lhs_text: []const u8, suffix: []const u8) VMError!InternId {
     if (lhs_text.len + suffix.len >= generated_string_fresh_threshold and std.mem.eql(u8, lhs_text, pool.get(lhs))) {
+        if (!chargeTextWork(suffix)) return error.OutOfMemory;
         return if (suffix.len == 0) lhs else pool.storeAppended(lhs, suffix);
     }
     const merged = try alloc.print("{s}{s}", .{ lhs_text, suffix });

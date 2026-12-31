@@ -173,8 +173,11 @@ pub const InternPool = struct {
                 const buffer = AppendBuffer.of(base_text);
                 const text = buffer.text();
                 // The same append again, as when a function runs twice.
-                const again = len <= self.get(buffer.last).len and std.mem.eql(u8, text[base_text.len..len], suffix);
-                if (again or (buffer.last == base and len <= buffer.capacity)) {
+                const used = self.get(buffer.last).len;
+                const again = len <= used and std.mem.eql(u8, text[base_text.len..len], suffix);
+                // All strings of a buffer start at its start: one as long as
+                // the last is the same text.
+                if (again or (base_text.len == used and len <= buffer.capacity)) {
                     meta |= string_meta_in_buffer;
                     if (!again) {
                         @memcpy(text[base_text.len..len], suffix);

@@ -255,6 +255,8 @@ test "limits: appending to a string keeps no copy of every step" {
         "\"#{$s}abcdefgh\"",
         "$s + abcdefgh",
         "\"#{$s + \"abcd\"}efgh\"",
+        "\"#{$s}\" + \"abcdefgh\"",
+        "\"#{$s + \"abcdefgh\"}\"",
         "$s + 1234 + \"efgh\"",
         "$s + true + null + \"efgh\"",
     }) |step| {
@@ -275,6 +277,9 @@ test "limits: reading a long string each step counts as work" {
         const src = try a.print("@use \"sass:string\"; $s: \"\"; @for $i from 1 through 13 {{ $s: $s + $s + \"abcdefgh\"; }} @for $i from 1 through 4000 {{ $s: {s}; }} a {{ x: string.length($s); }}", .{step});
         try std.testing.expectError(error.ExecutionLimit, compile(a, src, "", &.{}, opts));
     }
+    // The same long text after the same string, which takes no memory.
+    const again = "$b: \"x\"; @for $i from 1 through 16 { $b: $b + $b; } $a: $b + $b + $b + \"p\"; $a: $a + \"q\"; @for $i from 1 through 4000 { $t: $a + $b; } a { x: y; }";
+    try std.testing.expectError(error.ExecutionLimit, compile(a, again, "", &.{}, opts));
 }
 
 test "strings appended to one string keep their own text" {
