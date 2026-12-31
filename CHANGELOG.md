@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.5.11 (2026-12-31)
 
 ### Added
 - The deprecations of Dart Sass 1.109.0 are known and reported: `color-opacity`
@@ -55,7 +55,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   CSS cache no longer keeps a result whose warnings were left out this way.
 - Errors for `@function` names that are not allowed point at the name, and the
   range of `$alpha` is shown with the unit of the value.
-
 - `round()` and `calc-size()` accept a function with a modulo in its arguments:
   `round(length(7 % 3) + 1.5)` was an error.
 - A calculation in a mixin or function is checked as one also when a function
