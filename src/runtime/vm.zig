@@ -614,6 +614,8 @@ pub const VM = struct {
     /// Repeated `list.index()` over immutable list handles.
     list_index_cache: std.AutoHashMapUnmanaged(builtin_mod.ListIndexCacheKey, Value) = .empty,
     list_append_tails: std.AutoHashMapUnmanaged(u32, builtin_mod.ListTail) = .empty,
+    /// The buffer interpolated text is put together in, kept for the next.
+    text_scratch: std.ArrayListUnmanaged(u8) = .empty,
     /// The callee's module and frame while its arguments are bound.
     param_default_ctx: ?ParamDefaultCtx = null,
     /// The entry stylesheet's source, for the source line a warning shows.
@@ -1086,6 +1088,7 @@ pub const VM = struct {
         }
         self.list_index_cache.deinit(self.allocator);
         self.list_append_tails.deinit(self.allocator);
+        self.text_scratch.deinit(self.allocator);
         self.legacy_global_builtin_cache.deinit(self.allocator);
         self.selector_stack.deinit(self.allocator);
         self.selector_owner_stack.deinit(self.allocator);
@@ -4612,6 +4615,14 @@ pub const VM = struct {
         try self.push(try self.requireDeclaredModuleSlot(inst.arg_a, inst.arg_b));
     }
 
+    /// Gives back what was taken from `text_scratch`. A very large buffer is
+    /// not worth holding on to.
+    fn keepTextScratch(self: *VM, buf: *std.ArrayListUnmanaged(u8)) void {
+        if (self.text_scratch.capacity != 0 or buf.capacity > 4 * 1024 * 1024) return buf.deinit(self.allocator);
+        buf.clearRetainingCapacity();
+        self.text_scratch = buf.*;
+    }
+
     fn stepInnerMake(self: *VM, inst: Instruction) VMError!StepResult {
         switch (inst.opcode()) {
             .make_number_unit => {
@@ -4699,8 +4710,9 @@ pub const VM = struct {
                 if (self.stack.items.len < n) return error.StackUnderflow;
                 const base = self.stack.items.len - n;
                 if (self.track_value_origins) self.noteSelectorTextStart(self.stack.items[base..]);
-                var acc: std.ArrayListUnmanaged(u8) = .empty;
-                defer acc.deinit(self.allocator);
+                var acc = self.text_scratch;
+                self.text_scratch = .empty;
+                defer self.keepTextScratch(&acc);
                 const interpolation_context = (inst.arg_b & opcode_mod.make_selector_flag_interpolation_context) != 0;
                 const preserve_empty_seps = (inst.arg_b & opcode_mod.make_selector_flag_preserve_empty_separators) != 0;
                 const quoted_result = (inst.arg_b & opcode_mod.make_selector_flag_quoted_result) != 0;
@@ -4720,6 +4732,8 @@ pub const VM = struct {
                 var i: usize = 0;
                 var preserved_parent_marker = false;
                 var calc_interp_marked = false;
+                // The string the text starts with.
+                var leading: InternId = .none;
                 // The text of an interpolation in a calculation comes
                 // with its marks around it.
                 const first_part = self.stack.items[base];
@@ -4799,6 +4813,8 @@ pub const VM = struct {
                             &self.slash_list_preserve,
                             part,
                         )
+                    else if (part.kind() == .string and calc_utils.stripCalcArgMarker(self.intern_pool.get(part.stringIntern())).len == self.intern_pool.get(part.stringIntern()).len)
+                        part.stringIntern()
                     else
                         try valueToInternIdRaw(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, part);
                     const part_text = self.intern_pool.get(id);
@@ -4852,6 +4868,7 @@ pub const VM = struct {
                         if (value_span_count < value_spans.len) value_spans[value_span_count] = .{ acc.items.len, acc.items.len + s.len };
                         value_span_count += 1;
                     }
+                    if (acc.items.len == 0) leading = id;
                     try acc.appendSlice(self.allocator, s);
                     if (protect_interpolated_calc) try acc.appendSlice(self.allocator, calc_interp_preserve_end);
                 }
@@ -4862,30 +4879,32 @@ pub const VM = struct {
                 }
                 self.stack.items.len -= n;
                 if (self.track_stack_source_spans) self.stack_source_spans.items.len -= n;
-                var merged_text: []const u8 = try self.allocator.dupe(u8, acc.items);
-                defer self.allocator.free(@constCast(merged_text));
+                var merged_text: []const u8 = acc.items;
+                defer if (merged_text.ptr != acc.items.ptr) self.allocator.free(@constCast(merged_text));
                 const merged_as_accumulated = merged_text;
                 const escape_normalized = try css_utils.normalizeInterpolatedEscapedHyphens(self.allocator, merged_text);
                 if (escape_normalized.ptr != merged_text.ptr) {
-                    self.allocator.free(@constCast(merged_text));
+                    if (merged_text.ptr != acc.items.ptr) self.allocator.free(@constCast(merged_text));
                     merged_text = escape_normalized;
                 }
                 if (interpolation_context) {
                     const url_quote_normalized = try normalizeInterpolatedUrlSingleQuotes(self.allocator, merged_text);
                     if (!(url_quote_normalized.ptr == merged_text.ptr and url_quote_normalized.len == merged_text.len)) {
-                        self.allocator.free(@constCast(merged_text));
+                        if (merged_text.ptr != acc.items.ptr) self.allocator.free(@constCast(merged_text));
                         merged_text = url_quote_normalized;
                     }
                 } else {
                     const quote_normalized_selector = try normalizeSelectorAdjacentQuotedFragments(self.allocator, merged_text);
                     if (!(quote_normalized_selector.ptr == merged_text.ptr and quote_normalized_selector.len == merged_text.len)) {
-                        self.allocator.free(@constCast(merged_text));
+                        if (merged_text.ptr != acc.items.ptr) self.allocator.free(@constCast(merged_text));
                         merged_text = quote_normalized_selector;
                     }
                 }
                 const merged_value_marked = calc_interp_marked and css_utils.containsCalcFunction(merged_text);
                 const merged = if (merged_value_marked)
                     (try internCalcInterpString(self.intern_pool, self.allocator, merged_text)).stringIntern()
+                else if (leading != .none and merged_text.len >= generated_string_fresh_threshold)
+                    try self.intern_pool.internAppended(leading, merged_text)
                 else
                     try self.intern_pool.intern(merged_text);
                 // preserved_parent_marker is set in selector-context and `&` is literal
@@ -12153,6 +12172,17 @@ fn internGeneratedString(pool: *InternPool, text: []const u8) VMError!InternId {
     return pool.intern(text);
 }
 
+/// The text of the string `lhs`, `lhs_text` as the operation reads it, with
+/// `suffix` after it.
+fn appendToString(pool: *InternPool, alloc: std.mem.Allocator, lhs: InternId, lhs_text: []const u8, suffix: []const u8) VMError!InternId {
+    if (lhs_text.len + suffix.len >= generated_string_fresh_threshold and std.mem.eql(u8, lhs_text, pool.get(lhs))) {
+        return if (suffix.len == 0) lhs else pool.storeAppended(lhs, suffix);
+    }
+    const merged = try alloc.print("{s}{s}", .{ lhs_text, suffix });
+    defer alloc.free(merged);
+    return internGeneratedString(pool, merged);
+}
+
 fn valueEq(
     pool: *InternPool,
     number_pool: *NumberPool,
@@ -12593,9 +12623,11 @@ fn addValues(
         // characters: a private-use escape becomes the character itself.
         const sb_text = if (qa and !qb) try css_utils.decodePrivateUseEscapes(alloc, sb) else sb;
         defer if (sb_text.ptr != sb.ptr) alloc.free(sb_text);
-        const merged = try alloc.print("{s}{s}", .{ sa, sb_text });
-        defer alloc.free(merged);
-        const id = try internGeneratedString(pool, merged);
+        // With nothing before it, the text on the right is there already.
+        const id = if (sa.len == 0 and sb_text.len >= generated_string_fresh_threshold and std.mem.eql(u8, sb_text, pool.get(rhs.stringIntern())))
+            rhs.stringIntern()
+        else
+            try appendToString(pool, alloc, lhs.stringIntern(), sa, sb_text);
         const keep_rhs_quote = qb and !qa and isUnquotedCalcLikeString(pool, lhs);
         const out = Value.string(id, qa or keep_rhs_quote);
         return if (qa or keep_rhs_quote) out else out.withPreserveLiteralText();
@@ -12640,9 +12672,7 @@ fn addValues(
             return internCalcString(pool, alloc, merged_calc, true);
         }
         if (!lhs.stringQuoted(value_mod.empty_string_flags_pool) and isUnquotedCalcLikeString(pool, lhs)) return error.SassError;
-        const merged = try alloc.print("{s}{s}", .{ sa, sb });
-        defer alloc.free(merged);
-        const id = try internGeneratedString(pool, merged);
+        const id = try appendToString(pool, alloc, lhs.stringIntern(), sa, sb);
         const out = Value.string(id, lhs.stringQuoted(value_mod.empty_string_flags_pool));
         return if (lhs.stringQuoted(value_mod.empty_string_flags_pool)) out else out.withPreserveLiteralText();
     }
@@ -12650,18 +12680,19 @@ fn addValues(
     defer alloc.free(sa);
     const sb = try valueToOpString(pool, number_pool, alloc, list_pool, color_pool, callable_payload_pool, rhs);
     defer alloc.free(sb);
-    const merged = if (mark_result)
-        try alloc.print("{s} + {s}", .{ sa, sb })
-    else
-        try alloc.print("{s}{s}", .{ sa, sb });
-    defer alloc.free(merged);
     if (mark_result) {
         if ((lhs.kind() == .string and lhs.stringQuoted(value_mod.empty_string_flags_pool)) or (rhs.kind() == .string and rhs.stringQuoted(value_mod.empty_string_flags_pool))) {
             return error.SassError;
         }
+        const merged = try alloc.print("{s} + {s}", .{ sa, sb });
+        defer alloc.free(merged);
         return internCalcString(pool, alloc, merged, true);
     }
-    const id = try internGeneratedString(pool, merged);
+    const id = if (lhs.kind() == .string) try appendToString(pool, alloc, lhs.stringIntern(), sa, sb) else blk: {
+        const merged = try alloc.print("{s}{s}", .{ sa, sb });
+        defer alloc.free(merged);
+        break :blk try internGeneratedString(pool, merged);
+    };
     const quoted = (lhs.kind() == .string and lhs.stringQuoted(value_mod.empty_string_flags_pool)) or
         (rhs.kind() == .string and rhs.stringQuoted(value_mod.empty_string_flags_pool));
     const out = Value.string(id, quoted);
