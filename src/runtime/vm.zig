@@ -4758,7 +4758,9 @@ pub const VM = struct {
                         raw_value.kind() == .string and
                         std.mem.eql(u8, std.mem.trim(u8, self.intern_pool.get(raw_value.stringIntern()), " \t\r\n"), "&"))
                     {
-                        try acc.appendSlice(self.allocator, self.intern_pool.get(raw_value.stringIntern()));
+                        const parent_text = self.intern_pool.get(raw_value.stringIntern());
+                        if (!chargeTextWork(parent_text)) return error.OutOfMemory;
+                        try acc.appendSlice(self.allocator, parent_text);
                         preserved_parent_marker = true;
                         continue;
                     }
@@ -4818,6 +4820,7 @@ pub const VM = struct {
                     else
                         try valueToInternIdRaw(self.intern_pool, &self.number_pool, self.allocator, &self.list_pool, self.color_pool, &self.slash_list_preserve, part);
                     const part_text = self.intern_pool.get(id);
+                    if (!chargeTextWork(part_text)) return error.OutOfMemory;
                     // An unquoted string spells a private-use character as an
                     // escape; inside a quoted string it is the character.
                     // What an interpolation gives a calculation is one text:
@@ -4879,7 +4882,6 @@ pub const VM = struct {
                         leading = .none;
                     }
                 }
-                if (!chargeTextWork(acc.items)) return error.OutOfMemory;
                 self.stack.items.len -= n;
                 if (self.track_stack_source_spans) self.stack_source_spans.items.len -= n;
                 var merged_text: []const u8 = acc.items;
@@ -4906,7 +4908,8 @@ pub const VM = struct {
                 const merged_value_marked = calc_interp_marked and css_utils.containsCalcFunction(merged_text);
                 const merged = if (merged_value_marked)
                     (try internCalcInterpString(self.intern_pool, self.allocator, merged_text)).stringIntern()
-                else if (leading != .none and merged_text.ptr == acc.items.ptr and merged_text.len >= generated_string_fresh_threshold)
+                else if (leading != .none and merged_text.len >= generated_string_fresh_threshold and
+                    (merged_text.ptr == acc.items.ptr or std.mem.startsWith(u8, merged_text, self.intern_pool.get(leading))))
                     try self.intern_pool.internAppended(leading, merged_text)
                 else
                     try self.intern_pool.intern(merged_text);

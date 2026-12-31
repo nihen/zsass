@@ -259,6 +259,7 @@ test "limits: appending to a string keeps no copy of every step" {
         "\"#{$s + \"abcdefgh\"}\"",
         "$s + 1234 + \"efgh\"",
         "$s + true + null + \"efgh\"",
+        "\"#{$s}url('a')\"",
     }) |step| {
         // The second call makes the same strings again.
         const src = try a.print("@use \"sass:string\"; @function f() {{ $s: \"\"; @for $i from 1 through 5000 {{ $s: {s}; }} @return $s; }} a {{ x: string.length(f()) string.length(f()); }}", .{step});
@@ -277,6 +278,9 @@ test "limits: reading a long string each step counts as work" {
         const src = try a.print("@use \"sass:string\"; $s: \"\"; @for $i from 1 through 13 {{ $s: $s + $s + \"abcdefgh\"; }} @for $i from 1 through 4000 {{ $s: {s}; }} a {{ x: string.length($s); }}", .{step});
         try std.testing.expectError(error.ExecutionLimit, compile(a, src, "", &.{}, opts));
     }
+    // Blanks that are dropped again.
+    const blanks = "$b: \" \"; @for $i from 1 through 16 { $b: $b + $b; } @for $i from 1 through 4000 { $t: \"#{$b}#{null}\"; } a { x: y; }";
+    try std.testing.expectError(error.ExecutionLimit, compile(a, blanks, "", &.{}, opts));
     // The same long text after the same string, which takes no memory.
     const again = "$b: \"x\"; @for $i from 1 through 16 { $b: $b + $b; } $a: $b + $b + $b + \"p\"; $a: $a + \"q\"; @for $i from 1 through 4000 { $t: $a + $b; } a { x: y; }";
     try std.testing.expectError(error.ExecutionLimit, compile(a, again, "", &.{}, opts));
