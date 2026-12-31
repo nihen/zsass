@@ -258,8 +258,22 @@ test "limits: appending to a string keeps no copy of every step" {
         "$s + 1234 + \"efgh\"",
         "$s + true + null + \"efgh\"",
     }) |step| {
-        const src = try a.print("@use \"sass:string\"; @function f() {{ $s: \"\"; @for $i from 1 through 5000 {{ $s: {s}; }} @return $s; }} a {{ x: string.length(f()); }}", .{step});
-        try std.testing.expectEqualStrings("a {\n  x: 40000;\n}\n", try compile(a, src, "", &.{}, opts));
+        // The second call makes the same strings again.
+        const src = try a.print("@use \"sass:string\"; @function f() {{ $s: \"\"; @for $i from 1 through 5000 {{ $s: {s}; }} @return $s; }} a {{ x: string.length(f()) string.length(f()); }}", .{step});
+        try std.testing.expectEqualStrings("a {\n  x: 40000 40000;\n}\n", try compile(a, src, "", &.{}, opts));
+    }
+}
+
+test "limits: reading a long string each step counts as work" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const opts = withLimits(.{ .max_vm_steps = 1_000_000 });
+    // 4000 steps over up to 64 KB of text; the instructions alone are well
+    // below the limit.
+    for ([_][]const u8{ "\"#{$s}abcdefgh\"", "$s + true + \"abcd\"", "string.unquote($s) + abcdefgh" }) |step| {
+        const src = try a.print("@use \"sass:string\"; $s: \"\"; @for $i from 1 through 13 {{ $s: $s + $s + \"abcdefgh\"; }} @for $i from 1 through 4000 {{ $s: {s}; }} a {{ x: string.length($s); }}", .{step});
+        try std.testing.expectError(error.ExecutionLimit, compile(a, src, "", &.{}, opts));
     }
 }
 

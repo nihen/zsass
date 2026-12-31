@@ -4877,6 +4877,7 @@ pub const VM = struct {
                         _ = acc.pop();
                     }
                 }
+                if (!chargeTextWork(acc.items)) return error.OutOfMemory;
                 self.stack.items.len -= n;
                 if (self.track_stack_source_spans) self.stack_source_spans.items.len -= n;
                 var merged_text: []const u8 = acc.items;
@@ -12172,6 +12173,13 @@ fn internGeneratedString(pool: *InternPool, text: []const u8) VMError!InternId {
     return pool.intern(text);
 }
 
+/// Charge reading or copying `text` a few times: one step per 64 bytes. A
+/// loop that appends to a string goes over the whole text each time, and no
+/// longer runs into the memory limit. False once the step limit is spent.
+fn chargeTextWork(text: []const u8) bool {
+    return stack_guard.chargeWork(text.len / 64);
+}
+
 /// The text of the string `lhs`, `lhs_text` as the operation reads it, with
 /// `suffix` after it.
 fn appendToString(pool: *InternPool, alloc: std.mem.Allocator, lhs: InternId, lhs_text: []const u8, suffix: []const u8) VMError!InternId {
@@ -13047,6 +13055,7 @@ fn coerceCalcStringToNumberish(
     if (k != .string and k != .list) return v;
     if (v.kind() == .string and !v.stringQuoted(value_mod.empty_string_flags_pool)) {
         const raw = calc_utils.stripCalcArgMarker(pool.get(v.stringIntern()));
+        if (!chargeTextWork(raw)) return error.OutOfMemory;
         if (std.mem.indexOf(u8, raw, calc_interp_preserve_start) != null) return v;
         if (try parseCalcNumberish(pool, number_pool, alloc, raw)) |parsed| return parsed;
     }
@@ -13765,7 +13774,11 @@ fn valueToOpString(
     if (v.kind() == .nil) return try alloc.dupe(u8, "");
     if (v.kind() == .boolean) return try alloc.dupe(u8, if (v.p64Of() != 0) "true" else "false");
     if (v.isNumber()) return try formatNumberValue(pool, number_pool, alloc, v);
-    if (v.isString()) return try alloc.dupe(u8, calc_utils.stripCalcArgMarker(pool.get(v.stringIntern())));
+    if (v.isString()) {
+        const text = calc_utils.stripCalcArgMarker(pool.get(v.stringIntern()));
+        if (!chargeTextWork(text)) return error.OutOfMemory;
+        return try alloc.dupe(u8, text);
+    }
 
     if (v.kind() == .list) {
         const items = list_pool.items[v.listHandle()];

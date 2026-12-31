@@ -2752,6 +2752,17 @@ fn runEnd2EndWithPool(
     else
         resource_budget.LimitedAllocator.init(&budget, allocator);
     var recycling: RecyclingAllocator = .init(limited_alloc.allocator());
+    // What the entry adds to the pool it shares is held after it, but counts
+    // against its own limit.
+    var limited_pool: resource_budget.LimitedAllocator = undefined;
+    const pool_arena = if (shared_pool) |pool| pool.arena else undefined;
+    if (shared_pool) |pool| {
+        limited_pool = .initOverArena(&budget, pool_arena);
+        pool.arena = limited_pool.allocator();
+    }
+    defer if (shared_pool) |pool| {
+        pool.arena = pool_arena;
+    };
     runEnd2EndWithBudget(if (shared_pool != null) recycling.allocator() else limited_alloc.allocator(), input_path, output_path, opts, shared_pool, source_cache, ast_cache, phase_aggregator, persistent_state, cross_entry_states, &budget) catch |err| {
         return budget.mapError(stack_guard.mapError(err));
     };
@@ -4281,6 +4292,38 @@ test "compileFiles batch continues processing after one entry fails" {
         };
         defer allocator.free(got);
         try std.testing.expect(got.len > 0);
+    }
+}
+
+test "compileFiles counts what an entry adds to the shared strings against its limit" {
+    var threaded = std.Io.Threaded.init(std.heap.c_allocator, .{});
+    defer threaded.deinit();
+    const saved_io = zsass_io_mod.io;
+    defer zsass_io_mod.io = saved_io;
+    zsass_io_mod.io = threaded.io();
+
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const opts: RunOpts = .{ .source_map_mode = .off, .error_css_enabled = false, .diagnostics_enabled = false, .limits = .{ .max_memory_bytes = 64 * 1024 * 1024 } };
+    // The doubling ends at 1 GB, should the limit not stop it.
+    const sources = [_][]const u8{
+        "$s: \"a\"; @for $i from 1 through 30 { $s: $s + $s; } a { b: c; }",
+        "a { b: c; }",
+        "a { b: d; }",
+    };
+    var jobs: [sources.len]FileJob = undefined;
+    for (sources, &jobs, 0..) |source, *job, i| {
+        const in = try a.print(".zig-cache/tmp/{s}/{d}.scss", .{ td.sub_path[0..], i });
+        try writeFileAll(in, source);
+        job.* = .{ .input_path = in, .output_path = try a.print(".zig-cache/tmp/{s}/{d}.css", .{ td.sub_path[0..], i }), .opts = opts };
+    }
+    try std.testing.expectError(error.MemoryLimit, compileFiles(a, &jobs));
+    for (jobs[1..], [_][]const u8{ "a {\n  b: c;\n}\n", "a {\n  b: d;\n}\n" }) |job, css| {
+        try std.testing.expectEqualStrings(css, try readFileToStringAlloc(a, job.output_path));
     }
 }
 
