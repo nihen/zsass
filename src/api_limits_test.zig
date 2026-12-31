@@ -244,6 +244,65 @@ test "limits: values that double each step stop at the memory limit" {
     try std.testing.expectEqualStrings("a {\n  x: 16;\n}\n", try compile(a, few, "", &.{}, opts));
 }
 
+test "limits: appending to a string keeps no copy of every step" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A copy of every step is 100 MB.
+    const opts = withLimits(.{ .max_memory_bytes = 16 * 1024 * 1024 });
+    for ([_][]const u8{
+        "$s + \"abcdefgh\"",
+        "\"#{$s}abcdefgh\"",
+        "$s + abcdefgh",
+        "\"#{$s + \"abcd\"}efgh\"",
+        "\"#{$s}\" + \"abcdefgh\"",
+        "\"#{$s + \"abcdefgh\"}\"",
+        "$s + 1234 + \"efgh\"",
+        "$s + true + null + \"efgh\"",
+        "\"#{$s}url('a')\"",
+    }) |step| {
+        // The second call makes the same strings again.
+        const src = try a.print("@use \"sass:string\"; @function f() {{ $s: \"\"; @for $i from 1 through 5000 {{ $s: {s}; }} @return $s; }} a {{ x: string.length(f()) string.length(f()); }}", .{step});
+        try std.testing.expectEqualStrings("a {\n  x: 40000 40000;\n}\n", try compile(a, src, "", &.{}, opts));
+    }
+}
+
+test "limits: reading a long string each step counts as work" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const opts = withLimits(.{ .max_vm_steps = 1_000_000 });
+    // 4000 steps over up to 64 KB of text; the instructions alone are well
+    // below the limit.
+    for ([_][]const u8{ "\"#{$s}abcdefgh\"", "$s + true + \"abcd\"", "string.unquote($s) + abcdefgh" }) |step| {
+        const src = try a.print("@use \"sass:string\"; $s: \"\"; @for $i from 1 through 13 {{ $s: $s + $s + \"abcdefgh\"; }} @for $i from 1 through 4000 {{ $s: {s}; }} a {{ x: string.length($s); }}", .{step});
+        try std.testing.expectError(error.ExecutionLimit, compile(a, src, "", &.{}, opts));
+    }
+    // Blanks that are dropped again.
+    const blanks = "$b: \" \"; @for $i from 1 through 16 { $b: $b + $b; } @for $i from 1 through 4000 { $t: \"#{$b}#{null}\"; } a { x: y; }";
+    try std.testing.expectError(error.ExecutionLimit, compile(a, blanks, "", &.{}, opts));
+    // The same long text after the same string, which takes no memory.
+    const again = "$b: \"x\"; @for $i from 1 through 16 { $b: $b + $b; } $a: $b + $b + $b + \"p\"; $a: $a + \"q\"; @for $i from 1 through 4000 { $t: $a + $b; } a { x: y; }";
+    try std.testing.expectError(error.ExecutionLimit, compile(a, again, "", &.{}, opts));
+}
+
+test "strings appended to one string keep their own text" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src =
+        \\@use "sass:string";
+        \\$s: "";
+        \\@for $i from 1 through 100 { $s: $s + "abcd"; }
+        \\$x: $s + "x";
+        \\$y: $s + "yy";
+        \\$z: "#{$s}zzz";
+        \\$w: $x + "w";
+        \\a { b: string.slice($s, 398) string.slice($x, 398) string.slice($y, 398) string.slice($z, 398) string.slice($w, 398) ($s == $x) ($s + "" == $s); }
+    ;
+    try std.testing.expectEqualStrings("a {\n  b: \"bcd\" \"bcdx\" \"bcdyy\" \"bcdzzz\" \"bcdxw\" false true;\n}\n", try compile(a, src, "", &.{}, quiet));
+}
+
 test "limits: source and output size" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

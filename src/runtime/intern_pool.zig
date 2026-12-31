@@ -28,7 +28,43 @@ pub const InternPool = struct {
     /// string  ->  id reverse lookup.
     index: std.StringHashMapUnmanaged(InternId),
 
+    /// Every buffer strings were appended in, for `deinit`. See
+    /// `storeAppended`.
+    append_buffers: std.ArrayListUnmanaged(*AppendBuffer) = .empty,
+
     arena: std.mem.Allocator,
+
+    /// What comes before the text of the strings that share a buffer.
+    const AppendBuffer = struct {
+        /// How many bytes there are for text.
+        capacity: usize,
+        /// The longest string in the buffer: room follows its text only.
+        last: InternId,
+
+        const Bytes = []align(@alignOf(AppendBuffer)) u8;
+
+        fn create(alloc: std.mem.Allocator, capacity: usize, last: InternId) std.mem.Allocator.Error!*AppendBuffer {
+            const size = std.math.add(usize, @sizeOf(AppendBuffer), capacity) catch return error.OutOfMemory;
+            const bytes = try alloc.alignedAlloc(u8, .of(AppendBuffer), size);
+            const self: *AppendBuffer = @ptrCast(bytes.ptr);
+            self.* = .{ .capacity = capacity, .last = last };
+            return self;
+        }
+
+        fn destroy(self: *AppendBuffer, alloc: std.mem.Allocator) void {
+            const bytes: Bytes = @as([*]align(@alignOf(AppendBuffer)) u8, @ptrCast(self))[0 .. @sizeOf(AppendBuffer) + self.capacity];
+            alloc.free(bytes);
+        }
+
+        fn text(self: *AppendBuffer) []u8 {
+            return (@as([*]u8, @ptrCast(self)) + @sizeOf(AppendBuffer))[0..self.capacity];
+        }
+
+        /// The buffer of a stored string that is in one.
+        fn of(stored: []const u8) *AppendBuffer {
+            return @ptrCast(@alignCast(@constCast(stored.ptr - @sizeOf(AppendBuffer))));
+        }
+    };
 
     /// Initialise the pool.
     /// `arena` must outlive the pool. Slot 0 is the `.none` sentinel.
@@ -100,6 +136,76 @@ pub const InternPool = struct {
         return new_id;
     }
 
+    /// `intern` for a text that starts with the string `base`, whose bytes a
+    /// new entry shares where it can.
+    pub fn internAppended(self: *InternPool, base: InternId, text: []const u8) std.mem.Allocator.Error!InternId {
+        perf.note(.intern_lookup);
+        const gop = try self.index.getOrPutAdapted(self.arena, text, std.hash_map.StringContext{});
+        if (gop.found_existing) return gop.value_ptr.*;
+        errdefer self.index.removeByPtr(gop.key_ptr);
+        perf.bump(.intern_miss, text.len);
+        const base_text = self.get(base);
+        // Comparing would cost more than all the rest.
+        if (std.debug.runtime_safety) std.debug.assert(std.mem.startsWith(u8, text, base_text));
+        const id = try self.storeAppended(base, text[base_text.len..]);
+        gop.key_ptr.* = self.get(id);
+        gop.value_ptr.* = id;
+        return id;
+    }
+
+    /// `storeFresh` for the string `base` with `suffix` after it. A loop that
+    /// appends to a string would otherwise keep a full copy of every step.
+    /// Stored bytes never change: what is appended goes into room past the
+    /// end of every string that shares the buffer. Another text appended to
+    /// a string that is not the last of its buffer gets a copy.
+    pub fn storeAppended(self: *InternPool, base: InternId, suffix: []const u8) std.mem.Allocator.Error!InternId {
+        const base_text = self.get(base);
+        const len = std.math.add(usize, base_text.len, suffix.len) catch return error.OutOfMemory;
+
+        try self.strings.ensureUnusedCapacity(self.arena, 1);
+        try self.string_meta.ensureUnusedCapacity(self.arena, 1);
+        const new_id: InternId = @fromBackingInt(@intCast(@as(u32, @intCast(self.strings.items.len))));
+        const base_meta = &self.string_meta.items[@backingInt(base)];
+
+        var meta: u8 = string_meta_appended;
+        const stored: []const u8 = blk: {
+            if ((base_meta.* & string_meta_in_buffer) != 0) {
+                const buffer = AppendBuffer.of(base_text);
+                const text = buffer.text();
+                // The same append again, as when a function runs twice.
+                const used = self.get(buffer.last).len;
+                const again = len <= used and std.mem.eql(u8, text[base_text.len..len], suffix);
+                // All strings of a buffer start at its start: one as long as
+                // the last is the same text.
+                if (again or (base_text.len == used and len <= buffer.capacity)) {
+                    meta |= string_meta_in_buffer;
+                    if (!again) {
+                        @memcpy(text[base_text.len..len], suffix);
+                        buffer.last = new_id;
+                    }
+                    break :blk text[0..len];
+                }
+            }
+            // The second append in a row: more are likely.
+            const room = (base_meta.* & string_meta_appended) != 0 and (base_meta.* & string_meta_extended) == 0;
+            const copy = if (room) buf: {
+                try self.append_buffers.ensureUnusedCapacity(self.arena, 1);
+                const buffer = try AppendBuffer.create(self.arena, len +| len / 2, new_id);
+                self.append_buffers.appendAssumeCapacity(buffer);
+                meta |= string_meta_in_buffer;
+                break :buf buffer.text()[0..len];
+            } else try self.arena.alloc(u8, len);
+            @memcpy(copy[0..base_text.len], base_text);
+            @memcpy(copy[base_text.len..], suffix);
+            break :blk copy;
+        };
+        base_meta.* |= string_meta_extended;
+        meta |= (base_meta.* & string_meta_has_backslash) | computeStringMeta(suffix);
+        self.strings.appendAssumeCapacity(stored);
+        self.string_meta.appendAssumeCapacity(meta);
+        return new_id;
+    }
+
     /// Return the string for `id`.  Asserts `id != .none`.
     pub fn get(self: *const InternPool, id: InternId) []const u8 {
         std.debug.assert(id != .none);
@@ -163,9 +269,11 @@ pub const InternPool = struct {
         // Free each interned string copy (slot 0 is the empty sentinel ""; skip it).
         // Covers both well-known and dynamic entries. index keys point into the same
         // duped memory, so we must NOT call index.deinit before freeing strings.
-        for (self.strings.items[1..]) |s| {
-            alloc.free(s);
+        for (self.strings.items[1..], self.string_meta.items[1..]) |s, meta| {
+            if ((meta & string_meta_in_buffer) == 0) alloc.free(s);
         }
+        for (self.append_buffers.items) |buffer| buffer.destroy(alloc);
+        self.append_buffers.deinit(alloc);
         self.strings.deinit(alloc);
         self.string_meta.deinit(alloc);
         // index keys already freed above; just free the HashMap backing array.
@@ -180,6 +288,12 @@ pub const meta_has_calc_marker: u8 = 1 << 2;
 const string_meta_has_calc_paren = meta_has_calc_paren;
 const string_meta_has_calc_marker = meta_has_calc_marker;
 const string_meta_calc_scanned: u8 = 1 << 3;
+/// Made by appending to another string.
+const string_meta_appended: u8 = 1 << 4;
+/// Another string was made by appending to this one.
+const string_meta_extended: u8 = 1 << 5;
+/// The bytes are in one of `append_buffers`, not in an allocation of their own.
+const string_meta_in_buffer: u8 = 1 << 6;
 
 // Internal runtime marker prefixes (kept in sync with calc_utils / builtin
 // shared constants; they are stable engine-internal sentinels).
@@ -428,5 +542,70 @@ test "all well-known strings round-trip" {
         const got_id = try pool.intern(s);
         try std.testing.expectEqual(expected_id, got_id);
         try std.testing.expectEqualStrings(s, pool.get(got_id));
+    }
+}
+
+test "appending in a loop shares one buffer" {
+    var pool = try InternPool.init(std.testing.allocator);
+    defer pool.deinit(std.testing.allocator);
+    var expected: std.ArrayListUnmanaged(u8) = .empty;
+    defer expected.deinit(std.testing.allocator);
+    try expected.appendNTimes(std.testing.allocator, 'a', 300);
+    var ids: [2000]InternId = undefined;
+    var last = try pool.intern(expected.items);
+    for (&ids, 0..) |*id, i| {
+        try expected.append(std.testing.allocator, 'b' + @as(u8, @intCast(i % 20)));
+        last = if (i % 2 == 0) try pool.storeAppended(last, expected.items[expected.items.len - 1 ..]) else try pool.internAppended(last, expected.items);
+        id.* = last;
+    }
+    for (ids, 0..) |id, i| try std.testing.expectEqualStrings(expected.items[0 .. 301 + i], pool.get(id));
+    try std.testing.expect(pool.append_buffers.items.len < 10);
+    // An indexed one is found again by its text.
+    try std.testing.expectEqual(ids[1999], try pool.intern(expected.items));
+}
+
+test "strings appended to the same one stay apart" {
+    var pool = try InternPool.init(std.testing.allocator);
+    defer pool.deinit(std.testing.allocator);
+    const a = try pool.intern("a");
+    const ab = try pool.storeAppended(a, "b");
+    const abc = try pool.storeAppended(ab, "c");
+    const abd = try pool.storeAppended(ab, "d");
+    const abc1 = try pool.storeAppended(abc, "1");
+    const abc2 = try pool.storeAppended(abc, "2");
+    const abc1_again = try pool.storeAppended(abc, "1");
+    try std.testing.expectEqualStrings("abc1", pool.get(abc1_again));
+    const abc13 = try pool.storeAppended(abc1_again, "3");
+    try std.testing.expectEqualStrings("abc13", pool.get(abc13));
+    const other = try pool.intern("x\\");
+    const escaped = try pool.storeAppended(abd, "\\");
+    const after = try pool.storeAppended(escaped, "e");
+    for ([_]InternId{ a, ab, abc, abd, abc1, abc2, other, escaped, after }, [_][]const u8{ "a", "ab", "abc", "abd", "abc1", "abc2", "x\\", "abd\\", "abd\\e" }) |id, text| {
+        try std.testing.expectEqualStrings(text, pool.get(id));
+        try std.testing.expectEqual(std.mem.indexOfScalar(u8, text, '\\') != null, pool.hasBackslash(id));
+    }
+}
+
+test "a failed append leaves the pool usable" {
+    for (0..40) |failing_at| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        const alloc = failing.allocator();
+        var pool = try InternPool.init(alloc);
+        defer pool.deinit(alloc);
+        const text: [64]u8 = @splat('x');
+        var ids: [64]InternId = undefined;
+        ids[0] = try pool.intern(text[0..1]);
+        failing.fail_index = failing.alloc_index + failing_at;
+        for (1..text.len) |n| {
+            const last = ids[n - 1];
+            ids[n] = for (0..2) |_| {
+                const got = if (n % 2 == 0) pool.storeAppended(last, "x") else pool.internAppended(last, text[0 .. n + 1]);
+                break got catch {
+                    failing.fail_index = std.math.maxInt(usize);
+                    continue;
+                };
+            } else return error.TestUnexpectedResult;
+        }
+        for (ids, 1..) |id, len| try std.testing.expectEqualStrings(text[0..len], pool.get(id));
     }
 }
