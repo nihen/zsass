@@ -4732,7 +4732,7 @@ pub const VM = struct {
                 var i: usize = 0;
                 var preserved_parent_marker = false;
                 var calc_interp_marked = false;
-                // The string the text starts with.
+                // The string whose whole text `acc` starts with.
                 var leading: InternId = .none;
                 // The text of an interpolation in a calculation comes
                 // with its marks around it.
@@ -4847,6 +4847,7 @@ pub const VM = struct {
                         if (s[0] == ' ' or s[0] == '\t') {
                             //Both sides ws  ->  pop one and collapse to single space.
                             _ = acc.pop();
+                            leading = .none;
                         }
                         pending_pop_on_next_ws = false;
                     }
@@ -4868,13 +4869,14 @@ pub const VM = struct {
                         if (value_span_count < value_spans.len) value_spans[value_span_count] = .{ acc.items.len, acc.items.len + s.len };
                         value_span_count += 1;
                     }
-                    if (acc.items.len == 0) leading = id;
+                    if (acc.items.len == 0 and s.ptr == part_text.ptr and s.len == part_text.len) leading = id;
                     try acc.appendSlice(self.allocator, s);
                     if (protect_interpolated_calc) try acc.appendSlice(self.allocator, calc_interp_preserve_end);
                 }
                 if (pending_pop_on_next_ws) {
                     while (acc.items.len > 0 and (acc.items[acc.items.len - 1] == ' ' or acc.items[acc.items.len - 1] == '\t')) {
                         _ = acc.pop();
+                        leading = .none;
                     }
                 }
                 if (!chargeTextWork(acc.items)) return error.OutOfMemory;
@@ -4904,7 +4906,7 @@ pub const VM = struct {
                 const merged_value_marked = calc_interp_marked and css_utils.containsCalcFunction(merged_text);
                 const merged = if (merged_value_marked)
                     (try internCalcInterpString(self.intern_pool, self.allocator, merged_text)).stringIntern()
-                else if (leading != .none and merged_text.len >= generated_string_fresh_threshold)
+                else if (leading != .none and merged_text.ptr == acc.items.ptr and merged_text.len >= generated_string_fresh_threshold)
                     try self.intern_pool.internAppended(leading, merged_text)
                 else
                     try self.intern_pool.intern(merged_text);

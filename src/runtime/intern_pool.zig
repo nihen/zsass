@@ -136,8 +136,8 @@ pub const InternPool = struct {
         return new_id;
     }
 
-    /// `intern` for a text that may start with the string `base`, which a
-    /// new entry then shares the bytes of where it can.
+    /// `intern` for a text that starts with the string `base`, whose bytes a
+    /// new entry shares where it can.
     pub fn internAppended(self: *InternPool, base: InternId, text: []const u8) std.mem.Allocator.Error!InternId {
         perf.note(.intern_lookup);
         const gop = try self.index.getOrPutAdapted(self.arena, text, std.hash_map.StringContext{});
@@ -145,10 +145,9 @@ pub const InternPool = struct {
         errdefer self.index.removeByPtr(gop.key_ptr);
         perf.bump(.intern_miss, text.len);
         const base_text = self.get(base);
-        const id = if (std.mem.startsWith(u8, text, base_text))
-            try self.storeAppended(base, text[base_text.len..])
-        else
-            try self.storeFresh(text);
+        // Comparing would cost more than all the rest.
+        if (std.debug.runtime_safety) std.debug.assert(std.mem.startsWith(u8, text, base_text));
+        const id = try self.storeAppended(base, text[base_text.len..]);
         gop.key_ptr.* = self.get(id);
         gop.value_ptr.* = id;
         return id;
@@ -575,7 +574,7 @@ test "strings appended to the same one stay apart" {
     try std.testing.expectEqualStrings("abc1", pool.get(abc1_again));
     const abc13 = try pool.storeAppended(abc1_again, "3");
     try std.testing.expectEqualStrings("abc13", pool.get(abc13));
-    const other = try pool.internAppended(abc1, "x\\");
+    const other = try pool.intern("x\\");
     const escaped = try pool.storeAppended(abd, "\\");
     const after = try pool.storeAppended(escaped, "e");
     for ([_]InternId{ a, ab, abc, abd, abc1, abc2, other, escaped, after }, [_][]const u8{ "a", "ab", "abc", "abd", "abc1", "abc2", "x\\", "abd\\", "abd\\e" }) |id, text| {
